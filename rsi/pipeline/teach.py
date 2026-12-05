@@ -20,6 +20,13 @@ Requests, verification and feedback go through the task's family (`rsi.pipeline.
     cost_min_runs (8)                  ladder runs a band needs before that replaces start_level
     retry_pool (true)                  re-attempt the unsolved pool in round 0
     max_parallel (16), task_concurrency (32)
+    skip_when_verified (0 = off)       early stop: a task with at least this many student samples that
+                                       passed is not given to the teacher (SELECT trains on the student's
+                                       own verified answer); counted in `early_stop`
+    hard_budget_factor (1.0)           a task no student sample solved gets this times `b_max_tokens`
+
+The output's `level_yield` gives, per ladder level, the attempts, GPU seconds, tokens and the new verified
+examples (tasks the student had not solved) - verified examples per added GPU second.
 
 The per-task token budget is the strategy's `teacher.b_max_tokens` (the stage input).
 
@@ -74,6 +81,28 @@ from rsi.teacher.ladder import LadderPolicy, TeacherResult, solve
 
 L2_STEPS = (4, 8, 16, 32)  # cumulative L2 sample counts a strategy's `l2_samples` selects from
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+
+
+def teacher_yield(rt: Runtime, results: dict[str, dict], student_passed: dict[str, list]) -> dict[str, dict]:
+    """Per ladder level of the teacher's attempts: how many, their GPU seconds and generated tokens, and the
+    new verified examples (tasks solved at that final level that no student sample had solved), with
+    `new_verified_per_gpu_s`."""
+    out: dict[str, dict] = {}
+    for tid, s in results.items():
+        for a in (rt.registry.get(Attempt, aid) for aid in s.get("attempts") or ()):
+            if a is None:  # a replay stores nothing
+                continue
+            y = out.setdefault(str(a.level), {"attempts": 0, "gpu_s": 0.0, "tokens": 0, "new_verified": 0})
+            y["attempts"] += 1
+            y["gpu_s"] += float(a.gpu_s)
+            y["tokens"] += int(a.out_tokens)
+        if s.get("solved") and not any(student_passed.get(tid, ())):
+            y = out.setdefault(str(s["final_level"]), {"attempts": 0, "gpu_s": 0.0, "tokens": 0, "new_verified": 0})
+            y["new_verified"] += 1
+    for y in out.values():
+        y["gpu_s"] = round(y["gpu_s"], 3)
+        y["new_verified_per_gpu_s"] = round(y["new_verified"] / y["gpu_s"], 6) if y["gpu_s"] > 0 else None
+    return dict(sorted(out.items()))
 
 
 def ladder_policy(rt: Runtime, params: dict) -> LadderPolicy:
@@ -136,8 +165,21 @@ class Teach:
         task_set = rt.get_json(inp.task_set_ref)
         known = task_set.get("task_family", {})
         state = round_generation_state(rt, task_set)
-        p_s = rt.get_json(inp.student_attempt_set_ref)["p_s"]
+        student_set = rt.get_json(inp.student_attempt_set_ref)
+        p_s, s_passed = student_set["p_s"], student_set.get("passed", {})
         todo = [t for t in rt.tasks(task_set["task_ids"]) if t.task_id in p_s and p_s[t.task_id] < 1.0]
+        # early stop (dev instruction 2/2 item 3): a task whose student samples already hold enough verified
+        # answers needs no teacher (SELECT trains on the student's own); the unsolved get a larger budget
+        enough = int(params.get("skip_when_verified", 0))
+        skipped = sorted(t.task_id for t in todo if enough > 0 and sum(s_passed.get(t.task_id, ())) >= enough)
+        todo = [t for t in todo if t.task_id not in set(skipped)]
+        hard = float(params.get("hard_budget_factor", 1.0))
+        if hard < 1.0:
+            raise StageFailure(f"strategy teacher.params.hard_budget_factor must be >= 1, got {hard}")
+
+        def budget_of(task: Task) -> int:
+            """`b_max_tokens`, times `hard_budget_factor` for a task the student never solved."""
+            return int(inp.b_max_tokens * (hard if not any(s_passed.get(task.task_id, ())) else 1.0))
         families = {t.task_id: family_name(t, known) for t in todo}
         carried: dict[str, dict] = {}
         if task_set.get("round", 0) == 0 and params.get("retry_pool", True):
@@ -189,10 +231,10 @@ class Teach:
                 async with sem:
                     res = await solve(client, task, verify_fn, ckpt=teacher, seed=ctx.seed,
                                       policy=dataclasses.replace(policy, start_level=start_level(task)),
-                                      budget_tokens=inp.b_max_tokens, attempt_fn=attempt_fn,
+                                      budget_tokens=budget_of(task), attempt_fn=attempt_fn,
                                       feedback_fn=family_for(task).feedback, score_fn=score_fn)
                     if l5 is not None:
-                        res = await l5.extend(res, task, verify_fn, seed=ctx.seed, budget_tokens=inp.b_max_tokens,
+                        res = await l5.extend(res, task, verify_fn, seed=ctx.seed, budget_tokens=budget_of(task),
                                               feedback_fn=family_for(task).feedback)
                 for v in res.verdicts:
                     rt.put_verdict(ctx, v)
@@ -241,6 +283,7 @@ class Teach:
         if l5 is not None:
             results = trackb.loopcd_teach(rt, ctx, todo, results, b_max_tokens=inp.b_max_tokens, tb=l5.tb)
         unsolved = sorted(tid for tid, s in results.items() if not s["solved"])
+        level_yield = teacher_yield(rt, results, s_passed)
         starts: dict[str, int] = {}
         for s in results.values():
             starts[str(s["start_level"])] = starts.get(str(s["start_level"]), 0) + 1
@@ -253,6 +296,10 @@ class Teach:
                            "children", "beam", "expansions", "depth", "history")},
                        "adaptive_start": cost is not None, "cost_min_runs": min_runs},
             "start_levels": dict(sorted(starts.items())),
+            # per ladder level: attempts, GPU seconds, tokens and the verified examples the student had not
+            # found (a task solved at that final level), and their ratio (dev instruction 2/2 item 3)
+            "level_yield": level_yield,
+            "early_stop": {"skip_when_verified": enough, "n_skipped": len(skipped), "hard_budget_factor": hard},
             "n_carried": len(carried), "n_carried_solved": sum(results[t]["solved"] for t in carried),
             "results": results,
         }

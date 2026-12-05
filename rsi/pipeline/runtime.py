@@ -34,7 +34,7 @@ import fcntl
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -288,14 +288,44 @@ class Runtime:
     train_fn: Callable[..., dict] | None = None  # None: rsi.train.sft.train_sft (imported lazily)
     extras: ExtraStore = field(init=False)
     benchmark_names: tuple[str, ...] = field(init=False, default=())  # configured benchmarks, in order
-    _domain: Any = field(init=False, default=None, repr=False)
-    _exclusion: Any = field(init=False, default=None, repr=False)  # the domain's exclusion index, loaded on first use  # (profile, manifest), loaded on first use
+    # text -> its token count under the served model's tokenizer (None: vLLM's POST /tokenize of a replica)
+    count_tokens: Callable[[str], int] | None = None
+    _domain: Any = field(init=False, default=None, repr=False)  # (profile, manifest), loaded on first use
+    _exclusion: Any = field(init=False, default=None, repr=False)  # the domain's exclusion index, loaded on first use
 
     def __post_init__(self) -> None:
         self.extras = ExtraStore(self.root)
+        self._real_client = self.client_factory is None  # the replicas are real servers (their /tokenize too)
         if self.client_factory is None:
             self.client_factory = _default_client(self.urls, self.max_concurrency)
         self.benchmark_names = load_benchmarks(self.config)
+
+    def token_counts(self, texts: Sequence[str]) -> tuple[list[int], str]:
+        """Token counts of `texts` under the base model's tokenizer - `count_tokens`, else vLLM's POST /tokenize
+        on the first replica - and the method: "tokenizer", or "estimate" (characters / 3.5) when no tokenizer
+        answers here."""
+        count = self.count_tokens
+        if count is None and self.urls and self._real_client:
+            from urllib.parse import urlsplit
+
+            u = urlsplit(self.urls[0])
+            root = f"{u.scheme}://{u.netloc}"
+
+            def count(text: str) -> int:
+                import json as _json
+                import urllib.request
+
+                req = urllib.request.Request(root + "/tokenize", _json.dumps(
+                    {"model": self.config.base_model, "prompt": text, "add_special_tokens": False}).encode(),
+                    {"content-type": "application/json"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return int(_json.load(r)["count"])
+        if count is not None:
+            try:
+                return [int(count(t)) for t in texts], "tokenizer"
+            except Exception:  # noqa: BLE001 - no tokenizer here (a fake replica, a server without the endpoint)
+                pass
+        return [int(len(t) / 3.5) + 1 for t in texts], "estimate"
 
     def domain(self) -> tuple[Any, Any] | None:
         """(profile, manifest) of the run's target domain (`domain:` of the run config,

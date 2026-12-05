@@ -921,6 +921,9 @@ class _Execution:
             ctx.budget.check(gpu_s=float(self.params.get("est_gpu_s", 0.0)))
             kw = ({k: self.params[k] for k in PASS_THROUGH if k in self.params} | self._shared(current)
                   | trainer_options(self.params))
+            lane = int(self.select_params.get("long_lane_max_seq_len", 0) or 0)
+            if lane > int(kw.get("max_seq_len", 4096)):  # SELECT kept long examples for the long-sequence lane
+                kw["max_seq_len"] = lane
             m = self._call("sft", path, out_dir, lr=self.inp.learning_rate, seed=ctx.seed, attention_only=True,
                            init_adapter=None if current is None else current.peft, **kw)
             return {**m, "data": info}

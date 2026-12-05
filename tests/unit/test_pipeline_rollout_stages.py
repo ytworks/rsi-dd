@@ -852,3 +852,77 @@ def test_later_stages_accept_outputs_written_before_these_fields_existed(tmp_pat
     sel = e.stages.select(ctx, SelectInput(candidate_refs=(put(old_cands),), min_experiences=1))
     assert sel.n_selected == 8 and jsonl(ctx.work_dir / sel_mod.PROPOSALS) == []
     assert len(sel_mod.load_experiences(ctx.work_dir / sel_mod.EXPERIENCES)) == 8
+
+
+def test_adaptive_student_sampling_spends_samples_where_they_carry_signal(tmp_path, sums):
+    """Dev instruction 2/2 item 3: waves of 2, 4, 8 samples; a task always solved stops after 2, one never
+    solved after 4; the first samples are the same requests as a fixed run's."""
+    sums()
+    correct = lambda c: kind_of(c) != "sum"  # the student solves AZR, never a sum  # noqa: E731
+    e = Env(tmp_path, model(correct), overrides=[
+        "strategy.curriculum.params={families: {azr: 1, sums: 1}}", "strategy.student.n_attempts=8",
+        "strategy.student.params={schedule: [2, 4, 8]}"])
+    p = e.propose()
+    s = e.stages.student(e.ctx(State.STUDENT, input_hash="adaptive"), StudentInput(
+        task_set_ref=p.task_set_ref, n_attempts=8, inference=e.rt.standard))
+    st = e.json(s.attempt_set_ref)
+    fam = e.json(p.task_set_ref)["task_family"]
+    n = {fam[tid]: k for tid, k in st["n_samples"].items()}
+    assert st["schedule"] == [2, 4, 8] and n == {"azr": 2, "sums": 4}
+    assert {fam[tid]: p_s for tid, p_s in st["p_s"].items()} == {"azr": 1.0, "sums": 0.0}
+    fixed = e.stages.student(e.ctx(State.STUDENT, input_hash="fixed"), StudentInput(
+        task_set_ref=p.task_set_ref, n_attempts=2, inference=e.rt.standard))
+    first = {tid: ids[:2] for tid, ids in st["attempts"].items()}
+    assert e.json(fixed.attempt_set_ref)["attempts"] == first  # the same ids: the same requests, reused
+
+
+def test_the_teacher_skips_what_the_student_solved_and_reports_its_yield_per_level(tmp_path, sums):
+    """Dev instruction 2/2 item 3: early stop for tasks with enough verified student answers, a larger
+    budget for the unsolved ones, and verified examples per GPU second of every ladder level."""
+    sums()
+    flip = {}
+
+    def correct(c):  # sums: the student solves every other sample; AZR: never; the teacher when revising
+        if kind_of(c) == "sum" and c["role"] == Role.student:
+            flip[c["task_id"]] = flip.get(c["task_id"], 0) + 1
+            return flip[c["task_id"]] % 2 == 1
+        return c["role"] == Role.teacher and c["messages"] is not None
+
+    e = Env(tmp_path, model(correct), overrides=[
+        "strategy.curriculum.params={families: {azr: 1, sums: 1}}",
+        "strategy.teacher.params={k_schedule: [2, 4], max_revisions: 2, skip_when_verified: 1, "
+        "hard_budget_factor: 2.0}"])
+    p = e.propose()
+    s = e.student(p.task_set_ref)
+    t = e.teach(p.task_set_ref, s)
+    out = e.json(t.attempt_set_ref)
+    fam = e.json(p.task_set_ref)["task_family"]
+    st = e.json(s.attempt_set_ref)
+    unstable = [tid for tid, v in st["p_s"].items() if 0 < v < 1]
+    assert unstable and all(fam[tid] == "sums" for tid in unstable)
+    assert out["early_stop"] == {"skip_when_verified": 1, "n_skipped": len(unstable), "hard_budget_factor": 2.0}
+    assert not set(out["results"]) & set(unstable)  # the teacher never saw them
+    y = out["level_yield"]
+    assert y and all(v["attempts"] > 0 and v["gpu_s"] >= 0 for v in y.values())
+    assert sum(v["new_verified"] for v in y.values()) == sum(r["solved"] for r in out["results"].values())
+
+
+@pytest.mark.parametrize("lane,kept", [(0, 0), (8000, 2)])
+def test_examples_too_long_to_train_are_found_at_select(tmp_path, sums, lane, kept):
+    """Dev instruction 2/2 item 3: counted with the tokenizer before training; left out with the GPU time they
+    cost, or kept for the long-sequence lane when worth it (here: tasks the student never solved)."""
+    sums()
+    correct = lambda c: kind_of(c) != "sum" or (c["role"] == Role.teacher and c["messages"] is not None)  # noqa: E731
+    params = "{max_seq_len: 1000" + (f", long_lane_max_seq_len: {lane}" if lane else "") + "}"
+    e = Env(tmp_path, model(correct), overrides=["strategy.curriculum.params={families: {azr: 1, sums: 1}}",
+                                                 f"strategy.select.params={params}"])
+    e.rt.count_tokens = lambda text: 5000 if "What is" in text else 50  # the sums examples are long
+    p, s, t, v = e.rollout()
+    ctx, sel = e.select(v)
+    summary = json.loads((ctx.work_dir / "select_summary.json").read_text())
+    length = summary["length"]
+    assert length["method"] == "tokenizer" and length["max_tokens_seen"] == 5000
+    assert length["n_long_kept"] == kept and summary["n_too_long"] == 2 - kept
+    assert (length["gpu_s_too_long"] > 0) == (kept == 0)
+    examples = load_examples(e.rt.artifacts.get_path(sel.selected_set_ref))
+    assert len([x for x in examples if x.messages[0]["content"].startswith("What is")]) == kept

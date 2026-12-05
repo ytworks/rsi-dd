@@ -81,6 +81,11 @@ effort. Steps, in order:
    checked again like every example; `retention_mix`), after the new examples, as
    `retain-mix:<gen>:<id>`; counts in the summary (`retain_mix`).
 
+Length (before 3): an example longer than `max_seq_len` (4096) tokens - the served model's tokenizer when
+a replica answers /tokenize, else an estimate - is left out here instead of being dropped by the trainer,
+and the GPU seconds its verified answer cost are counted (`length`); with `long_lane_max_seq_len` a tool
+episode or a task the student never solved up to that length is kept, and TRAIN's sft phase trains at it.
+
 `select.params` of the strategy: max_similarity (0.9; 1 turns the filter off), fraction (1.0),
 max_examples (none), include_reasoning (true), include_tool_traces (true, see 2), max_retain (512),
 target (shortest | any, see above); with a domain max_per_material (8; 0 = no cap), skill_floors
@@ -454,6 +459,7 @@ def trainable(items: Sequence[Any], text_of: Callable[[Any], str], stage: str = 
 # ---------------------------------------------------------------- the target domain and retention
 
 DEFAULT_MAX_PER_MATERIAL = 8  # examples one source material (document, table, case) may serve per generation
+DEFAULT_MAX_SEQ_LEN = 4096  # what the SFT / OPSD trainers take by default (rsi.train.sft / opsd max_seq_len)
 
 
 def domain_skills(profile: Any, tasks: Sequence[Task]) -> dict[str, str]:
@@ -676,6 +682,8 @@ class Select:
             text_of=lambda x: trained_text(x if isinstance(x, SFTExample) else x.example(effort, "")),
             extra=rt.domain_exclusion())}
         cands = [c for c in cands if id(c) in clean]
+        cands, length = self._length_lane(cands, params, effort, {c.task_id: attempts[solution[c.task_id]["attempt_id"]]
+                                                                for c in cands})
         retain = [(c, kept) for c, kept in retain if id(kept) in clean]
         proposer = [ex for ex in proposer if id(ex) in clean]
         scores = self.scorer(cands)
@@ -753,10 +761,11 @@ class Select:
                    "n_selected": len(selected), "with_reasoning": sum(cands[i].reasoning is not None for i in rank),
                    "unsolved_pool": sorted(a.stats.task_id for a in part.hold),
                    "flagged_families": sorted(flagged), "n_excluded_flagged": len(excluded),
-                   # keep = n_tool_trace + n_scored_out + n_redundant + n_repetition_capped + n_over_limit
-                   #        + n_selected
+                   # keep = n_tool_trace + n_too_long + n_scored_out + n_redundant + n_repetition_capped
+                   #        + n_over_limit + n_selected
                    "n_tool_trace": n_tool_trace, "n_scored_out": len(cands) - len(order),
-                   "n_redundant": n_built - (len(cands) - len(order)) - n_distinct,
+                   "n_redundant": n_built - length["n_too_long"] - (len(cands) - len(order)) - n_distinct,
+                   "n_too_long": length["n_too_long"], "length": length,
                    "n_repetition_capped": len(capped),
                    "n_over_limit": len(distinct) - len(rank), "n_retain": len(experiences) - len(cands),
                    "tool_traces": {"include": include_traces, "reason": trace_reason,
@@ -783,6 +792,36 @@ class Select:
         (ctx.work_dir / "select_summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
         return SelectOutput(selected_set_ref=rt.put_blob(ctx, "selected.jsonl", data),
                             n_candidates=len(part.keep), n_selected=len(selected))
+
+    def _length_lane(self, cands: list[Candidate], params: Mapping[str, Any], effort: str,
+                     solution_of: Mapping[str, Attempt]) -> tuple[list[Candidate], dict]:
+        """Examples longer than the trainers take (`max_seq_len`, 4096 tokens: what the SFT / OPSD trainers
+        default to, counted with the served model's tokenizer when a replica answers /tokenize) are found here
+        rather than dropped by the trainer: kept for the long-sequence lane (`long_lane_max_seq_len`, off by
+        default; TRAIN then trains the sft phase at that length) when they are worth it - a tool episode, or a
+        task the student never solved - and up to that length; else left out, with the GPU seconds and tokens
+        their verified answer cost (dev instruction 2/2 item 3)."""
+        limit = int(params.get("max_seq_len", DEFAULT_MAX_SEQ_LEN))
+        lane = int(params.get("long_lane_max_seq_len", 0) or 0)
+        texts = [trained_text(c.example(effort, "")) for c in cands]
+        n_tok, method = self.rt.token_counts(texts) if cands else ([], "none")
+        info = {"max_seq_len": limit, "long_lane_max_seq_len": lane or None, "method": method, "n_long_kept": 0,
+                "n_too_long": 0, "gpu_s_too_long": 0.0, "tokens_too_long": 0,
+                "max_tokens_seen": max(n_tok, default=0)}
+        kept = []
+        for c, n in zip(cands, n_tok):
+            if n <= limit:
+                kept.append(c)
+            elif lane and n <= lane and (bool(c.turns) or c.p_s <= 0.0):
+                kept.append(c)
+                info["n_long_kept"] += 1
+            else:
+                att = solution_of[c.task_id]
+                info["n_too_long"] += 1
+                info["gpu_s_too_long"] += float(att.gpu_s)
+                info["tokens_too_long"] += int(att.out_tokens)
+        info["gpu_s_too_long"] = round(info["gpu_s_too_long"], 3)
+        return kept, info
 
     def _any_answers(self, ctx: StageContext, rounds: Sequence[dict], rows: Mapping[str, dict],
                      tasks: Mapping[str, Task]) -> tuple[dict[str, dict], dict[str, Any]]:

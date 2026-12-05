@@ -17,6 +17,15 @@ it cannot. The episode itself is stored as one `Attempt` under the sample's own 
 (`family_attempt`). The stage's output lists, per task, only those sample ids (`attempts`), never
 the requests of the turns: Track B's TRAIN chooses its tasks from them
 (`rsi.pipeline.trackb.student_stage_attempts`).
+
+Adaptive sampling (dev instruction 2/2 item 3; `student.params.schedule`, e.g. [2, 4, 8], each at most
+`student.n_attempts`): every task first gets the smallest number of samples; after each wave a task gets
+more (up to the next size) only while they carry a learning signal - not when every sample so far
+passed (nothing to learn), nor when every one of at least `stop_failed_after` (4) failed (the teacher
+takes it from there). Sample i has the same seed and id as in a fixed run, so the first samples of both
+are the same requests. Without a schedule every task gets `n_attempts` samples, as before. A formal
+Pass@k measurement uses a fixed k; the output records per task how many samples it got
+(`n_samples`) and the schedule.
 """
 from __future__ import annotations
 
@@ -38,6 +47,28 @@ from rsi.pipeline.runtime import (
 from rsi.store.schemas import Role, Task, derive_seed
 
 MAX_FAILED_FRACTION = 0.1  # of requests; above it the stage fails and a rerun retries only those
+
+
+def sample_schedule(params: dict, n_attempts: int) -> list[int]:
+    """The cumulative sample counts of the waves: `student.params.schedule` (sizes at most `n_attempts`,
+    increasing), else one wave of `n_attempts`."""
+    raw = params.get("schedule")
+    if raw is None:
+        return [n_attempts]
+    if not isinstance(raw, (list, tuple)) or not raw or any(type(x) is not int or x < 1 for x in raw):
+        raise StageFailure(f"strategy student.params.schedule must be a list of positive integers, got {raw!r}")
+    sizes = sorted({min(int(x), n_attempts) for x in raw})
+    return sizes
+
+
+def keep_sampling(passed: list[bool], stop_failed_after: int) -> bool:
+    """Whether a task's samples so far still carry signal: not when every one passed, nor when every one of
+    at least `stop_failed_after` failed."""
+    if passed and all(passed):
+        return False
+    if len(passed) >= stop_failed_after and not any(passed):
+        return False
+    return True
 
 
 class Student:
@@ -72,13 +103,27 @@ class Student:
                     rt.put_verdict(ctx, verdict)
                 return task.task_id, att, verdict
 
+            sizes = sample_schedule(rt.strategy(ctx).student.params, inp.n_attempts)
+            got: list = []
+            active, done = list(tasks), 0
             try:
-                got = await asyncio.gather(*[one(t, i) for t in tasks for i in range(inp.n_attempts)])
+                for size in sizes:  # waves: more samples only for the tasks whose samples still carry signal
+                    wave = await asyncio.gather(*[one(t, i) for t in active for i in range(done, size)])
+                    got += wave
+                    seen: dict[str, list[bool]] = {}
+                    for g in got:
+                        if g is not None:
+                            seen.setdefault(g[0], []).append(g[2].passed)
+                    active = [t for t in active if keep_sampling(seen.get(t.task_id, []), stop_failed)]
+                    done = size
+                    if not active:
+                        break
             finally:
                 await client.aclose()
             client.raise_if_exceeded()
             return got
 
+        stop_failed = int(rt.strategy(ctx).student.params.get("stop_failed_after", 4))
         got = asyncio.run(main())
         n_failed = sum(g is None for g in got)
         if got and n_failed > MAX_FAILED_FRACTION * len(got):
@@ -94,6 +139,8 @@ class Student:
         out = {
             "gen": ctx.gen, "task_set_ref": inp.task_set_ref, "ckpt": student, "model": model,
             "n_attempts_per_task": inp.n_attempts, "attempts": attempts, "passed": passed,
+            "schedule": sample_schedule(rt.strategy(ctx).student.params, inp.n_attempts),
+            "n_samples": {tid: len(v) for tid, v in passed.items()},
             "p_s": {tid: sum(v) / len(v) for tid, v in passed.items()},
             "n_failed_requests": n_failed,
         }
