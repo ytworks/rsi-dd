@@ -50,7 +50,7 @@
 #   --run NAME            run name; data under <data root>/pipeline/NAME      [RSI_RUN, default main]
 #   --urls URLS           comma-separated OpenAI base URLs of the replicas    [RSI_REPLICA_URLS]
 #                         (default: replicas.urls of the config)
-#   --train-gpu N         GPU index for training (train_sft uses one GPU)     [RSI_TRAIN_GPU, default 0]
+#   --train-gpu N         GPU index for training (train_sft uses one GPU)     [RSI_TRAIN_GPU, default: TRAIN_GPU of .env]
 #   --config PATH         base config, relative to the repo                   [RSI_BASE_CONFIG, configs/base.yaml]
 #   --until STATE         stop after this state
 #   --dry-run             print the stage / server commands instead of running them (the derived
@@ -76,6 +76,11 @@ cd "$(dirname "$0")/.."
 GEN="${RSI_GEN:-}"
 RUN="${RSI_RUN:-main}"
 URLS="${RSI_REPLICA_URLS:-}"
+# The training GPU: --train-gpu, else $RSI_TRAIN_GPU, else TRAIN_GPU of the GPU layout (.env, read by
+# scripts/runs/layout.sh), so that a direct call does not train on a GPU that serves a replica.
+if [[ -z "${RSI_TRAIN_GPU:-}" ]]; then
+  RSI_TRAIN_GPU="$(bash scripts/runs/layout.sh env 2>/dev/null | sed -n 's/^export RSI_TRAIN_GPU=//p')" || true
+fi
 TRAIN_GPU="${RSI_TRAIN_GPU:-0}"
 BASE_CONFIG="${RSI_BASE_CONFIG:-configs/base.yaml}"
 RESTART="${RSI_RESTART_SERVERS:-0}"

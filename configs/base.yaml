@@ -9,11 +9,11 @@ base_model: thinkingmachines/Inkling-2-Mini
 stage_set: real            # "fake" = GPU-free stand-ins (rsi/orchestrator/fakes.py)
 
 replicas:
-  urls:
-    - http://127.0.0.1:8000/v1
-    - http://127.0.0.1:8001/v1
-    - http://127.0.0.1:8002/v1
-    - http://127.0.0.1:8003/v1
+  urls:                    # fallback only: make, scripts/runs/*.sh and a shell that ran
+    - http://127.0.0.1:8000/v1   # `eval "$(scripts/runs/layout.sh env)"` pass the replicas of the GPU
+    - http://127.0.0.1:8001/v1   # layout in .env ($RSI_REPLICA_URLS / --urls win over this list); the
+    - http://127.0.0.1:8002/v1   # default layout (INFER_GPUS=0,1,2) serves 8000-8002 only, and 8003
+    - http://127.0.0.1:8003/v1   # exists in the 8-GPU layout (INFER_GPUS=0,1,2,3)
 
 inference:
   standard:                # C_std (PLAN §1.2): single sample
@@ -29,8 +29,9 @@ promotion:
   # Pointer only. The thresholds live in rsi.eval.promote and are not configurable here.
   config: rsi.eval.promote:DEFAULT_CONFIG
 
-budgets:                   # null or absent = unlimited. Placeholders until Phase 0 measures throughput.
-  generation: {gpu_s: 1440000, tokens: null}     # 400 GPU-hours
+budgets:                   # null or absent = unlimited. GPU seconds summed over GPUs; the wall clock on
+                           # RTX PRO 6000 x 4 is docs/OPERATIONS.md §10. Placeholders except EVAL.
+  generation: {gpu_s: 2376000, tokens: null}     # 660 GPU-hours: the stage budgets below (654) fit
   stages:
     ANALYZE: {gpu_s: 14400}
     PROPOSE: {gpu_s: 57600}
@@ -40,8 +41,10 @@ budgets:                   # null or absent = unlimited. Placeholders until Phas
     SELECT:  {gpu_s: 28800}
     TRAIN:   {gpu_s: 360000}
     BUILD:   {gpu_s: 14400}
-    EVAL:    {gpu_s: 216000}
-    META:    {gpu_s: 144000}                     # 10% of the generation budget (PLAN §4.8)
+    EVAL:    {gpu_s: 1080000}                    # 300 GPU-hours: the gate above for candidate, parent and best
+                                                 # ancestor (3 x 90,000 answers x 6,554 tokens at 1,900 tok/s
+                                                 # = 259 GPU-h, measured values, docs/PLAN.md §6.2) + 16%
+    META:    {gpu_s: 237600}                     # 10% of the generation budget (PLAN §4.8)
 
 strategy: strategy/default.yaml   # initial strategy, relative to this file
 

@@ -3,11 +3,19 @@
 # counts (vLLM takes the count at server start, --hf-overrides). The student pass count and the
 # teacher pass count are served by separate replicas (docker/compose.yaml, profile "trackb"):
 #
-#   service     host port   pass count            default GPU
-#   vllm-b-s0   8010        student (default 1)   4
-#   vllm-b-s1   8011        student               5
-#   vllm-b-t0   8012        teacher (default 3)   6
-#   vllm-b-t1   8013        teacher               7
+#   service     host port   pass count
+#   vllm-b-s0   8010        student (default 1)
+#   vllm-b-s1   8011        student
+#   vllm-b-t0   8012        teacher (default 3)
+#   vllm-b-t1   8013        teacher
+#
+# GPUs: TRACKB_STUDENT_GPUS / TRACKB_TEACHER_GPUS (environment or .env), else the inference GPUs of
+# the GPU layout (INFER_GPUS in .env, scripts/runs/layout.sh) without TRAIN_GPU, split in two: the
+# first half (at most 2) for the student group, the rest (at most 2) for the teacher group. With the
+# default layout of RTX PRO 6000 x 4 (INFER_GPUS=0,1,2, TRAIN_GPU=3) that is student 0,1 and teacher
+# 2: the Track A replicas must be stopped first (make stop) and GPU 3 stays free for training. On the
+# 8-GPU machine set TRACKB_STUDENT_GPUS=4,5 and TRACKB_TEACHER_GPUS=6,7 to run Track B next to
+# Track A (and a TRAIN_GPU outside 4-7, or fewer Track B replicas).
 #
 # All of them accept adapters at run time (POST /v1/load_lora_adapter), like vllm0..3. The ports
 # are bound to 127.0.0.1 only: that management API has no authentication.
@@ -18,8 +26,8 @@
 #   status    container state, health and served models of each replica
 #  options (environment variable in brackets):
 #   --student-gpus LIST   GPU indices of the student-pass replicas, one replica per GPU, at most 2
-#                         [TRACKB_STUDENT_GPUS, default 4,5]; "none" starts no student replica
-#   --teacher-gpus LIST   the same for the teacher-pass replicas [TRACKB_TEACHER_GPUS, default 6,7]
+#                         [TRACKB_STUDENT_GPUS, default: see GPUs above]; "none" starts no student replica
+#   --teacher-gpus LIST   the same for the teacher-pass replicas [TRACKB_TEACHER_GPUS]
 #   --student-passes N    [TRACKB_STUDENT_PASSES, default 1]
 #   --teacher-passes N    [TRACKB_TEACHER_PASSES, default 3]
 #   --model ID            [RSI_VARLOOP_MODEL, default thinkingmachines/TML-d24-varloop-research]
@@ -27,14 +35,26 @@
 #   --dry-run             print the docker commands instead of running them
 #
 # The pass counts and URLs must match configs/track_b.yaml (track_b.replica_groups); `up` prints
-# the section that matches what it started. Start-up takes about 8 minutes per replica.
+# the section that matches what it started, and the variables that point a run at these replicas
+# without editing that file: RSI_REPLICA_URLS = the student group (it also replaces the Track A
+# replicas a shell may have exported from the layout), RSI_TRACKB_TEACHER_URLS = the teacher group
+# (needed when it is not 8012 and 8013). Start-up takes about 8 minutes per replica.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 CMD="${1:-}"; [[ $# -gt 0 ]] && shift
-STUDENT_GPUS="${TRACKB_STUDENT_GPUS:-4,5}"
-TEACHER_GPUS="${TRACKB_TEACHER_GPUS:-6,7}"
+# shellcheck source=runs/layout.sh
+source scripts/runs/layout.sh
+layout_load
+# default split of the layout's inference GPUs other than TRAIN_GPU: student = the first half (at most
+# 2), teacher = the rest (at most 2)
+free=(); for g in "${LAYOUT_INFER[@]}"; do if [[ "$g" != "$LAYOUT_TRAIN" ]]; then free+=("$g"); fi; done
+n_student=$(( (${#free[@]} + 1) / 2 )); [[ $n_student -le 2 ]] || n_student=2
+def_student="$(IFS=,; echo "${free[*]:0:n_student}")"
+def_teacher="$(IFS=,; echo "${free[*]:n_student:2}")"
+STUDENT_GPUS="$(layout_get TRACKB_STUDENT_GPUS "${def_student:-none}")"
+TEACHER_GPUS="$(layout_get TRACKB_TEACHER_GPUS "${def_teacher:-none}")"
 STUDENT_PASSES="${TRACKB_STUDENT_PASSES:-1}"
 TEACHER_PASSES="${TRACKB_TEACHER_PASSES:-3}"
 MODEL="${RSI_VARLOOP_MODEL:-thinkingmachines/TML-d24-varloop-research}"
@@ -120,6 +140,17 @@ wait_healthy() {  # start-up takes about 8 minutes with LoRA (docs/compat.md); w
 case "$CMD" in
   up)
     [[ ${#SERVICES[@]} -gt 0 ]] || die "nothing to start: both GPU lists are 'none'"
+    if [[ "$USED_GPUS" == *",$LAYOUT_TRAIN,"* ]]; then
+      log "WARNING: GPU $LAYOUT_TRAIN is TRAIN_GPU of the layout; a Track B TRAIN there would share it with a replica"
+    fi
+    if [[ $DRY -eq 0 ]]; then  # a Track A replica of the layout on one of these GPUs holds ~91 GB of it
+      for i in "${!LAYOUT_INFER[@]}"; do
+        if [[ "$USED_GPUS" == *",${LAYOUT_INFER[$i]},"* ]] \
+           && [[ -n "$(docker compose --env-file "$ENV_FILE" -f docker/compose.yaml --profile serve ps -q "vllm$i" 2>/dev/null)" ]]; then
+          die "the Track A replica vllm$i runs on GPU ${LAYOUT_INFER[$i]}: stop the Track A replicas first (make stop)"
+        fi
+      done
+    fi
     log "starting ${SERVICES[*]}: $MODEL, student $STUDENT_PASSES pass(es) on GPUs $STUDENT_GPUS, teacher $TEACHER_PASSES on GPUs $TEACHER_GPUS"
     run env "${GPU_ENV[@]}" "TRACKB_STUDENT_PASSES=$STUDENT_PASSES" "TRACKB_TEACHER_PASSES=$TEACHER_PASSES" \
       "RSI_VARLOOP_MODEL=$MODEL" "${COMPOSE[@]}" up -d "${SERVICES[@]}"
@@ -134,6 +165,10 @@ track_b:
   replica_groups:
     - {passes: $STUDENT_PASSES, urls: [$(join "${STUDENT_URLS[@]:-}")]}
     - {passes: $TEACHER_PASSES, urls: [$(join "${TEACHER_URLS[@]:-}")]}
+# or, with configs/track_b.yaml unchanged, in the shell that runs the generation:
+export RSI_REPLICA_URLS=$(join "${STUDENT_URLS[@]:-}")
+export RSI_TRACKB_TEACHER_URLS=$(join "${TEACHER_URLS[@]:-}")
+export RSI_TRAIN_GPU=$LAYOUT_TRAIN
 EOF
     ;;
   down)

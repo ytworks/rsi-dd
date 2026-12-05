@@ -57,11 +57,15 @@ def run_driver(tmp_path, phases, statuses, *argv, isolation=False, box=0, **env)
     (state / "isolation").write_text("0" if isolation else "1")  # `evaluate enabled` exits 0 iff it is on
     (state / "box").write_text(str(box))
     (state / "calls").write_text("")
-    base = {k: v for k, v in os.environ.items() if not k.startswith(("RSI_", "TRAIN_GPUS"))}
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith(("RSI_", "TRAIN_GPU", "INFER_GPUS", "EVAL_GPUS"))}
+    # the training GPU is pinned here (the driver's own default comes from the GPU layout in .env, which
+    # the developer may have changed); a test that wants the layout's value passes RSI_TRAIN_GPU=None
+    merged = {**base, "PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_DOCKER_STATE": str(state),
+              "RSI_DATA_ROOT": str(data), "RSI_TRAIN_GPU": "0", **env}
     p = subprocess.run(
         ["bash", str(REPO / "scripts" / "run_generation.sh"), "--gen", "3", "--run", "t", *argv], cwd=REPO,
-        env={**base, "PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_DOCKER_STATE": str(state),
-             "RSI_DATA_ROOT": str(data), **env},
+        env={k: v for k, v in merged.items() if v is not None},
         capture_output=True, text=True, timeout=120, check=False)
     return p.returncode, (state / "calls").read_text().split("\n")[:-1], p.stderr
 
@@ -144,3 +148,12 @@ def test_track_b_teach_may_continue_in_the_train_container_during_step_one_only(
     # a driver that was interrupted while TEACH waited for the train container resumes there
     rc, calls, err = run_driver(tmp_path, ["pre:train", "pre"], [75, 0], "--until", "VERIFY")
     assert rc == 0 and calls == [rsi("train", "VERIFY", only="TEACH", gpu="0"), rsi("dev", "VERIFY")], err
+
+
+def test_the_training_gpu_defaults_to_the_layouts_train_gpu(tmp_path):
+    """Called directly, without --train-gpu or $RSI_TRAIN_GPU, the driver trains on TRAIN_GPU of the GPU
+    layout (scripts/runs/layout.sh; the environment wins over .env), never on a replica's GPU 0."""
+    rc, calls, err = run_driver(tmp_path, ["pre", "train"], [0, 0, 0], RSI_TRAIN_GPU=None,
+                                INFER_GPUS="0,1,2", TRAIN_GPU="3")
+    assert rc == 0, err
+    assert rsi("train", until="TRAIN", gpu="3") in calls

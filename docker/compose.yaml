@@ -1,5 +1,8 @@
 # RSI 実行環境。すべてのデータは ${RSI_DATA_ROOT}（既定 /mnt/nvme/rsi-dd）に置く。
 # 使い方は Makefile を参照。
+# GPU の割り当ては .env の INFER_GPUS / TRAIN_GPU の1か所で決める（scripts/runs/layout.sh、
+# docs/OPERATIONS.md §1）。推論レプリカは `make serve` で起動すること。make が INFER_GPUS から
+# INFER_GPU_0.. を作って渡す。compose を直接使うとそれが無く、vllm<i> は GPU i になる。
 name: rsi
 
 x-vllm: &vllm
@@ -46,23 +49,25 @@ x-gpu: &gpu
   capabilities: [gpu]
 
 services:
-  # GPU 1枚に TP1 のレプリカを1つ（レシピが TP1 を推奨）。ポートは 8000〜8003。
+  # GPU 1枚に TP1 のレプリカを1つ（レシピが TP1 を推奨）。vllm<i> はポート 800<i> で、GPU は
+  # INFER_GPUS の i 番目（make が INFER_GPU_<i> として渡す）。既定の4枚構成（INFER_GPUS=0,1,2）では
+  # vllm0〜2 だけを起動し、vllm3 は使わない（GPU 3 は学習用）。
   vllm0:
     <<: *vllm
     ports: ["127.0.0.1:8000:8000"]
-    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["0"]}]}}}
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_0:-0}"]}]}}}
   vllm1:
     <<: *vllm
     ports: ["127.0.0.1:8001:8000"]
-    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["1"]}]}}}
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_1:-1}"]}]}}}
   vllm2:
     <<: *vllm
     ports: ["127.0.0.1:8002:8000"]
-    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["2"]}]}}}
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_2:-2}"]}]}}}
   vllm3:
     <<: *vllm
     ports: ["127.0.0.1:8003:8000"]
-    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["3"]}]}}}
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_3:-3}"]}]}}}
 
   # 任意のチェックポイントを任意のGPUで配信する（候補モデルの評価など）。
   # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand
@@ -73,7 +78,8 @@ services:
     profiles: ["adhoc"]
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${VLLM_GPU:-0}"]}]}}}
 
-  # 学習（Unsloth / PEFT / TRL）。使うGPUは TRAIN_GPUS で指定。
+  # 学習（Unsloth / PEFT / TRL）。GPU は .env の TRAIN_GPU（1枚）。scripts/run_*.sh は TRAIN_GPUS で
+  # 自分の --train-gpu を渡し、それが優先される。
   train:
     profiles: ["train"]
     build: {context: .., dockerfile: docker/Dockerfile.train}
@@ -87,7 +93,7 @@ services:
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
     working_dir: /workspace
-    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRAIN_GPUS:-0}"]}]}}}
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRAIN_GPUS:-${TRAIN_GPU:-3}}"]}]}}}
     # rsi/edit/runner.py はモデルが書いた編集プログラムを bubblewrap のサンドボックスで実行する
     # （dev と同じ理由で両方を外す。下の dev のコメントを参照）。
     security_opt:
@@ -154,8 +160,9 @@ services:
   # vLLM はパス数をサーバー起動時に固定するため（--hf-overrides）、生徒のパス数と教師のパス数で
   # レプリカを分ける。ポートは 8010〜8011（生徒、既定1パス）と 8012〜8013（教師、既定3パス）。
   # アダプタの動的ロードの設定（--enable-lora、VLLM_ALLOW_RUNTIME_LORA_UPDATING）は vllm0〜3 と同じ。
-  # 起動・停止は scripts/serve_trackb.sh（GPU は TRACKB_S0_GPU などで指定）。別プロファイルなので
-  # `make serve` / `make stop` には巻き込まれない。
+  # 起動・停止は scripts/serve_trackb.sh。GPU はそのスクリプトが TRACKB_S0_GPU などで渡す（既定は
+  # .env の INFER_GPUS を生徒・教師に分けたもの。下の 4〜7 は compose を直接使ったときだけの値）。
+  # 別プロファイルなので `make serve` / `make stop` には巻き込まれない（止めるのは serve_trackb.sh down）。
   vllm-b-s0:
     <<: *vllm
     profiles: ["trackb"]

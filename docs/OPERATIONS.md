@@ -9,33 +9,92 @@
 DEV="docker compose --env-file .env -f docker/compose.yaml --profile dev run --rm dev"
 # ある run に対する rsi コマンド（<run> は --run で付けた名前）
 RSI="$DEV python -m rsi.cli --config /data/pipeline/<run>/config/base.yaml --data-root /data/pipeline/<run>"
+# GPU の割り当て（§1）をシェルに読み込む。以下の scripts/run_*.sh の例はこの後に実行する前提で、
+# --urls と --train-gpu を書かない（RSI_REPLICA_URLS と RSI_TRAIN_GPU から取られる）
+eval "$(scripts/runs/layout.sh env)"
 ```
 
 `/data` はコンテナから見たデータ置き場（ホストでは `.env` の `RSI_DATA_ROOT`、既定 `/mnt/nvme/rsi-dd`）。
 
-## 1. レプリカの起動と停止
+## 1. GPU の割り当てとレプリカ
+
+### 1.1 割り当て（`.env` の1か所）
+
+どの GPU で推論レプリカを動かし、どの GPU で学習するかは `.env` の変数（`INFER_GPUS`、`TRAIN_GPU`、正式な実験では `EVAL_GPUS`）だけで決まる。`make` のターゲット、`scripts/runs/*.sh`、`scripts/serve_trackb.sh` はここから読む（`scripts/runs/layout.sh`）。同名の環境変数を与えると `.env` より優先される（例：`INFER_GPUS=0,1,2,3 TRAIN_GPU=7 make serve`）。
+
+| 変数 | 意味 |
+|---|---|
+| `INFER_GPUS` | ステージ（生成・学習側）の推論レプリカの GPU。1枚に1つ、並び順に `vllm0`、`vllm1`、…（ポート 8000、8001、…） |
+| `EVAL_GPUS` | 評価専用のレプリカの GPU（空なら無し）。続きの `vllm<n>`、… になり、`RSI_EVAL_REPLICA_URLS` として export される。`TRAIN_GPU` とは重ねられない |
+| `TRAIN_GPU` | 学習（train コンテナ）の GPU。1枚 |
+| `RSI_EVAL_REPLICA_URLS` | 評価専用のサーバーがこの割り当ての外にあるときだけ、その URL（`.env` からだけ読む。`EVAL_GPUS` とは併用しない） |
+
+レプリカは `INFER_GPUS` と `EVAL_GPUS` を合わせて最大4つ（compose の `vllm0`〜`vllm3`）。
+
+| 構成 | `INFER_GPUS` | `EVAL_GPUS` | `TRAIN_GPU` | 使えるドライバ |
+|---|---|---|---|---|
+| **4枚・専用（既定）** | `0,1,2` | — | `3` | すべて（正式な実験を除く） |
+| 4枚・正式な実験用 | `0,1` | `2` | `3` | すべて |
+| 8枚の機械（compat.md で動かした構成） | `0,1,2,3` | — | `7` | すべて（正式な実験を除く） |
+| 4枚・時分割（選択肢） | `0,1,2,3` | — | `3` | 1世代ずつ（`make generation`、`make shake`、`scripts/runs/*.sh`）だけ |
+
+```bash
+make layout                       # 割り当ての表示（nvidia-smi の枚数より大きい番号があれば警告）
+eval "$(scripts/runs/layout.sh env)"   # 割り当てをシェルに読み込む（scripts/run_*.sh を直接使う前に）
+```
+
+`eval` は `RSI_REPLICA_URLS`（レプリカの URL）と `RSI_TRAIN_GPU`（学習 GPU）などを export する。`scripts/run_generation.sh`・`run_lineage.sh`・`run_meta_trials.sh`・`run_experiment.sh`・`run_selfwrite.sh`・`scripts/experiments/l2_*.sh` はこの2つを読む。**これらのスクリプトは `.env` を読まず、`RSI_TRAIN_GPU` も `--train-gpu` も無いと学習 GPU を 0（レプリカの GPU）にする。** `.env` を書き換えたら `eval` をやり直す。
+
+**専用と時分割の違い。** vLLM のレプリカは1つで約91GB（重み 18GB＋KV キャッシュ 73GB、compat.md）を確保し、学習のピークは約60GB（勾配チェックポイントの既定設定）なので、同じ GPU で同時には動かない。
+
+- 専用（既定）：推論3枚と学習1枚を分ける。どのドライバもそのまま動き、学習がレプリカを待つことはない。代わりに、学習していない間（ANALYZE〜SELECT、BUILD〜META）は GPU 3 が遊び、推論の段の壁時計は4枚より約4/3倍長い。
+- 時分割：学習していない間は4枚とも推論し、TRAIN の間だけ GPU 3 のレプリカを止めてそこで学習する（`scripts/runs/generation.sh` が、SELECT まで → `vllm3` を停止 → TRAIN → `vllm3` を起動して健康になるまで待つ → BUILD 以降、と3回に分けて `run_generation.sh` を呼ぶ）。推論の段が最大で約25%短くなる一方、世代ごとにレプリカの再起動（約7分半）が1回入る。系譜ループ・メタ試行・実験・Level 2 の測定・自己編集のスクリプトは TRAIN の前にレプリカを止める手段を持たないので使えない（`make lineage` は拒否する。直接呼ぶと学習がレプリカと同じ GPU に載ってメモリ不足になる）。
+- 目安：大きな世代（推論が数十 GPU 時間以上）を1つずつ回すなら時分割の方が速い。shake のような小さな世代や、系譜・メタ・実験を回すなら専用。既定を専用にしたのは、すべての手順が同じ割り当てで動くため。
+
+**正式な実験（E8、E9）を4枚で回す。** 実験ファイルに `formal: true` がある実験は、結論が独立した評価に依るので、`scripts/run_experiment.sh`（`rsi experiment`）が次を満たさない限り何も起動しない：世代・系譜の群がすべて `eval.isolation.enabled=true`（群が自分で設定する）で、評価用のレプリカ（`RSI_EVAL_REPLICA_URLS`、または設定の `eval.isolation.replica_urls`）が生成・学習側のレプリカ（`RSI_REPLICA_URLS`、無ければ `replicas.urls`）とサーバーを1つも共有しないこと。計画の最初の行は `preflight scripts/eval_isolation.sh probe`（保護領域が dev と train から読めないことの確認。失敗すれば `--keep-going` でも先へ進まない）。既定の割り当てでは評価専用のレプリカが無いので拒否される。4枚では生成・学習側のレプリカを減らして1枚を評価に回す：
+
+```bash
+scripts/eval_isolation.sh init               # ホストごとに1回（§7.7）
+# .env: INFER_GPUS=0,1  EVAL_GPUS=2  TRAIN_GPU=3
+make serve                                   # vllm0,1（ステージ用）と vllm2（評価専用、ポート 8002）
+eval "$(scripts/runs/layout.sh env)"         # RSI_REPLICA_URLS=8000,8001、RSI_EVAL_REPLICA_URLS=8002、RSI_TRAIN_GPU=3
+export RSI_MAX_CONCURRENCY=85                # 箱は最大3モデルを評価用の1レプリカに流す：3 × 85 ≤ 256（§1.2）
+scripts/run_experiment.sh E8 --dry-run       # 計画（preflight の行から）
+scripts/run_experiment.sh E8
+```
+
+- 得失：ステージのレプリカが2つになり、ロールアウトの壁時計は既定の約1.5倍。EVAL は評価用の1枚だけで回るので、既定の gate では 173〜259 GPU 時間がそのまま壁時計になる（§10.2）。E8・E9 の1世代 250 GPU 時間に収めるには gate の問題数を減らす必要がある（未決定）。`INFER_GPUS=0 EVAL_GPUS=1,2` にすれば EVAL は2枚、ステージは1枚。
+- `RSI_MAX_CONCURRENCY` は箱とステージで共通なので、上のように下げるとステージ側も1レプリカあたり約43本になり、スループットが落ちる（同時64本で約2,100 tok/s、実測）。
+- 時分割（評価用の GPU を TRAIN の間だけ学習に使う）は、同じ世代の中で TRAIN と EVAL が重ならないので原理的には可能だが、系譜ループと Level 2 のスクリプトにはレプリカを止めて起動し直す手順が無く、使えない。
+- **注意**：系譜ループが節目（`lineage.sealed_generations`、E8 は G0・G3・G6）で呼ぶ `scripts/eval_isolation.sh sealed` は、サーバーを `--urls`、無ければ `$RSI_REPLICA_URLS`、無ければ `eval.isolation.replica_urls` の順に選ぶ。割り当てを読み込んだシェルでは `RSI_REPLICA_URLS` があるので、sealed 評価はステージ用のレプリカで行われる（コードを読んで確認。実行はしていない）。評価専用のレプリカで行うには、系譜を `--no-sealed` で回し、節目ごとに `scripts/eval_isolation.sh sealed … --urls "$RSI_EVAL_REPLICA_URLS"` を手で実行する（§7.9）。
+
+### 1.2 起動と停止
 
 | 操作 | コマンド | 補足 |
 |---|---|---|
-| 4レプリカを起動 | `make serve` | GPU 0〜3、ポート 8000〜8003。1つ約7分半（並行して起動） |
-| 1レプリカだけ | `make serve-one` | GPU 0、ポート 8000 |
+| レプリカを起動 | `make serve` | `INFER_GPUS` と `EVAL_GPUS` の各 GPU に1つ（既定は GPU 0〜2、ポート 8000〜8002）。1つ約7分半（並行して起動） |
+| 1レプリカだけ | `make serve-one` | `INFER_GPUS` の先頭の GPU、ポート 8000 |
+| 起動の確認 | `make health` | 各レプリカ（評価専用も）の `/health` |
 | ログ | `make logs` | Ctrl-C で抜ける |
-| 起動の確認 | `curl -sf http://127.0.0.1:8000/health && echo ok` | ポートごと |
 | 載っているモデル | `curl -s http://127.0.0.1:8000/v1/models` | ベースと、ロード済みの `rsi-<ハッシュ>` |
-| 停止 | `make stop` | serve・train・dev の各プロファイルを `docker compose down`。世代を回していないときに使う。Track B のレプリカは止まらない |
+| 停止 | `make stop` | serve・train・dev の各プロファイルを `docker compose down`。世代を回していないときに使う。Track B のレプリカは止まらない（`scripts/serve_trackb.sh down`） |
+| 学習コンテナに入る | `make train-shell` | `TRAIN_GPU` の GPU |
 | GPU の確認 | `make gpu-check` | ホストとコンテナの両方で `nvidia-smi` |
 
-- レプリカは世代をまたいで動かしたままでよい。アダプタは各ステージが必要に応じて載せ替える。
+- レプリカは世代をまたいで動かしたままでよい。アダプタは各ステージが必要に応じて載せ替える（再起動したレプリカにも、必要になった時点で載せる）。
 - レプリカ1組を同時に使ってよい run は1つ（2つだと互いのアダプタを外す）。
-- 学習 GPU はレプリカと別の番号にする。`run_generation.sh` の `--train-gpu` の既定は 0 で、GPU 0 のレプリカと重なる。
+- `docker compose ... up vllm0` のように compose を直接使うと割り当てが渡らず、`vllm<i>` は GPU i になる。レプリカは `make serve` で起動する。
+- 同時要求数：`RSI_MAX_CONCURRENCY`（既定 256）は「モデル1つあたり・全レプリカ合計」。EVAL は最大3モデルを同時に流すので、レプリカ3つでも1レプリカあたり 3 × 256 ÷ 3 = 256 本で、崩れの出た 512 本（§11.1）には届かない。レプリカを2つ以下にするなら下げる。
 
 ## 2. 1世代を回す
 
 ```bash
-scripts/run_generation.sh --gen 0 --run main --train-gpu 7
+make generation GEN=0 RUN=main                  # = scripts/runs/generation.sh --gen 0 --run main
+make generation GEN=0 RUN=main ARGS="--until SELECT --set strategy.train.params.loss=opsd"
+scripts/run_generation.sh --gen 0 --run main    # 割り当てを読み込んだシェルなら直接でも同じ（専用構成のとき）
 ```
 
-ホストから次の順に実行する。どの段階も完了済みの部分は飛ばす。
+`scripts/runs/generation.sh` は割り当てどおりの `--urls` と `--train-gpu` を付けて `scripts/run_generation.sh` を呼ぶ（時分割の構成では §1.1 の3回に分けて呼ぶ）。`run_generation.sh` はホストから次の順に実行する。どの段階も完了済みの部分は飛ばす。
 
 1. dev コンテナ：ANALYZE〜SELECT（経験が足りず PROPOSE に戻る場合もここ）
 2. train コンテナ：TRAIN（オンポリシーの損失では dev と往復する。自動）
@@ -49,8 +108,8 @@ scripts/run_generation.sh --gen 0 --run main --train-gpu 7
 |---|---|---|
 | `--gen N` | 世代番号（必須） | `$RSI_GEN` |
 | `--run NAME` | run の名前。データは `<データ置き場>/pipeline/NAME` | `main` |
-| `--urls URLS` | レプリカの URL（カンマ区切り） | 設定の `replicas.urls` |
-| `--train-gpu N` | 学習に使う GPU 番号 | 0 |
+| `--urls URLS` | レプリカの URL（カンマ区切り） | `$RSI_REPLICA_URLS`、無ければ設定の `replicas.urls` |
+| `--train-gpu N` | 学習に使う GPU 番号 | `$RSI_TRAIN_GPU`、無ければ 0（割り当てを読み込めば `TRAIN_GPU`） |
 | `--config PATH` | 元にする設定ファイル（リポジトリからの相対） | `configs/base.yaml` |
 | `--until STATE` | そのステージの後で止める | 最後まで |
 | `--dry-run` | コマンドを表示するだけ（派生設定は書かれ、世代の状態も読まれる） | — |
@@ -100,15 +159,19 @@ scripts/run_generation.sh --gen 0 --run main --train-gpu 7
 
 | スクリプト | 内容 |
 |---|---|
-| `scripts/runs/shake.sh [NAME] [追加引数]` | 極小の世代0を最後まで（提案16、生徒4サンプル、経験下限2、出力上限6000、gate 各領域6問、SFT 1エポック）。学習 GPU は `TRAIN_GPU`（既定 7）。`RSI_CODE_VERSION` と `RSI_MAX_LORAS=4` を自分で設定する |
+| `scripts/runs/shake.sh [NAME] [追加引数]`（`make shake`） | 極小の世代0を最後まで（提案16、生徒4サンプル、経験下限2、出力上限6000、gate 各領域6問、SFT 1エポック）。レプリカと学習 GPU は §1 の割り当て。`RSI_CODE_VERSION` と `RSI_MAX_LORAS=4` を自分で設定する |
+| `scripts/runs/generation.sh --gen N …`（`make generation`） | 割り当てどおりの1世代（§1.1）。`run_generation.sh` の引数をそのまま受ける。`--dry-run` は時分割の停止・起動のコマンドも表示する |
+| `scripts/runs/layout.sh show｜env｜check` | 割り当ての表示・シェルへの読み込み・検査 |
 | `scripts/runs/g0a.sh [追加引数]` | 小さめの世代0（提案300、生徒8サンプル、経験下限30、出力上限16000、gate 各領域200問） |
 | `scripts/smoke_pipeline.sh` | PROPOSE〜SELECT だけ。レプリカは `SMOKE_URL`（既定 `http://localhost:8021/v1`）。`SMOKE_ADAPTER` を与えると学習を省いて BUILD〜META も通す |
 
 ## 3. 系譜を回す
 
 ```bash
-scripts/run_lineage.sh --run main --gens 6 --train-gpu 7
+make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run main --gens 6（割り当てを読み込んで）
 ```
+
+専用構成でだけ使える（時分割の構成では `make lineage` が拒否する。§1.1）。
 
 スクリプトは状態を持たない。毎回 run に次に何が要るかを聞き（`rsi next`）、それを実行する。
 
@@ -126,7 +189,7 @@ scripts/run_lineage.sh --run main --gens 6 --train-gpu 7
 | `--retry` | attention の世代を1回だけ再実行する（原因を直した後） |
 | `--no-sealed` | sealed 評価を行わない |
 | `--dry-run` | ループ全体のコマンドを表示するだけ（何も読まず、何も起動しない） |
-| `--urls`、`--train-gpu` | `run_generation.sh` と同じ。META の試行にも使う |
+| `--urls`、`--train-gpu` | `run_generation.sh` と同じ（既定は `RSI_REPLICA_URLS`／`RSI_TRAIN_GPU`）。META の試行にも使う |
 | それ以外 | そのまま `run_generation.sh` に渡る（`--config`、`--set`、`--n-proposals` など）。毎回同じものを与える |
 
 終了コード：0（指定の世代数が終わった）、2（要対応）、4（系譜の停止）、1（エラー）。
@@ -206,15 +269,15 @@ scripts/run_lineage.sh --run <run> --gens <N> …   # 同じコマンドで続�
 ### 7.2 メタ試行
 
 ```bash
-scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 --set strategy.meta.enabled=true
+make lineage RUN=main GENS=6 ARGS="--set strategy.meta.enabled=true"
 ```
 
 系譜ループが「試行の計画（世代が終了コード 3 で止まる）→ `scripts/run_meta_trials.sh` → 決定」を自動でつなぐ。手で回す場合：
 
 ```bash
-scripts/run_generation.sh --gen 2 --run main --train-gpu 7 --set strategy.meta.enabled=true   # 終了コード 3
-scripts/run_meta_trials.sh --run main --gen 2 --train-gpu 7
-scripts/run_generation.sh --gen 2 --run main --train-gpu 7 --set strategy.meta.enabled=true   # META が決定
+scripts/run_generation.sh --gen 2 --run main --set strategy.meta.enabled=true   # 終了コード 3
+scripts/run_meta_trials.sh --run main --gen 2
+scripts/run_generation.sh --gen 2 --run main --set strategy.meta.enabled=true   # META が決定
 ```
 
 - 試行は `main.meta-g0002-<試行ID>` という別の run として、本体と同じレプリカで1つずつ実行される。
@@ -269,15 +332,15 @@ scripts/eval_isolation.sh init
 scripts/eval_isolation.sh probe       # dev と train から保護領域が読めないことを確認（全部拒否で 0）
 
 # 以後は設定を有効にして普通に回す
-scripts/run_generation.sh --gen N --run main --train-gpu 7 --set eval.isolation.enabled=true
-scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 --set eval.isolation.enabled=true
+scripts/run_generation.sh --gen N --run main --set eval.isolation.enabled=true
+scripts/run_lineage.sh --run main --gens 6 --set eval.isolation.enabled=true
 ```
 
 - `run_generation.sh` が TRAIN の後で `scripts/eval_isolation.sh run --gen N --run <run>` を呼ぶ。中身は、dev で BUILD → 依頼書の作成 → evalbox で候補の受け入れ検査・gate の生成・評価・判定 → dev で箱の報告から EVAL と PROMOTE を記録。その後 META へ。
 - 箱は EVAL と PROMOTE を一度に済ませるので、`--until EVAL` でも PROMOTE まで記録される。
 - 箱に固定した設定や評価コードを変えたときは、運用者の判断で `scripts/eval_isolation.sh run … --accept-config` / `--accept-code`。同じ世代に別の候補を評価させるには `--allow-new-candidate`。いずれも箱に記録される。
 - 確認：`scripts/eval_isolation.sh status`（件数）、`scripts/eval_isolation.sh audit --run main --gen N`（その世代の gate の台帳とコミットメントの照合）。
-- 評価専用のレプリカを使うなら `eval.isolation.replica_urls`。
+- 評価専用のレプリカを使うなら `eval.isolation.replica_urls`。4枚では §1.1 の「正式な実験用」の割り当て（`EVAL_GPUS=2`）で1枚を評価専用にする。`scripts/run_experiment.sh` の正式な実験は `RSI_EVAL_REPLICA_URLS` から自動で設定する。`run_generation.sh`／`run_lineage.sh` を直接使うときは `--set "eval.isolation.replica_urls=[$RSI_EVAL_REPLICA_URLS]"` を加える（`scripts/eval_isolation.sh run` は箱に `RSI_EVAL_REPLICA_URLS` を渡さないので、設定で与える）。
 - Track B では、教師パス数のガード（`track_b.eval.teacher_passes_check`）を外さない限り併用できない（設定の読み込みでエラー）。
 - `--private` で保存した自分のベンチマークは箱（別 uid）から読めないので評価できない（§7.8）。
 
@@ -289,7 +352,7 @@ scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 --set eval.isolation.en
 $DEV python scripts/add_benchmark.py path/to/my_bench.yaml --check-only   # 検証だけ
 $DEV python scripts/add_benchmark.py path/to/my_bench.yaml                # /data/bench/user/<名前>/ に保存
 # 世代ループで使う
-scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 --set 'benchmarks=[{name: my_bench, use: veto}]'
+scripts/run_lineage.sh --run main --gens 6 --set 'benchmarks=[{name: my_bench, use: veto}]'
 ```
 
 - 保存済みのベンチマーク（と取得済みの公開ベンチマーク）に近い自作問題は、設定に書かなくても SELECT が学習例から黙って落とす。
@@ -300,7 +363,7 @@ scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 --set 'benchmarks=[{nam
 ### 7.9 sealed の節目
 
 ```bash
-scripts/run_lineage.sh --run main --gens 7 --train-gpu 7 --set 'lineage.sealed_generations=[0, 3, 6]'
+scripts/run_lineage.sh --run main --gens 7 --set 'lineage.sealed_generations=[0, 3, 6]'
 ```
 
 - 数字は「終わった世代の数」。0 はベースモデル（世代0の前）。最大4つ。
@@ -321,27 +384,36 @@ scripts/run_lineage.sh --run main --gens 7 --train-gpu 7 --set 'lineage.sealed_g
 
 ### 7.11 Track B
 
+4枚構成では Track B のレプリカは Track A のレプリカと同じ GPU を使うので、先に Track A を止める。既定では `INFER_GPUS` から `TRAIN_GPU` を除いた GPU を生徒用（前半、最大2枚）と教師用（残り、最大2枚）に分ける。既定の割り当てでは生徒 GPU 0,1（ポート 8010、8011）、教師 GPU 2（ポート 8012）、学習 GPU 3。
+
 ```bash
 RSI_MODEL=thinkingmachines/TML-d24-varloop-research make fetch-model   # 重みの取得
-scripts/serve_trackb.sh up        # 生徒用（1パス、GPU 4,5）と教師用（3パス、GPU 6,7）。ポート 8010〜8013。1つ約8分
+make stop                         # Track A のレプリカを止める（GPU 0〜2 を空ける）
+scripts/serve_trackb.sh up        # 生徒用（1パス）と教師用（3パス）。1つ約8分。最後に export の3行を表示する
 scripts/serve_trackb.sh status
 $DEV python -m rsi.pipeline.trackb check configs/track_b.yaml   # 設定の検証と表示
 
-# 1世代。--urls は付けない（設定の replicas.urls = 生徒パス数のレプリカを使う）
-scripts/run_generation.sh --gen 0 --run tb --config configs/track_b.yaml --train-gpu <空いている GPU> \
-  --set strategy.select.min_experiences=1
+# up が表示した3行をそのまま実行する（既定の割り当てなら次のとおり）。Track A の割り当てを読み込んだ
+# シェルでも、これで生徒パス数のレプリカと教師パス数のレプリカ（8012 だけ）に向く
+export RSI_REPLICA_URLS=http://127.0.0.1:8010/v1,http://127.0.0.1:8011/v1
+export RSI_TRACKB_TEACHER_URLS=http://127.0.0.1:8012/v1
+export RSI_TRAIN_GPU=3
+scripts/run_generation.sh --gen 0 --run tb --config configs/track_b.yaml --set strategy.select.min_experiences=1
 
-scripts/serve_trackb.sh down
+scripts/serve_trackb.sh down      # Track A に戻すなら、その後 make serve と eval "$(scripts/runs/layout.sh env)"
 ```
 
 | `serve_trackb.sh` の引数 | 既定 |
 |---|---|
-| `--student-gpus LIST` / `--teacher-gpus LIST` | `4,5` / `6,7`（各最大2枚。`none` で起動しない） |
+| `--student-gpus LIST` / `--teacher-gpus LIST` | `TRACKB_STUDENT_GPUS` / `TRACKB_TEACHER_GPUS`（`.env` か環境変数）、空なら上の分け方（各最大2枚。`none` で起動しない） |
 | `--student-passes N` / `--teacher-passes N` | 1 / 3 |
 | `--model ID` | `thinkingmachines/TML-d24-varloop-research` |
 | `--no-wait`、`--dry-run` | — |
 
-- 既定の GPU 割り当て（4〜7）は Track B のレプリカだけで埋まる。学習 GPU を空けるには枚数を減らす（例：`--student-gpus 4 --teacher-gpus 6`。そのとき設定の URL も合わせる。`up` が対応する設定の断片を表示する）か、Track A のレプリカを止めてその GPU を使う。
+- `up` は、選んだ GPU で Track A のレプリカが動いていれば止まる（`make stop` を促す）。`TRAIN_GPU` を含めると警告する。
+- 8枚の機械で Track A と並べるなら `.env` に `TRACKB_STUDENT_GPUS=4,5`、`TRACKB_TEACHER_GPUS=6,7` を書き、`TRAIN_GPU` をそれと重ならない番号にする（または Track B の枚数を減らす）。
+- E5 の `teacher5` 群は教師用レプリカを5パスで起動し直す（`--teacher-passes 5`）。4枚構成では教師用は1つなので、群ごとに起動し直して順に回す。
+- 時分割の構成（§1.1）の自動の停止・起動は Track A のレプリカだけが対象。Track B は専用構成で回す。
 - ループ自己蒸留は検証済みの解を要さないが、状態機械は TRAIN の前に `select.min_experiences` 件の経験を要求する。蒸留だけの run では上のように 1 に下げる。
 - 設定項目は §9.7。学習だけを試すなら `scripts/train_loop_sd.py`（train コンテナ）。
 
@@ -350,24 +422,23 @@ scripts/serve_trackb.sh down
 世代ループとは別の手順。ホストのドライバが run の状態を見て、次の段を正しいコンテナで実行する。
 
 ```bash
-U=http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1
-scripts/run_selfwrite.sh --run e10 --urls $U --train-gpu 4 --generations 1   # 1世代だけ
-scripts/run_selfwrite.sh --run e10 --urls $U --train-gpu 4                   # 停止規則が働くまで
+scripts/run_selfwrite.sh --run e10 --generations 1   # 1世代だけ（レプリカと train GPU は割り当てから）
+scripts/run_selfwrite.sh --run e10                   # 停止規則が働くまで
 scripts/run_selfwrite.sh --run e10 --status
 ```
 
 | 引数 | 意味 |
 |---|---|
 | `--run NAME` | run の名前（必須） |
-| `--urls URLS` | レプリカ（review・propose・grade が使う。`--status` 以外は必須） |
-| `--train-gpu N` | train コンテナの GPU（既定 0。レプリカと重ねない） |
+| `--urls URLS` | レプリカ（review・propose・grade が使う。`--status` 以外は必須。既定 `$RSI_REPLICA_URLS`） |
+| `--train-gpu N` | train コンテナの GPU（既定 `$RSI_TRAIN_GPU`、無ければ 0。レプリカと重ねない） |
 | `--generations N` / `--until STEP` | 今回進める世代数 / この段の後で止める |
 | `--candidates K`（8）、`--max-rank R`（64）、`--max-barren N`（3）、`--max-generations N`、`--parent-adapter DIR` | run の設定。最初の実行で固定される |
 | `--init-arg ARG` | `run_selfwrite.py init` のその他の引数を1語ずつ |
 | `--dry-run` | 進行中の世代のコマンドを表示するだけ |
 
 - データは `<データ置き場>/selfwrite/<run>/` と `<データ置き場>/ckpt/selfwrite/<run>/`。
-- 世代ループが使っているレプリカでは実行しない（アダプタの枠を取り合う）。
+- 世代ループが使っているレプリカでは実行しない（アダプタの枠を取り合う）。4枚構成ではレプリカが1組しか無いので、世代を回していないときに実行する。
 
 ## 8. 実験と Level 2 の測定
 
@@ -387,17 +458,23 @@ scripts/run_experiment.sh E3 --arm opsd-jsd --seeds 1     # 1群・1 seed
 | `--list` / `--dry-run` | 説明だけ / コマンドの表示だけ |
 | `--keep-going` | 失敗しても次のコマンドへ進む |
 
-- 生成されるコマンドは `--train-gpu` を含まない。`RSI_TRAIN_GPU`（と必要なら `RSI_REPLICA_URLS`）を export してから実行する（既定の学習 GPU は 0）。
+- 生成されるコマンドは `--train-gpu` を含まない。先に `eval "$(scripts/runs/layout.sh env)"` で `RSI_TRAIN_GPU` と `RSI_REPLICA_URLS`（と `RSI_EVAL_REPLICA_URLS`）を export する（しないと学習 GPU は 0）。専用構成でだけ使える。
+- **正式な実験**（`formal: true`。E8 と E9）は、評価が評価ボックスで、生成・学習側とサーバーを共有しない評価用レプリカの上で行われる場合にだけ始まる。計画は `preflight scripts/eval_isolation.sh probe` から始まる。4枚での割り当ては §1.1。同じ群を試しに回すだけなら `scripts/run_lineage.sh` / `run_generation.sh` を直接使う（正式な実験としては数えない）。
 - 各群は `<ID>-<群>-s<seed>` という別の run になる。Track B の群（E5、E1 の `passes*`・`loopcd*`）は `configs/track_b.yaml` を使い、`RSI_REPLICA_URLS` は未設定か生徒パス数のレプリカにする。E10 の群は `scripts/run_selfwrite.sh`。
 
 Level 2 の測定（`--help` あり、`--dry-run` は何も読まない）：
 
 ```bash
-scripts/experiments/l2_self_gain.sh --run main --gens "0 1 2 3 4 5" --train-gpu 7   # L2a
-scripts/experiments/l2_improver.sh --run main --gens "0 3 6" --seeds 3 --train-gpu 7 # L2b
-scripts/experiments/l2_branch.sh --run main --gens "0 1 2 3 4 5" --seeds 2 --train-gpu 7 # L2c
-$DEV python -m rsi.eval.l2 report --help                                            # 集計
+scripts/experiments/l2_self_gain.sh --run main --gens "0 1 2 3 4 5"               # L2a
+scripts/experiments/l2_improver.sh --run main --gens "0 3 6" --seeds 3            # L2b
+scripts/experiments/l2_branch.sh --run main --seeds 2                             # L2c（分岐点 1〜6）
+$DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                   # 集計（rsi status にも出る）
 ```
+
+- 系譜のチェックポイントの指定：`gen:G` は世代 G が出発したチェックポイント M_G。まだ始まっていない世代（系譜の次の世代）なら、直前の世代が終わった時点で有効なもの（昇格すればその候補、棄却なら親）。`after:G` は世代 G の終わりに有効なチェックポイント。ほかに `current`、`base`、`cand:G`（`rsi/pipeline/meta.py` の `resolve_ckpt`）。例えば `run_lineage.sh --gens 6`（世代0〜5）の後の M_6 は `gen:6` で、世代6が始まっていなくても解決される。
+- 各スクリプトは派生 run を始める前に、必要な世代（分岐点）と seed を `<データ置き場>/pipeline/<run>/l2/<測定>/plan.json` に記録する。後から一部の世代だけで呼んでも要件は減らない。候補なしで終わった派生 run はその seed を欠けたままにし、集計は揃った seed だけを使って、欠けているものを列挙する。
+- `rsi status` は L2c（E9）の判定を `supported`／`not_supported`／`incomplete` で示す。計画したすべての分岐点に3群（進化後・世代0・ランダム）の全 seed が揃うまでは `incomplete`。
+- L2c の分岐点 g は M_g で、進化後の戦略は世代 g−1 の META がその M_g から試行して選んだもの。6世代（0〜5）の系譜で分岐点は g = 1〜6（既定）。g = 0 には進化後の戦略が無い（世代0の戦略そのもの）ので、`--gens "0 …"` で加えると同条件の対照（`same_condition`）として報告され、判定には入らない。世代 g−1 の META が試行に使った分は進化後の群の予算から引かれる。
 
 ## 9. 設定リファレンス
 
@@ -411,7 +488,7 @@ $DEV python -m rsi.eval.l2 report --help                                        
 | `track` | `A` / `B` | `A` | ○ | 系統 |
 | `base_model` | 文字列 | 必須／`thinkingmachines/Inkling-2-Mini` | ○ | レプリカ上のベースモデル名 |
 | `stage_set` | 文字列 | `real` | | `fake` は GPU 不要の代役（テスト用） |
-| `replicas.urls` | URL のリスト（1つ以上、重複不可） | 必須／ポート 8000〜8003 | | レプリカ。`--urls`／`RSI_REPLICA_URLS` が優先 |
+| `replicas.urls` | URL のリスト（1つ以上、重複不可） | 必須／ポート 8000〜8003 | | レプリカ。`--urls`／`RSI_REPLICA_URLS` が優先。`make` と `scripts/runs/*.sh` は §1 の割り当ての URL を渡すので、ここは直接呼んだときの予備（既定の割り当てでは 8003 は無い） |
 | `inference.standard.reasoning_effort` | `medium` か 0〜0.99 | 必須／`medium` | ○ | 標準推論の effort。数は送信時に最も近い名前（none / minimal / low / medium / high / xhigh）へ変換 |
 | `inference.standard.max_tokens` | 正の整数 | 必須／8192（仮置き） | ○ | 標準推論の出力上限 |
 | `inference.standard.max_tool_calls` | 0 以上の整数 | 0 | ○ | 標準推論のツール呼び出し上限 |
@@ -565,10 +642,12 @@ $DEV python -m rsi.eval.l2 report --help                                        
 | `RSI_MODEL` | `thinkingmachines/Inkling-2-Mini` | レプリカが配信するモデル（`make fetch-model` もこれを取る） |
 | `VLLM_IMAGE` | digest 固定の vLLM nightly | 推論イメージ |
 | `VLLM_PRIVILEGED` | `false` | vLLM を特権つきで起動するか（起動に失敗するときだけ `true`） |
-| `TRAIN_GPUS` | `0` | train コンテナに見せる GPU（`run_generation.sh` は `--train-gpu` で上書き） |
+| `INFER_GPUS` | `0,1,2` | 推論レプリカの GPU（§1.1）。`make serve` などが `INFER_GPU_<i>` に分けて compose に渡す |
+| `TRAIN_GPU` | `3` | 学習の GPU（§1.1）。train コンテナの既定。`scripts/run_*.sh` は呼び出しごとに `TRAIN_GPUS` で上書きする |
+| `TRACKB_STUDENT_GPUS` / `TRACKB_TEACHER_GPUS` | 空 | Track B のレプリカの GPU（§7.11）。空なら `INFER_GPUS` から `TRAIN_GPU` を除いて分ける |
 | `HF_HUB_OFFLINE` | `0` | レプリカの Hugging Face オフライン動作 |
 
-`.env.example` に無いが compose が読む変数：`RSI_EVAL_UID` / `RSI_EVAL_GID`（評価ボックスの uid / gid、既定 64020）、`RSI_VARLOOP_MODEL`、`TRACKB_S0_GPU` などの Track B 用（`scripts/serve_trackb.sh` が設定する）、`VLLM_GPU`（`vllm-adhoc` 用）。
+`.env.example` に無いが compose が読む変数：`RSI_EVAL_UID` / `RSI_EVAL_GID`（評価ボックスの uid / gid、既定 64020）、`RSI_VARLOOP_MODEL`、`TRACKB_S0_GPU` などの Track B 用（`scripts/serve_trackb.sh` が設定する）、`INFER_GPU_<i>`（`make` が `INFER_GPUS` から作る。無いと `vllm<i>` は GPU i）、`TRAIN_GPUS`（`scripts/run_*.sh` が呼び出しごとに設定。`TRAIN_GPU` より優先。古い `.env` に残っていると `scripts/runs/layout.sh` が警告する）、`VLLM_GPU`（`vllm-adhoc` 用）。
 
 ### 9.9 設定では変えられない値
 
@@ -591,21 +670,50 @@ $DEV python -m rsi.eval.l2 report --help                                        
 - メタ試行が派生 run で使った分は、決定時に元の世代の予算に計上される。
 - 消費の確認は `$RSI status`。
 
-`configs/base.yaml` の値（すべて仮置き。スループットの実測に基づく見直しはまだ）：
+### 10.1 `configs/base.yaml` の値と、4枚構成での壁時計
 
-| 対象 | GPU 秒 | GPU 時間 |
+予算は GPU の枚数を足し合わせた GPU 秒なので、壁時計はステージごとに「GPU 時間 ÷ そのステージで実際に使う GPU 枚数」になる。4枚の専用構成（§1.1）では推論の段は3枚、TRAIN は1枚（その間レプリカはオンポリシーのロールアウトにしか使われない）。下の壁時計は、各ステージが予算を使い切ったときの上限。
+
+| 対象 | GPU 秒 | GPU 時間 | 使う GPU（専用／時分割） | 壁時計の上限（専用／時分割） |
+|---|---|---|---|---|
+| 世代全体 | 2,376,000 | 660 | — | 約285時間／約239時間 |
+| ANALYZE | 14,400 | 4 | 3／4 | 1.3／1.0 時間 |
+| PROPOSE | 57,600 | 16 | 3／4 | 5.3／4.0 時間 |
+| STUDENT | 115,200 | 32 | 3／4 | 10.7／8.0 時間 |
+| TEACH | 432,000 | 120 | 3／4 | 40／30 時間 |
+| VERIFY | 14,400 | 4 | 3／4 | 1.3／1.0 時間 |
+| SELECT | 28,800 | 8 | 3／4 | 2.7／2.0 時間 |
+| TRAIN | 360,000 | 100 | 1／1 | 100／100 時間 |
+| BUILD | 14,400 | 4 | 3／4 | 1.3／1.0 時間 |
+| EVAL | 1,080,000 | 300 | 3／4 | 100／75 時間 |
+| META | 237,600 | 66 | 3／4（試行の TRAIN は1枚） | 約22／17 時間 |
+
+- EVAL 以外は仮置き（実測に基づく見直しはまだ）。EVAL だけは下の計算から決めた（以前は 60 GPU 時間で、既定の gate では必ず予算切れになっていた）。世代全体はステージの合計（654）が収まる 660、META はその10%（PLAN §4.8）に合わせた。
+- 時分割では、これに TRAIN 後のレプリカ再起動（約7分半、実測）が世代ごとに1回加わる。
+
+### 10.2 EVAL の見積もり（4枚構成）
+
+EVAL は、評価するチェックポイントごとに gate の全問を全 seed で解かせる（PLAN §6.2 の式）。既定の gate は 5領域 × 6,000問 × seed 3 = 1モデルあたり 90,000 推論。評価するのは候補と親の2つ、最良祖先が親と別ならその3つ。
+
+| 評価するモデル数 | 推論数 | 出力トークン | GPU 時間（τ = 1,900／4,000） | 壁時計・3枚（専用） | 壁時計・4枚（時分割） |
+|---|---|---|---|---|---|
+| 2（候補・親。世代0、または親が最良祖先） | 180,000 | 11.8億 | 173／82 | 58／27 時間 | 43／20 時間 |
+| 3（候補・親・最良祖先） | 270,000 | 17.7億 | 259／123 | 86／41 時間 | 65／31 時間 |
+
+使った値：
+
+| 値 | 実測か | 出典 |
 |---|---|---|
-| 世代全体 | 1,440,000 | 400 |
-| ANALYZE | 14,400 | 4 |
-| PROPOSE | 57,600 | 16 |
-| STUDENT | 115,200 | 32 |
-| TEACH | 432,000 | 120 |
-| VERIFY | 14,400 | 4 |
-| SELECT | 28,800 | 8 |
-| TRAIN | 360,000 | 100 |
-| BUILD | 14,400 | 4 |
-| EVAL | 216,000 | 60 |
-| META | 144,000 | 40 |
+| 平均出力 T = 6,554 トークン | 実測（E0 ベースライン、手続き生成の dev 分割、出力上限 16,000）。標準推論の上限 8,192 では1件ごとにこれ以下になるので、上側の値 | compat.md「ベースライン」 |
+| τ = 1,900 tok/s（レプリカ1つ） | 実測（同じ E0：594件 × 6,554 トークンを GPU 1枚で34分）。長い出力では出力上限 24,000・同時200本で 1,460〜1,700 も実測 | compat.md「ベースライン」「推論予算と精度」 |
+| τ = 4,000 tok/s | 実測だが出力 1,024 トークン固定・同時256本の値。gate のような長い出力には楽観的な上限 | compat.md「推論」 |
+| 3つのモデルの出力長が同じ、レプリカ数に比例して速くなる、アダプタ経由の速度低下（短い出力で約9%、実測）を含めない | 仮定 | — |
+| 公開ベンチマークの拒否権（最大4,000要求）、自分のベンチマークの gate（最大20,000要求）、Track B の教師パス数での判定 | 含めていない | — |
+
+- 正式な実験用の割り当て（§1.1、評価専用は1枚）では EVAL の壁時計は GPU 時間そのもの：モデル2つで 173／82 時間、3つで 259／123 時間。
+- 以前の式（1モデル分 × seed 3、4枚で割る）は同じ条件で 41 GPU 時間・壁時計 約10時間（τ = 4,000）となり、GPU 時間を2〜3倍、壁時計を2.7〜4倍過小に見積もっていた。
+- PLAN §8 の E8・E9 は1世代 250 GPU 時間を見込むが、既定の gate では EVAL だけで 82〜259 GPU 時間かかる。どちらに合わせるか（gate の問題数を E0 の不一致率から決めて減らすか、E8・E9 の予算を増やすか）は未決定。gate の問題数の目安は、EVAL に充てる GPU 時間 H から `領域あたり問題数 ≤ H × 3600 × τ ÷ (領域数 × seed 数 × モデル数 × T)`。例えば H = 100、モデル3つ、τ = 1,900 なら約2,300問（PLAN §7 の仮定では最小検出差が 0.7pp から約1.1pp に広がる）。
+- 小さな手順はすべて今の予算に収まる。`make shake`（gate 6問、180推論）は8枚の機械で全体約15分（実測）、レプリカ3つでは推論の段が最大約4/3倍（未計測）。`scripts/runs/g0a.sh`（gate 200問）の EVAL は 6,000推論・約3,900万トークンで約5.7 GPU 時間、3枚で約2時間（計算）。
 
 ## 11. トラブルシューティング
 

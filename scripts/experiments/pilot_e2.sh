@@ -9,13 +9,14 @@
 # Phases (each skipped when its output exists, so the script can be rerun after a failure):
 #   collect -> build examples -> train (one GPU) -> convert -> load into replicas -> evaluate -> compare
 #
-#   NAME=e2a TRAIN_GPU=7 scripts/experiments/pilot_e2.sh
+#   NAME=e2a scripts/experiments/pilot_e2.sh      (TRAIN_GPU from the GPU layout in .env unless set)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 NAME="${NAME:-e2a}"
 URLS="${URLS:-http://localhost:8000/v1,http://localhost:8001/v1,http://localhost:8002/v1,http://localhost:8003/v1}"
-TRAIN_GPU="${TRAIN_GPU:-7}"
+TRAIN_GPU="${TRAIN_GPU:-$(bash scripts/runs/layout.sh env 2>/dev/null | sed -n 's/^export RSI_TRAIN_GPU=//p')}"
+TRAIN_GPU="${TRAIN_GPU:-0}"
 N_PER_TEMPLATE="${N_PER_TEMPLATE:-24}"   # training tasks per template (25 templates)
 SAMPLES="${SAMPLES:-4}"
 LR="${LR:-1e-4}"

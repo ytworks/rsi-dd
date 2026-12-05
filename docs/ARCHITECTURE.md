@@ -25,15 +25,15 @@
 
 ## 2. コンテナ
 
-処理は役割ごとに別のコンテナで動き、ホスト上のスクリプトが順に切り替える（`docker/compose.yaml`）。
+処理は役割ごとに別のコンテナで動き、ホスト上のスクリプトが順に切り替える（`docker/compose.yaml`）。どの GPU を何に使うかは `.env` の `INFER_GPUS`／`EVAL_GPUS`／`TRAIN_GPU` の1か所で決まる（`scripts/runs/layout.sh`、OPERATIONS.md §1）。
 
 | サービス | 役割 | GPU | 見えるもの |
 |---|---|---|---|
-| `vllm0`〜`vllm3` | 推論レプリカ。ポート 8000〜8003（127.0.0.1 のみ） | 0〜3 | 重み `/hf`、アダプタ `/ckpt`（読み取り専用） |
+| `vllm0`〜`vllm3` | 推論レプリカ。ポート 8000〜8003（127.0.0.1 のみ）。`make serve` が `.env` の `INFER_GPUS`（と評価専用の `EVAL_GPUS`）の数だけ起動する | `INFER_GPUS`、`EVAL_GPUS`（既定 0〜2） | 重み `/hf`、アダプタ `/ckpt`（読み取り専用） |
 | `dev` | 学習以外の全ステージ、サンドボックス、テスト。torch なし。PID 1 は tini（サンドボックスの終了プロセスを回収） | なし | リポジトリ、データ置き場全体 `/data` |
-| `train` | 学習、勾配による選別、自己編集の抽出とビルド、Track B の LoopCD 生成。レプリカには問い合わせない | `TRAIN_GPUS` | 同上 |
+| `train` | 学習、勾配による選別、自己編集の抽出とビルド、Track B の LoopCD 生成。レプリカには問い合わせない | `.env` の `TRAIN_GPU`（既定 3。スクリプトは呼び出しごとに `TRAIN_GPUS` で渡す） | 同上 |
 | `evalbox` | 隔離評価。別の uid（既定 64020） | なし | リポジトリとデータ置き場は読み取り専用。書けるのは評価用ホームと `ckpt/evalbox` だけ |
-| `vllm-b-s0/s1/t0/t1` | Track B のレプリカ（生徒パス数用 8010〜8011、教師パス数用 8012〜8013） | 既定 4〜7 | `vllm0` と同じ |
+| `vllm-b-s0/s1/t0/t1` | Track B のレプリカ（生徒パス数用 8010〜8011、教師パス数用 8012〜8013） | `scripts/serve_trackb.sh` が `INFER_GPUS` から分ける（既定の4枚構成では生徒 0,1、教師 2） | `vllm0` と同じ |
 | `vllm-adhoc` | 任意の GPU で任意のチェックポイントを配信する予備 | `VLLM_GPU` | 同上 |
 
 `dev`・`train`・`evalbox` は bubblewrap で非特権の名前空間を作るため、seccomp と AppArmor の既定プロファイルを外している（コンテナは非 root、追加 capability なし）。レプリカの管理 API（アダプタのロード）には認証が無いので、ポートは 127.0.0.1 にだけ公開している。
@@ -286,7 +286,7 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 | 外に出るのは集計だけ | 問題・モデル出力・項目別結果は保護領域に残る。状態機械側は箱の報告を照合して EVAL と PROMOTE に取り込む |
 
 既定（隔離なし）では gate は dev コンテナで生成・評価され、項目別結果は run のアーティファクトに入る。つまり計画 §4.9 の「読み取り不可」「専用プロセス」は既定では成り立たない。
-隔離しても、指定しなければ評価は学習側と同じレプリカを使う（`eval.isolation.replica_urls` で分けられる）。root はファイルモードで止まらないので、信頼できないものを root で動かすコンテナにデータ置き場をマウントしてはいけない。
+隔離しても、指定しなければ評価は学習側と同じレプリカを使う（`eval.isolation.replica_urls` で分けられる）。**正式な実験**（実験ファイルの `formal: true`。E8 と E9）はそれを許さない：`rsi experiment` は、世代・系譜の群がすべて `eval.isolation.enabled` で、評価用のレプリカ（`RSI_EVAL_REPLICA_URLS` か `eval.isolation.replica_urls`）が生成・学習側のレプリカとサーバーを共有しない場合にだけ計画を出し、その最初の手順は `scripts/eval_isolation.sh probe`（保護領域が dev と train から読めないことの確認）になる（`rsi/cli.py` の `formal_problems`）。4枚の GPU では、評価専用のレプリカに1枚を割り当てる（`.env` の `EVAL_GPUS`。OPERATIONS.md §1.1）。root はファイルモードで止まらないので、信頼できないものを root で動かすコンテナにデータ置き場をマウントしてはいけない。
 
 ## 12. メタ制御：改善の仕方を改善する
 
@@ -332,7 +332,11 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 |---|---|---|
 | L2a 自己改善量 | 固定予算で `score(train(M_g)) − score(M_g)`。g に対する傾きの下限 | `l2_self_gain.sh` |
 | L2b 改善者としての能力 | M_g を提案者・教師にして M_0 を学習した向上 I(g)。M_0 自身にデータ量（トークン数と難易度分布）を揃えた対照を置き、残差を見る | `l2_improver.sh` |
-| L2c 戦略進化の効果 | 各 M_g から「進化後の戦略」「世代0の戦略」「ランダム探索の戦略」で同予算学習して比べる | `l2_branch.sh` |
+| L2c 戦略進化の効果 | 各分岐点 M_g から「進化後の戦略」「世代0の戦略」「ランダム探索の戦略」で同予算学習して比べる。分岐点 g の進化後の戦略は、世代 g−1 の META がその M_g からの試行で選んだもの。6世代（0〜5）の系譜で g = 1〜6。g = 0 は進化後と世代0が同じ戦略なので、加えれば同条件の対照（判定に入らない） | `l2_branch.sh` |
+
+- M_g は系譜のチェックポイントの指定 `gen:G`（世代 G が出発したもの）。まだ始まっていない世代なら、直前の世代が終わった時点で有効なもの（昇格した候補、棄却なら親）になる。`after:G` は世代 G の終わりに有効なもの（`rsi/pipeline/meta.py` の `resolve_ckpt`）。
+- 測定ごとに、必要な世代（分岐点）と学習 seed を派生 run の開始前に `<run>/l2/<測定>/plan.json` に記録する（`rsi/eval/l2.py` の `record_plan`）。候補なしで終わった派生 run の seed は欠けたまま残り、集計は揃った seed だけを使って欠けを列挙する。E9（L2c）の判定は `supported`／`not_supported`／`incomplete` で、計画したすべての分岐点に3群の全 seed が揃うまでは `incomplete`（`rsi status` に出る）。
+- 世代 g−1 の META が戦略の試行に使った分は、L2c の進化後の群の予算から引く（戦略を進化させる費用もその値段に含める）。
 
 役割の入れ替えは設定 `roles.student` / `roles.teacher` / `roles.proposer` で行う（スクリプトが設定する）。能力尺度（Rasch、`rsi/eval/ability.py`）は L2 の解析、隔離評価の報告、sealed の報告で使う。
 

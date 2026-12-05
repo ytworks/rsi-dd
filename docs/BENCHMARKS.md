@@ -202,7 +202,9 @@ benchmark_eval:                   # 既定値。benchmarks が空なら読まれ
 コマンドラインで足すなら：
 
 ```bash
-scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 \
+# 学習 GPU などは .env の GPU 配置（scripts/runs/layout.sh）から取られる
+eval "$(scripts/runs/layout.sh env)"
+scripts/run_lineage.sh --run main --gens 6 \
   --set 'benchmarks=[{name: my_math, use: main}, {name: my_code, use: veto}]'
 ```
 
