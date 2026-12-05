@@ -3,11 +3,10 @@
 同梱の公開ベンチマーク（LiveCodeBench・AIME など）は使わなくてよい。取得する必要もない。
 自分で用意したベンチマークを、パッケージのコードを変更せずに追加し、精度向上の目標と昇格判定に使える。
 
-守られること：**ベンチマークの問題は学習データにならない。** モデルに届くのは「どの分野が弱いか」という集計だけである（仕組みは「3. 役割」を参照）。
+守られること：**ベンチマークの問題は学習データにならない。** 既定では、モデルに届くのは「どの分野が弱いか」という集計だけである（仕組みは「3. 役割」を参照）。
 
-> 現状：追加・検証・保存（`scripts/add_benchmark.py`）と、評価用ライブラリ（`rsi/eval/benchmarks/{plugins,formats,roles,target}.py`）は実装済み。
-> 追加したベンチマークの gate 役割は、既存の `scripts/run_public_bench.py --benchmarks <名前>` で評価できる（環境変数 `RSI_BENCHMARK_PLUGINS=<名前>` を付ける。6. の例を参照）。
-> 世代ループ（ANALYZE / PROPOSE / EVAL）からの自動呼び出しは次の統合作業で配線する。「5. 設定キー」はそのとき読むキーの案である。
+> 現状（コミット `9030c1c`）：追加・検証・保存（`scripts/add_benchmark.py`）と、世代ループへの組み込みは実装済み。設定キー `benchmarks` に書いたベンチマークは、ANALYZE（steer 役割で能力分析と出題ヒント）、PROPOSE（ヒントと、許可した場合だけ書式の見本）、EVAL / PROMOTE（gate 役割を `use` に従って判定に使う）、sealed 評価（sealed 役割）で使われる（「5. 設定キー」）。設定に書かなくても、保存済みのベンチマークに近い自作問題は SELECT が学習データから落とす。
+> **どれも代役のモデルとサーバーを使うテストでしか動かしていない。実モデルでも実データでもまだ試していない**（[STATUS.md](STATUS.md)）。
 
 ## 1. 最短手順
 
@@ -22,6 +21,7 @@
    壊れた行はすべて行番号つきで表示される。あわせて、役割ごとの問題数、分野ごとの内訳、gate 役割で検出できる差の目安、steer 役割の問題の抜粋（正解は表示しない）が出る。各問題の「データに書かれた正解」を採点器に通す自己検査も行う。
 
 3. `--check-only` を外して保存する。`/data/bench/user/<name>/` に `items.jsonl`・`spec.json`・`manifest.json`（sha256、件数、役割の割合）が書かれ、以後は名前で読み込める。
+4. run の設定の `benchmarks` に名前と `use` を書いて世代を回す（「5. 設定キー」）。最初は `use: report` か `veto` で始め、`main` は gate 役割の問題が十分あるときだけにする（「4.」）。
 
 spec ファイルの例：
 
@@ -141,14 +141,14 @@ register(Benchmark("my_bench", "user/my_bench", load, score),
 
 ベンチマークが学習ループに触れる経路は次の4つだけで、関数が役割を確認する（違う役割の問題を渡すと `RoleViolation`）。
 
-1. **能力プロファイル**（`target.capability_profile`、steer のみ）。分野・難易度・回答形式ごとの正解率、トークン数、失敗の種類を集計する。出題役のモデルに渡すヒントは「geometry が弱い（0.23）」のようなラベルと数字だけで、問題文・正解・ID は含まない。5問未満の分野名は出さない。
-2. **書式の見本**（`target.style_references`、steer のみ、既定で無効）。`allow_style_references: true` にしたベンチマークに限り、steer の問題文を数問だけ形式の見本として出題役に見せる。ライセンスと目的がそれを許す場合だけ有効にすること。既定のままなら、ベンチマークの中身がモデルに見せられることはない。
-3. **昇格判定**（`target.promotion_inputs`、gate のみ）。評価結果が判定に使われるだけで、学習側には戻らない。
-4. **学習データのフィルタ**（`target.training_filter`、全役割）。モデルが自分で作った問題のうち、登録済みベンチマークのどれかの問題（steer・gate・sealed すべて）に近いものを学習データから落とす。どれを落としたかは返さず、記録もしない（落とされたと分かると、どの自作問題がベンチマークに近いかをモデルが知る手がかりになるため）。返すのは残った問題と件数だけである。
+1. **能力プロファイル**（`target.capability_profile`、steer のみ。ANALYZE が使う）。現チェックポイントに steer 問題の標本を解かせ、分野・難易度・回答形式ごとの正解率、トークン数、失敗の種類を集計する。出題役のモデルに渡すヒントは「geometry が弱い（0.23）」のようなラベルと数字だけで、問題文・正解・ID は含まない。5問未満の分野名は出さない。
+2. **書式の見本**（`target.style_references`、steer のみ、既定で無効。PROPOSE が使う）。`allow_style_references: true` にしたベンチマークに限り、steer の問題文を数問だけ形式の見本として出題役に見せる。見本は学習用に残す提案プロンプトからは切り取られる。ライセンスと目的がそれを許す場合だけ有効にすること。既定のままなら、ベンチマークの中身がモデルに見せられることはない。
+3. **昇格判定**（`target.promotion_inputs`、gate のみ。EVAL / PROMOTE が使う）。評価結果が判定に使われるだけで、学習側には戻らない。
+4. **学習データのフィルタ**（`target.training_filter`、全役割。SELECT が使う）。モデルが自分で作った問題のうち、登録・保存済みのベンチマークのどれかの問題（steer・gate・sealed すべて）に近いものを学習データから落とす。どれを落としたかは返さず、記録もしない（落とされたと分かると、どの自作問題がベンチマークに近いかをモデルが知る手がかりになるため）。返すのは残った問題と件数だけである。設定に書いていない保存済みベンチマークも索引で対象になる。
 
-フィルタ用の索引（`/data/bench/user_index/<name>.idx`）は n-gram のハッシュだけを持ち、問題文を含まない。`--private` で保存するとデータ本体は所有者以外読めなくなる（0700）が、索引は学習側から読める。
+フィルタ用の索引（`/data/bench/user_index/<name>.idx`）は n-gram のハッシュだけを持ち、問題文を含まない。`--private` で保存するとデータ本体は所有者以外読めなくなる（0700）が、索引は学習側から読める。ただし `--private` のデータは評価ボックス（別 uid）から読めないので、評価の隔離を有効にした run の gate 評価と sealed 評価には使えない（「6. 補足」）。
 
-sealed は `target.sealed_items(name, milestone="G3")` で取り出す。使用は `/data/bench/sealed_uses.jsonl` に記録され、節目4回までに制限される。
+sealed 役割は判定に使わず、節目の報告だけに使う。設定した自分のベンチマークの sealed 役割は、系譜ループの sealed 評価（`lineage.sealed_generations`）に入り、評価ボックスの使用回数（1系譜4回まで）で数えられる。手で取り出す場合は `target.sealed_items(name, milestone="G3")` を使い、その使用も `/data/bench/sealed_uses.jsonl` に記録されて同じ上限に数えられる。
 
 ## 4. `use`：main / veto / report の選び方
 
@@ -168,18 +168,24 @@ gate 役割の結果を昇格判定でどう使うかを、ベンチマークご
 | 500 | 1.7pp | 5.6pp |
 | 2,000 | 0.9pp | 2.8pp |
 
-昇格規則には「各領域で下限 > −2pp」という非劣性の条件がある。`main` にしたベンチマークは1つの領域として扱われるので、gate が約2,100問より少ないと、実力が同じ候補でもこの条件をほぼ通過できない。少ないベンチマークを `main` にすると昇格が起きなくなるので、その場合は `veto` にする。`add_benchmark.py` は自分のデータでの数値を表示し、この状況では警告を出す。
+昇格規則には「各領域で下限 > −2pp」という非劣性の条件がある。`main` にしたベンチマークは1つの領域（`target:<名前>`）として扱われるので、gate が約2,100問より少ないと、実力が同じ候補でもこの条件をほぼ通過できない（上の近似で、下限の典型値が −2pp を上回るのは約2,150問から）。少ないベンチマークを `main` にすると昇格が起きなくなるので、その場合は `veto` にする。`add_benchmark.py` は自分のデータでの数値を表示し、この状況では警告を出す。
 
-## 5. 設定キー（統合時に読むキーの案）
+`main` のときの注意：
 
-`configs/base.yaml` に次を追加する想定である。`plugins.load_configured` がこの形をそのまま受け取る。
+- 結果は手続き生成の gate の結果に足されるので、主条件のマクロ平均は「手続き生成の5領域＋このベンチマーク」の平均になる。
+- `benchmark_eval.gate.main_by: category` にすると分野ごとに別の領域になり、分野ごとに約2,100問が必要になる。
+- gate の評価は `benchmark_eval.gate.max_requests`（既定 20,000。全ベンチマーク・候補・親・最良祖先の合計）で間引かれる。要求数は「問題数 × seed 数（既定 3）× モデル数（2〜3）」なので、既定のままでは全ベンチマーク合わせて約2,200問（3モデル時）が上限になる。`main` にするなら、この上限を必要な問題数に合わせて上げる。間引きは毎世代同じ部分集合で、EVAL の報告（`available_requests`）で確認できる。
+
+## 5. 設定キー
+
+run の設定（`configs/base.yaml` の写しを自分用に作って `--config` で渡す、または `--set`）に書く。`benchmarks` が空なら、下の処理はどれも行われない（SELECT のフィルタを除く）。
 
 ```yaml
 benchmarks:
   - name: my_math                 # add_benchmark.py で保存済みの名前
     use: main
   - name: my_code
-    spec: ../bench/my_code.yaml   # 保存せず、spec ファイルから直接読む場合
+    spec: ../bench/my_code.yaml   # 保存せず、spec ファイルから直接読む場合（この設定ファイルからの相対パス）
     use: veto
     roles: {steer: 0.3, gate: 0.5, sealed: 0.2}
     allow_style_references: false
@@ -187,21 +193,46 @@ benchmarks:
     use: report
 benchmark_plugins:                # register を呼ぶ Python モジュール（または spec ファイル）
   - ../bench/my_plugin.py
+benchmark_eval:                   # 既定値。benchmarks が空なら読まれない
+  steer: {items: 200, seeds_per_item: 1, max_requests: 2000}
+  gate: {seeds_per_item: null, max_requests: 20000, main_by: benchmark}
+  style_references: 3
 ```
 
-- `name` は必須。`use`・`roles`・`allow_style_references` は spec の値を上書きする。保存済みベンチマークの `roles` は保存時と同じ値しか受け付けない。
-- 相対パスは設定ファイルのあるディレクトリから解決する。
-- 同梱ベンチマークは、データを取得していなければ評価されない。取得しなくてよい。
+コマンドラインで足すなら：
+
+```bash
+scripts/run_lineage.sh --run main --gens 6 --train-gpu 7 \
+  --set 'benchmarks=[{name: my_math, use: main}, {name: my_code, use: veto}]'
+```
+
+各ステージがすること：
+
+| ステージ | 使う役割 | すること | 関係するキー |
+|---|---|---|---|
+| ANALYZE | steer | 現チェックポイントに、各ベンチマークの steer 問題の標本（毎世代引き直す安定な標本）を標準推論で解かせ、能力プロファイルと出題ヒントに加える。ヒントはすべての型の出題役に渡る。要求はモデルの記録に入らず、次の ANALYZE で生徒の成績として数えられることもない。同梱ベンチマークには steer 役割が無いので飛ばす | `benchmark_eval.steer.items`（ベンチマークごとの問題数。0 で無効）、`.seeds_per_item`、`.max_requests`（1世代の合計。超えると全部を同じ割合で間引く） |
+| PROPOSE | steer | ヒントを受け取る。`allow_style_references: true` のベンチマークだけ、steer 問題を数問、書式の見本として提案プロンプトに入れる（学習用に残すプロンプトからは切り取る） | `benchmark_eval.style_references` |
+| SELECT | 全役割 | 近い自作問題を黙って落とす。`benchmarks` に書いていない保存済みベンチマークと、取得済みの公開ベンチマークも対象 | なし（常に有効） |
+| EVAL / PROMOTE | gate | 候補・親・最良祖先が同じ問題・同じ seed で解く。`use: main` は領域 `target:<名前>` として手続き生成の gate の結果に足され、主条件と領域別ガードに入る。`use: veto` は最良祖先に対する差の上限が 0 未満なら昇格を止める（同梱の公開拒否権と両方あれば厳しい方）。`use: report` は報告だけ | `benchmark_eval.gate.seeds_per_item`（null で `gate.seeds_per_item`）、`.max_requests`（全ベンチマーク・全モデルの合計。超えると毎世代同じ部分集合に間引く）、`.main_by`（`benchmark` / `category`） |
+| sealed 評価 | sealed | 系譜ループの節目（`lineage.sealed_generations`）に、手続き生成の sealed 分割と一緒に評価する。判定には使わない。1系譜4回まで | `lineage.sealed_generations` |
+
+- `name` は必須。`use`・`roles`・`allow_style_references` は spec の値を上書きする。保存済みベンチマークの `roles` は保存時と同じ値しか受け付けない。同梱ベンチマークには `use` しか指定できない。
+- 相対パスは設定ファイルのあるディレクトリから解決し、`run_generation.sh` が作る派生設定では絶対パスに直される。ファイルはコンテナから見える場所（リポジトリ内か `/data` 以下）に置く。
+- 世代ループでは `benchmark_plugins` を使う。環境変数 `RSI_BENCHMARK_PLUGINS` は `run_generation.sh` がコンテナに渡さない。
+- これらのキーは、既定から変えると世代の「結果に影響する設定」に入る。世代の途中で変えるとドリフトとして止まるので、変えるのは世代の区切りで。
+- 設定した自分のベンチマークのデータが無い、またはサンドボックスが要るのに使えないと、EVAL は失敗して止まる。同梱ベンチマークはデータを取得していなければ名前を報告して飛ばす。取得しなくてよい。
+- 評価の隔離（`eval.isolation.enabled`）を有効にした run では、gate と sealed の評価は評価ボックスの中で行われ、問題・出力・項目別結果は保護領域に残る。ANALYZE の steer 評価は隔離されず、その項目別結果は run の作業ディレクトリに残る（steer 役割は分析に使ってよい役割なので）。
 
 ## 6. 補足
 
 - 検証・保存はモデルを呼ばない。`code_tests` の自己検査だけはサンドボックスが必要なので dev コンテナで実行する。
 - 保存後にデータファイルを書き換えると、読み込み時に sha256 の不一致でエラーになる。変更は `add_benchmark.py --update` で行う。
-- 追加したベンチマークを単体で評価する例（gate 役割のみ。sealed には `--allow-sealed` が必要）：
+- 追加したベンチマークを世代ループの外で単体評価する例（dev コンテナで。gate 役割のみ。sealed には `--allow-sealed` が必要で、その使用は sealed の回数に数えられる）：
 
   ```bash
   RSI_BENCHMARK_PLUGINS=my_math python scripts/run_public_bench.py --base http://127.0.0.1:8000/v1 \
     --benchmarks my_math --half gate --out /data/runs/public/my_math_base
   ```
 
+- `--private` で保存したデータは保存したユーザーにしか読めない。評価ボックスは別の uid（既定 64020）で動くので、評価の隔離を有効にした run の gate 評価と、sealed 評価には使えない（`NotImplementedError` で止まる。保護領域へ写す仕組みは無い）。別の uid で保存したものは ANALYZE の steer 評価にも使えない。隔離して使うなら `--private` なしで保存する。
 - `sympy` 形式の採点は、記号比較が必要な回答1件につき子プロセスを1つ起動する（上限 `timeout_s`）。問題数が多いと採点に時間がかかる。

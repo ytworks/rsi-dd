@@ -10,7 +10,7 @@
 | Docker | 29.6.1、Compose v5.3.1、`nvidia` ランタイム登録済み、保存先 `/mnt/nvme/docker` ✅ |
 | NVMe | `/mnt/nvme`（3.5TB、空き約2.1TB）。プロジェクト用は `/mnt/nvme/rsi-dd` ✅ |
 | ルートディスク | 436GB 中 空き約25GB。大きなファイルは置かない |
-| GPUドライバ | ✅ 595.112.07。RTX PRO 6000 Blackwell Server Edition（97,887 MiB）が**8枚**。当日 06:32 の自動更新でユーザーランドだけ上がり `nvidia-smi` が失敗していたため、カーネルモジュールを再ロードし、コンテナ用の CDI 定義（`/var/run/cdi/nvidia.yaml`）を再生成して復旧 |
+| GPUドライバ | ✅ 595.112.07。RTX PRO 6000 Blackwell Server Edition（97,887 MiB）が**8枚**。当日 06:32 の自動更新でユーザーランドだけ上がり `nvidia-smi` が失敗していたため、再起動せずに次のコマンドで復旧（GPU を使うプロセスが無い状態で実行）: `sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia` → `sudo modprobe nvidia && sudo modprobe nvidia_uvm && sudo modprobe nvidia_modeset && sudo modprobe nvidia_drm`。さらにコンテナから GPU が見えなかった（CDI 定義が古い版のライブラリを指していた）ため `sudo systemctl restart nvidia-cdi-refresh.service` で `/var/run/cdi/nvidia.yaml` を作り直した |
 
 ## モデル（重みを取得して `config.json` を直接確認）
 
@@ -218,8 +218,8 @@ vLLM を `--enable-lora --max-lora-rank=64 --max-loras=4` と環境変数 `VLLM_
 - ⏳ DSpark 有無の差、同時512本で崩れる原因
 - ⏳ 並行バッチ下での同一seedの再現性
 - ⏳ expert LoRA を vLLM の形式に変換して配信できるか
-- ⏳ Transformers のフックでパス別 logit を取得できるか（LoopCD 用）
-- ⏳ varloop の Unsloth／PEFT でのロードと学習
+- ✅ パス別 logit の取得（LoopCD 用）: パス数は forward のたびに `config.text_config.loop_num_passes` から読まれるので、1つのモデルで1パスと3パスを両方計算できる（`rsi/train/loop_utils.py` の `forward_passes`）。`model(..., loop_num_passes=1)` という引数は受け付けられるが無視されるので使わないこと
+- ✅ varloop のロードと学習: Unsloth（16-bit、20秒、49.3 GB）、Transformers＋PEFT（17秒、49.2 GB）のどちらでも可。attention のみの LoRA でループ自己蒸留（3パス教師→1パス生徒）を40ステップ学習し、アダプタを vLLM の1パス構成で配信できた（`/mnt/nvme/rsi-dd/runs/loop_sd_smoke/`）。タスク正解率への効果は未測定
 - ⏳ 長い系列・大きいバッチでの学習VRAMと `t_step`
 
 ## 未実施（GPU不要）
