@@ -574,7 +574,8 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `inference.standard.reasoning_effort` | `medium` か 0〜0.99 | 必須／`medium` | ○ | 標準推論の effort。数は送信時に最も近い名前（none / minimal / low / medium / high / xhigh）へ変換 |
 | `inference.standard.max_tokens` | 正の整数 | 必須／8192（仮置き） | ○ | 標準推論の出力上限 |
 | `inference.standard.max_tool_calls` | 0 以上の整数 | 0 | ○ | 標準推論のツール呼び出し上限 |
-| `gate.items_per_domain` | 正の整数 | 必須／6000 | ○ | gate の領域あたり問題数 |
+| `gate.power` | マップ / null | null／`{mde_pp: 2.0, power: 0.8, alpha: 0.0083}` | ○ | gate を検出力から決める（`rsi/eval/sizing.py`）：検出したい最小の改善・検出力・片側水準（世代数で補正済み）・不一致率（`discordance`、既定 0.15。`discordance_file` に実測値があればそれ）・デザイン効果。`base.yaml` では1領域 786 問 |
+| `gate.items_per_domain` | 正の整数 / null | null（`power` から計算） | ○ | 書けばそれを使う（小さな試験）。`sizing.mde_for` が検出できる差を示す |
 | `gate.seeds_per_item` | 正の整数 | 必須／3 | ○ | gate の推論 seed 数 |
 | `promotion.config` | `rsi.eval.<モジュール>:<名前>` | `rsi.eval.promote:DEFAULT_CONFIG` | ○ | 昇格の閾値オブジェクトを指す名前。閾値そのものは変えられない |
 | `budgets.generation.gpu_s` / `.tokens` | 数 / null | 無制限／1,440,000 GPU 秒、トークン無制限 | | 世代の予算（§10） |
@@ -597,6 +598,8 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `diagnostic.items_per_template` | 正の整数 | 2 | △ | テンプレートあたり問題数 |
 | `diagnostic.seeds_per_item` | 正の整数 | 1 | △ | 推論 seed 数 |
 | `benchmarks`、`benchmark_plugins`、`benchmark_eval.*` | §9.2 | なし | △ | 自分のベンチマーク |
+| `benchmark_eval.gate.insufficient` | `stop` / `continue` | `stop` | | 対象領域の gate が必須の証拠に届かないとき、世代を始めない（`stop`）か、記録して続ける（`continue`。判定は insufficient_evidence） |
+| `domain` | 文字列 / null | null | ○ | 対象領域のプロファイル（docs/DOMAINS.md）。データは run のルート、無ければ共有のデータルートの取り込みを使う |
 | `track_b` | マップ / null | null | ○（URL 以外） | Track B の設定（§9.7）。`track: B` のときだけ |
 | `strategy` | パス | 必須／`strategy/default.yaml` | | 最初の戦略ファイル（この設定ファイルからの相対） |
 
@@ -647,6 +650,10 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `meta.dev_items_per_template` | 正の整数 | 6 | meta_dev のテンプレートあたり問題数 |
 | `meta.dev_seeds` | 正の整数 | 1 | meta_dev の推論 seed 数 |
 | `meta.use_bandit` | 真偽 | false | ランダム戦略の抽選を過去の試行結果で偏らせる |
+| `meta.domain_dev_calls` | 0 以上 | 48 | 対象領域があるとき、meta_dev セットを書く提案の回数（その役割の運用者の評価項目に加える） |
+| `meta.halving_rungs` / `meta.halving_eta` | 1〜4 / 2〜4 | 1 / 2 | successive halving：全試行をまず 1/eta^(rungs−1) の大きさ・予算で学習し、段ごとにモデルの提案の上位 1/eta だけを eta 倍で続ける（現行・ランダムは常に続ける）。決定には段ごとの切り捨て・GPU 時間・短い試行と最終の順位相関が残る |
+
+採用の規則（`rsi.meta.controller.decide`）：全試行は同じモデルから始まる。最良の挑戦者は、対になった改善の下限が 0 を超え、かつ実測の GPU 時間が現行の 1.25 倍以内のときだけ採用（精度の経路）。そうでなければ、現行の 0.8 倍以下の GPU 時間で下限が −1pp を超える挑戦者を採用する（効率の経路）。
 
 ### 9.5 メタ制御が変更できる項目（ホワイトリスト、`rsi/meta/strategy_schema.py`）
 
@@ -684,10 +691,11 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 
 | 節 | キー |
 |---|---|
-| `curriculum.params` | `families`（`{azr: 1}`）、`adaptive_difficulty`（true）、`reasoning_effort`・`max_tokens`（提案1回の推論設定。既定は標準推論）、`kinds`（AZR の種類。既定は3つ全部）、`n_refs`（3）、`n_inputs`（6）、`max_similarity`（0.85。AZR の近似重複の閾値）、`difficulty_gain`（0.5）、`difficulty_min_step`（0.02）、`difficulty_min_tasks`（4）、`pool_max`（256）、`pool_max_tries`（3）、`proposer_reward_threshold`（0.2）、`lambda_rep`（0.5） |
-| `teacher.params` | `k_schedule`（L2 のサンプル数の列）、`max_revisions`、`search_children`（3）、`search_beam`（4）、`search_expansions`（6）、`search_depth`（3）、`search_history`（2）、`adaptive_start`（true）、`cost_min_runs`（8）、`retry_pool`（true）、`reasoning_effort`・`max_tokens`（1サンプルの推論設定。既定は標準推論）、`max_parallel`（16）、`task_concurrency`（32） |
-| `select.params` | `target`（`shortest`。`any` も可）、`include_tool_traces`（true）、`max_similarity`（0.9。1 でフィルタなし）、`max_examples`（なし）、`include_reasoning`（true）、`max_retain`（512）、`gradient_mode: random`（対照群）、`sketch_dim`、`fallback_modes`、`reference_max`（64）、`retain_max`（32）、`previous_max`（256） |
-| `train.params` | `loss` に `srt_then_opsd` も可。`rank` または `lora_rank`（新しいアダプタのランク。16。続きの学習では変えられない）、`epochs`（3）、`max_steps`、`batch_size`（4）、`grad_accum`（1）、`max_batch_tokens`、`max_seq_len`（4096。これより長い例は落ちる）、`warmup_steps`（5）、`schedule`（cosine）、`weight_decay`（0）、`max_grad_norm`（1.0）、`gc_keep_layers`（0）、`base`（`unsloth/Inkling-2-Mini`）、`alpha`（以上は SFT 相のトレーナー引数）、`teacher_sync_steps`（なし。OPSD のラウンドだけ。`steps_per_round` の倍数。学習した更新数がこの値の倍数に達するたびに教師をその時点の生徒に置き換える。なしなら世代開始時のアダプタのまま。§7.4）、`rollouts_per_task`（opsd 1、grpo 4）、`lambda_len`（0.1）、`privileged_reasoning`（false）、`teacher_cache`（false）、`opsd`・`grpo`（各トレーナーへの追加引数のマップ。`opsd` には `divergence`（reverse_kl / jsd）、`jsd_beta`（0.5）、`max_output_tokens` など）、`probe_items_per_template`（2）、`probe_seeds`（1）、`train_proposer`（false）、`srt_failures_per_task`（1）、`est_gpu_s`（学習時間の見積もりを直接与える） |
+| `student.params` | `schedule`（なし。例 `[2, 4, 8]`：少ない標本から始め、まだ信号がある問題にだけ足す）、`stop_failed_after`（4） |
+| `curriculum.params` | `skill_quota_fraction`（0.6。対象領域の技能の最低枠が提案回数に占める上限）、`families`（`{azr: 1}`）、`adaptive_difficulty`（true）、`reasoning_effort`・`max_tokens`（提案1回の推論設定。既定は標準推論）、`kinds`（AZR の種類。既定は3つ全部）、`n_refs`（3）、`n_inputs`（6）、`max_similarity`（0.85。AZR の近似重複の閾値）、`difficulty_gain`（0.5）、`difficulty_min_step`（0.02）、`difficulty_min_tasks`（4）、`pool_max`（256）、`pool_max_tries`（3）、`proposer_reward_threshold`（0.2）、`lambda_rep`（0.5） |
+| `teacher.params` | `k_schedule`（L2 のサンプル数の列）、`max_revisions`、`search_children`（3）、`search_beam`（4）、`search_expansions`（6）、`search_depth`（3）、`search_history`（2）、`adaptive_start`（true）、`cost_min_runs`（8）、`retry_pool`（true）、`skip_when_verified`（0。生徒の検証済み標本がこの数以上ある問題は教師に回さない）、`hard_budget_factor`（1.0。生徒が一度も解けなかった問題の教師予算の倍率）、`reasoning_effort`・`max_tokens`（1サンプルの推論設定。既定は標準推論）、`max_parallel`（16）、`task_concurrency`（32） |
+| `select.params` | `target`（`shortest`。`any` も可）、`include_tool_traces`（true）、`max_similarity`（0.9。1 でフィルタなし）、`max_examples`（なし）、`include_reasoning`（true）、`max_retain`（512）、`gradient_mode: random`（対照群）、`sketch_dim`、`fallback_modes`、`reference_max`（64）、`retain_max`（32）、`previous_max`（256）、`max_seq_len`（4096。これより長い例は SELECT で落とし、その費用を記録）、`long_lane_max_seq_len`（なし。ツールのエピソードや生徒が解けなかった問題はこの長さまで残し、TRAIN の SFT 相をこの長さで学習）、`retain_mix`（0。過去に検証済みの例を混ぜる割合）、対象領域では `max_per_material`（8）と `skill_floors`（プロファイルの `min_train_items`） |
+| `train.params` | `loss` に `srt_then_opsd` も可。`rank` または `lora_rank`（新しいアダプタのランク。16。続きの学習では変えられない）、`epochs`（3）、`max_steps`、`batch_size`（4）、`grad_accum`（1）、`max_batch_tokens`、`max_seq_len`（4096。これより長い例は落ちる）、`warmup_steps`（5）、`schedule`（cosine）、`weight_decay`（0）、`max_grad_norm`（1.0）、`gc_keep_layers`（0）、`base`（`unsloth/Inkling-2-Mini`）、`alpha`（以上は SFT 相のトレーナー引数）、`teacher_sync_steps`（なし。OPSD のラウンドだけ。`steps_per_round` の倍数。学習した更新数がこの値の倍数に達するたびに教師をその時点の生徒に置き換える。なしなら世代開始時のアダプタのまま。§7.4）、`rollouts_per_task`（opsd 1、grpo 4）、`lambda_len`（0.1）、`privileged_reasoning`（false）、`teacher_cache`（false）、`opsd`・`grpo`（各トレーナーへの追加引数のマップ。`opsd` には `divergence`（reverse_kl / jsd）、`jsd_beta`（0.5）、`max_output_tokens` など）、`probe_items_per_template`（2）、`probe_seeds`（1）、`train_proposer`（false）、`srt_failures_per_task`（1）、`est_gpu_s`（学習時間の見積もりを直接与える）、`lora_modules`（配信できる attention の射影の完全な名前だけ）・`lora_layers`・`gradient_checkpointing`・`head`（`positions` で必要な位置だけ LM head）・`head_chunk`・`reuse_base`（SFT 相と全ラウンドのトレーナーへ。学習前に検査）、`domain_dev_calls`（32。対象領域の train_dev セットを書く提案の回数）、`dapt`（`loss: dapt_then_sft` の継続事前学習の引数） |
 
 ### 9.7 `track_b` 節（`configs/track_b.yaml`、スキーマは `rsi/pipeline/trackb.py`）
 
@@ -825,16 +833,29 @@ EVAL は、評価するチェックポイントごとに gate の全問を全 se
 
 - 正式な実験用の割り当て（§1.1、評価専用は1枚）では EVAL の壁時計は GPU 時間そのもの：モデル2つで 173／82 時間、3つで 259／123 時間。
 - 以前の式（1モデル分 × seed 3、4枚で割る）は同じ条件で 41 GPU 時間・壁時計 約10時間（τ = 4,000）となり、GPU 時間を2〜3倍、壁時計を2.7〜4倍過小に見積もっていた。
-- PLAN §8 の E8・E9 は1世代 250 GPU 時間を見込むが、既定の gate では EVAL だけで 82〜259 GPU 時間かかる。どちらに合わせるか（gate の問題数を E0 の不一致率から決めて減らすか、E8・E9 の予算を増やすか）は未決定。gate の問題数の目安は、EVAL に充てる GPU 時間 H から `領域あたり問題数 ≤ H × 3600 × τ ÷ (領域数 × seed 数 × モデル数 × T)`。例えば H = 100、モデル3つ、τ = 1,900 なら約2,300問（PLAN §7 の仮定では最小検出差が 0.7pp から約1.1pp に広がる）。
+- 上の表は以前の固定 6,000 問の値。いまの `base.yaml` は gate を検出力から決める（`gate.power`：2pp の改善を検出力 0.8、片側 0.05/6 で検出 → 1領域 786 問）。モデル3つで 5 × 786 × 3 × 3 = 35,370 推論、約34 GPU 時間（τ = 1,900）で、E8・E9 の1世代 250 GPU 時間に収まる。E0 で不一致率を実測したら `gate.power.discordance_file` に置けば、その値で問題数が決まり直る。
 - 小さな手順はすべて今の予算に収まる。`make shake`（gate 6問、180推論）は8枚の機械で全体約15分（実測）、レプリカ3つでは推論の段が最大約4/3倍（未計測）。`scripts/runs/g0a.sh`（gate 200問）の EVAL は 6,000推論・約3,900万トークンで約5.7 GPU 時間、3枚で約2時間（計算）。
+
+### 10.2.1 4枚の実機で測る（`scripts/measure_4gpu.py`）
+
+見積もりの τ やレプリカ並列・長さ別の待ち行列・KV プレフィックスの再利用の効き目は、実ワークロードで測ってから
+決める（短い出力の 4,000 tok/s を長い出力の保証値に使わない）。`python scripts/measure_4gpu.py --urls <レプリカ> --model
+<名前> --prompt-tokens 512,4096 --max-tokens 1024,8192 --concurrency 8,32 [--adapter NAME=PATH]` が、プロンプト長・
+出力上限・同時数の組ごとに prefill / decode tok/s、p50/p95 の時間、レプリカごとの集計スループット、/metrics の
+プレフィックスキャッシュ・preemption の計数、GPU ごとのピークメモリと遊休の割合、アダプタの再読み込み時間
+（PCIe 転送を含む）を測り、`<データ置き場>/measure/4gpu-<時刻>.json` に書く。追加の並列化や投機デコードは、
+対象のアダプタと本番の長さでこれが費用を下げると示したときだけ採る。基準の割り当ては、通常が推論3＋学習1、
+正式評価が推論2＋評価1＋学習1（§1.1）。
 
 ### 10.3 実験の予算（`budget_gpu_hours`）
 
 実験ファイルの `budget_gpu_hours` は、その実験のすべてのコマンド（全群・全 seed、対照群、Level 2 の run、共通評価。失敗・再試行・META を含む）にまたがる上限で、`scripts/run_experiment.sh` が `rsi experiment-ledger`（`rsi/orchestrator/ledger.py`）を通して守る。台帳は `<データ置き場>/experiments/<ID>/ledger.jsonl`。
 
-- 始める前に、すべての項目（`<群>/s<seed>`、系譜の群は `<群>`、`common_eval`）に取り置きを決める：共通評価は `common_eval.reserve_gpu_hours`、無ければ見積もり（評価するモデル数 × スイートの要求数の上限 × min(出力上限, 6,554 トークン) ÷ 1,900 tok/s。§10.2 の実測値）。群は `reserve_gpu_hours`（seed ごと）、無ければ残りを等分（系譜の群は世代数ぶん）。`--arm` で1群だけ動かしても、取り置きは実験全体で決める。決まった取り置きだけで上限を超える計画は何も始めない（終了コード 4。`--dry-run` では `WOULD REFUSE` と表示するだけ）。既定の大きさでは E2・E3・E4・E6・E7 の共通評価の見積もりが実験の上限を超える。
+- 始める前に、すべての項目（`<群>/s<seed>`、系譜の群は `<群>`、`common_eval`）に取り置きを決める：共通評価は `common_eval.reserve_gpu_hours`、無ければ見積もり（評価するモデル数 × スイートの要求数の上限 × min(出力上限, 6,554 トークン) ÷ 1,900 tok/s。§10.2 の実測値）。群は `reserve_gpu_hours`（seed ごと）、無ければ残りを等分（系譜の群は世代数ぶん）。`--arm` で1群だけ動かしても、取り置きは実験全体で決める。決まった取り置きだけで上限を超える計画は何も始めない（終了コード 4。`--dry-run` では `WOULD REFUSE` と表示するだけ）。共通評価の見積もりは、self-revision の最初の応答を standard と共有し、ツールのエピソードは呼び出し6回で数える。
 - 各コマンドの前に残高を確かめる：その項目が使ってよいのは min(自分の取り置き − 自分の消費, 上限 − 全体の消費 − 終わっていない他の項目の取り置きの残り)。0 なら始めない（終了コード 4、`--keep-going` なら次へ）。取り置きを使い切って以前に最後まで走った項目は飛ばす。世代の群は `--set budgets.generation.gpu_s=<使ってよい額＋その世代の消費>`、系譜の群は残りの世代数で割った額を付けて起動するので、送信中だった要求の分を除いて上限を越えない。
 - 消費は毎回、記録した場所から読み直す（ドライバが落ちても失われない）：世代・系譜の群は run の全世代の台帳と META 試行の派生 run（`<run>.meta-g*`）の台帳（META が世代に計上した分は二重に数えない。上限で打ち切られた分や決定前の試行も入る）、共通評価は `spend.jsonl`・`spend_box.json`、host・dev の群（E0、E10、Level 2 のスクリプト）はそのコマンドの時間帯にレプリカの時計に記録された要求と、どの run の台帳でも学習用 GPU の行（`d.kind` が train・select・loopcd）。同じレプリカを他の利用者が使っていればその分も入る（上限側）。
+- 始める前の見積もり：`rsi experiment ID --estimate`（`scripts/run_experiment.sh` が最初に表示する）。各群・seed の世代をステージごと（PROPOSE・STUDENT・TEACH・TRAIN・EVAL・META）に、その群の派生設定から見積もり、学習前の段を他の群から引き継ぐ群（`--fork-from`）はその分を数えず、共通評価を検出力の設計（問題数・検出できる差）と一緒に出し、合計を予算と比べる。超えるときはそう示すだけで、予算・検出したい差・seed 数を決めるのは所有者。E2・E3・E4・E6・E7・E11 の共通評価は 3pp を検出する大きさ（`common_eval.power`）。
+- 学習前の段の共有：同じ seed で学習前の条件（設定の結果ハッシュ、戦略の curriculum・student・teacher・select）が同じ群は、先の群の ANALYZE〜SELECT を引き継ぐ（`rsi fork`、`run_generation.sh --fork-from`、rsi/orchestrator/fork.py）。E3 なら seed あたり7回が2回になる。引き継いだ分の台帳の行には `shared_from` が付き、実験の台帳では物理的な GPU 時間を1回だけ数え、run の消費には `shared_gpu_s`（論理の費用）として別に出る。
 - 報告：`rsi experiment-ledger ID report [--target 正解率] [--json]` は、各項目の取り置き・消費、run の台帳の日・実験・run・世代・ステージごとの和（和が合計と一致するかの確認つき）、各群の改善 pp/GPU 時間（共通評価のベースとの差）、品質目標（`--target`、gate の候補の正解率）に届くまでの GPU 時間、検証済み学習トークン/GPU 時間を出す。
 
 ## 11. トラブルシューティング

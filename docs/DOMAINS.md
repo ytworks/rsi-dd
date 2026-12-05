@@ -13,9 +13,9 @@
   兄弟例は、同じ分割に入る。
 - **データを差し替えたら分かる。** 取り込みごとにデータ版（`data_version`）が決まり、世代の再開時に照合される。
 
-> 現状：プロファイルの検査（`rsi domain check`）、データの取り込み（`rsi domain import`）、評価ボックスへの管理者
-> 取り込み、実行設定の `domain` キー（開始前の検査とデータ版の固定）までを実装した。ANALYZE / PROPOSE / SELECT /
-> TRAIN / EVAL がプロファイルを使う配線はまだ無い（「8. 後続の統合」）。実モデル・実データでは試していない。
+> 現状：プロファイルの検査・取り込み・評価ボックスへの取り込みに加えて、ANALYZE から配信までの全ステージが
+> プロファイルを使う（「9. 世代の中での使われ方」）。偽モデルと例の2プロファイルで単体・結合試験を通している。
+> 実モデル・実データでの受け入れ（指示 1/2 の最初の受け入れ単位）はまだ。
 
 ## 1. 最短手順
 
@@ -143,13 +143,14 @@ sources:
 | `shared.jsonl` | ツールの説明 |
 | `exclusion.idx` `exclusion.json` `near_filter.key` | `train` 以外の全項目の鍵付きハッシュ索引とカナリア（本文なし）。自己生成の課題を落とすため |
 | `assignment.json` | 項目キーのハッシュ → 役割 |
-| `manifest.json` | 出典ごとの版・利用条件・用途・ファイルの sha256、役割ごとの用途と出典、役割×技能・種類・出典の件数、落とした件数、グループの統計、評価パッケージのファイルの sha256、`evidence_shortfalls`（gate の件数が `min_eval_items` に届かない技能）、`data_version` |
+| `manifest.json` | 出典ごとの版・利用条件・用途・ファイルの sha256、役割ごとの用途と出典、役割×技能・種類・出典の件数、落とした件数、グループの統計、評価パッケージのファイルの sha256、`gate_evidence`（gate の運用者の評価項目：技能別と全体の件数・グループ数）と `evidence_shortfalls`（技能の `min_eval_items`、重要技能のグループ数、`required.min_clusters` に届かないもの）、`data_version` |
 
 `<data root>/domains/<id>/CURRENT` が今の版を指す。`data_version` はプロファイル、出典ファイル、役割の割り当て、
 学習側と評価パッケージのファイルのハッシュ。同じデータとプロファイルなら同じ版になり、何も書き換えない。
 
 評価パッケージ（`domain.json` と `gate.jsonl` `sealed.jsonl`、`protect_steer` なら `steer.jsonl`、`shared.jsonl`）の
-行き先：
+行き先（`domain.json` はプロファイルの正規形と出力スキーマの原文を持つので、ボックスはプロファイルのファイル無しで
+採点できる。原文はプロファイル hash が覆う sha256 と照合する）：
 
 - `--to-box`：tar を標準出力へ。評価ボックスの `python -m rsi.eval.isolation import-domain` が標準入力から読み、
   各ファイルの sha256 と、学習側の `manifest.json`（ボックスからは `/data/domains/<id>/<版>/manifest.json`、
@@ -205,14 +206,25 @@ tar -C "$RSI_DATA_ROOT/bench/user/my_math" -cf - items.jsonl spec.json manifest.
 ベンチマーク）を写す（`import-bench` と同じ。以後ボックスは自分の写しを読む）。隔離した run の gate 評価と sealed
 評価はこの写しを使う。取り込まずに読めないベンチマークを評価しようとすると、EVAL はこのコマンドを示して止まる。
 
-## 9. 後続の統合（まだ配線していないもの）
+## 9. 世代の中での使われ方
 
-| 段階 | 使うもの |
-|---|---|
-| PROPOSE | 領域のタスク型に `profile` と `manifest`（`rsi.domain.data.load_manifest`）を渡す。資料は `materials(profile, manifest, "train")` だけ |
-| ANALYZE | `materials(..., "steer")` で技能別の能力分析（`protect_steer` なら評価ボックスで） |
-| SELECT | `rsi.domain.data.exclusion_index(manifest)` を学習データのフィルタに加える（`is_near` / `blocks` は `TrainingIndex` と同じ形。落としたことは黙っておく） |
-| TRAIN / META | ラウンド選びに `train_dev`、戦略選びに `meta_dev` の資料 |
-| EVAL（ボックス） | `isolation.domain_package_dir(store, id, 版)` と `data.package_items(dir, "gate")`。世代に固定した `data_version` と一致を確かめる。`evidence_shortfalls` は判定保留の根拠 |
-| 世代・チェックポイント・配信 | 世代の `domain.json`（`data.pin_generation`）を状態機械の manifest に入れ、チェックポイントと配信 manifest にプロファイル hash とデータ版を結び付ける（指示の手順 6） |
-| `scripts/eval_isolation.sh` | `import-domain` / `import-private` の短縮コマンド |
+run の設定に `domain` があるときだけ働く。無い run は以前と同じ。
+
+| 段階 | すること | 実装 |
+|---|---|---|
+| データの場所 | run 自身のデータルートに取り込みがあればそれ、無ければ共有のデータルート（`$RSI_DATA_ROOT`、コンテナでは `/data`）。`pipeline/<run>` の run、META の試行、実験の各群が同じ取り込みを読む。run 固有の取り込みは META のサブ run へシンボリックリンクされる | `RunConfig.domain_root`、`meta.link_domain_data` |
+| ANALYZE（世代の最初） | 取り込みの `evidence_shortfalls`（gate の評価項目が技能の `min_eval_items`、重要技能のグループ数、`required.min_clusters` に届かない）があれば、何も使う前に止まる。`benchmark_eval.gate.insufficient: continue` なら記録して続ける（小規模試験。判定は insufficient_evidence）。前世代の技能別の提案・採択・学生の正解率・選ばれた例から、未習得・希少・新規の技能に提案回数の最低枠を割り当てる（`curriculum.params.skill_quota_fraction`、既定 0.6） | `analyze.check_evidence` `domain_skill_table` `skill_quotas` |
+| PROPOSE | タスク型はプロファイルの `families`。領域のタスク型に、プロファイル、取り込み、`train` 役割の資料、技能の最低枠を渡す。技能別の生成数・重複率・検証可能率・採択数と、判定が曖昧で除外した件数を記録する。提案者に見せる参照（AZR のバッファ）も学習データと同じ検査を通す | `propose.Propose`、`domain_common.skill_stats` `shown_buffer` |
+| STUDENT / TEACH | 手順を固定したタスクは、ツール呼び出しの上限を手順の `min_calls` 以上にする | `runtime.tool_cap_for` |
+| SELECT | 全ての学習例を、ベンチマークに加えて領域の除外索引（`train` 以外の全項目とカナリアの鍵付きハッシュ）と照合する（黙って落とす）。同じ資料からの例は `max_per_material`（8）まで、各技能は `min_train_items`（`skill_floors`）だけの枠を持つ。`retain_mix` で過去に検証済みの例を混ぜる。技能別の候補数・採択数を記録する | `select.repetition_cap` `with_floors` `retention_mix`、`Runtime.domain_exclusion` |
+| TRAIN | 学習器の入力も同じ除外索引と照合する。ラウンドの選択と停止は領域の `train_dev`（その役割の運用者の評価項目と、その役割の資料から提案者が書いて検証した課題。`train.params.domain_dev_calls`、32）で測り、技能別の正解率を残す。損失 `dapt_then_sft` は `train` 役割の文書（と表）で継続事前学習してから SFT（別群。採用は実測で効いた場合だけ） | `pipeline.domain_dev`、`train._domain_probe`、`rsi.train.dapt` |
+| META | 戦略は領域の `meta_dev`（`meta.domain_dev_calls`、48）で比べる | `meta.evaluate_domain_dev` |
+| EVAL / PROMOTE | 評価パッケージの gate 項目を、プロファイルのタスク型の課題に変えて（`DomainFamily.eval_task`）、ベンチマーク `domain-<id>`（`use: main`）として採点する。手順の項目はツールを使う1エピソード。採点器のフラグ（誤った出典・版、根拠の欠落、禁止ツール、最終状態の誤りなど）を項目ごとに残し、率を報告に並べる。重要技能ごとの `min_eval_items` と `required.min_clusters` が必須 suite になり、足りなければ insufficient_evidence。隔離した run ではボックスが自分の写し（要求が指すデータ版）を使う | `rsi.domain.bench`、`evaluate.box_domain_benchmark` |
+| 共通評価・Level 2 | 実験の共通評価に領域の suite が加わり、表の target 列になる（手続き生成の suite は汎用能力）。Level 2 の各測定もボックスで領域の項目を答えさせ、同じ指標を出す | `compare.DOMAIN`、`l2._box_domain` |
+| 配信・再現 | TRAIN が入れた全アダプタの横に `binding.json`（領域の id・版・hash・データ版、ベースモデル、ツール仕様の hash、標準推論、配信イメージ、chat template）。配信（`ensure_served`）、運用者向けの `rsi.pipeline.meta adapter --ckpt`、ボックスの受け入れが、別領域・別版・別ベースのアダプタを拒む。BUILD は候補の代表課題への応答を記録し、`python -m rsi.serve.reproduce --config C --ckpt current` がアダプタをファイルから読み直して（任意でプレフィックスキャッシュも消して）同じ課題・seed で再現を確かめる。前世代への戻しは `rsi rollback` | `rsi.serve.binding`、`rsi.serve.reproduce` |
+
+ホストからの短縮コマンド：`scripts/eval_isolation.sh import-domain <id>`（学習側の取り込みと、評価パッケージの
+ボックスへのパイプ）、`scripts/eval_isolation.sh import-private <name>`。
+
+実験 `E11`（`configs/experiments/E11.yaml`）は、適応カリキュラム（対照）・固定混合・保持例あり・DAPT→SFT を同じ予算で
+比べる。
