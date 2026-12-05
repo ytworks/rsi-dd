@@ -25,10 +25,10 @@ from rsi.pipeline import build_stages
 from rsi.pipeline import meta as pm
 from rsi.pipeline.runconfig import derive
 from rsi.pipeline.runtime import Runtime, role_ckpt
-from rsi.pipeline.train import TrainSettings
 from rsi.pipeline.testing import (
     META_PROPOSAL, FakeTrainer, ModelPool, finish_meta_trials, make_ctx, scripted,
 )
+from rsi.pipeline.train import TrainSettings
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
 from rsi.store.schemas import Role, Task
@@ -127,6 +127,94 @@ def test_names_the_stages_read_are_kept_in_step(tmp_path):
     with pytest.raises(SchemaError):  # a schedule the space cannot hold: no search from it
         pm.strategy_of(StrategySpec.model_validate(base.model_dump(mode="json") | {
             "teacher": {"b_max_tokens": 200000, "params": {"k_schedule": [2, 3]}}}))
+
+
+# A value other than the default for every whitelist field, and what has to be set with it for
+# the field to act (strategy_schema.WHITELIST: select.w_* only with gradient selection).
+OTHER_VALUE = {
+    "curriculum.mix_deduction": 3, "curriculum.mix_abduction": 2, "curriculum.mix_induction": 0,
+    "curriculum.pass_rate_low": 0.3, "curriculum.pass_rate_high": 0.8, "curriculum.n_proposals": 1000,
+    "teacher.start_level": 1, "teacher.max_level": 4, "teacher.l2_samples": 8, "teacher.l3_revisions": 5,
+    "teacher.max_tokens_per_task": 50_000,
+    "select.w_align": 0.5, "select.w_novelty": 0.1, "select.w_brevity": 0.75, "select.w_redundancy": 0.2,
+    "select.w_harm": 0.9, "select.fraction": 0.5, "select.gradient_mode": "random_projection",
+    "train.loss": "grpo", "train.learning_rate": 3e-5, "train.steps_per_round": 100, "train.rounds": 6,
+    "train.top_k": 64, "stop.patience": 4,
+}
+NEEDS = {f"select.w_{w}": {"select.gradient_mode": "lora"} for w in ("align", "novelty", "brevity", "redundancy", "harm")}
+
+
+def stage_readers():
+    """Whitelist field -> the value the stage that uses it takes from a strategy file, computed by that
+    stage's own code (the typed fields go to the stage input unchanged: rsi.orchestrator.state_machine)."""
+    import types
+
+    from rsi.meta.strategy_schema import TASK_KINDS
+    from rsi.pipeline import analyze, propose, teach
+    from rsi.pipeline.train import grad_select_params
+    from rsi.store.schemas import InferenceConfig
+
+    std = InferenceConfig(reasoning_effort=0.7, max_tokens=1000)
+    rt = types.SimpleNamespace(standard=std, verify_concurrency=1)
+
+    def mix(kind):
+        def read(spec):
+            cfg = propose.azr_config(rt, dict(spec.curriculum.params), std, "")
+            return (cfg.kind_weights or dict.fromkeys(cfg.kinds, 1.0)).get(kind, 0.0)
+        return read
+
+    def ladder(attr):
+        return lambda spec: attr(teach.ladder_policy(rt, dict(spec.teacher.params)))
+
+    def train(attr):
+        return lambda spec: getattr(TrainSettings.from_spec(spec), attr)
+
+    def weight(w):  # None: no gradient selection, the weights are not used
+        return lambda spec: (grad_select_params(spec.select.params) or {}).get(f"w_{w}")
+
+    return {
+        **{f"curriculum.mix_{k}": mix(k) for k in TASK_KINDS},
+        "curriculum.pass_rate_low": lambda spec: analyze.difficulty_controller(spec).band[0],
+        "curriculum.pass_rate_high": lambda spec: analyze.difficulty_controller(spec).band[1],
+        # PROPOSE: `n_proposals` of the params, else the stage input's n_tasks (the typed field)
+        "curriculum.n_proposals": lambda spec: int(spec.curriculum.params.get("n_proposals", spec.curriculum.n_tasks)),
+        "teacher.start_level": ladder(lambda p: p.start_level),
+        "teacher.max_level": ladder(lambda p: p.max_level),
+        "teacher.l2_samples": ladder(lambda p: max(p.k_schedule)),
+        "teacher.l3_revisions": ladder(lambda p: p.max_revisions),
+        "teacher.max_tokens_per_task": lambda spec: spec.teacher.b_max_tokens,  # TeachInput.b_max_tokens
+        **{f"select.w_{w}": weight(w) for w in ("align", "novelty", "brevity", "redundancy", "harm")},
+        # with gradient selection TRAIN keeps this fraction; without it SELECT does (test_pipeline_select)
+        "select.fraction": lambda spec: grad_select_params({**spec.select.params, "gradient_mode": "lora"})["top_fraction"],
+        "select.gradient_mode": train("gradient_mode"),
+        "train.loss": train("loss"),
+        "train.learning_rate": lambda spec: spec.train.learning_rate,  # TrainInput.learning_rate
+        "train.steps_per_round": train("steps_per_round"),
+        "train.rounds": train("rounds"),
+        "train.top_k": train("top_k"),
+        "stop.patience": train("patience"),
+    }
+
+
+def test_every_whitelisted_field_reaches_the_stage_that_reads_it():
+    """A META trial differs from the incumbent only in what the stages make of its strategy file:
+    a field no stage reads would make every trial of it a copy of the incumbent."""
+    base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    readers = stage_readers()
+    assert set(readers) == set(OTHER_VALUE) == set(WHITELIST)
+    default = pm.strategy_of(base)
+    for name, value in OTHER_VALUE.items():
+        assert value != WHITELIST[name].default, name
+        before = pm.spec_with(base, SPACE.apply(default, NEEDS[name])) if name in NEEDS else base
+        after = pm.spec_with(base, SPACE.apply(default, {**NEEDS.get(name, {}), name: value}))
+        assert readers[name](before) == WHITELIST[name].default, name
+        assert readers[name](after) == value, name
+        # ... and nothing else differently (except a field that only acts together with this one)
+        for other, read in readers.items():
+            if other != name and name not in NEEDS.get(other, {}):
+                assert read(after) == read(before), (name, other)
+    # the weights act only with gradient selection
+    assert readers["select.w_align"](base) is None
 
 
 def test_strategy_file_loader_type_checks_whitelisted_params(tmp_path):

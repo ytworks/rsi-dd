@@ -217,6 +217,7 @@ def test_a_tool_episode_the_student_always_solves_is_kept_for_the_retain_set(tmp
     ((), True, "default: train.params.loss=sft"),
     (("strategy.train.params={loss: opsd}",), False, "default: train.params.loss=opsd builds prompt -> answer"),
     (("strategy.train.params={loss: srt}",), False, "default: train.params.loss=srt"),
+    (("strategy.train.params={loss: sft_then_opsd}",), False, "default: train.params.loss=sft_then_opsd"),
     (("strategy.train.params={loss: grpo}", "strategy.select.params={include_tool_traces: true}"), True,
      "select.params.include_tool_traces is true"),
     (("strategy.select.params={include_tool_traces: false}",), False, "select.params.include_tool_traces is false"),
@@ -236,6 +237,30 @@ def test_whether_tool_episodes_are_included_follows_the_strategy_and_is_reported
     assert [ex for ex in examples if ex.messages[0]["content"] == task.prompt and not ex.tools] == []
     assert summary["keep"] == summary["n_tool_trace"] + summary["n_scored_out"] + summary["n_redundant"] \
         + summary["n_over_limit"] + summary["n_selected"]
+
+
+def test_the_default_follows_whether_train_trains_on_the_examples_as_written():
+    """Tool episodes are included by default exactly for the losses whose only training data is
+    SELECT's examples as written: no srt phase (it builds prompt -> answer records from an
+    experience) and no on-policy rounds (they send requests without tools)."""
+    from rsi.orchestrator.config import load_strategy
+    from rsi.pipeline import train
+
+    as_written = {loss for loss in train.LOSSES + train.EXTRA_LOSSES
+                  if loss in train.SFT_PHASE and loss not in train.SRT_PHASE and loss not in train.ROUND_TRAINER}
+    assert set(sel.TOOL_TRACE_LOSSES) == as_written == {"sft"}
+    base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    assert "loss" not in base.train.params and "include_tool_traces" not in base.select.params
+    assert sel.tool_trace_policy(base)[0] is True  # the default strategy trains on tool episodes
+    for loss in train.LOSSES + train.EXTRA_LOSSES:
+        spec = base.model_copy(update={"train": base.train.model_copy(update={"params": {"loss": loss}})})
+        include, why = sel.tool_trace_policy(spec)
+        assert include is (loss in as_written) and why.startswith(f"default: train.params.loss={loss}")
+        # an explicit value wins; for a loss that does not train on the episodes as written the summary says so
+        forced = spec.model_copy(update={"select": spec.select.model_copy(update={"params": {"include_tool_traces": True}})})
+        include, why = sel.tool_trace_policy(forced)
+        assert include is True and why.startswith("select.params.include_tool_traces is true")
+        assert ("without the tools" in why) is (loss not in as_written)
 
 
 def test_include_tool_traces_must_be_a_boolean(tmp_path):
@@ -292,6 +317,25 @@ def test_offered_tools_and_the_final_request_of_an_episode(tmp_path, monkeypatch
     why, cand = eps.build(lone, sel.Candidate(task.task_id, task.prompt, lone.text, "r", 150, 1.0, 0.0, "tool_use",
                                                tu.KIND), {})
     assert why == "" and cand.reasoning is None and [m["content"] for m in cand.turns if m["role"] == "assistant"] == ["", ""]
+
+
+@pytest.mark.parametrize("overrides,n_selected", [
+    ((), 4),
+    (("strategy.select.params={fraction: 0.5}",), 2),
+    (("strategy.select.params={fraction: 0.5, max_examples: 1}",), 1),
+    # with gradient selection TRAIN cuts by the gradient score: SELECT hands over everything
+    (("strategy.select.params={fraction: 0.5, max_examples: 1, gradient_mode: lora}",), 4),
+])
+def test_the_size_cut_is_selects_only_without_gradient_selection(tmp_path, overrides, n_selected):
+    w = World(tmp_path, overrides)
+    for i, word in enumerate(("apples", "harbours", "violins", "glaciers")):
+        task = w.plain_task(f"How many {word} are listed in table {i}? Reply with the number.")
+        w.candidate(task, w.answer(task, str(i + 2), seed=30 + i), p_s=0.25 * i)
+    _, out, summary, examples = w.select()
+    assert out.n_candidates == 4 and out.n_selected == len(examples) == n_selected
+    assert summary["n_over_limit"] == 4 - n_selected
+    # best frontier score first (lowest student pass rate), whatever is cut
+    assert [ex.answer for ex in examples] == ["2", "3", "4", "5"][:n_selected]
 
 
 # ------------------------------------------------------------------- benchmark items stay out
@@ -361,6 +405,66 @@ def test_without_benchmark_data_nothing_is_checked(tmp_path, monkeypatch):
         w.candidate(task, w.answer(task, "4"))
         assert [ex.answer for ex in w.select()[3]] == ["4"]
     assert sel.trainable([]) == []
+
+
+TOPICS = ("lighthouse keepers trimming copper wicks", "beekeepers weighing heather honey",
+          "ferry pilots charting tidal channels", "weavers dyeing indigo linen")
+
+
+def bench_statement(i: int) -> str:
+    return (f"Item {i} about {TOPICS[i % len(TOPICS)]}: a register lists {i + 4} sacks holding {9 * i + 13} grams "
+            f"each and {i + 6} jars holding {17 * i + 5} grams each; give the total after discarding the "
+            f"{i % 5 + 2} lightest sacks from shelf number {700 + i}.")
+
+
+@pytest.fixture
+def user_benchmark(tmp_path, monkeypatch):
+    """A user benchmark registered from a spec file outside any bench root (as RSI_BENCHMARK_PLUGINS
+    or a plug-in module registers one); the bench root does not exist."""
+    import yaml
+
+    from rsi.eval.benchmarks import plugins
+
+    monkeypatch.delenv(plugins.ENV_VAR, raising=False)
+    monkeypatch.setenv("RSI_BENCH_ROOT", str(tmp_path / "no-bench-root"))
+    src = tmp_path / "src_mine"
+    src.mkdir()
+    (src / "items.jsonl").write_text("".join(json.dumps({"id": f"q{i}", "prompt": bench_statement(i),
+                                                         "answer": 5000 + i}) + "\n" for i in range(60)))
+    (src / "mine.yaml").write_text(yaml.safe_dump({"name": "mine", "format": "exact", "data": "items.jsonl",
+                                                   "canary": "MINE-CANARY-4b1e77d2-never-train"}))
+    plugins.reset()
+    plugins.register_spec(src / "mine.yaml")
+    yield plugins
+    plugins.reset()
+
+
+def test_registered_user_benchmarks_are_covered_without_a_bench_root(tmp_path, monkeypatch, user_benchmark):
+    calls = []
+    real = target.training_index
+    monkeypatch.setattr(target, "training_index", lambda root=None, **kw: calls.append(root) or real(root, **kw))
+    assert not os.path.exists(os.environ["RSI_BENCH_ROOT"]) and user_benchmark.user_benchmarks() == ["mine"]
+    w = World(tmp_path / "w")
+    rows = {"clean": ("How many sheep graze on the two hills together? Reply with the number.", "11"),
+            "copy": (f"Solve this: {bench_statement(7)}", "5007"),
+            "canary": ("Name the colour of the sky.", "Blue. mine-canary-4b1e 77d2-never-train")}
+    tasks = {}
+    for i, (name, (prompt, answer)) in enumerate(rows.items()):
+        tasks[name] = w.plain_task(prompt)
+        w.candidate(tasks[name], w.answer(tasks[name], answer, seed=40 + i))
+    ctx, out, summary, examples = w.select()
+    assert calls and [ex.answer for ex in examples] == ["11"] and (out.n_candidates, out.n_selected) == (3, 1)
+    assert [e.task_id for e in w.rt.registry.iter_records(Experience, 0)] == [tasks["clean"].task_id]
+    written = [p.read_text() for p in ctx.work_dir.iterdir()] + [w.rt.artifacts.get_bytes(out.selected_set_ref).decode()]
+    assert not any(tasks[n].task_id in text for text in written for n in ("copy", "canary"))
+    assert summary["n_redundant"] == 2 and not any(word in key for key in summary for word in ("bench", "filter"))
+    # without the registration (and still no bench root) there is nothing to check against: no index at all
+    user_benchmark.reset()
+    calls.clear()
+    again = World(tmp_path / "again")
+    task = again.plain_task(f"Solve this: {bench_statement(7)}")
+    again.candidate(task, again.answer(task, "5007"))
+    assert [ex.answer for ex in again.select()[3]] == ["5007"] and calls == []
 
 
 def test_a_benchmark_that_cannot_be_covered_stops_select(tmp_path, monkeypatch):

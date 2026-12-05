@@ -18,9 +18,11 @@ standard effort. Steps, in order:
    model to answer without the tools. Such an answer is left out, and counted
    (`n_tool_trace`, with the reasons under `tool_traces`), when
    - `select.params.include_tool_traces` is false. Its default is true when TRAIN trains on
-     the examples as they are written here (`train.params.loss` in `TOOL_TRACE_LOSSES`) and
-     false otherwise: the srt phase and the on-policy rounds of TRAIN build their own
-     prompt -> answer records and requests without tools from an experience;
+     the examples as they are written here (`train.params.loss` in `TOOL_TRACE_LOSSES`: sft,
+     the default loss) and false otherwise: the srt phase and the on-policy rounds of TRAIN
+     build their own prompt -> answer records and requests without tools from an experience.
+     An explicit true wins for every loss; the summary's reason then says what TRAIN does
+     with the episodes;
    - the tools its family offers are not known here (`offered_tools`);
    - the trace cannot be rendered exactly as the server renders it (`rsi.train.data` refuses
      it), or is not a trace of executed calls.
@@ -174,12 +176,16 @@ def _jsonl(lines: Sequence[dict]) -> bytes:
 def tool_trace_policy(strategy: StrategySpec) -> tuple[bool, str]:
     """(whether answers reached through tool calls become training examples, why)."""
     params = strategy.select.params
+    loss = strategy.train.params.get("loss", WHITELIST["train.loss"].default)
     if "include_tool_traces" in params:
         value = params["include_tool_traces"]
         if not isinstance(value, bool):
             raise StageFailure(f"strategy select.params.include_tool_traces: expected true or false, got {value!r}")
-        return value, f"select.params.include_tool_traces is {str(value).lower()}"
-    loss = strategy.train.params.get("loss", WHITELIST["train.loss"].default)
+        why = f"select.params.include_tool_traces is {str(value).lower()}"
+        if value and loss not in TOOL_TRACE_LOSSES:
+            why += (f" (train.params.loss={loss}: the srt phase and the on-policy rounds of TRAIN see an episode "
+                    "as its task prompt and final answer, without the tools)")
+        return value, why
     if loss in TOOL_TRACE_LOSSES:
         return True, f"default: train.params.loss={loss} trains on the examples as SELECT writes them"
     return False, (f"default: train.params.loss={loss} builds prompt -> answer records and requests without "

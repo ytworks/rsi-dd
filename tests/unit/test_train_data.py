@@ -424,6 +424,26 @@ def test_pad_and_drop():
 SYS = {"role": "system", "content": "Be brief."}
 
 
+def tool_use_episode():
+    """An episode of the built-in tool-use family as SELECT writes it: the simulator's tool specs, a
+    call, parallel calls next to a remark, the answer; the results as the simulator returns them."""
+    from rsi.verify import toolsim
+
+    sim = toolsim.ToolSim(toolsim.World(5))
+    files = sorted(p for p in sim.world.files if p.startswith("/inventory/"))
+    first = [call("call-0", "list_dir", path="/inventory")]
+    second = [call(f"call-1-{i}", "read_file", path=p) for i, p in enumerate(files)]
+    messages = [{"role": "user", "content": "What is the total quantity of all items in stock?"}]
+    for text, reasoning, calls in (("", "list the directory", first), ("Reading all files.", "read them", second)):
+        messages.append({"role": "assistant", "content": text, "reasoning_content": reasoning, "tool_calls": calls})
+        messages += [{"role": "tool", "tool_call_id": c["id"],
+                      "content": sim.call(c["function"]["name"], json.loads(c["function"]["arguments"])).content()}
+                     for c in calls]
+    assert all(ok == "ok" for _, ok in sim.trace) and len(sim.trace) == 1 + len(files)
+    return D.SFTExample(messages=messages, answer="The quantities add up.\nAnswer: 42", reasoning="sum the column",
+                        reasoning_effort="medium", tools=toolsim.TOOL_SPECS, train_turns="all", id="tool_use")
+
+
 def real_examples():
     """Conversations of every shape this module renders, for the checks against the real template."""
     odd = [
@@ -457,6 +477,7 @@ def real_examples():
         episode_example(messages=[SYS, *EPISODE], reasoning=None, reasoning_effort="high", id="ep-sys"),
         D.SFTExample(messages=[U], answer="Answer: 3", reasoning="no tool needed", tools=TOOLS, id="offered"),
         D.SFTExample(messages=odd, answer="done", reasoning_effort=0.25, tools=odd_tools, train_turns="all", id="odd"),
+        tool_use_episode(),
     ]
 
 
@@ -539,14 +560,18 @@ def test_template_check_with_the_real_tokenizer():
     assert in_loss.count("<|content_model_end_sampling|>") == 3 and in_loss.count("<|content_invoke_tool_json|>") == 3
     assert "<|message_tool|>" not in in_loss and "<|message_system|>" not in in_loss
     assert tok.convert_ids_to_tokens(list(ep.input_ids)).count("<|message_tool|>") == 3
-    # the template's own marking of the model's turns ({% generation %}) agrees with the loss mask
-    try:
-        marked = tok.apply_chat_template(
-            [*exs[5].messages, {"role": "assistant", "content": exs[5].answer, "reasoning_content": exs[5].reasoning}],
-            tools=list(exs[5].tools), reasoning_effort=exs[5].reasoning_effort, tokenize=True, return_dict=True,
-            return_assistant_tokens_mask=True, add_generation_prompt=False)
-    except (TypeError, ValueError):
-        marked = None  # this tokenizer class cannot return the mask
-    if marked is not None and any(marked.get("assistant_masks", ())):
-        assert list(marked["input_ids"]) == list(ep.input_ids)
-        assert [bool(m) for m in marked["assistant_masks"]] == [t != D.IGNORE_INDEX for t in ep.labels]
+    # the template's own marking of the model's turns ({% generation %}) is the loss mask, token for token,
+    # for every example that trains all of its model turns: every tool-call turn and the answer, no tool result
+    every_turn = [ex for ex in exs if isinstance(ex, D.SFTExample) and ex.train_turns == "all"]
+    assert [ex.id for ex in every_turn] == ["ep", "ep-sys", "odd", "tool_use"]
+    for ex in every_turn:
+        kw = {} if ex.reasoning_effort is None else {"reasoning_effort": ex.reasoning_effort}
+        turn = {"role": "assistant", "content": ex.answer, **({"reasoning_content": ex.reasoning} if ex.reasoning else {})}
+        marked = tok.apply_chat_template([*ex.messages, turn], tools=list(ex.tools), tokenize=True, return_dict=True,
+                                         return_assistant_tokens_mask=True, add_generation_prompt=False, **kw)
+        enc = D.encode_example(ex, encode)
+        assert list(marked["input_ids"]) == list(enc.input_ids), ex.id
+        assert [bool(m) for m in marked["assistant_masks"]] == [t != D.IGNORE_INDEX for t in enc.labels], ex.id
+        n_turns = sum(m["role"] == "assistant" for m in ex.messages) + 1
+        in_loss = [tok.convert_ids_to_tokens(t) for t in enc.labels if t != D.IGNORE_INDEX]
+        assert in_loss.count("<|content_model_end_sampling|>") == n_turns and "<|message_tool|>" not in in_loss, ex.id
