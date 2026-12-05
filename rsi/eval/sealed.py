@@ -13,6 +13,17 @@ It exists to report where a lineage stands on data that no decision has ever loo
   if the run then fails. Rerunning the same milestone for the same model continues that use
   (finished chunks are reused); anything else is a new use, and the fifth is refused. The
   limit is a constant of this module, not a setting.
+* A USE IS ONE EVALUATION. What it evaluates is fixed when it starts and kept next to its
+  items (`definition.json`: the items, seeds and inference settings, the model's label, the
+  public sealed halves and the owner's benchmarks that are part of it, `use_definition`). A
+  rerun that asks for anything else under the same milestone and model - another `--limit`,
+  other seeds or inference settings, with or without the public part, other benchmark items -
+  is refused with `SealedChanged` before anything is sent or reused, so earlier results are
+  never reported as another evaluation's. The refusal consumes no use: the use is still the
+  one its first run consumed, and it can be continued with the settings it was started with.
+  To evaluate otherwise, name another milestone; that is a new use. A use directory from
+  before definitions were kept is checked against what it holds (its items, its report, the
+  seeds, settings and labels of its stored outputs) and then gets its definition.
 
 Runs inside the eval box. scripts/run_lineage.sh calls it at the configured milestones as
 `scripts/eval_isolation.sh sealed` with exactly these arguments:
@@ -46,7 +57,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +89,13 @@ BOX_LABEL = "evalbox"  # milestone labels this module enters in a bench ledger: 
 
 class SealedExhausted(IsolationError):
     """The lineage has used its sealed set as often as it may."""
+
+
+class SealedChanged(IsolationError):
+    """A rerun of a sealed use asks for another evaluation than the one the use was started with."""
+
+
+DEFINITION = "definition.json"  # in a use directory: what the use evaluates (`use_definition`)
 
 
 # ------------------------------------------------------------- usage counter
@@ -214,6 +232,93 @@ def _thin(tasks: list[Task], limit: int | None) -> list[Task]:
     return [t for t in tasks if t.task_id in keep]
 
 
+def _digest(ids: Sequence[Any]) -> str:
+    return hashlib.sha256(json.dumps(list(ids), sort_keys=True).encode()).hexdigest()
+
+
+def use_definition(*, model_id: str, ckpt: str, served_as: str, tasks: Sequence[Task], seeds: Sequence[int],
+                   inference: InferenceConfig, items_per_domain: int, limit: int | None, plan: Any,
+                   max_public_requests: int, public_benchmarks: Sequence[str] | None, names: Sequence[str],
+                   bench_items: Sequence[Any]) -> dict:
+    """Everything that decides what a sealed use evaluates and what its stored results mean. Item ids
+    are kept as digests (the items themselves are in the use directory)."""
+    return {
+        "v": 1, "model": model_id, "ckpt": ckpt, "served_as": served_as, "generator": GENERATOR_VERSION,
+        "items_per_domain": items_per_domain, "limit": limit,
+        "n_items": len(tasks), "items": _digest([t.task_id for t in tasks]),
+        "seeds": list(seeds), "inference": inference.model_dump(mode="json"),
+        "public": None if plan is None else {
+            "max_requests": max_public_requests,
+            "benchmarks": None if public_benchmarks is None else sorted(public_benchmarks),
+            "n_items": len(plan.all_items),
+            "items": _digest(sorted([k, it.item_id] for k, v in plan.items.items() for it in v))},
+        "benchmarks": None if not names else {
+            "names": list(names), "n_items": len(bench_items),
+            "items": _digest(sorted([it.benchmark, it.item_id] for it in bench_items))},
+    }
+
+
+def _first_rows(path: Path) -> list[dict]:
+    """The first record of a JSONL file (one is enough: a file is written whole by one run)."""
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                return [json.loads(line)]
+    return []
+
+
+def _legacy_differences(out_dir: Path, definition: dict, tasks: Sequence[Task]) -> list[str]:
+    """For a use directory from before definitions were kept: what it holds that contradicts `definition`."""
+    held = [json.loads(line)["task_id"] for line in (out_dir / "items.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+    diff = [] if held == [t.task_id for t in tasks] else [f"items ({len(held)} held, {len(tasks)} asked for)"]
+    rep_file = out_dir / "report.json"
+    if rep_file.is_file():
+        rep = json.loads(rep_file.read_text(encoding="utf-8"))
+        for key, was, now in (("limit", rep.get("limited_to"), definition["limit"]),
+                              ("seeds", rep.get("seeds"), definition["seeds"]),
+                              ("inference", rep.get("inference"), definition["inference"]),
+                              ("ckpt", (rep.get("model") or {}).get("ckpt"), definition["ckpt"]),
+                              ("public", rep.get("public") is None, definition["public"] is None)):
+            if was != now:
+                diff.append(key)
+    seeds = set(definition["seeds"])
+    for sub, label_key in (("results", "ckpt"), ("attempts", "ckpt")):
+        d = out_dir / sub
+        for path in sorted(d.glob("*.jsonl")) if d.is_dir() else ():
+            for row in _first_rows(path):
+                if row.get("seed") not in seeds:
+                    diff.append(f"seeds ({sub}/{path.name})")
+                if row.get(label_key) != definition["ckpt"]:
+                    diff.append(f"ckpt ({sub}/{path.name})")
+                if sub == "attempts" and row.get("config") != definition["inference"]:
+                    diff.append(f"inference ({sub}/{path.name})")
+    return list(dict.fromkeys(diff))
+
+
+def resume_use(store: ProtectedStore, out_dir: Path, definition: dict, tasks: Sequence[Task]) -> None:
+    """Start the use in `out_dir` (write its items and definition), or check that a rerun asks for
+    the evaluation it was started with; `SealedChanged` names what differs."""
+    path = out_dir / DEFINITION
+    items_file = out_dir / "items.jsonl"
+    if path.is_file():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        diff = [k for k in dict.fromkeys([*definition, *old]) if old.get(k) != definition.get(k)]
+    elif items_file.is_file():
+        diff = _legacy_differences(out_dir, definition, tasks)
+    else:
+        diff = []
+    if diff:
+        raise SealedChanged(
+            f"this sealed use ({out_dir.name}) was started as another evaluation; it differs in: {', '.join(diff)}. "
+            "A use is one evaluation: rerun with the settings it was started with to continue it (this refusal "
+            "consumes no use), or name another milestone for a new use")
+    if not items_file.is_file():
+        store.write_bytes(items_file, "".join(t.model_dump_json() + "\n" for t in tasks).encode())
+    if not path.is_file():
+        store.write_json(path, definition)
+
+
 def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str, base_model: str,
                adapter: Admitted | None, inference: InferenceConfig, seeds: Sequence[int], items_per_domain: int,
                serving: BoxServing, client_factory: Callable[[str], Any], public: bool = True,
@@ -240,14 +345,7 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
     mirrored = mirror_use(names, roots, lineage=lineage, milestone=milestone, n=use["n"]) if names else None
     out_dir = store.dir("sealed", lineage, f"use{use['n']}-{use['key']}")
     tasks = _thin(sealed_tasks(sealed_seed(store, lineage), items_per_domain), limit)
-    items_file = out_dir / "items.jsonl"
-    if not items_file.is_file():
-        store.write_bytes(items_file, "".join(t.model_dump_json() + "\n" for t in tasks).encode())
     name = base_model if adapter is None else box_adapter_name(adapter.sha256)
-    limits = budget or BoxBudget()
-    budget = BoxBudget.resume(store, out_dir / "usage.json", tokens=limits.tokens, gpu_s=limits.gpu_s,
-                              requests=limits.requests)
-    solver = RecordingSolver(client_factory(name), budget)
     bench_root = bench_root or bench_root_for_box(store)
     if public and public_benchmarks is None and _user_benchmarks_registered():
         from rsi.eval.benchmarks import BUNDLED
@@ -259,6 +357,15 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
     public_file = out_dir / "public.jsonl"
     bench_items = _user_sealed_items(names, bench_root)
     bench_file = out_dir / "benchmarks.jsonl"
+    # a rerun continues this use only as the evaluation it was started as (nothing is sent before this)
+    resume_use(store, out_dir, use_definition(
+        model_id=model_id, ckpt=ckpt, served_as=name, tasks=tasks, seeds=seeds, inference=inference,
+        items_per_domain=items_per_domain, limit=limit, plan=plan, max_public_requests=max_public_requests,
+        public_benchmarks=public_benchmarks, names=names, bench_items=bench_items), tasks)
+    limits = budget or BoxBudget()
+    budget = BoxBudget.resume(store, out_dir / "usage.json", tokens=limits.tokens, gpu_s=limits.gpu_s,
+                              requests=limits.requests)
+    solver = RecordingSolver(client_factory(name), budget)
 
     async def main() -> tuple[list, list, list]:
         try:
@@ -269,7 +376,8 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                 want = {(it.item_id, s) for it in bench_items for s in seeds}
                 if bench_file.is_file():
                     own = load_results(bench_file.read_bytes())
-                if {(r.task_id, r.seed) for r in own} != want:
+                    _same(bench_file, own, want)
+                else:
                     from rsi.eval.benchmarks import runner
 
                     own = await runner.evaluate_bench(solver, bench_items, inference, list(seeds), ckpt,
@@ -282,7 +390,8 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                 want = {(it.item_id, s) for it in plan.all_items for s in seeds}
                 if public_file.is_file():
                     pub = load_results(public_file.read_bytes())
-                if {(r.task_id, r.seed) for r in pub} != want:
+                    _same(public_file, pub, want)
+                else:
                     from rsi.eval.benchmarks import runner
 
                     pub = await runner.evaluate_bench(solver, plan.all_items, inference, list(seeds), ckpt,
@@ -344,6 +453,13 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
     return report
 
 
+def _same(path: Path, results: Sequence[Any], want: set[tuple[str, int]]) -> None:
+    """Stored results of a use are reused only when they are exactly what the use asks for."""
+    if {(r.task_id, r.seed) for r in results} != want or len(results) != len(want):
+        raise SealedChanged(f"{path.name} of this sealed use holds results of other items or seeds than it asks for "
+                            "now; a use is one evaluation and is not re-evaluated under another definition")
+
+
 def _user_benchmarks_registered() -> bool:
     mod = sys.modules.get("rsi.eval.benchmarks.plugins")  # nothing to restrict if the registry was never loaded
     return bool(mod is not None and mod.user_benchmarks())
@@ -370,6 +486,20 @@ def _user_sealed_items(names: Sequence[str], root: str | None) -> list:
     return items
 
 
+
+def _split_urls(value: str | None) -> tuple[str, ...]:
+    return tuple(u.strip() for u in (value or "").split(",") if u.strip())
+
+
+def sealed_urls(explicit: str | None, env: Mapping[str, str], eval_urls: Sequence[str] | None,
+                stage_urls: Sequence[str] | None) -> tuple[str, ...]:
+    """Servers of a sealed run, evaluation-only ones first: --urls, $RSI_EVAL_REPLICA_URLS, the config's
+    eval.isolation.replica_urls, and only then the stages' replicas ($RSI_REPLICA_URLS, replicas.urls).
+    A formal layout gives evaluation its own servers (docs/OPERATIONS.md §1); the stages' replicas
+    are a fallback for setups without them."""
+    return (_split_urls(explicit) or _split_urls(env.get("RSI_EVAL_REPLICA_URLS")) or tuple(eval_urls or ())
+            or _split_urls(env.get("RSI_REPLICA_URLS")) or tuple(stage_urls or ()))
+
 def main(argv: list[str] | None = None) -> int:
     from rsi.eval.isolation import config_from_pin, result_config
 
@@ -383,7 +513,9 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--base", action="store_true", help="evaluate the base model")
     g.add_argument("--adapter", default=None, help="directory holding the adapter's safetensors file")
     ap.add_argument("--ckpt", default=None, help="label written into the results (default: base / the adapter hash)")
-    ap.add_argument("--urls", default=os.environ.get("RSI_EVAL_REPLICA_URLS") or os.environ.get("RSI_REPLICA_URLS"))
+    ap.add_argument("--urls", default=None,
+                    help="evaluation servers; default: $RSI_EVAL_REPLICA_URLS, then the config's "
+                         "eval.isolation.replica_urls, then $RSI_REPLICA_URLS, then replicas.urls")
     ap.add_argument("--no-public", action="store_true", help="procedural items only")
     ap.add_argument("--max-public-requests", type=int, default=4000)
     ap.add_argument("--limit", type=int, default=None, help="smoke runs: only this many procedural items "
@@ -399,8 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         run_cfg = load_config(a.config)[0]
         cfg = config_from_pin(store.pin(f"config/{check_name(a.lineage, 'lineage')}", result_config(run_cfg),
                                         accept_change=a.accept_config))
-        urls = tuple(u.strip() for u in (a.urls or "").split(",") if u.strip()) \
-            or tuple(run_cfg.eval.isolation.replica_urls or run_cfg.replicas.urls)
+        urls = sealed_urls(a.urls, os.environ, run_cfg.eval.isolation.replica_urls, run_cfg.replicas.urls)
         conc = int(os.environ.get("RSI_MAX_CONCURRENCY") or 256)
         serve_dir = Path(os.environ.get("RSI_EVAL_SERVE_DIR") or store.home / "serve")
         serving = BoxServing(urls, serve_dir, os.environ.get("RSI_EVAL_SERVE_PREFIX") or str(serve_dir),

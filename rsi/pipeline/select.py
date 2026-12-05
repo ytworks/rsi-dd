@@ -46,11 +46,16 @@ effort. Steps, in order:
    hook (`ExperienceScorer`) may reorder or drop them.
 4. Redundancy: going down the ranking, an example whose token n-grams (prompt and answer)
    overlap an already kept example of the same family and kind by more than `max_similarity`
-   (Jaccard) is dropped. Before the ranking, examples (and retain-set entries) that are
-   near-duplicates of benchmark items are removed (`rsi.eval.isolation.filter_training_tasks`
-   over every benchmark this process can account for); they get no `Experience` record and
-   are in none of the files below. That removal is silent by contract (PLAN §4.9): nothing
-   here records which examples or how many; in the summary they are part of `n_redundant`.
+   (Jaccard) is dropped. Before the ranking, every training example this stage writes -
+   the solver's examples, the retain-set entries and the proposer's examples - is checked on
+   all of the text training reads of it (`trained_text`: the conversation with every model
+   turn, its reasoning and tool calls, the answer and its reasoning) against every benchmark
+   this process can account for (`rsi.eval.isolation.filter_training_tasks`); a near-duplicate
+   of a benchmark item, or text with a benchmark canary, is removed. Such an example gets no
+   `Experience` record and is in none of the files below. That removal is silent by contract
+   (PLAN §4.9): nothing here records which examples or how many; in the summary a solver
+   example is part of `n_redundant`, and a proposer example is one of the rewarded proposals
+   that has no example, like one whose text was not recorded.
 5. Size: the best `fraction` of what is left, at most `max_examples`. When the strategy asks
    for gradient selection (`gradient_mode` other than "none") this step is left to TRAIN,
    which applies both to the gradient-alignment score; they are not applied twice.
@@ -74,8 +79,11 @@ Outputs:
                                student_failed with solved_by "teacher" is the reference material.
     proposer_examples.jsonl    SFT examples whose target is a proposal of this generation with a
                                proposer reward above the threshold (`proposal_reward`:
-                               validity * mean((1 - p_S) * 1[p_T > 0]) - lambda_rep * redundancy)
-    proposals.jsonl            the reward of every proposal call
+                               validity * mean((1 - p_S) * 1[p_T > 0]) - lambda_rep * redundancy),
+                               without those the benchmark check of step 4 removes
+    proposals.jsonl            the reward of every proposal call; `rewarded`: accepted, above the
+                               threshold and its prompt recorded (decided before any example is
+                               built, so it does not tell which ones became examples)
     select_summary.json        counts, what happened to tool traces (`tool_traces`: include, reason,
                                n_rendered, left_out), with target any how the targets were drawn
                                (`target`), and the artifact digests of the three files above
@@ -91,7 +99,7 @@ import math
 import os
 import random
 from collections import Counter
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -324,13 +332,33 @@ class _Episodes:
 
 # ---------------------------------------------------------------- benchmark items stay out
 
-def trainable(cands: list[Candidate]) -> list[Candidate]:
-    """`cands` without the ones whose prompt and answer are a near-duplicate of a benchmark item
-    (bundled benchmarks on disk, registered and installed user benchmarks). Silent by contract:
-    the result says nothing about what was removed, and the caller must not either. Without
-    benchmark data (no bench root, or an empty one, and no registered user benchmark) nothing is
-    checked. `StageFailure` when a registered benchmark cannot be covered: then nothing can
-    be passed as clean."""
+_NOT_TEXT = frozenset({"role", "type", "id", "tool_call_id"})  # message fields that hold no written text
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [s for k, v in value.items() if k not in _NOT_TEXT for s in _strings(v)]
+    if isinstance(value, (list, tuple)):
+        return [s for v in value for s in _strings(v)]
+    return [] if value is None or isinstance(value, (bool, int, float)) else [json.dumps(value, default=str)]
+
+
+def trained_text(ex: SFTExample) -> str:
+    """Every text of an example that training reads, in order: the conversation (each message's
+    content, a model turn's reasoning and tool calls with their arguments, the tool results), the
+    answer and its reasoning. The declared tools are the family's fixed specs and are left out."""
+    return "\n".join(s for s in (*_strings(list(ex.messages)), ex.answer, ex.reasoning or "") if s)
+
+
+def trainable(items: Sequence[Any], text_of: Callable[[Any], str]) -> list[Any]:
+    """`items` without the ones whose text (`text_of`: all of what training would read of it) is a
+    near-duplicate of a benchmark item (bundled benchmarks on disk, registered and installed user
+    benchmarks) or carries a benchmark canary. Silent by contract: the result says nothing about
+    what was removed, and the caller must not either. Without benchmark data (no bench root, or an
+    empty one, and no registered user benchmark) nothing is checked. `StageFailure` when a
+    registered benchmark cannot be covered: then nothing can be passed as clean."""
     from rsi.eval.benchmarks import bench_root, plugins, target
     from rsi.eval.isolation import filter_training_tasks
 
@@ -339,13 +367,13 @@ def trainable(cands: list[Candidate]) -> list[Candidate]:
         on_disk = os.path.isdir(root) and any(True for _ in os.scandir(root))
     except OSError:
         on_disk = False
-    if not cands or not (on_disk or plugins.user_benchmarks()):
-        return cands
+    if not items or not (on_disk or plugins.user_benchmarks()):
+        return list(items)
     try:
         index = target.training_index(root)
     except target.FilterUnavailable as e:
         raise StageFailure(f"SELECT cannot check the training examples against the benchmarks: {e}") from e
-    return filter_training_tasks(cands, text_of=lambda c: f"{c.prompt}\n{c.answer}", index=index)
+    return filter_training_tasks(list(items), text_of=text_of, index=index)
 
 
 class Select:
@@ -441,10 +469,25 @@ class Select:
                                        a.stats.p_s)) is not None]
         n_tool_trace = sum(left_out.values()) - n_retain_left_out
         n_built = len(cands)
-        # silent: what this removes is not recorded anywhere; in the counts below it is part of n_redundant
-        clean = {id(c) for c in trainable([*cands, *(kept for _, kept in retain)])}
+        # the proposer's examples: prompt of a rewarded proposal -> the proposal (with its reasoning)
+        proposer: list[SFTExample] = []
+        for p in rewarded:
+            att = rt.registry.get(Attempt, p["attempt_id"])
+            if att is not None and att.text:
+                proposer.append(SFTExample(
+                    messages=tuple(prompts[p["attempt_id"]]), answer=att.text, reasoning=reasoning.get(att.attempt_id),
+                    reasoning_effort=served_effort_name(att.config.reasoning_effort), weight=1.0,
+                    id=f"proposal:{att.attempt_id}"))
+        # Benchmark items stay out of every training example, the solver's and the proposer's, checked on
+        # everything training reads of it. Silent: what this removes is not recorded anywhere; in the counts
+        # below a solver example is part of n_redundant, a proposer example is one of the rewarded proposals
+        # (`rewarded` in proposals.jsonl) that are not in proposer_examples.jsonl.
+        clean = {id(x) for x in trainable(
+            [*cands, *(kept for _, kept in retain), *proposer],
+            text_of=lambda x: trained_text(x if isinstance(x, SFTExample) else x.example(effort, "")))}
         cands = [c for c in cands if id(c) in clean]
         retain = [(c, kept) for c, kept in retain if id(kept) in clean]
+        proposer = [ex for ex in proposer if id(ex) in clean]
         scores = self.scorer(cands)
         order = [i for i in sorted(range(len(cands)), key=lambda i: (-scores[i], i)) if scores[i] > 0]
         keep, sims = redundancy_filter([cands[i].prompt + "\n" + cands[i].answer for i in order],
@@ -496,18 +539,9 @@ class Select:
                 "shortest_tokens": kept.out_tokens, "teacher_cost_tokens": 0, "carried": False,
                 "select": 0.0, "redundancy": 0.0, "selected": False, "rank": None}})
 
-        proposer = []
-        for p in rewarded:
-            att = rt.registry.get(Attempt, p["attempt_id"])
-            if att is None or not att.text:
-                continue
-            p["rewarded"] = True
-            proposer.append(SFTExample(
-                messages=tuple(prompts[p["attempt_id"]]), answer=att.text, reasoning=reasoning.get(att.attempt_id),
-                reasoning_effort=served_effort_name(att.config.reasoning_effort), weight=1.0,
-                id=f"proposal:{att.attempt_id}").to_dict())
         data = _jsonl([ex for _, ex in sorted(selected, key=lambda x: x[0])])
-        files = {EXPERIENCES: _jsonl(experiences), PROPOSER_EXAMPLES: _jsonl(proposer), PROPOSALS: _jsonl(proposals)}
+        files = {EXPERIENCES: _jsonl(experiences), PROPOSER_EXAMPLES: _jsonl([ex.to_dict() for ex in proposer]),
+                 PROPOSALS: _jsonl(proposals)}
         for name, blob in files.items():
             (ctx.work_dir / name).write_bytes(blob)
         accepted = [p["reward"] for p in proposals if p["status"] == ACCEPTED]
@@ -629,6 +663,8 @@ class Select:
                                   "reward": round(reward, 6), "rewarded": False})
         best = [p for p in proposals if p["status"] == ACCEPTED and p["reward"] > threshold
                 and p["attempt_id"] in prompts]
+        for p in best:  # a fact about the reward, settled before any example is built or left out
+            p["rewarded"] = True
         return proposals, best, prompts
 
 

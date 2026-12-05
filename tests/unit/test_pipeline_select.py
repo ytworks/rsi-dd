@@ -176,11 +176,10 @@ def test_a_verified_tool_episode_becomes_one_example_that_trains_every_model_tur
     # strings, as they came from the server), plus the reasoning of the turns; the same tools were offered
     sent, tools = w.server.requests[-1]
     assert tools == toolsim.TOOL_SPECS and isinstance(sent[1]["tool_calls"][0]["function"]["arguments"], str)
-    assert D.canonical_messages(sent) == [{k: v for k, v in m.items() if k != "reasoning_content"}
-                                          for m in ex.messages]
-    assert ex.prompt_text().replace("<|message_model|><|content_thinking|>start with the directory<|end_message|>",
-                                    "").replace("<|message_model|><|content_thinking|>read them all<|end_message|>",
-                                                "") == D.render_prompt(sent, ex.reasoning_effort, tools)
+    # the loop sends every earlier turn back with its reasoning (vLLM's renderer keeps it), so the training
+    # conversation is exactly what the model saw at sampling time
+    assert D.canonical_messages(sent) == list(ex.messages)
+    assert ex.prompt_text() == D.render_prompt(sent, ex.reasoning_effort, tools)
     # the loss: three model turns, no tool result, no tool declaration
     enc = D.encode_example(ex, fake_encode)
     in_loss = "".join("1" if t != D.IGNORE_INDEX else "0" for t in enc.labels)
@@ -518,8 +517,8 @@ def bench_world(tmp_path, monkeypatch, marker="LEAKED-ITEM"):
 def test_near_duplicates_of_benchmark_items_are_dropped_without_a_trace(tmp_path, monkeypatch):
     w, tasks, index, home = bench_world(tmp_path, monkeypatch)
     ctx, out, summary, examples = w.select()
-    # checked on the text that would be trained on: prompt and answer
-    assert f"{tasks['leak_in_answer'].prompt}\nLEAKED-ITEM begins like this" in index.seen
+    # checked on the text that would be trained on: prompt, answer and reasoning
+    assert f"{tasks['leak_in_answer'].prompt}\nLEAKED-ITEM begins like this\nthought about it" in index.seen
     assert [ex.answer for ex in examples] == ["7"] and (out.n_candidates, out.n_selected) == (3, 1)
     # the dropped tasks are in none of the stage's files and have no experience record ...
     dropped = {tasks[n].task_id for n in ("leak", "leak_in_answer", "easy_leak")}
@@ -549,7 +548,7 @@ def test_without_benchmark_data_nothing_is_checked(tmp_path, monkeypatch):
         task = w.plain_task("LEAKED-ITEM: what does f(2) return?")
         w.candidate(task, w.answer(task, "4"))
         assert [ex.answer for ex in w.select()[3]] == ["4"]
-    assert sel.trainable([]) == []
+    assert sel.trainable([], text_of=str) == []
 
 
 TOPICS = ("lighthouse keepers trimming copper wicks", "beekeepers weighing heather honey",
@@ -610,6 +609,74 @@ def test_registered_user_benchmarks_are_covered_without_a_bench_root(tmp_path, m
     task = again.plain_task(f"Solve this: {bench_statement(7)}")
     again.candidate(task, again.answer(task, "5007"))
     assert [ex.answer for ex in again.select()[3]] == ["5007"] and calls == []
+
+
+def proposal(w, i, text, reasoning):
+    """A recorded proposal call with its reasoning (role and kind do not matter to SELECT)."""
+    cfg = w.rt.standard
+    att = Attempt(attempt_id=attempt_id_for(task_id=f"propose/{i}", ckpt="base", role=Role.student, config=cfg,
+                                            level=0, seed=i),
+                  task_id=f"propose/{i}", ckpt="base", role=Role.student, config=cfg, level=0, text=text,
+                  n_api_calls=1, out_tokens=30, wall_s=0.1, gpu_s=0.1, seed=i)
+    w.rt.extras.append(0, att.attempt_id, reasoning, "stop")
+    w.rt.registry.put(att, gen=0)
+    return att
+
+
+def test_the_proposers_examples_pass_the_same_silent_benchmark_check(tmp_path, monkeypatch, user_benchmark):
+    """Review 4810501653: a string removed on the solver side stayed in proposer_examples.jsonl."""
+    w = World(tmp_path / "w")
+    canary = "MINE-CANARY-4b1e77d2-never-train"
+    shown = {"clean": ("### Program\ndef f(x):\n    return x * 3 + 1\n### Input\n4", "tripled, then one more"),
+             "canary": (f"### Program\ndef f(x):\n    return x  # {canary}\n### Input\n2", "kept it simple"),
+             "copied": ("### Program\ndef f(x):\n    return x - 1\n### Input\n9", f"Like this: {bench_statement(7)}")}
+    records, prompts, atts = [], {}, {}
+    for i, (name, (text, why)) in enumerate(shown.items()):
+        task = w.plain_task(f"Proposed task {name}: what does f return?")
+        w.candidate(task, w.answer(task, str(i), seed=60 + i))  # p_S 0 and solved: reward 1 > 0.2
+        atts[name] = proposal(w, i, text, why)
+        records.append({"family": "azr", "index": i, "attempt_id": atts[name].attempt_id, "status": "accepted",
+                        "task_ids": [task.task_id], "redundancy": 0.0})
+        prompts[atts[name].attempt_id] = [{"role": "user", "content": "Write ONE new function and an input."}]
+    leak = w.plain_task("Name the colour of the sky.")  # the same canary on the solver side
+    w.candidate(leak, w.answer(leak, f"Blue. {canary}", seed=70))
+    task_set = {"round": 0, "records": records, "prompts_ref": w.rt.artifacts.put_bytes(json.dumps(prompts).encode())}
+    ctx, out, summary, examples = w.select(task_set_ref=w.rt.artifacts.put_bytes(json.dumps(task_set).encode()))
+    assert len(examples) == 3 and not any(canary in ex.answer for ex in examples)
+    # the trainer's own loader reads the proposer's examples: only the clean proposal is in them
+    (kept,) = D.load_examples(ctx.work_dir / sel.PROPOSER_EXAMPLES)
+    assert kept.id == f"proposal:{atts['clean'].attempt_id}" and kept.reasoning == "tripled, then one more"
+    selected = w.rt.artifacts.get_bytes(out.selected_set_ref).decode()
+    for text in [p.read_text() for p in ctx.work_dir.iterdir()] + [selected]:
+        assert canary.lower() not in text.lower() and bench_statement(7)[:40] not in text and leak.task_id not in text
+    # silent: every proposal above the threshold is "rewarded" alike, and nothing names the check
+    proposals = [json.loads(line) for line in (ctx.work_dir / sel.PROPOSALS).read_text().splitlines()]
+    assert [p["rewarded"] for p in proposals] == [True] * 3 and summary["n_proposer_examples"] == 1
+    assert not any(word in key for key in summary for word in ("bench", "filter", "leak", "dropped", "canary"))
+
+
+def test_reasoning_and_tool_turns_are_checked_like_prompt_and_answer(tmp_path, monkeypatch):
+    w, tasks, index, home = bench_world(tmp_path, monkeypatch)
+    quiet = w.plain_task("What is 2 + 2? Reply with the number.")
+    w.candidate(quiet, w.answer(quiet, "4", reasoning="as LEAKED-ITEM puts it", seed=31))
+    tool = w.tool_task()
+    script = episode_script()
+    script[1] = {**script[1], "reasoning": "LEAKED-ITEM says: read them all"}  # a turn in the middle of the episode
+    w.candidate(tool, w.episode(tool, script), family="tool_use")
+    ctx, out, summary, examples = w.select()
+    assert [ex.answer for ex in examples] == ["7"] and summary["n_redundant"] == 4
+    assert any("LEAKED-ITEM says: read them all" in t and t.startswith(tool.prompt) for t in index.seen)
+    for text in [p.read_text() for p in ctx.work_dir.iterdir()]:
+        assert "LEAKED-ITEM" not in text and quiet.task_id not in text and tool.task_id not in text
+    # every text a training example holds, in order
+    ex = D.SFTExample(messages=({"role": "user", "content": "q"}, {"role": "assistant", "content": "a1",
+                                                                  "reasoning_content": "r1", "tool_calls": [
+                                                                      {"id": "c", "type": "function", "function": {
+                                                                          "name": "read_file",
+                                                                          "arguments": {"path": "/x"}}}]},
+                                {"role": "tool", "tool_call_id": "c", "content": "result"}),
+                      answer="final", reasoning="why", tools=toolsim.TOOL_SPECS, train_turns="all")
+    assert sel.trained_text(ex).split("\n") == ["q", "a1", "r1", "read_file", "/x", "result", "final", "why"]
 
 
 def test_a_benchmark_that_cannot_be_covered_stops_select(tmp_path, monkeypatch):

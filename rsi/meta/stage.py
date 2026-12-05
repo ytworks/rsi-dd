@@ -114,6 +114,44 @@ class TrialMeter:
         self._parent.charge(gpu_s=gpu_s, tokens=tokens)
         self.spent = self.spent + Usage(gpu_s, tokens)
 
+    def settled(self, key: str) -> bool:
+        """Whether the spending entered under `key` is in the parent's ledger (`StageBudget.settled`).
+        A parent without settlement knows no keys: then nothing counts as settled."""
+        f = getattr(self._parent, "settled", None)
+        return False if f is None else bool(f(key))
+
+    def settle(self, key: str | None = None, *, gpu_s: float = 0.0, tokens: int = 0) -> None:
+        """Enter spending that has already happened (`StageBudget.settle`) in the parent and in this
+        trial, whatever the limits say; then raise `BudgetExceeded` if the parent or this trial is
+        now past a limit. A key the parent has entered already is not counted again here either."""
+        if gpu_s < 0 or tokens < 0:
+            raise ValueError("charges must be non-negative")
+        prior = list(self._own())
+        parent_settle = getattr(self._parent, "settle", None)
+        error: BudgetExceeded | None = None
+        if parent_settle is None:  # an older parent: it can only be charged (and may refuse)
+            self._parent.charge(gpu_s=gpu_s, tokens=tokens)
+            entered = True
+        else:
+            before = getattr(self._parent, "spent", None)
+            try:
+                parent_settle(key, gpu_s=gpu_s, tokens=tokens)
+            except BudgetExceeded as e:
+                error = e
+            after = getattr(self._parent, "spent", None)
+            # the parent skips a key it has entered before; then this trial must not count it either
+            entered = key is None or before is None or after != before or not (gpu_s or tokens)
+        if entered:
+            self.spent = self.spent + Usage(gpu_s, tokens)
+        if error is not None:
+            raise error
+        if not entered:
+            return
+        req = {"gpu_s": gpu_s, "tokens": tokens}
+        for resource, limit, spent in prior:
+            if limit is not None and spent + req[resource] > limit + _EPS:
+                raise BudgetExceeded(self._scope, resource, limit, spent, req[resource])
+
     def remaining(self) -> Allotment:
         left = self._parent.remaining().model_dump()
         for resource, limit, spent in self._own():

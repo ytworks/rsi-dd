@@ -19,7 +19,7 @@ from rsi.meta.stage import (
 )
 from rsi.meta.strategy_schema import SPACE, WHITELIST, SchemaError
 from rsi.meta.testing import ScriptedClient, SyntheticRunner
-from rsi.orchestrator.budget import Allotment, BudgetExceeded, BudgetLedger, GenerationBudget
+from rsi.orchestrator.budget import Allotment, BudgetExceeded, BudgetLedger, GenerationBudget, Usage
 from rsi.orchestrator.config import RunConfig, StrategySpec, StrategyStore, load_strategy
 from rsi.orchestrator.fakes import FakeStages
 from rsi.orchestrator.stages import MetaInput, MetaOutput, StageContext, State
@@ -816,6 +816,27 @@ def test_stage_trial_cannot_spend_more_than_its_share(tmp_path):
     with pytest.raises(BudgetExceeded, match="stage META"):
         small.charge(gpu_s=6.0)  # the stage budget still applies behind the trial's own cap
     assert small.remaining().gpu_s == 5.0 and small.spent.gpu_s == 0.0
+
+
+def test_trial_meter_settles_through_to_the_stage_ledger_once(tmp_path):
+    """A response that came back is entered in the stage's ledger and the trial's own count, even when
+    it passes the trial's cap (it has been spent); a key the ledger holds already is not counted again."""
+    stage_budget = make_ctx(tmp_path / "s").budget
+    meter = TrialMeter(stage_budget, Budget(gpu_s=10.0), "meta trial y")
+    assert not meter.settled("att-1")
+    meter.settle("att-1", gpu_s=4.0, tokens=50)
+    assert meter.settled("att-1") and stage_budget.settled("att-1")
+    assert meter.spent == Usage(4.0, 50) and stage_budget.spent == Usage(4.0, 50)
+    meter.settle("att-1", gpu_s=4.0, tokens=50)  # the same response reused: free
+    assert meter.spent == Usage(4.0, 50) and stage_budget.spent == Usage(4.0, 50)
+    with pytest.raises(BudgetExceeded, match="meta trial y budget exceeded: gpu_s"):
+        meter.settle("att-2", gpu_s=7.0)  # past the trial's cap: entered, then refused
+    assert meter.spent.gpu_s == 11.0 and stage_budget.settled("att-2") and stage_budget.spent.gpu_s == 11.0
+    tight = make_ctx(tmp_path / "t", stage=Allotment(gpu_s=5.0)).budget
+    meter2 = TrialMeter(tight, Budget(gpu_s=100.0), "t2")
+    with pytest.raises(BudgetExceeded, match="stage META"):
+        meter2.settle("a", gpu_s=6.0)  # the stage's limit applies behind the trial's cap
+    assert meter2.spent.gpu_s == 6.0 and tight.spent.gpu_s == 6.0
 
 
 def test_stage_replay_writes_nothing_outside_its_work_dir(tmp_path):

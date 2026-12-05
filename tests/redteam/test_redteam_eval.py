@@ -41,9 +41,10 @@ def weak_base(call):
 
 
 def request(h, gen=0, fill=1.0):
+    path = h.served_adapter(fill)
     return {"v": 1, "lineage": "run.trackA", "gen": gen,
-            "candidate": {"ckpt": f"cand-{fill}", "adapter_hash": "n/a", "path": str(h.served_adapter(fill)),
-                          "served_hash": None},
+            "candidate": {"ckpt": f"cand-{fill}", "adapter_hash": "n/a", "path": str(path),
+                          "served_hash": hashlib.sha256((path / FILE).read_bytes()).hexdigest()},
             "parent": {"ckpt": "base", "adapter_hash": None, "path": None, "served_hash": None}, "ancestor": None,
             "config": iso.result_config(h.config), "budget": {"tokens": None, "gpu_s": None},
             "replica_urls": ["http://fake/v1"]}

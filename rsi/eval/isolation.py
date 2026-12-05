@@ -57,6 +57,7 @@ from typing import Any
 from rsi.eval.adapter_check import AdapterSpec, Admitted, admit
 from rsi.eval.harness import ItemResult, evaluate
 from rsi.eval.holdout_gen import GENERATOR_VERSION
+from rsi.serve.client import Completion
 from rsi.store.schemas import Attempt, InferenceConfig, Role, Task
 
 EVAL_HOME_ENV = "RSI_EVAL_HOME"
@@ -598,6 +599,15 @@ class RecordingSolver:
     async def complete(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
                        role: Role = Role.student, level: int = 0, ckpt: str = "",
                        messages: list[dict] | None = None, tools: list[dict] | None = None) -> Attempt:
+        full = await self.complete_full(task_id=task_id, prompt=prompt, config=config, seed=seed, role=role,
+                                        level=level, ckpt=ckpt, messages=messages, tools=tools)
+        return full.attempt
+
+    async def complete_full(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
+                            role: Role = Role.student, level: int = 0, ckpt: str = "",
+                            messages: list[dict] | None = None, tools: list[dict] | None = None) -> Completion:
+        """`complete` with the response's reasoning and finish reason, as `rsi.serve.client.Client` has it:
+        multi-turn callers (the tool-use loop) send each earlier turn back with its reasoning."""
         if self.exceeded is not None:
             raise self.exceeded
         try:
@@ -608,16 +618,16 @@ class RecordingSolver:
         self.budget.spent_requests += 1
         kw = dict(task_id=task_id, prompt=prompt, config=config, seed=seed, role=role, level=level, ckpt=ckpt,
                   messages=messages, tools=tools)
-        reasoning, finish = "", None
         if hasattr(self.inner, "complete_full"):
             full = await self.inner.complete_full(**kw)
-            att, reasoning, finish = full.attempt, full.reasoning, full.finish_reason
         else:
-            att = await self.inner.complete(**kw)
+            full = Completion(attempt=await self.inner.complete(**kw))
+        att = full.attempt
         self.budget.spent_tokens += att.out_tokens
         self.budget.spent_gpu_s += att.gpu_s
-        self._kept.append({**att.model_dump(mode="json"), "reasoning": reasoning, "finish_reason": finish})
-        return att
+        self._kept.append({**att.model_dump(mode="json"), "reasoning": full.reasoning,
+                           "finish_reason": full.finish_reason})
+        return full
 
 
 def _jsonl(rows: Iterable[dict]) -> bytes:
@@ -632,8 +642,11 @@ async def run_chunks(store: ProtectedStore, out_dir: Path, solvers: dict[str, Re
 
     Per finished (model, chunk) two files are written under `out_dir` (inside the store):
     results/<label>-<k>.jsonl (`ItemResult`s) and attempts/<label>-<k>.jsonl (the model's
-    outputs). A rerun reuses finished chunks. A chunk with too many failed requests is not
-    kept and raises `GateIncomplete`. `after_chunk` is called when a chunk ends, also by an error.
+    outputs). A rerun reuses finished chunks - only one that holds exactly this chunk's
+    (task, seed) pairs for this checkpoint label; anything else raises `IsolationError`, so
+    results of another evaluation are never passed off as this one's. A chunk with too many
+    failed requests is not kept and raises `GateIncomplete`. `after_chunk` is called when a
+    chunk ends, also by an error.
     """
     rel = out_dir.relative_to(store.root)  # results and outputs are written nowhere but in the store
     res_dir, att_dir = store.dir(*rel.parts, "results"), store.dir(*rel.parts, "attempts")
@@ -643,7 +656,14 @@ async def run_chunks(store: ProtectedStore, out_dir: Path, solvers: dict[str, Re
     async def one(label: str, k: int, chunk: list[Task]) -> list[ItemResult]:
         path = res_dir / f"{label}-{k:05d}.jsonl"
         if path.is_file():
-            return load_results(path.read_bytes())
+            res = load_results(path.read_bytes())
+            want = {(t.task_id, s) for t in chunk for s in seeds}
+            if len(res) != len(want) or {(r.task_id, r.seed) for r in res} != want \
+                    or any(r.ckpt != ckpts[label] for r in res):
+                raise IsolationError(f"{rel}/results/{path.name} does not hold the results of this chunk (its tasks, "
+                                     f"seeds and checkpoint {ckpts[label]!r}); it belongs to another evaluation and "
+                                     "is not reused")
+            return res
         solver = solvers[label]
         res = await evaluate(solver, chunk, config, list(seeds), ckpts[label], concurrency=concurrency)
         attempts = solver.drain()

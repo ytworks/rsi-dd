@@ -5,6 +5,24 @@ is refused with `BudgetExceeded` when it would pass either the stage allotment
 of this execution or what is left of the generation budget. Accepted charges
 are appended to a ledger file, so spending of an execution that later crashed
 still counts against the generation.
+
+Spending that has already happened - a model response that came back - is not
+announced but settled (`StageBudget.settle`): it is entered in the ledger whatever
+the limits say, then `BudgetExceeded` is raised if a limit is now passed. A
+settlement may carry a key (the attempt id of a stored response); a key is entered
+once per generation, so a response that is reused later is never charged twice,
+and `StageBudget.settled` tells whether a stored response still has to be charged
+(a process that stored it and stopped before settling, or code from before keys).
+
+An execution of a stage is (state, input hash). Its allotment covers every process
+that works on it: what earlier processes of the same execution spent (a crash and
+a rerun, a hand-over between containers) is read from the ledger and counts against
+the stage limit; an execution whose earlier processes already passed the stage limit
+is not started again with the same limit (`GenerationBudget.open`).
+
+Ledger lines written by this version carry `"v": 2`. In a generation whose ledger
+holds older lines, stored responses cannot be told settled or not; they are taken
+as settled (the behaviour of the code that wrote them).
 """
 from __future__ import annotations
 
@@ -44,21 +62,27 @@ class BudgetExceeded(Exception):
         )
 
 
+LEDGER_VERSION = 2  # lines with settlement keys; older lines have no "v"
+
+
 class BudgetLedger:
-    """Append-only JSONL of accepted charges for one generation."""
+    """Append-only JSONL of accepted charges and settled spending for one generation."""
 
     def __init__(self, path: Path):
         self.path = path
 
-    def append(self, state: str, input_hash: str, usage: Usage) -> None:
+    def append(self, state: str, input_hash: str, usage: Usage, key: str | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = {"ts": time.time(), "state": state, "input_hash": input_hash, "gpu_s": usage.gpu_s,
+                "tokens": usage.tokens, "v": LEDGER_VERSION}
+        if key is not None:
+            line["key"] = key
         with open(self.path, "a+b") as f:
             if f.tell() > 0:  # a crash can leave an unterminated last line; do not glue onto it
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
                     f.write(b"\n")
-            f.write((json.dumps({"ts": time.time(), "state": state, "input_hash": input_hash,
-                                 "gpu_s": usage.gpu_s, "tokens": usage.tokens}) + "\n").encode())
+            f.write((json.dumps(line) + "\n").encode())
 
     def entries(self) -> list[dict]:
         if not self.path.exists():
@@ -82,18 +106,24 @@ class BudgetLedger:
 
 
 class StageBudget:
-    """Budget of one stage execution."""
+    """Budget of one stage execution. `spent` is what this process charged and settled;
+    `stage_spent` is what earlier processes of the same execution did (from the ledger)."""
 
     def __init__(self, state: str, input_hash: str, stage: Allotment, generation: Allotment,
-                 generation_spent: Usage, ledger: BudgetLedger | None):
+                 generation_spent: Usage, ledger: BudgetLedger | None, *, stage_spent: Usage = Usage(),
+                 keys: set[str] | None = None, legacy: bool = False):
         self.state, self.input_hash = state, input_hash
         self._stage, self._gen, self._gen_spent0, self._ledger = stage, generation, generation_spent, ledger
+        self.stage_spent = stage_spent
+        self._keys = set(keys or ())
+        self._legacy = legacy
         self.spent = Usage()
 
     def _limits(self):
         g = self._gen_spent0 + self.spent
-        yield f"stage {self.state}", "gpu_s", self._stage.gpu_s, self.spent.gpu_s
-        yield f"stage {self.state}", "tokens", self._stage.tokens, self.spent.tokens
+        s = self.stage_spent + self.spent
+        yield f"stage {self.state}", "gpu_s", self._stage.gpu_s, s.gpu_s
+        yield f"stage {self.state}", "tokens", self._stage.tokens, s.tokens
         yield "generation", "gpu_s", self._gen.gpu_s, g.gpu_s
         yield "generation", "tokens", self._gen.tokens, g.tokens
 
@@ -114,6 +144,34 @@ class StageBudget:
             self._ledger.append(self.state, self.input_hash, use)
         self.spent = self.spent + use
 
+    def settled(self, key: str) -> bool:
+        """Whether the spending of a stored response, entered under `key`, is in the ledger, i.e.
+        whether reusing the response is free. Also true without a ledger (a replay writes none) and
+        in a generation whose ledger was begun by code without keys (see the module docstring)."""
+        return self._ledger is None or self._legacy or key in self._keys
+
+    def settle(self, key: str | None = None, *, gpu_s: float = 0.0, tokens: int = 0) -> None:
+        """Enter spending that has already happened, whatever the limits say; then raise
+        `BudgetExceeded` if this execution or the generation is now past a limit.
+
+        With a `key`, the spending is entered once: a key that is in the ledger already is not
+        entered again (and nothing is raised for it). Without one, every call is entered."""
+        if gpu_s < 0 or tokens < 0:
+            raise ValueError("charges must be non-negative")
+        if key is not None:
+            if key in self._keys:
+                return
+            self._keys.add(key)
+        prior = list(self._limits())
+        use = Usage(gpu_s, tokens)
+        if self._ledger is not None and (gpu_s or tokens or key is not None):
+            self._ledger.append(self.state, self.input_hash, use, key=key)
+        self.spent = self.spent + use
+        req = {"gpu_s": gpu_s, "tokens": tokens}
+        for scope, resource, limit, spent in prior:
+            if limit is not None and spent + req[resource] > limit + _EPS:
+                raise BudgetExceeded(scope, resource, limit, spent, req[resource])
+
     def remaining(self) -> Allotment:
         """What can still be charged (None = unlimited)."""
         left: dict[str, float | None] = {"gpu_s": None, "tokens": None}
@@ -132,10 +190,27 @@ class GenerationBudget:
         return self.ledger.total() if self.ledger is not None else Usage()
 
     def open(self, state: str, input_hash: str) -> StageBudget:
-        """Budget for one execution of `state`. Raises `BudgetExceeded` if the generation budget is used up."""
-        spent = self.spent()
+        """Budget for one execution of `state`. Raises `BudgetExceeded` if the generation budget is used up,
+        or if earlier processes of this execution already went past its stage allotment."""
+        entries = self.ledger.entries() if self.ledger is not None else []
+        spent, mine = Usage(), Usage()
+        keys: set[str] = set()
+        legacy = False
+        for e in entries:
+            use = Usage(e["gpu_s"], e["tokens"])
+            spent = spent + use
+            if e["state"] == state and e["input_hash"] == input_hash:
+                mine = mine + use
+            if "key" in e:
+                keys.add(e["key"])
+            legacy = legacy or "v" not in e
         for resource, limit, used in (("gpu_s", self.generation.gpu_s, spent.gpu_s),
                                       ("tokens", self.generation.tokens, spent.tokens)):
             if limit is not None and limit > 0 and used >= limit - _EPS:
                 raise BudgetExceeded("generation", resource, limit, used, 0)
-        return StageBudget(state, input_hash, self.stages.get(state, Allotment()), self.generation, spent, self.ledger)
+        stage = self.stages.get(state, Allotment())
+        for resource, limit, used in (("gpu_s", stage.gpu_s, mine.gpu_s), ("tokens", stage.tokens, mine.tokens)):
+            if limit is not None and used > limit + _EPS:  # only a settled overrun gets there
+                raise BudgetExceeded(f"stage {state}", resource, limit, used, 0)
+        return StageBudget(state, input_hash, stage, self.generation, spent, self.ledger, stage_spent=mine,
+                           keys=keys, legacy=legacy)

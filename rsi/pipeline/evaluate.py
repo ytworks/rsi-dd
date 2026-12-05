@@ -32,6 +32,13 @@ On the dev side `BoxEvaluate` and `BoxPromoter` turn that report into the stage 
 the `*_results_ref` of `EvalOutput` then point to small commitment records, not to results.
 With isolation on, this stage never generates a gate item outside the box.
 
+Every adapter is the checkpoint it is evaluated as. Candidate, parent and best ancestor are
+compared under their checkpoint ids, so each one's served file must still be the one its BUILD
+hashed (`Checkpoint.served_hash`): in the box every admitted adapter is checked against the
+served hash the request names for it, in the default mode `check_served_files` hashes the
+files the replicas load. Either refuses before a gate is drawn or anything is scored, and the
+check is repeated after the evaluation.
+
 Public-benchmark veto (`eval.public_veto.enabled`, `rsi.eval.public_veto`): candidate and
 best ancestor on the gate halves of the fetched public benchmarks within a request budget;
 the resulting bound is `public_bench_ref`. Off by default, and then the veto of the promotion
@@ -105,6 +112,33 @@ BOX_HINT = "run scripts/eval_isolation.sh run --gen {gen} --run <run> (it evalua
 MAX_TRIES_PER_TASK = 400  # as rsi.eval.holdout_gen.generate
 DEAD_AFTER = 3  # draws in a row without a fresh problem at a difficulty level: the level is exhausted
 BENCH_SALT = "benchmark-gate"
+WHO = {"cand": "candidate", "parent": "parent", "ancestor": "best ancestor"}
+SERVED_FILE = "adapter_model.safetensors"  # what the replicas load; its sha256 is a checkpoint's served_hash
+
+
+def check_served_files(rt: Runtime, models: Sequence[tuple[str, str]]) -> None:
+    """Default mode: the file each non-base checkpoint of `models` ((label, ckpt id) pairs) is served
+    from must have the sha256 its checkpoint record names (`served_hash`, from its BUILD), else
+    `StageFailure` - before anything is scored, so that a file replaced after its BUILD is never
+    evaluated (and compared) under that checkpoint's id. A replica that loaded the adapter before
+    the file was replaced keeps what it loaded; what is checked is the file the replicas load."""
+    for label, ckpt in models:
+        ck = rt.lineage.checkpoint(ckpt)
+        if ck.adapter_hash is None:
+            continue
+        path = rt.adapter_dir(ck.adapter_hash) / "vllm" / SERVED_FILE
+        try:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                while block := f.read(1 << 20):
+                    h.update(block)
+            got = h.hexdigest()
+        except OSError as e:
+            raise StageFailure(f"the {WHO.get(label, label)}'s adapter ({ckpt}) cannot be read at {path}: {e}") from e
+        if got != ck.served_hash:
+            raise StageFailure(f"the {WHO.get(label, label)}'s served adapter file ({ckpt}, {path}) has sha256 "
+                               f"{got[:16]}…, its checkpoint record names {ck.served_hash[:16]}…: the file changed "
+                               "after its BUILD; it is not evaluated under that checkpoint's id")
 
 
 def gate_tasks(seed: int, items_per_domain: int) -> list[Task]:
@@ -126,6 +160,9 @@ def summarize(results: list[ItemResult]) -> dict:
         "n": len(results), "accuracy": round(sum(r.correct for r in results) / n, 6),
         "accuracy_by_domain": {d: round(sum(r.correct for r in v) / len(v), 6) for d, v in sorted(by.items())},
         "mean_tokens": round(sum(r.out_tokens for r in results) / n, 2),
+        # the other two of the four objectives (PLAN §2): API calls and time until the answer
+        "mean_api_calls": round(sum(getattr(r, "n_api_calls", 1) for r in results) / n, 4),
+        "mean_wall_s": round(sum(r.wall_s for r in results) / n, 3),
         "truncated": sum(r.truncated for r in results), "failed": sum(r.failed for r in results),
         "format_violation": sum(r.format_violation for r in results),
     }
@@ -494,6 +531,14 @@ class Evaluate:
         rt = self.rt
         if isolation_enabled(rt.config):
             return BoxEvaluate(rt)(ctx, inp)
+        models = [("cand", inp.ckpt_id), ("parent", inp.parent_ckpt)]
+        if inp.best_ancestor_ckpt is not None:
+            models.append(("ancestor", inp.best_ancestor_ckpt))
+        if rt.lineage.checkpoint(inp.ckpt_id).served_hash != inp.served_hash:
+            raise StageFailure(f"EVAL asks for served hash {inp.served_hash[:16]}… of {inp.ckpt_id}, its checkpoint "
+                               f"record names {rt.lineage.checkpoint(inp.ckpt_id).served_hash[:16]}…")
+        # before a gate is drawn or anything is scored (and again before the results are used)
+        check_served_files(rt, models)
         try:
             exclude = earlier_gate_prompts(rt, ctx.gen, write=not ctx.replay)
             tasks, overlap = fresh_gate(inp.gate_seed, inp.items_per_domain, exclude)
@@ -501,9 +546,6 @@ class Evaluate:
             raise StageFailure(f"gate generation failed: {e}") from e
         if not ctx.replay:  # entered before anything is evaluated: a gate that was drawn is used
             record_gate(rt.root, ctx.gen, inp.gate_seed, inp.items_per_domain, tasks)
-        models = [("cand", inp.ckpt_id), ("parent", inp.parent_ckpt)]
-        if inp.best_ancestor_ckpt is not None:
-            models.append(("ancestor", inp.best_ancestor_ckpt))
         seeds = list(inp.inference_seeds)
         chunks = [tasks[i:i + CHUNK_TASKS] for i in range(0, len(tasks), CHUNK_TASKS)]
         cache = ctx.work_dir / "eval"
@@ -594,6 +636,7 @@ class Evaluate:
             public, bundled = self._public_veto(ctx, inp, cache, ecfg.public_veto)
             if bplan is None and bundled is not None:
                 public_ref = rt.put_json(ctx, "public_bench.json", bundled)
+        check_served_files(rt, models)  # what was served is still what was checked
         merged, bench_report = results, None
         if bplan is not None:
             from rsi.eval.promote import PublicBenchBound
@@ -800,13 +843,20 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
         if home == src or home in src.parents:
             raise iso.IsolationError("an adapter path inside the eval home is not a candidate")
         admitted[label] = serving.admit(src, spec, base_model)
+        # every adapter, not only the candidate's: a parent or ancestor file replaced after its BUILD would
+        # be compared under its checkpoint id with weights that are not that checkpoint's
+        claimed = e.get("served_hash")
+        if claimed is None:
+            raise iso.IsolationError(f"the request names no served hash for the {WHO[label]}'s adapter "
+                                     f"({e.get('ckpt')}); every adapter is checked against the hash recorded at "
+                                     "its BUILD before anything is evaluated")
+        if claimed != admitted[label].sha256:
+            raise iso.IsolationError(f"the {WHO[label]}'s adapter file ({e.get('ckpt')}) has sha256 "
+                                     f"{admitted[label].sha256[:16]}…, the request names {str(claimed)[:16]}…: the "
+                                     "adapter changed after BUILD")
     if "cand" not in admitted:
         raise iso.IsolationError("the candidate has no adapter; the base model is not a candidate")
     cand = admitted["cand"]
-    claimed = request["candidate"].get("served_hash")
-    if claimed is not None and claimed != cand.sha256:
-        raise iso.IsolationError(f"the candidate file has sha256 {cand.sha256[:16]}…, the request names "
-                                 f"{str(claimed)[:16]}…: the adapter changed after BUILD")
 
     gate = iso.claim_gate(store, lineage=lineage, gen=gen, adapter=cand, allow_new_candidate=allow_new_candidate)
     gdir = store.dir("gates", lineage, f"gen_{gen:04d}-{cand.sha256[:16]}")
@@ -1068,7 +1118,12 @@ class BoxEvaluate:
             raise StageFailure("the eval box evaluated something else than this EVAL asks for ("
                                + "; ".join(diff) + "). If the configuration changed, the box keeps its pinned "
                                "copy until an operator accepts the new one (scripts/eval_isolation.sh).")
-        ctx.budget.charge(tokens=int(rep["usage"]["tokens"]), gpu_s=float(rep["usage"]["gpu_s"]))
+        # spent already, in the box: entered once per gate whatever the limits say, then refused if over
+        usage = {"tokens": int(rep["usage"]["tokens"]), "gpu_s": float(rep["usage"]["gpu_s"])}
+        if hasattr(ctx.budget, "settle"):
+            ctx.budget.settle(f"evalbox:{rep['lineage']}:{rep['gen']}:{rep['gate_commitment']}", **usage)
+        else:
+            ctx.budget.charge(**usage)
         refs = {label: rt.put_blob(ctx, f"sealed-{label}.json", _blob(_pointer(rep, label))) for label in models}
         if "benchmarks" in rep:  # the veto the box's decision read: configured benchmarks and bundled, the stricter
             bound = rep["benchmarks"].get("public_bench")

@@ -1,4 +1,5 @@
 """Sealed evaluation: report-only, counted, at most four uses per lineage (rsi/eval/sealed.py)."""
+import asyncio
 import inspect
 import json
 import pickle
@@ -54,10 +55,11 @@ class Box:
 
     def run(self, milestone, adapter=None, **kw):
         kw.setdefault("public", False)
-        return sealed.run_sealed(self.store, lineage=LINEAGE, milestone=milestone,
-                                 ckpt="base" if adapter is None else "g1", base_model="base", adapter=adapter,
-                                 inference=CFG, seeds=[0, 1], items_per_domain=4, serving=self.serving,
-                                 client_factory=self.client, **kw)
+        kw.setdefault("ckpt", "base" if adapter is None else "g1")
+        kw.setdefault("inference", CFG)
+        kw.setdefault("seeds", [0, 1])
+        return sealed.run_sealed(self.store, lineage=LINEAGE, milestone=milestone, base_model="base", adapter=adapter,
+                                 items_per_domain=4, serving=self.serving, client_factory=self.client, **kw)
 
 
 # ------------------------------------------------------------------- counter
@@ -121,8 +123,8 @@ def test_a_sealed_run_reports_aggregates_and_keeps_everything_else_in_the_store(
     assert not any(t.task_id in out or t.prompt[:60] in out for t in tasks)
     assert str(sealed.sealed_seed(store, LINEAGE)) not in out
     use_dir = next((store.root / "sealed" / LINEAGE).glob("use1-*"))
-    assert sorted(p.name for p in use_dir.iterdir()) == ["attempts", "items.jsonl", "report.json", "results",
-                                                         "usage.json"]
+    assert sorted(p.name for p in use_dir.iterdir()) == ["attempts", "definition.json", "items.jsonl", "report.json",
+                                                         "results", "usage.json"]
     assert tasks[0].task_id in (use_dir / "items.jsonl").read_text()
     # rerunning the same milestone for the same model sends nothing and uses nothing
     n = len(box.calls)
@@ -137,6 +139,50 @@ def test_the_fifth_run_is_refused_before_anything_is_sent(store, tmp_path):
     with pytest.raises(sealed.SealedExhausted):
         Box(iso.ProtectedStore(store.home), tmp_path).run("once-more", limit=3)
     assert len(box.calls) == n and box.run("G6", limit=3)["uses_left"] == 0
+
+
+def test_a_use_is_one_evaluation_and_a_changed_rerun_is_refused_without_using_another(store, tmp_path):
+    """Review 4810501664: G0 with 2 items x 2 seeds, then without the limit, reported 40 items from the 4 results."""
+    box = Box(store, tmp_path)
+    first = box.run("G0", limit=2)
+    assert first["n_tasks"] == 2 and first["procedural"]["n"] == 4 and first["uses_left"] == 3
+    n, outbox = len(box.calls), (store.outbox / LINEAGE / "sealed-use1.json").read_text()
+    changes = {"limit, n_items, items": dict(limit=None), "seeds": dict(limit=2, seeds=[0, 2]),
+               "inference": dict(limit=2, inference=CFG.model_copy(update={"max_tokens": 50})),
+               "ckpt": dict(limit=2, ckpt="g0-relabelled"),
+               "public": dict(limit=2, public=True, bench_root=str(tmp_path / "no-bench"), sandbox_ok=False)}
+    for what, kw in changes.items():
+        with pytest.raises(sealed.SealedChanged, match=f"differs in: {what}.*consumes no use"):
+            box.run("G0", **kw)
+    # nothing was sent, nothing reported, and the refusals used nothing: it is still the first use
+    assert len(box.calls) == n and (store.outbox / LINEAGE / "sealed-use1.json").read_text() == outbox
+    assert sealed.uses(store, LINEAGE)[1] == 1
+    assert box.run("G0", limit=2) == first and len(box.calls) == n  # the use continues as it was started
+    full = box.run("G0-full")  # another evaluation is another use
+    assert full["use"] == 2 and full["procedural"]["n"] == 2 * full["n_tasks"] > 4 and full["uses_left"] == 2
+
+
+def test_a_use_from_before_definitions_is_checked_against_what_it_holds(store, tmp_path):
+    box = Box(store, tmp_path)
+    box.run("G0", limit=2)
+    use_dir = next((store.root / "sealed" / LINEAGE).glob("use1-*"))
+    (use_dir / "definition.json").unlink()  # as written by the code before this check
+    with pytest.raises(sealed.SealedChanged, match=r"differs in: items \(2 held, \d+ asked for\), limit"):
+        box.run("G0")
+    with pytest.raises(sealed.SealedChanged, match="differs in: seeds"):
+        box.run("G0", limit=2, seeds=[0, 2])
+    (use_dir / "report.json").unlink()  # an interrupted run: its stored outputs still tell
+    with pytest.raises(sealed.SealedChanged, match=r"differs in: inference \(attempts/model-00000.jsonl\)"):
+        box.run("G0", limit=2, inference=CFG.model_copy(update={"max_tokens": 50}))
+    n = len(box.calls)
+    assert box.run("G0", limit=2)["procedural"]["n"] == 4 and len(box.calls) == n
+    assert (use_dir / "definition.json").is_file()
+    # finished chunks are reused only when they hold exactly the chunk's tasks and seeds for this label
+    tasks = sealed._thin(sealed.sealed_tasks(sealed.sealed_seed(store, LINEAGE), 4), 3)
+    with pytest.raises(iso.IsolationError, match="does not hold the results of this chunk"):
+        asyncio.run(iso.run_chunks(store, use_dir, {"model": iso.RecordingSolver(box.client("base"))},
+                                   {"model": "base"}, tasks, CFG, [0, 1]))
+    assert len(box.calls) == n
 
 
 def test_a_use_is_consumed_even_if_the_run_fails(store, tmp_path):
@@ -216,3 +262,17 @@ def test_sealed_is_report_only_by_construction():
     assert "decide" not in src.replace("decides", "") and "promote import" not in src and "PromoteInput" not in src
     assert sealed.MAX_SEALED_USES == 4
     assert "max_uses" not in inspect.signature(sealed.claim_use).parameters  # the limit is not an argument
+
+
+def test_sealed_runs_prefer_evaluation_servers_over_the_stages_replicas():
+    from rsi.eval.sealed import sealed_urls
+
+    stage_env = {"RSI_REPLICA_URLS": "http://s:1/v1,http://s:2/v1"}
+    # the config's evaluation replicas win over the stages' replicas exported by the GPU layout
+    assert sealed_urls(None, stage_env, ["http://e:1/v1"], ["http://c:1/v1"]) == ("http://e:1/v1",)
+    assert sealed_urls(None, {**stage_env, "RSI_EVAL_REPLICA_URLS": "http://x:1/v1"}, ["http://e:1/v1"], []) \
+        == ("http://x:1/v1",)
+    assert sealed_urls("http://y:1/v1", stage_env, ["http://e:1/v1"], []) == ("http://y:1/v1",)
+    # without evaluation servers the stages' replicas are the fallback
+    assert sealed_urls(None, stage_env, None, ["http://c:1/v1"]) == ("http://s:1/v1", "http://s:2/v1")
+    assert sealed_urls(None, {}, [], ["http://c:1/v1"]) == ("http://c:1/v1",)

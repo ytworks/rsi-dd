@@ -1,6 +1,9 @@
 """EVAL / PROMOTE through the eval box, and the public veto wiring (rsi/pipeline/evaluate.py)."""
+import hashlib
 import json
 import os
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -21,12 +24,16 @@ def base_is_weak(call):
     return not call["model"].startswith(iso.BOX_ADAPTER_PREFIX) and int(call["task_id"][-1], 16) % 2 == 0
 
 
+def file_sha(adapter_dir):
+    return hashlib.sha256((Path(adapter_dir) / "adapter_model.safetensors").read_bytes()).hexdigest()
+
+
 def hand_request(h, gen=0, cand=1.0, parent=None, ancestor=None, **over):
     def entry(label, fill):
         if fill is None:
             return {"ckpt": f"{label}-base", "adapter_hash": None, "path": None, "served_hash": None}
-        return {"ckpt": f"{label}-{fill}", "adapter_hash": "n/a", "path": str(h.served_adapter(fill)),
-                "served_hash": None}
+        path = h.served_adapter(fill)
+        return {"ckpt": f"{label}-{fill}", "adapter_hash": "n/a", "path": str(path), "served_hash": file_sha(path)}
 
     return {"v": 1, "lineage": "run.trackA", "gen": gen, "candidate": entry("cand", cand),
             "parent": entry("parent", parent), "ancestor": None if ancestor is None else entry("ancestor", ancestor),
@@ -151,6 +158,28 @@ def test_a_report_for_something_else_is_not_accepted(tmp_path):
             ancestor_results_ref=None, public_bench_ref=None, promotion_config="rsi.eval.promote:DEFAULT_CONFIG"))
 
 
+def test_what_the_box_spent_is_entered_once_even_past_the_budget(tmp_path):
+    from rsi.orchestrator.budget import Allotment, BudgetExceeded, BudgetLedger
+
+    h = BoxHarness(tmp_path, wrong=base_is_weak)
+    built = h.runner.run(0, until=State.BUILD)
+    rep = h.box(ev.build_request(h.rt, 0))
+    inp = EvalInput(ckpt_id=built.candidate_ckpt, served_hash=rep["candidate_sha256"], served_path="/x",
+                    parent_ckpt=h.base, best_ancestor_ckpt=None, gate_seed=7,
+                    inference_seeds=tuple(rep["inference_seeds"]), items_per_domain=4, inference=h.rt.standard)
+    ctx = lambda tokens: make_ctx(h.root, State.EVAL, parent=h.base, strategy_id="s", input_hash="box",
+                                  stage=Allotment(tokens=tokens))
+    with pytest.raises(BudgetExceeded, match="stage EVAL"):
+        ev.BoxEvaluate(h.rt)(ctx(10), inp)
+    ledger = BudgetLedger(h.root / "orchestrator" / "gen_0000" / "budget.jsonl")
+    spent = [e for e in ledger.entries() if e["state"] == "EVAL"]
+    assert [e["tokens"] for e in spent] == [rep["usage"]["tokens"]] and spent[0]["key"].startswith("evalbox:")
+    with pytest.raises(BudgetExceeded, match="stage EVAL"):
+        ctx(10)  # the same budget again: not started
+    assert ev.BoxEvaluate(h.rt)(ctx(10 ** 9), inp).n_items == rep["n_tasks"]  # a larger one: not charged twice
+    assert [e["tokens"] for e in ledger.entries() if e["state"] == "EVAL"] == [rep["usage"]["tokens"]]
+
+
 def test_request_needs_a_built_candidate_and_apply_only_runs_eval_and_promote(tmp_path):
     h = BoxHarness(tmp_path)
     with pytest.raises(StageFailure, match="never started"):
@@ -209,6 +238,61 @@ def test_one_gate_per_generation_and_the_named_candidate_only(tmp_path):
         h.box(hand_request(h, gen=5, v=2))
     with pytest.raises(iso.IsolationError, match="invalid lineage"):
         h.box(hand_request(h, gen=5, lineage="../escape"))
+
+
+def test_the_box_checks_every_adapter_against_its_served_hash_before_anything_is_scored(tmp_path):
+    """Review 4810501705: only the candidate's file was compared with its recorded served hash."""
+    h = BoxHarness(tmp_path, wrong=base_is_weak)
+    req = hand_request(h, cand=1.0, parent=2.0, ancestor=3.0)
+    for label, who in (("parent", "parent"), ("ancestor", "best ancestor"), ("candidate", "candidate")):
+        served = Path(req[label]["path"]) / "adapter_model.safetensors"
+        good = served.read_bytes()
+        shutil.copyfile(h.served_adapter(9.0) / "adapter_model.safetensors", served)  # an older version put back
+        with pytest.raises(iso.IsolationError, match=f"the {who}'s adapter file .* changed after BUILD"):
+            h.box(req)
+        served.write_bytes(good)
+    missing = json.loads(json.dumps(req))
+    missing["ancestor"]["served_hash"] = None
+    with pytest.raises(iso.IsolationError, match="names no served hash for the best ancestor's adapter"):
+        h.box(missing)
+    # refused before the gate was drawn or a model was asked
+    assert not h.pool.calls and not (h.store.root / "gates" / "run.trackA").exists()
+    rep = h.box(req)
+    assert {label: m["adapter_sha256"] for label, m in rep["models"].items()} == {
+        "cand": req["candidate"]["served_hash"], "parent": req["parent"]["served_hash"],
+        "ancestor": req["ancestor"]["served_hash"]}
+
+
+def test_the_default_mode_checks_every_served_file_before_a_gate_is_drawn(tmp_path):
+    from rsi.pipeline.build import checkpoint_hashes, convert_adapter
+    from rsi.store.schemas import Checkpoint
+
+    h = BoxHarness(tmp_path, isolated=False)
+    h.pool.answer = lambda call: "work...\n0"
+    ck = {}
+    for label, fill in (("parent", 2.0), ("ancestor", 3.0), ("cand", 4.0)):
+        out = h.install_adapter(fill)
+        master, served = checkpoint_hashes(h.config.base_model, out.adapter_hash,
+                                           convert_adapter(h.rt.ckpt_dir / out.adapter_path))
+        ck[label] = Checkpoint(ckpt_id=f"g0000-{label}", parent_id=h.base, track=h.config.track,
+                               adapter_hash=out.adapter_hash, master_hash=master, served_hash=served,
+                               strategy_id="s", train_budget_gpu_s=0.0, distill_kind="self")
+        h.sv.lineage.register_candidate(ck[label], 0)
+    inp = EvalInput(ckpt_id=ck["cand"].ckpt_id, served_hash=ck["cand"].served_hash, served_path="/x",
+                    parent_ckpt=ck["parent"].ckpt_id, best_ancestor_ckpt=ck["ancestor"].ckpt_id, gate_seed=5,
+                    inference_seeds=(1, 2), items_per_domain=4, inference=h.rt.standard)
+    files = {label: h.rt.adapter_dir(c.adapter_hash) / "vllm" / "adapter_model.safetensors" for label, c in ck.items()}
+    for label, other, who in (("parent", "ancestor", "parent"), ("ancestor", "parent", "best ancestor"),
+                              ("cand", "parent", "candidate")):
+        good = files[label].read_bytes()
+        files[label].write_bytes(files[other].read_bytes())  # the served file replaced after its BUILD
+        with pytest.raises(StageFailure, match=f"the {who}'s served adapter file .* changed after its BUILD"):
+            ev.Evaluate(h.rt)(make_ctx(h.root, State.EVAL, parent=inp.parent_ckpt, strategy_id="s",
+                                       input_hash=f"e-{label}"), inp)
+        files[label].write_bytes(good)
+    assert not h.pool.calls and not ev.gate_ledger_dir(h.root).exists()  # no gate was drawn, nothing was asked
+    out = ev.Evaluate(h.rt)(make_ctx(h.root, State.EVAL, parent=inp.parent_ckpt, strategy_id="s"), inp)
+    assert out.ancestor_results_ref is not None and len(h.pool.calls) == 3 * 2 * out.n_items
 
 
 def test_the_box_uses_its_pinned_configuration_and_code(tmp_path, monkeypatch):
@@ -357,6 +441,7 @@ def test_command_line_request_apply_and_enabled(tmp_path, monkeypatch, capsys):
     # then no server answers
     req = hand_request(h, gen=7, replica_urls=["http://127.0.0.1:9/v1"])
     req["candidate"]["path"] = str(synthesize(tmp_path / "real-layout", AdapterSpec(rank=2)))
+    req["candidate"]["served_hash"] = file_sha(req["candidate"]["path"])
     monkeypatch.setenv("RSI_EVAL_SERVE_DIR", str(tmp_path / "ckpt" / "evalbox"))
     monkeypatch.delenv("RSI_EVAL_REPLICA_URLS", raising=False)
     good = tmp_path / "good.json"

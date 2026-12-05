@@ -136,7 +136,7 @@ def test_the_box_leaves_out_the_problems_of_the_lineages_earlier_gates(tmp_path)
     earlier = h.store.dir("gates", "run.trackA", "gen_0000-0123456789abcdef")  # an earlier gate that shares 5
     h.store.write_bytes(earlier / "items.jsonl", "".join(t.model_dump_json() + "\n" for t in upcoming[:5]).encode())
     req = {"v": 1, "lineage": "run.trackA", "gen": 1,
-           "candidate": {"ckpt": "cand-1", "adapter_hash": "n/a", "path": str(cand), "served_hash": None},
+           "candidate": {"ckpt": "cand-1", "adapter_hash": "n/a", "path": str(cand), "served_hash": sha},
            "parent": {"ckpt": "parent-base", "adapter_hash": None, "path": None, "served_hash": None},
            "ancestor": None, "config": iso.result_config(h.config), "budget": {"tokens": None, "gpu_s": None},
            "replica_urls": ["http://fake/v1"]}

@@ -1,4 +1,5 @@
 """Each real stage against a scripted fake model (rsi.pipeline.testing)."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -585,13 +586,15 @@ def _gate_env(tmp_path, monkeypatch, wrong_for):
     e = Env(tmp_path, None)
     e.pool.answer = lambda call: gate(call | {"_seed": e.gate_seed})
     monkeypatch.setattr(ev, "CHUNK_TASKS", 7)
+    served = e.rt.adapter_dir("ab" * 32) / "vllm"
+    write_adapter(served)
+    served_hash = hashlib.sha256((served / "adapter_model.safetensors").read_bytes()).hexdigest()  # EVAL checks it
     cand = Checkpoint(ckpt_id="g0000-c", parent_id=e.base, track=e.config.track, adapter_hash="ab" * 32,
-                      master_hash="m", served_hash="s", strategy_id=e.sid, train_budget_gpu_s=1.0,
+                      master_hash="m", served_hash=served_hash, strategy_id=e.sid, train_budget_gpu_s=1.0,
                       distill_kind="self")
     e.sv.lineage.register_candidate(cand, 0)
-    write_adapter(e.rt.adapter_dir(cand.adapter_hash) / "vllm")
     e.gate_seed = 12345
-    e.eval_inp = EvalInput(ckpt_id=cand.ckpt_id, served_hash="s", served_path="/ckpt/x", parent_ckpt=e.base,
+    e.eval_inp = EvalInput(ckpt_id=cand.ckpt_id, served_hash=served_hash, served_path="/ckpt/x", parent_ckpt=e.base,
                            best_ancestor_ckpt=None, gate_seed=e.gate_seed, inference_seeds=(11, 22),
                            items_per_domain=4, inference=e.rt.standard)
     return e, cand
@@ -648,10 +651,12 @@ def test_eval_resumes_from_finished_chunks_after_a_server_failure(tmp_path, monk
 
 
 def _ckpt(e, cid, adapter_hash):
+    served = e.rt.adapter_dir(adapter_hash) / "vllm"
+    write_adapter(served)
     ck = Checkpoint(ckpt_id=cid, parent_id=e.base, track=e.config.track, adapter_hash=adapter_hash,
-                    master_hash="m", served_hash="s", strategy_id=e.sid, train_budget_gpu_s=1.0, distill_kind="self")
+                    master_hash="m", served_hash=hashlib.sha256((served / "adapter_model.safetensors").read_bytes())
+                    .hexdigest(), strategy_id=e.sid, train_budget_gpu_s=1.0, distill_kind="self")
     e.sv.lineage.register_candidate(ck, 0)
-    write_adapter(e.rt.adapter_dir(adapter_hash) / "vllm")
     return ck
 
 
