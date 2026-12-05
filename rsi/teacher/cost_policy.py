@@ -14,6 +14,13 @@ fails and escalates is charged for the escalation.
 Deterministic: draws use ``random.Random(derive_seed(policy seed, key, call seed))``.
 With an explicit ``seed`` (e.g. the task's seed) the choice does not depend on
 call order; without one an internal counter per key is used.
+
+Cold start: ``choose(..., default=L, min_runs=n)`` returns ``L`` while fewer than ``n``
+ladder runs are recorded for the key, so a band without evidence starts where the strategy
+says instead of at a level drawn from the priors. The pipeline keys the bandits by task
+family (``domain`` is any string) and carries the policy from generation to generation
+(``to_dict`` / ``from_dict``); ``with_levels`` keeps the statistics when a strategy changes
+the range of levels.
 """
 from __future__ import annotations
 
@@ -69,8 +76,22 @@ class CostPolicy:
 
     # -- bandit -----------------------------------------------------------
 
-    def choose(self, domain: str, difficulty: float | None = None, *, seed: int | None = None) -> int:
-        """Starting level for a task of this domain and difficulty."""
+    def n_runs(self, domain: str, difficulty: float | None = None) -> int:
+        """Ladder runs recorded for this domain and difficulty band, over all starting levels."""
+        return sum(a.n for a in self._arms.get(self.key(domain, difficulty), {}).values())
+
+    def choose(self, domain: str, difficulty: float | None = None, *, seed: int | None = None,
+               default: int | None = None, min_runs: int = 1) -> int:
+        """Starting level for a task of this domain and difficulty.
+
+        With ``default`` (one of the levels), that level is returned while the band has fewer
+        than ``min_runs`` recorded runs.
+        """
+        if default is not None:
+            if default not in self.levels:
+                raise ValueError(f"default level {default} is not one of {self.levels}")
+            if self.n_runs(domain, difficulty) < min_runs:
+                return default
         key = self.key(domain, difficulty)
         if seed is None:
             count = self._n_choices.get(key, 0)
@@ -121,6 +142,18 @@ class CostPolicy:
 
     def stats(self, domain: str, difficulty: float | None = None) -> dict[int, ArmStats]:
         return {lv: ArmStats(a.n, a.solved, a.tokens) for lv, a in self._stats(self.key(domain, difficulty)).items()}
+
+    def with_levels(self, levels: tuple[int, ...]) -> CostPolicy:
+        """A policy over ``levels`` with the same settings; statistics of the levels both have are kept."""
+        pol = CostPolicy(tuple(levels), seed=self.seed, n_bands=self.n_bands, prior_solved=self.prior_solved,
+                         prior_failed=self.prior_failed, prior_tokens=self.prior_tokens, prior_n=self.prior_n)
+        for key, arms in self._arms.items():
+            stats = pol._stats(key)
+            for lv, a in arms.items():
+                if lv in stats:
+                    stats[lv] = ArmStats(a.n, a.solved, a.tokens)
+        pol._n_choices = dict(self._n_choices)
+        return pol
 
     # -- persistence ------------------------------------------------------
 

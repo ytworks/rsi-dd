@@ -1,18 +1,46 @@
-"""PROPOSE: the current checkpoint writes programs; validated ones become tasks.
+"""PROPOSE: the proposer checkpoint writes tasks; validated ones enter the generation.
 
-The reference buffer a call sees is a pure function of what is already recorded: the
-hand-written starters, plus the buffer left by the last PROPOSE of the closest earlier
-generation, plus the references accepted in earlier rounds of this generation. Each
-task-set artifact carries the buffer *after* its own batch (`buffer_ref`), so nothing
-mutable is shared and a rerun of an interrupted PROPOSE sees the same buffer.
+The proposer is `roles.proposer` of the run config, else the generation's parent. The
+proposal calls of a round are divided among the task families of the strategy
+(`curriculum.params.families`, name -> weight; default only "azr") in proportion to their
+weights. Every family gets the difficulty the profile holds for it (the per-family knob that
+ANALYZE moved after the previous generation; the strategy's `difficulty` for a family without
+one, and never more than the fallback difficulty on the retry after a low valid rate) and
+the capability hint written for it.
 
-MVP limits, stated plainly: every accepted program enters the buffer (not only those that
-survive the frontier filter), and the difficulty is the strategy's value as passed in
-(`rsi.curriculum.frontier.DifficultyController` is not wired).
+AZR (code triples) is proposed here through `rsi.curriculum.proposer`, as before the other
+families existed: the reference buffer a call sees is a pure function of what is already
+recorded - the hand-written starters, plus the buffer left by the last PROPOSE of the
+closest earlier generation, plus the references accepted in earlier rounds of this
+generation. Each task-set artifact carries the buffer *after* its own batch (`buffer_ref`),
+so nothing mutable is shared and a rerun of an interrupted PROPOSE sees the same buffer.
+Every other family proposes through its own `propose` of `rsi.curriculum.registry`; those
+keep their deduplication state in `<data root>/curriculum/state/<family>.json`, tagged by
+generation and seed so that a rerun starts from the state the first run saw.
+
+`curriculum.params` of the strategy:
+
+    families ({azr: 1})        task family -> weight of the proposal calls
+    n_proposals                proposal calls per round (default: the strategy's `n_tasks`)
+    adaptive_difficulty (true) use the per-family difficulty of the profile
+    reasoning_effort, max_tokens    of a proposal call (default: the standard config)
+    AZR only: kinds, mix_deduction / mix_abduction / mix_induction (relative weight of each kind
+    among the tasks derived from a program), n_refs (3), n_inputs (6), max_similarity (0.85)
+
+One limit, stated plainly: every accepted AZR program enters the buffer, not only those that
+survive the frontier filter.
+
+The task set records, besides the tasks: the family of every task (`task_family`), what each
+proposal call led to (`records`, the unit of the proposer reward), the prompt of every
+accepted proposal (`prompts_ref`, so that SELECT can build proposer training examples) and
+the profile the round works with (`profile_ref`: TEACH finds the cost policy and the
+unsolved pool there).
 """
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from rsi.curriculum.azr_tasks import KINDS, render, render_call
@@ -21,6 +49,7 @@ from rsi.curriculum.proposer import (
     Reference,
     TripleBuffer,
     program_hash,
+    proposal_kinds,
     propose,
 )
 from rsi.orchestrator.stages import (
@@ -30,8 +59,12 @@ from rsi.orchestrator.stages import (
     StageFailure,
     State,
 )
-from rsi.pipeline.runtime import RecordingClient, Runtime
-from rsi.store.schemas import InferenceConfig
+from rsi.pipeline.runtime import RecordingClient, Runtime, get_family
+from rsi.store.schemas import Attempt, InferenceConfig, derive_seed
+
+AZR = "azr"
+DEFAULT_FAMILIES: dict[str, float] = {AZR: 1.0}
+ACCEPTED = "accepted"
 
 # (program, calls, description, difficulty). Hand-written and trusted: the examples shown to the
 # model are computed by running them in-process (model-written code only ever runs in the sandbox).
@@ -115,6 +148,83 @@ def load_buffer(rt: Runtime, gen: int, prior_task_set_refs: tuple[str, ...]) -> 
     return TripleBuffer.from_json(rt.artifacts.get_bytes(ref).decode())
 
 
+def family_weights(params: dict) -> dict[str, float]:
+    """`curriculum.params.families` (name -> weight) without the families of weight 0. Default: only AZR."""
+    raw = params.get("families", DEFAULT_FAMILIES)
+    if not isinstance(raw, dict) or not raw:
+        raise StageFailure("curriculum.params.families must be a non-empty mapping of family name to weight")
+    out = {}
+    for name, w in raw.items():
+        if isinstance(w, bool) or not isinstance(w, (int, float)) or w < 0:
+            raise StageFailure(f"curriculum.params.families.{name}: the weight must be a number >= 0, got {w!r}")
+        if w > 0:
+            out[str(name)] = float(w)
+    if not out:
+        raise StageFailure("curriculum.params.families: at least one family needs a weight above 0")
+    return dict(sorted(out.items()))
+
+
+def split_calls(n: int, weights: dict[str, float]) -> dict[str, int]:
+    """`n` proposal calls divided in proportion to the weights (largest remainders; ties by name).
+    The parts sum to `n`; a family whose share rounds to nothing gets no call."""
+    total = sum(weights.values())
+    exact = {name: n * w / total for name, w in weights.items()}
+    parts = {name: int(x) for name, x in exact.items()}
+    rest = n - sum(parts.values())
+    for name in sorted(exact, key=lambda k: (-(exact[k] - parts[k]), k))[:rest]:
+        parts[name] += 1
+    return parts
+
+
+def family_state_dir(rt: Runtime, ctx: StageContext) -> Path:
+    """Where the registry's families keep their proposal state between generations. A replay
+    works on a private copy, so it leaves the real state alone."""
+    main = rt.root / "curriculum" / "state"
+    if not ctx.replay:
+        return main
+    scratch = ctx.work_dir / "family_state"
+    if not scratch.is_dir():
+        import shutil
+
+        if main.is_dir():
+            shutil.copytree(main, scratch)
+        else:
+            scratch.mkdir(parents=True)
+    return scratch
+
+
+class PromptTap:
+    """Client wrapper that remembers what each request showed the model, by attempt id (the
+    prompt is not part of the `Attempt` record)."""
+
+    def __init__(self, inner: Any):
+        self.inner = inner
+        self.messages: dict[str, list[dict]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def complete(self, *, prompt: str, messages: list[dict] | None = None, **kw) -> Attempt:
+        att = await self.inner.complete(prompt=prompt, messages=messages, **kw)
+        self.messages[att.attempt_id] = ([dict(m) for m in messages] if messages
+                                         else [{"role": "user", "content": prompt}])
+        return att
+
+
+def azr_config(rt: Runtime, params: dict, inference: InferenceConfig, hint: str) -> ProposerConfig:
+    kinds = tuple(params.get("kinds", KINDS))
+    mix = {k: params[f"mix_{k}"] for k in kinds if f"mix_{k}" in params}
+    weights = {k: float(mix.get(k, 1)) for k in kinds} if mix else None
+    try:
+        proposal_kinds(kinds, weights, 0)
+    except ValueError as e:
+        raise StageFailure(f"curriculum.params of the strategy give no valid mix of task kinds: {e}") from e
+    return ProposerConfig(
+        inference=inference, n_refs=int(params.get("n_refs", 3)), capability_hint=hint, kinds=kinds,
+        n_inputs=int(params.get("n_inputs", 6)), max_similarity=float(params.get("max_similarity", 0.85)),
+        validate_concurrency=rt.verify_concurrency, kind_weights=weights)
+
+
 class Propose:
     def __init__(self, rt: Runtime):
         self.rt = rt
@@ -124,47 +234,90 @@ class Propose:
         p = rt.strategy(ctx).curriculum.params
         std = rt.standard
         profile = rt.get_json(inp.profile_ref)
+        proposer = rt.role_ckpt(ctx, "proposer")
+        weights = family_weights(p)
+        n = int(p.get("n_proposals", inp.n_tasks))  # one model call per proposal; each gives one or more tasks
+        calls = {name: k for name, k in split_calls(n, weights).items() if k > 0}
+        others = {name: get_family(name) for name in calls if name != AZR}  # unknown names fail before any request
+        knobs = ((profile.get("state") or {}).get("difficulty") or {}).get("knobs") or {}
+        if not p.get("adaptive_difficulty", True):
+            knobs = {}
+
+        def difficulty(family: str) -> float:
+            d = float(knobs.get(family, inp.difficulty))
+            return min(d, inp.difficulty) if inp.relaxed else d
+
+        def hint(family: str) -> str:
+            return (profile.get("hints") or {}).get(family) or profile.get("hint", "")
+
+        inference = InferenceConfig(reasoning_effort=float(p.get("reasoning_effort", std.reasoning_effort)),
+                                    max_tokens=int(p.get("max_tokens", std.max_tokens)))
         buffer = load_buffer(rt, ctx.gen, inp.prior_task_set_refs)
-        rt.ensure_served([ctx.parent_ckpt])
-        n = int(p.get("n_proposals", inp.n_tasks))  # one model call per proposal; each gives up to 3 tasks
-        cfg = ProposerConfig(
-            inference=InferenceConfig(reasoning_effort=float(p.get("reasoning_effort", std.reasoning_effort)),
-                                      max_tokens=int(p.get("max_tokens", std.max_tokens))),
-            n_refs=int(p.get("n_refs", 3)), capability_hint=profile.get("hint", ""),
-            kinds=tuple(p.get("kinds", KINDS)), n_inputs=int(p.get("n_inputs", 6)),
-            max_similarity=float(p.get("max_similarity", 0.85)), validate_concurrency=rt.verify_concurrency,
-        )
+        cfg = azr_config(rt, p, inference, hint(AZR))
+        state_dir = family_state_dir(rt, ctx)
+        rt.ensure_served([proposer])
 
         async def main():
-            client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(ctx.parent_ckpt)))
+            client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(proposer)))
+            tap = PromptTap(client)
+
+            async def one(name: str):
+                if name == AZR:
+                    return await propose(tap, calls[name], gen=ctx.gen, ckpt=proposer, seed=ctx.seed, buffer=buffer,
+                                         difficulty=difficulty(name), config=cfg)
+                return await others[name].propose(
+                    tap, calls[name], gen=ctx.gen, ckpt=proposer, seed=derive_seed(ctx.seed, "family", name),
+                    difficulty=difficulty(name), state_dir=state_dir, inference=inference,
+                    capability_hint=hint(name))
+
             try:
-                batch = await propose(client, n, gen=ctx.gen, ckpt=ctx.parent_ckpt, seed=ctx.seed, buffer=buffer,
-                                      difficulty=inp.difficulty, config=cfg)
+                batches = await asyncio.gather(*[one(name) for name in calls])
             finally:
                 await client.aclose()
             client.raise_if_exceeded()
-            return batch
+            return dict(zip(calls, batches)), tap.messages
 
-        batch = asyncio.run(main())
-        failed = batch.rejections.get("request_failed", 0)
-        if n and failed > n / 2:
-            raise StageFailure(f"{failed} of {n} proposal requests failed; is the server at {rt.urls} up? "
-                               "Rerun to retry only the failed requests.")
-        for t in batch.tasks:
-            rt.put_task(ctx, t)
-        after = TripleBuffer(buffer, ngram=buffer.ngram)
-        after.extend(batch.references)
-        task_set = {
-            "gen": ctx.gen, "round": inp.round, "relaxed": inp.relaxed, "difficulty": inp.difficulty,
-            "proposer_ckpt": ctx.parent_ckpt, "task_ids": [t.task_id for t in batch.tasks],
-            "n_proposed": batch.n_proposed, "n_accepted": batch.n_accepted, "rejections": batch.rejections,
-            "records": [{"index": r.index, "status": r.status, "program_hash": r.program_hash,
+        batches, prompts = asyncio.run(main())
+        tasks, records, task_family = [], [], {}
+        families: dict[str, dict] = {}
+        rejections: Counter = Counter()
+        for name, batch in batches.items():
+            if name == AZR:
+                recs = [{"family": name, "index": r.index, "status": r.status, "program_hash": r.program_hash,
                          "attempt_id": r.attempt.attempt_id if r.attempt else None,
                          "out_tokens": r.attempt.out_tokens if r.attempt else None,
                          "redundancy": r.redundancy, "task_ids": list(r.task_ids), "flags": list(r.flags)}
-                        for r in batch.records],
+                        for r in batch.records]
+            else:
+                recs = [{"family": name, **r} for r in batch.records]
+            tasks += batch.tasks
+            records += recs
+            task_family.update({t.task_id: name for t in batch.tasks})
+            rejections.update(batch.rejections)
+            families[name] = {"weight": weights[name], "n_calls": calls[name], "difficulty": difficulty(name),
+                              "n_tasks": len(batch.tasks), "n_accepted": sum(r["status"] == ACCEPTED for r in recs),
+                              "rejections": dict(batch.rejections)}
+        failed = rejections.get("request_failed", 0)
+        if n and failed > n / 2:
+            raise StageFailure(f"{failed} of {n} proposal requests failed; is the server at {rt.urls} up? "
+                               "Rerun to retry only the failed requests.")
+        for t in tasks:
+            rt.put_task(ctx, t)
+        after = TripleBuffer(buffer, ngram=buffer.ngram)
+        if AZR in batches:
+            after.extend(batches[AZR].references)
+        n_accepted = sum(f["n_accepted"] for f in families.values())
+        accepted_ids = {r["attempt_id"] for r in records if r["status"] == ACCEPTED}
+        task_set = {
+            "gen": ctx.gen, "round": inp.round, "relaxed": inp.relaxed, "difficulty": inp.difficulty,
+            "proposer_ckpt": proposer, "task_ids": [t.task_id for t in tasks],
+            "n_proposed": len(records), "n_accepted": n_accepted, "rejections": dict(sorted(rejections.items())),
+            "records": records,
             "buffer_size": len(after),
             "buffer_ref": rt.put_blob(ctx, "buffer.json", after.to_json().encode()),
+            "families": families, "task_family": task_family, "profile_ref": inp.profile_ref,
+            "prompts_ref": rt.put_json(ctx, "proposal_prompts.json",
+                                       {aid: m for aid, m in prompts.items() if aid in accepted_ids}),
         }
         return ProposeOutput(task_set_ref=rt.put_json(ctx, "task_set.json", task_set),
-                             n_proposed=batch.n_proposed, n_valid=batch.n_accepted)
+                             n_proposed=len(records), n_valid=n_accepted)

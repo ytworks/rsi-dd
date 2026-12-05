@@ -15,6 +15,11 @@ Decision:
 ``DifficultyController`` holds one difficulty knob in [0, 1] per domain and
 moves it so that the mean ``p_S`` of newly proposed tasks stays inside a target
 band (default [0.2, 0.6]): tasks too easy -> knob up, too hard -> knob down.
+The pipeline keeps one knob per task family (the "domain" key is any string) and
+carries the controller from generation to generation.
+
+``proposal_reward`` is the proposer reward of one model call that produced several
+tasks (e.g. the three kinds derived from one program).
 """
 from __future__ import annotations
 
@@ -57,6 +62,19 @@ def proposer_reward(valid: bool | float, p_s: float, p_t: float, redundancy: flo
     """``valid`` is 0 for a proposal that failed validation (then only the redundancy penalty remains)."""
     solved = 1.0 if _unit("p_t", p_t) > 0 else 0.0
     return float(valid) * (1.0 - _unit("p_s", p_s)) * solved - lam * _unit("redundancy", redundancy)
+
+
+def proposal_reward(valid: bool | float, tasks: Sequence[tuple[float, float]], redundancy: float = 0.0,
+                    lam: float = DEFAULT_LAMBDA) -> float:
+    """Reward of one proposal from its tasks' ``(p_S, p_T)``:
+
+        r = valid * mean_over_tasks((1 - p_S) * 1[p_T > 0]) - lambda * redundancy
+
+    A proposal with no tasks (rejected, or none of its tasks was attempted) keeps only the penalty.
+    """
+    frontier = [(1.0 - _unit("p_s", p_s)) * (1.0 if _unit("p_t", p_t) > 0 else 0.0) for p_s, p_t in tasks]
+    mean = sum(frontier) / len(frontier) if frontier else 0.0
+    return float(valid) * mean - lam * _unit("redundancy", redundancy)
 
 
 def decide(p_s: float, p_t: float | None) -> Decision:
@@ -147,6 +165,17 @@ class DifficultyController:
             d -= max(self.min_step, self.gain * (lo - p))
         self.knobs[domain] = min(1.0, max(0.0, d))
         return self.knobs[domain]
+
+    def observe(self, domain: str, p_s: Sequence[float], at: float | None = None) -> float | None:
+        """Update ``domain`` from the pass rates of newly proposed tasks; None (no change) for fewer
+        than ``min_tasks`` of them. ``at`` is the difficulty those tasks were generated with when it
+        was not the knob (e.g. a retry at a fallback difficulty): the knob then moves from there.
+        """
+        if len(p_s) < self.min_tasks:
+            return None
+        if at is not None:
+            self.knobs[domain] = _unit("at", min(1.0, max(0.0, float(at))))
+        return self.update(domain, sum(p_s) / len(p_s))
 
     def update_from(self, stats: Iterable[TaskStats]) -> dict[str, float]:
         """Update every domain with at least ``min_tasks`` valid tasks; returns the knobs that were updated."""

@@ -7,8 +7,10 @@ L1  one sample at the highest reasoning effort.
 L2  k samples, cumulative 4 -> 8 -> 16; the verifier picks the winner.
 L3  self-revision: the failed answer and the verifier's failure evidence are fed
     back, up to 3 rounds, each round revising the previous round's answer.
-L4  verifier-guided search — not implemented (``NotImplementedError``); the
-    default policy stops at L3. L5 (more passes) is Track B only and out of scope.
+L4  verifier-guided search (``rsi.teacher.search``): best-first search over revision
+    chains, several revisions per expanded candidate, candidates ranked by verifier
+    evidence. Available, but the default policy stops at L3.
+L5  (more passes) is Track B only and not part of this ladder.
 
 The ladder starts at ``policy.start_level`` (chosen by ``CostPolicy``) and
 climbs to ``policy.max_level``.
@@ -23,7 +25,16 @@ text ``failure_feedback`` builds from ``Verdict.flags`` through a fixed table.
 The ladder never reads ``Task.verifier_spec``, so hidden expected values cannot
 leak into a revision prompt.
 
-An answer cut off at the token cap counts as failed without being verified.
+Task families: ``solve(attempt_fn=..., feedback_fn=...)`` replaces the plain completion
+request and the feedback text by a family's own (``TaskFamily.attempt`` /
+``TaskFamily.feedback`` of ``rsi.curriculum.registry``); without them a sample is one
+``client.complete`` on ``task.prompt`` and feedback is ``failure_feedback``. A ``verify_fn``
+that declares a keyword parameter ``attempt`` also receives the ``Attempt`` (for verdicts
+that depend on more than the text, e.g. a tool-call trace).
+
+An answer cut off at the token cap counts as failed without being verified (an attempt
+a family composed from several requests is always handed to the verifier: its token
+count is a sum, not a sign of truncation).
 Failed requests are counted (``TeacherResult.n_errors``) and skipped;
 exceptions raised by ``verify_fn`` (e.g. ``SandboxUnavailable``) propagate.
 """
@@ -33,7 +44,7 @@ import asyncio
 import inspect
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -52,6 +63,11 @@ LADDER_ID = "teacher.ladder"
 VERSION = "1.0.0"
 
 VerifyFn = Callable[[Task, str], "Verdict | Awaitable[Verdict]"]
+# (task, *, config, seed, level, messages) -> Attempt: one teacher sample
+AttemptFn = Callable[..., Awaitable[Attempt]]
+FeedbackFn = Callable[[Verdict], str]
+# (task, attempt, verdict) -> how promising a failed answer is for L4, higher is better; None = flags only
+ScoreFn = Callable[[Task, Attempt, Verdict], "float | None | Awaitable[float | None]"]
 
 
 class CompletionClient(Protocol):
@@ -70,12 +86,20 @@ class LadderPolicy:
     max_revisions: int = 3                       # L3
     min_call_tokens: int = 256                   # do not start a request with less budget left
     max_parallel: int = 16
+    search_children: int = 3                     # L4: revisions written per expanded candidate
+    search_beam: int = 4                         # L4: failed candidates kept for expansion
+    search_expansions: int = 6                   # L4: candidates expanded at most
+    search_depth: int = 3                        # L4: longest chain of revisions below a starting candidate
+    search_history: int = 2                      # L4: (answer, feedback) turns of the chain shown to the model
 
     def __post_init__(self) -> None:
         if not 1 <= self.start_level <= self.max_level <= 4:
             raise ValueError("need 1 <= start_level <= max_level <= 4")
         if self.max_tokens < 1 or self.min_call_tokens < 1 or self.max_parallel < 1:
             raise ValueError("max_tokens, min_call_tokens and max_parallel must be positive")
+        if min(self.search_children, self.search_beam, self.search_expansions, self.search_depth,
+               self.search_history) < 1:
+            raise ValueError("the search_* settings must be positive")
         if list(self.k_schedule) != sorted(set(self.k_schedule)) or (self.k_schedule and self.k_schedule[0] < 1):
             raise ValueError("k_schedule must be strictly increasing and positive")
 
@@ -93,6 +117,10 @@ class TeacherResult:
     final_level: int                  # last level that ran
     stop_reason: str                  # solved | budget | exhausted
     n_errors: int = 0                 # requests that raised
+    # aligned with ``attempts``: id of the failed attempt whose verifier feedback this one answers
+    # (L3 revisions, L4 children), None for a fresh sample
+    revision_of: tuple[str | None, ...] = ()
+    search_expansions: int = 0        # L4: candidates expanded
 
 
 # --- failure evidence --------------------------------------------------------
@@ -186,6 +214,15 @@ class _State:
     n_calls: int = 0
     winner: Attempt | None = None
     out_of_budget: bool = False
+    attempt_fn: AttemptFn | None = None
+    feedback_fn: FeedbackFn | None = None
+    score_fn: ScoreFn | None = None
+    revision_of: list[str | None] = field(default_factory=list)
+    search_expansions: int = 0
+    verify_takes_attempt: bool = False
+
+    def feedback(self, verdict: Verdict) -> str:
+        return (self.feedback_fn or failure_feedback)(verdict)
 
     def wave_size(self, want: int) -> tuple[int, int]:
         """(number of parallel requests, max_tokens of each) that fit the remaining budget; (0, 0) if none."""
@@ -198,21 +235,26 @@ class _State:
         return max(1, min(want, self.policy.max_parallel, remaining // cap)), cap
 
     async def _verify(self, att: Attempt, max_tokens: int) -> Verdict:
-        if att.out_tokens >= max_tokens:
+        if att.out_tokens >= max_tokens and att.n_api_calls <= 1:
             return Verdict(attempt_id=att.attempt_id, passed=False, verifier_id=LADDER_ID, verifier_version=VERSION,
                            evidence_hash=content_hash({"truncated": att.attempt_id}), flags=("truncated",))
+        kw = {"attempt": att} if self.verify_takes_attempt else {}
         if inspect.iscoroutinefunction(self.verify_fn):
-            verdict = await self.verify_fn(self.task, att.text)
+            verdict = await self.verify_fn(self.task, att.text, **kw)
         else:
-            verdict = await asyncio.to_thread(self.verify_fn, self.task, att.text)
+            verdict = await asyncio.to_thread(lambda: self.verify_fn(self.task, att.text, **kw))
             if inspect.isawaitable(verdict):
                 verdict = await verdict
         if verdict.attempt_id != att.attempt_id:
             verdict = verdict.model_copy(update={"attempt_id": att.attempt_id})
         return verdict
 
-    async def sample(self, level: int, want: int, messages: list[dict] | None = None) -> bool:
-        """Issue up to ``want`` samples (in budget-sized waves) and verify them. True once one passes."""
+    async def sample(self, level: int, want: int, messages: list[dict] | None = None,
+                     parent: str | None = None) -> bool:
+        """Issue up to ``want`` samples (in budget-sized waves) and verify them. True once one passes.
+
+        ``parent`` is the attempt the ``messages`` revise; it is recorded in ``revision_of``.
+        """
         left = want
         while left > 0 and self.winner is None:
             n, cap = self.wave_size(left)
@@ -225,9 +267,12 @@ class _State:
             left -= n
 
             async def one(i: int) -> Attempt:
+                seed = derive_seed(self.seed, self.task.task_id, "teacher", first + i)
+                if self.attempt_fn is not None:
+                    return await self.attempt_fn(self.task, config=config, seed=seed, level=level,
+                                                 messages=messages)
                 return await self.client.complete(
-                    task_id=self.task.task_id, prompt=self.task.prompt, config=config,
-                    seed=derive_seed(self.seed, self.task.task_id, "teacher", first + i),
+                    task_id=self.task.task_id, prompt=self.task.prompt, config=config, seed=seed,
                     role=Role.teacher, level=level, ckpt=self.ckpt, messages=messages,
                 )
 
@@ -245,6 +290,7 @@ class _State:
             for a, v in zip(atts, verdicts):
                 self.attempts.append(a)
                 self.verdicts.append(v)
+                self.revision_of.append(parent)
                 if v.passed and self.winner is None:
                     self.winner = a
         return self.winner is not None
@@ -252,6 +298,29 @@ class _State:
     def revision_base(self) -> tuple[Attempt, Verdict] | None:
         failed = [(a, v) for a, v in zip(self.attempts, self.verdicts) if not v.passed]
         return min(failed, key=lambda av: _rank(av[1]), default=None)
+
+
+def infer_revision_of(attempts: Sequence[Attempt], verdicts: Sequence[Verdict],
+                      start_level: int) -> tuple[str | None, ...]:
+    """``TeacherResult.revision_of`` for a ladder run recorded before that field existed (L1-L3).
+
+    Follows ``_level3``: the first revision answers the failed attempt ``revision_base`` picks, each
+    later one the newest answer. Exact unless a revision request failed in between.
+    """
+    out: list[str | None] = []
+    prev: str | None = None       # the latest level-3 answer
+    for i, att in enumerate(attempts):
+        if att.level != 3 or (start_level == 3 and i == 0):
+            out.append(None)
+        elif prev is not None:
+            out.append(prev)
+        else:
+            failed = [(a, v) for a, v in zip(attempts[:i], verdicts[:i]) if not v.passed]
+            base = min(failed, key=lambda av: _rank(av[1]), default=None)
+            out.append(base[0].attempt_id if base else None)
+        if att.level == 3:
+            prev = att.attempt_id
+    return tuple(out)
 
 
 async def _level1(st: _State) -> None:
@@ -279,18 +348,20 @@ async def _level3(st: _State) -> None:
         messages = [
             {"role": "user", "content": st.task.prompt},
             {"role": "assistant", "content": prev.text or "(no answer)"},
-            {"role": "user", "content": failure_feedback(verdict)},
+            {"role": "user", "content": st.feedback(verdict)},
         ]
         n_before = len(st.attempts)
-        if await st.sample(3, 1, messages) or st.out_of_budget:
+        if await st.sample(3, 1, messages, parent=prev.attempt_id) or st.out_of_budget:
             return
         if len(st.attempts) > n_before:   # revise the newest answer next; keep the base if the request failed
             base = (st.attempts[-1], st.verdicts[-1])
 
 
 async def _level4(st: _State) -> None:
-    """Verifier-guided search (branch on partial solutions, beam by tests passed). Stub."""
-    raise NotImplementedError("L4 verifier-guided search is not implemented; use LadderPolicy(max_level<=3)")
+    """Verifier-guided best-first search over revision chains (``rsi.teacher.search``)."""
+    from rsi.teacher import search
+
+    await search.run(st)
 
 
 _LEVELS: dict[int, Callable[[_State], Awaitable[None]]] = {1: _level1, 2: _level2, 3: _level3, 4: _level4}
@@ -314,16 +385,26 @@ async def solve(
     seed: int,
     policy: LadderPolicy | CostPolicy | None = None,
     budget_tokens: int,
+    attempt_fn: AttemptFn | None = None,
+    feedback_fn: FeedbackFn | None = None,
+    score_fn: ScoreFn | None = None,
 ) -> TeacherResult:
     """Run the ladder on one task.
 
     ``verify_fn(task, text) -> Verdict`` may be sync (run in a worker thread) or async.
     ``policy`` is a ``LadderPolicy``, or a ``CostPolicy`` from which the starting level is drawn.
+    ``attempt_fn`` / ``feedback_fn`` replace the plain request and ``failure_feedback`` (task
+    families); ``score_fn`` adds evidence to the ranking of L4 candidates. See the module docstring.
     """
     if budget_tokens < 1:
         raise ValueError("budget_tokens must be positive")
     pol = resolve_policy(policy, task, seed)
-    st = _State(client, task, verify_fn, ckpt, seed, pol, budget_tokens)
+    try:
+        takes_attempt = "attempt" in inspect.signature(verify_fn).parameters
+    except (TypeError, ValueError):  # a callable without an inspectable signature
+        takes_attempt = False
+    st = _State(client, task, verify_fn, ckpt, seed, pol, budget_tokens, attempt_fn=attempt_fn,
+                feedback_fn=feedback_fn, score_fn=score_fn, verify_takes_attempt=takes_attempt)
     t0 = time.perf_counter()
     level = pol.start_level
     for level in range(pol.start_level, pol.max_level + 1):
@@ -335,8 +416,10 @@ async def solve(
         task_id=task.task_id, solved=st.winner is not None, winner=st.winner,
         attempts=tuple(st.attempts), verdicts=tuple(st.verdicts), total_tokens=st.used,
         wall_s=time.perf_counter() - t0, start_level=pol.start_level, final_level=level,
-        stop_reason=reason, n_errors=st.n_errors,
+        stop_reason=reason, n_errors=st.n_errors, revision_of=tuple(st.revision_of),
+        search_expansions=st.search_expansions,
     )
 
 
-__all__ = ["LadderPolicy", "TeacherResult", "failure_feedback", "resolve_policy", "solve"]
+__all__ = ["AttemptFn", "FeedbackFn", "LadderPolicy", "ScoreFn", "TeacherResult", "failure_feedback",
+           "infer_revision_of", "resolve_policy", "solve"]

@@ -131,13 +131,44 @@ async def test_cost_policy_chooses_the_start_level():
     assert pol.stats("code", 0.5)[2].n == 51
 
 
-async def test_l4_is_a_stub():
-    with pytest.raises(NotImplementedError):
-        await run(lambda i, c: "bad", policy=LadderPolicy(max_level=4, k_schedule=(1,), max_revisions=1))
+async def test_l4_runs_after_l3_and_policy_is_validated():
+    # level 4 (rsi.teacher.search, tested in test_teacher_search.py) is reached when levels 1-3 fail
+    pol = LadderPolicy(max_level=4, k_schedule=(1,), max_revisions=1, search_children=1, search_expansions=2)
+    client, _, r = await run(lambda i, c: "bad", policy=pol)
+    assert not r.solved and r.final_level == 4 and r.stop_reason == "exhausted" and r.search_expansions == 2
+    assert [c["level"] for c in client.calls] == [1, 2, 3, 4, 4]
+    assert LadderPolicy().max_level == 3                           # not part of the default ladder
     with pytest.raises(ValueError):
         LadderPolicy(start_level=3, max_level=2)
     with pytest.raises(ValueError):
+        LadderPolicy(max_level=5)
+    with pytest.raises(ValueError):
         LadderPolicy(k_schedule=(8, 4))
+    with pytest.raises(ValueError):
+        LadderPolicy(search_children=0)
+
+
+async def test_revision_links_are_recorded_and_can_be_inferred_for_old_records():
+    pol = LadderPolicy(start_level=2, max_level=3, k_schedule=(2,), max_revisions=2)
+    plain = Verifier()
+
+    def verify(task, text):
+        v = plain(task, text)
+        return v if text != "bad 0" else v.model_copy(update={"flags": ("parse_error",)})
+
+    client = FakeClient(lambda i, call: f"bad {i}")
+    r = await solve(client, TASK, verify, ckpt="ckptT", seed=3, policy=pol, budget_tokens=10**9)
+    ids = [a.attempt_id for a in r.attempts]
+    # the first revision answers the better starting point (a wrong answer, not the unparsable one)
+    assert r.revision_of == (None, None, ids[1], ids[2])
+    assert ladder.infer_revision_of(r.attempts, r.verdicts, r.start_level) == r.revision_of
+    # a ladder that started at level 3: its first sample is not a revision
+    client = FakeClient(lambda i, call: f"bad {i}")
+    r = await solve(client, TASK, verify, ckpt="ckptT", seed=3, policy=LadderPolicy(start_level=3, max_revisions=2),
+                    budget_tokens=10**9)
+    ids = [a.attempt_id for a in r.attempts]
+    assert r.revision_of == (None, ids[0], ids[1])
+    assert ladder.infer_revision_of(r.attempts, r.verdicts, 3) == r.revision_of
 
 
 # --- revision ----------------------------------------------------------------

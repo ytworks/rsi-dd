@@ -85,3 +85,31 @@ def test_update_from_result_and_validation():
         pol.update("code", 0.2, 1, solved=True, tokens=-1)
     with pytest.raises(ValueError):
         CostPolicy(levels=())
+
+
+def test_cold_start_uses_the_default_until_a_band_has_runs():
+    pol = CostPolicy((2, 3), seed=4)
+    assert pol.n_runs("azr", 0.9) == 0
+    assert {pol.choose("azr", 0.9, seed=s, default=2, min_runs=3) for s in range(40)} == {2}
+    for _ in range(2):
+        pol.update("azr", 0.9, 2, solved=False, tokens=20_000)
+    assert pol.n_runs("azr", 0.9) == 2 and pol.choose("azr", 0.9, seed=1, default=2, min_runs=3) == 2
+    pol.update("azr", 0.9, 2, solved=False, tokens=20_000)
+    # enough evidence: Thompson sampling takes over and tries the other level too
+    assert {pol.choose("azr", 0.9, seed=s, default=2, min_runs=3) for s in range(40)} == {2, 3}
+    assert {pol.choose("azr", 0.1, seed=s, default=3, min_runs=3) for s in range(40)} == {3}   # another band
+    with pytest.raises(ValueError):
+        pol.choose("azr", 0.9, default=1)
+
+
+def test_with_levels_keeps_the_statistics_of_shared_levels():
+    pol = CostPolicy((2, 3), seed=4)
+    pol.update("azr", 0.5, 2, solved=True, tokens=100)
+    pol.update("azr", 0.5, 3, solved=False, tokens=900)
+    wider = pol.with_levels((2, 3, 4))
+    assert wider.levels == (2, 3, 4) and wider.seed == 4
+    assert wider.stats("azr", 0.5)[2].solved == 1 and wider.stats("azr", 0.5)[3].tokens == 900
+    assert wider.stats("azr", 0.5)[4].n == 0 and wider.n_runs("azr", 0.5) == 2
+    narrower = CostPolicy.from_dict(wider.to_dict()).with_levels((3,))
+    assert narrower.levels == (3,) and narrower.n_runs("azr", 0.5) == 1
+    assert pol.stats("azr", 0.5)[2].n == 1                       # the original is untouched

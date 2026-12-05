@@ -1,42 +1,101 @@
-"""TEACH: the escalation ladder on every task the student did not solve every time (p_S < 1).
+"""TEACH: the escalation ladder on every task the student did not solve every time (p_S < 1),
+and once per generation on the unsolved pool carried over from earlier generations.
 
-The teacher is the same checkpoint with more compute. Measurements (docs/compat.md) showed
-that a higher reasoning effort alone does not raise accuracy, so the default ladder starts
-at L2 (several samples, the verifier picks) and ends at L3 (revision with the verifier's
-failure flags), at the standard effort. `teacher.params` of the strategy overrides:
-start_level, max_level, reasoning_effort, max_tokens, k_schedule, max_revisions,
-max_parallel, task_concurrency.
+The teacher is a checkpoint (`roles.teacher` of the run config, else the generation's parent)
+with more compute. Measurements (docs/compat.md) showed that a higher reasoning effort alone
+does not raise accuracy, so the default ladder starts at L2 (several samples, the verifier
+picks) and ends at L3 (revision with the verifier's failure flags), at the standard effort.
+Requests, verification and feedback go through the task's family (`rsi.pipeline.runtime`).
 
-Not wired in this MVP: `rsi.teacher.cost_policy.CostPolicy` (the starting level is fixed),
-and re-attempting the unsolved pool of earlier generations (the pool is only recorded).
+`teacher.params` of the strategy:
+
+    start_level (2), max_level (3)     first and last ladder level; 4 = verifier-guided search
+    l2_samples (16) / k_schedule       L2 samples: 4, 8, ... up to l2_samples, or the explicit schedule
+    l3_revisions (3) / max_revisions   L3 revision rounds
+    search_children (3), search_beam (4), search_expansions (6), search_depth (3), search_history (2)
+                                       L4, see rsi.teacher.search
+    reasoning_effort, max_tokens       of one sample (default: the standard config)
+    adaptive_start (true)              start each task at the level `CostPolicy` draws for its family
+                                       and difficulty band, between start_level and max_level
+    cost_min_runs (8)                  ladder runs a band needs before that replaces start_level
+    retry_pool (true)                  re-attempt the unsolved pool in round 0
+    max_parallel (16), task_concurrency (32)
+
+The per-task token budget is the strategy's `teacher.b_max_tokens` (the stage input).
+
+The cost policy and the pool come from the profile of this generation (`profile["state"]`,
+written by ANALYZE from the previous generation's results), so they are fixed for the whole
+generation: a generation without history starts every task at `start_level` and has no pool.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import re
 
 from rsi.orchestrator.stages import StageContext, StageFailure, TeachInput, TeachOutput
-from rsi.pipeline.runtime import RecordingClient, Runtime, write_json_atomic
-from rsi.store.schemas import Task, Verdict
+from rsi.pipeline.runtime import (
+    RecordingClient,
+    Runtime,
+    family_attempt,
+    family_for,
+    family_name,
+    round_generation_state,
+    verify_text,
+    write_json_atomic,
+)
+from rsi.store.schemas import Attempt, Role, Task, Verdict, content_hash, derive_seed
+from rsi.teacher import search
+from rsi.teacher.cost_policy import CostPolicy
 from rsi.teacher.ladder import LadderPolicy, TeacherResult, solve
+
+L2_STEPS = (4, 8, 16, 32)  # cumulative L2 sample counts a strategy's `l2_samples` selects from
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 
 
 def ladder_policy(rt: Runtime, params: dict) -> LadderPolicy:
     std = rt.standard
-    return LadderPolicy(
-        start_level=int(params.get("start_level", 2)), max_level=int(params.get("max_level", 3)),
-        reasoning_effort=float(params.get("reasoning_effort", std.reasoning_effort)),
-        max_tokens=int(params.get("max_tokens", std.max_tokens)),
-        k_schedule=tuple(int(k) for k in params.get("k_schedule", (4, 8, 16))),
-        max_revisions=int(params.get("max_revisions", 3)), max_parallel=int(params.get("max_parallel", 16)),
-    )
+    if "k_schedule" in params:
+        ks = tuple(int(k) for k in params["k_schedule"])
+    else:
+        ks = tuple(k for k in L2_STEPS if k <= int(params.get("l2_samples", 16)))
+    defaults = LadderPolicy()
+    try:
+        return LadderPolicy(
+            start_level=int(params.get("start_level", 2)), max_level=int(params.get("max_level", 3)),
+            reasoning_effort=float(params.get("reasoning_effort", std.reasoning_effort)),
+            max_tokens=int(params.get("max_tokens", std.max_tokens)), k_schedule=ks,
+            max_revisions=int(params.get("max_revisions", params.get("l3_revisions", 3))),
+            max_parallel=int(params.get("max_parallel", 16)),
+            **{k: int(params.get(k, getattr(defaults, k))) for k in (
+                "search_children", "search_beam", "search_expansions", "search_depth", "search_history")})
+    except ValueError as e:
+        raise StageFailure(f"teacher.params of the strategy give no valid ladder: {e}") from e
 
 
-def _summary(res: TeacherResult) -> dict:
+def cost_policy(policy: LadderPolicy, params: dict, state: dict) -> CostPolicy | None:
+    """The carried-over cost policy over this strategy's levels, or None when the start is fixed."""
+    stored = state.get("cost_policy")
+    if not params.get("adaptive_start", True) or not stored or policy.start_level == policy.max_level:
+        return None
+    return CostPolicy.from_dict(stored).with_levels(tuple(range(policy.start_level, policy.max_level + 1)))
+
+
+def _summary(res: TeacherResult, family: str, carried: dict | None) -> dict:
     return {"solved": res.solved, "winner": res.winner.attempt_id if res.winner else None,
             "attempts": [a.attempt_id for a in res.attempts], "passed": [v.passed for v in res.verdicts],
             "total_tokens": res.total_tokens, "start_level": res.start_level, "final_level": res.final_level,
-            "stop_reason": res.stop_reason, "n_errors": res.n_errors}
+            "stop_reason": res.stop_reason, "n_errors": res.n_errors,
+            "family": family, "levels": [a.level for a in res.attempts], "revision_of": list(res.revision_of),
+            "search_expansions": res.search_expansions,
+            # a task of the unsolved pool: what the generation that proposed it measured
+            "carried": None if carried is None else {
+                k: carried[k] for k in ("p_s", "student_attempt_ids", "since_gen", "tries")}}
+
+
+def _cache_name(task_id: str) -> str:
+    return task_id if _SAFE_NAME.match(task_id) else content_hash(task_id)
 
 
 class Teach:
@@ -47,31 +106,63 @@ class Teach:
         rt = self.rt
         params = rt.strategy(ctx).teacher.params
         policy = ladder_policy(rt, params)
+        teacher = rt.role_ckpt(ctx, "teacher")
+        task_set = rt.get_json(inp.task_set_ref)
+        known = task_set.get("task_family", {})
+        state = round_generation_state(rt, task_set)
         p_s = rt.get_json(inp.student_attempt_set_ref)["p_s"]
-        todo = [t for t in rt.tasks(rt.get_json(inp.task_set_ref)["task_ids"])
-                if t.task_id in p_s and p_s[t.task_id] < 1.0]
+        todo = [t for t in rt.tasks(task_set["task_ids"]) if t.task_id in p_s and p_s[t.task_id] < 1.0]
+        families = {t.task_id: family_name(t, known) for t in todo}
+        carried: dict[str, dict] = {}
+        if task_set.get("round", 0) == 0 and params.get("retry_pool", True):
+            in_set = set(task_set["task_ids"])
+            pool = {e["task_id"]: e for e in state["unsolved_pool"] if e["task_id"] not in in_set}
+            for task in rt.tasks(pool):
+                try:
+                    families[task.task_id] = family_name(task)
+                except StageFailure:  # its family is not registered any more: the task stays unattempted
+                    continue
+                carried[task.task_id] = pool[task.task_id]
+                todo.append(task)
+        cost = cost_policy(policy, params, state)
+        min_runs = int(params.get("cost_min_runs", 8))
+        score_fn = search.visible_example_score if policy.max_level >= search.LEVEL else None
         if todo:
-            rt.ensure_served([ctx.parent_ckpt])
+            rt.ensure_served([teacher])
         done_dir = ctx.work_dir / "teach"  # one summary per finished task: a rerun skips those
         done_dir.mkdir(parents=True, exist_ok=True)
 
-        def verify_fn(task: Task, text: str) -> Verdict:  # run by the ladder in a worker thread
-            return rt.verify(task, text)
+        def verify_fn(task: Task, text: str, attempt: Attempt | None = None) -> Verdict:
+            # run by the ladder in a worker thread
+            return verify_text(rt, task, text, tool_calls=attempt.tool_calls if attempt is not None else None)
+
+        def start_level(task: Task) -> int:
+            if cost is None:
+                return policy.start_level
+            return cost.choose(families[task.task_id], task.est_difficulty,
+                               seed=derive_seed(ctx.seed, task.task_id, "start"),
+                               default=policy.start_level, min_runs=min_runs)
 
         async def main():
-            client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(ctx.parent_ckpt)))
+            client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(teacher)))
             sem = asyncio.Semaphore(int(params.get("task_concurrency", 32)))
 
+            async def attempt_fn(task: Task, *, config, seed, level, messages):
+                return await family_attempt(rt, ctx, client, task, config=config, seed=seed, ckpt=teacher,
+                                            role=Role.teacher, level=level, messages=messages)
+
             async def one(task: Task) -> dict:
-                cache = done_dir / f"{task.task_id}.json"
+                cache = done_dir / f"{_cache_name(task.task_id)}.json"
                 if cache.is_file():
                     return json.loads(cache.read_text())
                 async with sem:
-                    res = await solve(client, task, verify_fn, ckpt=ctx.parent_ckpt, seed=ctx.seed,
-                                      policy=policy, budget_tokens=inp.b_max_tokens)
+                    res = await solve(client, task, verify_fn, ckpt=teacher, seed=ctx.seed,
+                                      policy=dataclasses.replace(policy, start_level=start_level(task)),
+                                      budget_tokens=inp.b_max_tokens, attempt_fn=attempt_fn,
+                                      feedback_fn=family_for(task).feedback, score_fn=score_fn)
                 for v in res.verdicts:
                     rt.put_verdict(ctx, v)
-                s = _summary(res)
+                s = _summary(res, families[task.task_id], carried.get(task.task_id))
                 if (res.solved or res.n_errors == 0) and client.exceeded is None and not ctx.replay:
                     write_json_atomic(cache, s)
                 return s
@@ -90,11 +181,19 @@ class Teach:
             raise StageFailure(f"every teacher request failed for {len(broken)} of {len(todo)} tasks; is the "
                                f"server at {rt.urls} up? Rerun to retry them.")
         unsolved = sorted(tid for tid, s in results.items() if not s["solved"])
+        starts: dict[str, int] = {}
+        for s in results.values():
+            starts[str(s["start_level"])] = starts.get(str(s["start_level"]), 0) + 1
         out = {
-            "gen": ctx.gen, "ckpt": ctx.parent_ckpt, "b_max_tokens": inp.b_max_tokens,
+            "gen": ctx.gen, "ckpt": teacher, "b_max_tokens": inp.b_max_tokens,
             "policy": {"start_level": policy.start_level, "max_level": policy.max_level,
                        "reasoning_effort": policy.reasoning_effort, "max_tokens": policy.max_tokens,
-                       "k_schedule": list(policy.k_schedule), "max_revisions": policy.max_revisions},
+                       "k_schedule": list(policy.k_schedule), "max_revisions": policy.max_revisions,
+                       "search": {k: getattr(policy, f"search_{k}") for k in (
+                           "children", "beam", "expansions", "depth", "history")},
+                       "adaptive_start": cost is not None, "cost_min_runs": min_runs},
+            "start_levels": dict(sorted(starts.items())),
+            "n_carried": len(carried), "n_carried_solved": sum(results[t]["solved"] for t in carried),
             "results": results,
         }
         return TeachOutput(

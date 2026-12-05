@@ -1,4 +1,8 @@
-"""STUDENT: n samples per task at the standard config with the current checkpoint, each verified."""
+"""STUDENT: n samples per task at the standard config, each verified.
+
+The student is `roles.student` of the run config, else the generation's parent checkpoint.
+Samples and verdicts go through the task's family (`rsi.pipeline.runtime`).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +13,12 @@ from rsi.orchestrator.stages import (
     StudentInput,
     StudentOutput,
 )
-from rsi.pipeline.runtime import RecordingClient, Runtime
+from rsi.pipeline.runtime import (
+    RecordingClient,
+    Runtime,
+    family_attempt,
+    verify_answer,
+)
 from rsi.store.schemas import Role, Task, derive_seed
 
 MAX_FAILED_FRACTION = 0.1  # of requests; above it the stage fails and a rerun retries only those
@@ -23,8 +32,9 @@ class Student:
         rt = self.rt
         tasks = rt.tasks(rt.get_json(inp.task_set_ref)["task_ids"])
         known = rt.verdict_index(ctx.gen)
-        model = rt.model_name(ctx.parent_ckpt)
-        rt.ensure_served([ctx.parent_ckpt])
+        student = rt.role_ckpt(ctx, "student")
+        model = rt.model_name(student)
+        rt.ensure_served([student])
 
         async def main():
             client = RecordingClient(rt, ctx, rt.client_factory(model))
@@ -32,19 +42,19 @@ class Student:
 
             async def one(task: Task, i: int):
                 try:
-                    att = await client.complete(
-                        task_id=task.task_id, prompt=task.prompt, config=inp.inference,
+                    att = await family_attempt(
+                        rt, ctx, client, task, config=inp.inference,
                         seed=derive_seed(ctx.seed, task.task_id, "student", i),
-                        role=Role.student, level=0, ckpt=ctx.parent_ckpt)
-                except asyncio.CancelledError:
+                        ckpt=student, role=Role.student, level=0)
+                except (asyncio.CancelledError, StageFailure):
                     raise
                 except Exception:
                     return None
                 verdict = known.get(att.attempt_id)
                 if verdict is None:
-                    verdict = await rt.verify_attempt(task, att, sem)
+                    verdict = await verify_answer(rt, task, att, sem)
                     rt.put_verdict(ctx, verdict)
-                return att, verdict
+                return task.task_id, att, verdict
 
             try:
                 got = await asyncio.gather(*[one(t, i) for t in tasks for i in range(inp.n_attempts)])
@@ -62,10 +72,11 @@ class Student:
         passed: dict[str, list[bool]] = {}
         for g in got:  # ordered by task, then sample index
             if g is not None:
-                attempts.setdefault(g[0].task_id, []).append(g[0].attempt_id)
-                passed.setdefault(g[0].task_id, []).append(g[1].passed)
+                tid, att, verdict = g
+                attempts.setdefault(tid, []).append(att.attempt_id)
+                passed.setdefault(tid, []).append(verdict.passed)
         out = {
-            "gen": ctx.gen, "task_set_ref": inp.task_set_ref, "ckpt": ctx.parent_ckpt, "model": model,
+            "gen": ctx.gen, "task_set_ref": inp.task_set_ref, "ckpt": student, "model": model,
             "n_attempts_per_task": inp.n_attempts, "attempts": attempts, "passed": passed,
             "p_s": {tid: sum(v) / len(v) for tid, v in passed.items()},
             "n_failed_requests": n_failed,
