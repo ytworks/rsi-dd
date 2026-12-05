@@ -250,6 +250,10 @@ def inference_seeds(seed: int, n: int) -> list[int]:
 
 TARGET = "standard"  # the suite of the target domains: the gate generator's domains, which the gate promotes on
 RETENTION = "retention"  # general retention: the gate halves of the fetched public benchmarks (rsi.eval.public_veto)
+# A run configuration with a target domain (`domain:`, docs/DOMAINS.md): the operator's evaluation items of its
+# gate role (rsi.domain.bench), answered through the domain family's tool loop and scored by its scorer. It is
+# then the target column of the per-model table; "standard" stays as general ability.
+DOMAIN = "domain"
 
 
 @dataclass(frozen=True)
@@ -283,10 +287,11 @@ def sizes_json(sizes: Sizes) -> dict:
 
 
 def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = frozenset(), *,
-                bench_root: str | None = None) -> tuple[dict, dict]:
+                bench_root: str | None = None, domain_items: Sequence[Any] | None = None) -> tuple[dict, dict]:
     """(suite -> tasks, information about the draw). Standard items avoid the prompts in `exclude`.
     With `sizes.retention` the RETENTION suite holds the public benchmarks' gate halves found under
-    `bench_root` (default: the fetched ones); when there is none, `info["retention"]` says why."""
+    `bench_root` (default: the fetched ones); when there is none, `info["retention"]` says why.
+    `domain_items`: the target domain's gate items (`rsi.domain.bench`), the DOMAIN suite."""
     from rsi.pipeline.evaluate import (
         fresh_gate,  # the gate's own generator and ledger rules
     )
@@ -314,6 +319,10 @@ def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = fr
             out[RETENTION] = vp.all_items
         else:
             info[RETENTION]["not_measured"] = "no public benchmark is available to the evaluation"
+    if domain_items is not None:
+        out[DOMAIN] = sorted(domain_items, key=lambda it: it.item_id)
+        info[DOMAIN] = {"benchmark": out[DOMAIN][0].benchmark if out[DOMAIN] else None,
+                        "items": len(out[DOMAIN]), "clusters": len({it.cluster for it in out[DOMAIN]})}
     info["n_items"] = {s: len(t) for s, t in out.items()}
     return out, info
 
@@ -323,6 +332,10 @@ def suite_budget(suite: str, standard: InferenceConfig, sizes: Sizes) -> dict:
     if suite == RETENTION:
         return {"suite": suite, "request": standard.model_dump(mode="json"), "max_api_calls": 1,
                 "max_tokens_per_episode": standard.max_tokens, "items": "gate halves of the public benchmarks"}
+    if suite == DOMAIN:
+        return {"suite": suite, "request": standard.model_dump(mode="json"),
+                "items": "the target domain's evaluation items (gate role); a procedure item is a tool-calling "
+                         "episode with the tool-call cap of its procedure"}
     return budget(suite, standard, max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
 
 
@@ -484,7 +497,7 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
             return
         before, kept = _usage(client), False
         try:
-            if suite == RETENTION:  # public benchmark items, scored by their own adapters
+            if suite in (RETENTION, DOMAIN):  # benchmark items, scored by their own adapters
                 from rsi.eval.benchmarks.runner import evaluate_bench
 
                 res = await evaluate_bench(client, chunk, standard, seeds, m.ckpt, concurrency=min(concurrency, 64))
@@ -530,13 +543,13 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
 def run_common(models: Sequence[Model], *, seed: GateSeed, exclude: set[str] | frozenset[str], sizes: Sizes,
                standard: InferenceConfig, out_dir: Path, serving: Serving, client_factory: Callable[[str], Any],
                manifest: Mapping[str, Any], concurrency: int = 256,
-               bench_root: str | None = None) -> dict[str, dict[str, list]]:
+               bench_root: str | None = None, domain_items: Sequence[Any] | None = None) -> dict[str, dict[str, list]]:
     """Draw the items of `seed`, write the manifest (refusing a directory that holds another evaluation)
     and evaluate. The seed itself is not written; the manifest has its commitment."""
     labels = [m.label for m in models]
     if len(set(labels)) != len(labels):
         raise ValueError("model labels must be unique")
-    items, info = build_items(seed.seed, sizes, exclude, bench_root=bench_root)
+    items, info = build_items(seed.seed, sizes, exclude, bench_root=bench_root, domain_items=domain_items)
     seeds = inference_seeds(seed.seed, sizes.inference_seeds)
     full = {**manifest, "commitment": seed.commitment, "inference": standard.model_dump(mode="json"),
             "budgets": {s: suite_budget(s, standard, sizes) for s in items},
@@ -641,7 +654,9 @@ def model_table(manifest: Mapping[str, Any], suites: Mapping[str, Any]) -> dict:
         meas = {s: b["measures"][label] for s, b in suites.items() if label in b["measures"]}
         row: dict[str, Any] = {k: m[k] for k in ("arm", "train_seed", "run", "driver", "status", "gen", "candidate")
                                if m.get(k) is not None}
-        row["target_accuracy"] = (meas.get(TARGET) or {}).get("accuracy")
+        row["target_accuracy"] = (meas.get(DOMAIN if DOMAIN in suites else TARGET) or {}).get("accuracy")
+        if DOMAIN in suites:
+            row["general_accuracy"] = (meas.get(TARGET) or {}).get("accuracy")
         row["retention_accuracy"] = (meas.get(RETENTION) or {}).get("accuracy")
         for metric in COST_METRICS:
             row[metric] = {s: x[metric]["mean"] for s, x in meas.items()}
@@ -657,7 +672,8 @@ def model_table(manifest: Mapping[str, Any], suites: Mapping[str, Any]) -> dict:
         retention = f"not measured: {info.get('not_measured', 'no item')}"
     else:
         retention = "not requested (common_eval.retention is off)"
-    return {"target_suite": TARGET if TARGET in suites else None, "retention": retention, "rows": rows}
+    target = DOMAIN if DOMAIN in suites else (TARGET if TARGET in suites else None)
+    return {"target_suite": target, "retention": retention, "rows": rows}
 
 
 # ================================================================ experiments
@@ -1005,7 +1021,8 @@ def _experiment_cmd(a: argparse.Namespace) -> int:
     concurrency = int(os.environ.get("RSI_MAX_CONCURRENCY") or 256)
     factory = _client_factory(serving.urls, concurrency)
     results = run_common(models, seed=seed, exclude=exclude, sizes=sizes, standard=standard, out_dir=out_dir,
-                         serving=serving, client_factory=factory, manifest=manifest, concurrency=concurrency)
+                         serving=serving, client_factory=factory, manifest=manifest, concurrency=concurrency,
+                         domain_items=domain_items(cfg))
     report = build_report(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")), results,
                           alpha=a.alpha, n_boot=a.n_boot)
     _write(out_dir / "report.json", json.dumps(report, indent=1, sort_keys=True).encode())
@@ -1013,6 +1030,26 @@ def _experiment_cmd(a: argparse.Namespace) -> int:
                                             "complete": not missing}, indent=1).encode())
     print(json.dumps(_headline(report), indent=1))
     return 0
+
+
+def domain_items(cfg: Any, package_dir: Any = None, profile: Any = None) -> list | None:
+    """The gate items of the run configuration's target domain (registered from its evaluation package:
+    the local one, or `package_dir` in the eval box), None without a domain. `CompareError` when the run
+    has a domain whose package cannot be read here."""
+    if getattr(cfg, "domain", None) is None:
+        return None
+    from rsi.eval.benchmarks import target
+    from rsi.orchestrator.config import ConfigError
+    from rsi.pipeline.runtime import load_domain_benchmark
+
+    try:
+        name = load_domain_benchmark(cfg, package_dir, profile)
+    except ConfigError as e:
+        raise CompareError(str(e)) from e
+    if name is None:
+        raise CompareError("the target domain's evaluation package is not readable here; import it (`rsi domain "
+                           "import`, with --to-box for an isolated experiment)")
+    return target.gate_items(name)
 
 
 # ================================================================ experiments in the eval box
@@ -1041,6 +1078,7 @@ def _write_request(exp: str, cfg: Any, runs: Sequence[ArmRun], sizes: Sizes, top
                        "ckpt": r.ckpt, "served_hash": r.served_hash, "path": path, "driver": r.driver,
                        "gpu_s": r.gpu_s})
     request = {"v": REQUEST_VERSION, "experiment": exp, "config": result_config(cfg), "models": models,
+               "domain": cfg.domain_pin() if cfg.domain is not None else None,
                "sizes": {k: v for k, v in sizes_json(sizes).items() if k != "max_tool_calls"},
                "arms": arms, "complete": complete, "missing": missing, "arms_trained_at_another_inference": other,
                "replica_urls": urls}
@@ -1098,14 +1136,22 @@ def box_common(store: Any, request: Mapping[str, Any], *, serving: Any, client_f
         info["candidate"] = e.get("ckpt")
         exclude |= box_earlier_gate_prompts(store, run, int(e["gen"]) + 1)
         entries.append((run, e, info))
-    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), base_model, entries)
+    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), base_model, entries, request)
+    dom_items = None
+    if cfg.domain is not None:  # the target domain's gate items from the box's own package (the request's version)
+        from rsi.eval.benchmarks import target
+        from rsi.pipeline.evaluate import box_domain_benchmark
+        from rsi.pipeline.runtime import load_domain_benchmark
+
+        dom_items = target.gate_items(box_domain_benchmark(store, request, cfg, load_domain_benchmark))
     hashes = sorted({a.sha256 for a in admitted.values()})
     seed = common_seed({"experiment": exp, "base_model": base_model, "served": hashes}, secret=store.secret())
     out_dir = store.dir("common_eval", exp, seed.commitment[:16])
     manifest = {"kind": "experiment", "experiment": exp, "seed_kind": "box",
                 **{k: request.get(k) for k in ("complete", "missing", "arms", "arms_trained_at_another_inference")}}
     report = _box_evaluate(store, cfg, models, admitted, request, seed=seed, exclude=exclude, out_dir=out_dir,
-                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency)
+                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency,
+                           domain_items=dom_items)
     name = outbox_name(exp)
     store.export(name, report)
     return report, name
@@ -1121,7 +1167,8 @@ def _box_spec(cfg: Any, spec: Any) -> Any:
 
 
 def _box_models(store: Any, serving: Any, spec: Any, base_model: str,
-                entries: Sequence[tuple[str, Mapping[str, Any], dict]]) -> tuple[list[Model], dict[str, Any]]:
+                entries: Sequence[tuple[str, Mapping[str, Any], dict]],
+                request: Mapping[str, Any] | None = None) -> tuple[list[Model], dict[str, Any]]:
     """The base model and every `(label, request entry, info)` as the box serves it: an entry without
     `path` is the base model; one with is admitted as the box's own checked copy, whose sha256 must be the
     `served_hash` its run registered at BUILD. Returns (models, served name -> Admitted)."""
@@ -1137,6 +1184,12 @@ def _box_models(store: Any, serving: Any, spec: Any, base_model: str,
         src = Path(e["path"]).resolve()
         if home == src or home in src.parents:
             raise iso.IsolationError("an adapter path inside the eval home is not a candidate")
+        if request is not None and request.get("domain") is not None:  # rsi.serve.binding: never another domain's
+            from rsi.pipeline.evaluate import adapter_binding_problems
+
+            bad = adapter_binding_problems(src, request, base_model)
+            if bad:
+                raise iso.IsolationError(f"{label}: {'; '.join(bad)}")
         adm = serving.admit(src, spec, base_model)
         if adm.sha256 != e.get("served_hash"):
             raise iso.IsolationError(f"{label}: the adapter file has sha256 {adm.sha256[:16]}, its run registered "
@@ -1151,7 +1204,7 @@ def _box_models(store: Any, serving: Any, spec: Any, base_model: str,
 def _box_evaluate(store: Any, cfg: Any, models: Sequence[Model], admitted: dict[str, Any],
                   request: Mapping[str, Any], *, seed: GateSeed, exclude: set[str], out_dir: Path,
                   manifest: Mapping[str, Any], serving: Any, client_factory: Callable[[str], Any],
-                  concurrency: int) -> dict:
+                  concurrency: int, domain_items: Sequence[Any] | None = None) -> dict:
     """`run_common` inside the box at the pinned configuration's standard inference, and the aggregate
     report: what may leave the box."""
     from rsi.eval import isolation as iso
@@ -1162,7 +1215,8 @@ def _box_evaluate(store: Any, cfg: Any, models: Sequence[Model], admitted: dict[
     results = run_common(models, seed=seed, exclude=exclude, sizes=sizes,
                          standard=cfg.inference.standard.to_inference_config(), out_dir=out_dir,
                          serving=_BoxGroups(serving, admitted, cfg.base_model), client_factory=client_factory,
-                         manifest=manifest, concurrency=concurrency, bench_root=iso.bench_root_for_box(store))
+                         manifest=manifest, concurrency=concurrency, bench_root=iso.bench_root_for_box(store),
+                         domain_items=domain_items)
     full = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     report = build_report(full, results)
     report |= {"per_item": "kept in the eval box", "n_items": full["items"]["n_items"],
@@ -1172,6 +1226,8 @@ def _box_evaluate(store: Any, cfg: Any, models: Sequence[Model], admitted: dict[
                                                  "candidate", "driver", "gpu_s")} for m in full["models"]]}
     if RETENTION in full["items"]:
         report["retention_items"] = full["items"][RETENTION]
+    if DOMAIN in full["items"]:
+        report["domain_items"] = full["items"][DOMAIN]
     return report
 
 

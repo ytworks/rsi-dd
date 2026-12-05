@@ -169,3 +169,59 @@ def test_a_run_configuration_with_a_domain_registers_its_package_and_suite(tmp_p
         "gate": cfg.benchmark_eval.gate.model_copy(update={"required": [
             yaml.safe_load("{name: own, benchmarks: [domain-struct_convert], min_items: 3}")]})})})
     assert [target.suite_from(s).name for s in target.configured_suites(cfg2)] == ["own"]
+
+
+def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_target(tmp_path):
+    """Dev instruction 1/2 step 5: every arm and the base model on the same domain items, same seeds and
+    conditions; the domain is the target column of the per-model table, the procedural suite general ability."""
+    from rsi.eval import compare as cmp
+
+    profile, d = package(tmp_path, "ja_procedures")
+    name = bench.register(profile, d).name
+    items = target.gate_items(name)
+    right = {it.prompt: cite(it.payload.verifier_spec) for it in items}
+
+    class Solver:
+        def __init__(self, model):
+            self.model, self.calls = model, []
+
+        async def complete(self, *, task_id, prompt, config, seed, role=None, level=0, ckpt="", messages=None,
+                           tools=None):
+            from rsi.store.schemas import Attempt, Role
+
+            self.calls.append(task_id)
+            if prompt not in right:  # a procedural standard item
+                text = "Answer: 0"
+            else:
+                text = right[prompt] if self.model == "rsi-cand" else "回答: わからない | 出典: x 第1版 | 根拠: 「x」"
+            return Attempt(attempt_id=f"{self.model}:{task_id}:{seed}", task_id=task_id, ckpt=ckpt, role=Role.student,
+                           config=config, level=level, text=text, n_api_calls=1, out_tokens=20, wall_s=0.1,
+                           gpu_s=0.1, seed=seed)
+
+        async def aclose(self):
+            pass
+
+    served = {"http://r/v1": {"base"}}
+    serving = cmp.Serving(("http://r/v1",), "base", max_loras=2, list_models=lambda u: sorted(served[u]),
+                          load=lambda u, n, p: served[u].add(n), unload=lambda u, n: served[u].discard(n))
+    models = [cmp.Model(cmp.BASE_LABEL, "base", "base", None, {"status": "base"}),
+              cmp.Model("a-s0", "rsi-cand", "cand", "/ckpt/cand", {"arm": "a", "train_seed": 0, "status": "candidate"})]
+    sizes = cmp.Sizes(items_per_domain=1, inference_seeds=2, suites=("standard",))
+    seed = cmp.common_seed({"experiment": "X", "served": ["h"]})
+    clients = {}
+    results = cmp.run_common(models, seed=seed, exclude=set(), sizes=sizes, standard=STD, out_dir=tmp_path / "ce",
+                             serving=serving, client_factory=lambda m: clients.setdefault(m, Solver(m)),
+                             manifest={"kind": "experiment", "experiment": "X", "arms": {"a": {"control": True}}},
+                             domain_items=items)
+    assert set(results) == {"standard", cmp.DOMAIN}
+    dom = results[cmp.DOMAIN]
+    assert len(dom["a-s0"]) == len(dom[cmp.BASE_LABEL]) == 2 * len(items)
+    assert all(r.correct for r in dom["a-s0"]) and not any(r.correct for r in dom[cmp.BASE_LABEL])
+    assert any("wrong_source" in r.flags or "should_abstain" in r.flags for r in dom[cmp.BASE_LABEL])
+    manifest = json.loads((tmp_path / "ce" / "manifest.json").read_text())
+    assert manifest["items"][cmp.DOMAIN]["items"] == len(items)
+    report = cmp.build_report(manifest, results, n_boot=200)
+    table = report["table"]
+    assert table["target_suite"] == cmp.DOMAIN
+    assert table["rows"]["a-s0"]["target_accuracy"] == 1.0 and table["rows"][cmp.BASE_LABEL]["target_accuracy"] == 0.0
+    assert "general_accuracy" in table["rows"]["a-s0"]
