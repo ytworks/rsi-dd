@@ -84,18 +84,78 @@
 - 初回はハブから追加カーネル（`kernels-community/mamba-ssm`）を取得するため、`HF_HUB_OFFLINE=1` では失敗する。
 - ピークVRAMは、Unsloth が「空きVRAMに収まる層は勾配チェックポイントの再計算を省く」設定のため空きに応じて膨らむ。最小値ではない。16-bit LoRA の 88.57 GB は96GBに対して余裕が小さく、長い系列や教師・生徒の2回forward（OPSD）では `UNSLOTH_GC_KEEP_LAYERS=0` などでの調整が要る。
 
+## 学習 → 配信の経路（BUILD）
+
+| 経路 | 結果 |
+|---|---|
+| attention のみの LoRA → 名前変換 → vLLM `--enable-lora --lora-modules` | ✅ **通った**。NVFP4 のベースにアダプタを載せ、同じサーバーでアダプタ付きは学習させた合言葉を答え、ベースは答えない。アダプタは r=16 で 35MB |
+| 16-bit マージ（52.8GB）→ vLLM | ❌ vLLM が拒否: `BF16 expert weights are not supported; the Inkling2 experts are NVFP4 / MXFP8` |
+| Unsloth の NVFP4 書き出し | ❌ `FP8/FP4 compressed-tensors export is not available for this model`（llm-compressor が transformers ≤ 4.57.6 までしか対応しない） |
+| expert を含む LoRA（1.6GB）→ vLLM | ❌ そのままでは不可。vLLM 側は expert LoRA の実装を持つが、テンソルの形（expert ごとの3次元）が Unsloth の出力と違い、かつ BF16 の expert を要求する |
+
+- アダプタの名前の違い: Transformers は `self_attn.q_proj.linear` など、vLLM はチェックポイントの名前（`model.llm.layers.N.attn.wq_du` など）を期待する。形状は一致するため `rsi/train/adapter_convert.py` で名前だけ付け替える。
+- LoRA 付きの vLLM は起動に約20分かかった（LoRA なしは約6分）。
+- チャットテンプレートは effort を system 行（`Thinking effort level: 0.9`）として埋め込む。
+
+## 推論予算と精度（自動生成の数学50問 × seed 4 = 200件、出力上限 24,000 トークン）
+
+答は総当たりで算出。打ち切り（上限到達）は不正解に数える。各行 n=200 で、正解率の標準誤差は約3pt。
+
+| モデル | effort | 正解率 | 平均出力トークン | 打ち切り | tok/s（同時200本） |
+|---|---|---|---|---|---|
+| Inkling 2 Mini | none | 0.845 | 6,527 | 28 | 1,583 |
+| Inkling 2 Mini | low | 0.865 | 4,104 | 4 | 1,460 |
+| Inkling 2 Mini | medium | 0.840 | 6,356 | 25 | 1,577 |
+| Inkling 2 Mini | high | 0.780 | 8,643 | 43 | 1,696 |
+| varloop 1パス | low | 0.595 | 10,312 | 61 | 3,350 |
+| varloop 1パス | medium | 0.585 | 11,120 | 64 | 3,474 |
+| varloop 1パス | max | 0.655 | 11,401 | 63 | 3,552 |
+| varloop 3パス | low | 0.745 | 7,027 | 35 | 1,554 |
+| varloop 3パス | medium | 0.805 | 7,476 | 36 | 1,629 |
+| varloop 3パス | max | 0.765 | 9,061 | 47 | 1,699 |
+| varloop 5パス | low | 0.790 | 6,974 | 28 | 1,050 |
+| varloop 5パス | medium | 0.795 | 7,725 | 33 | 1,096 |
+
+（Inkling の max と varloop 5パスの max は計測中。）
+
+- **effort を上げても正解率は上がっていない。** Inkling 2 Mini は low が最も高く、high は出力が倍に増えて打ち切りが増え、むしろ下がった。出力上限つきでは「effort を上げた同一モデル」は教師にならない。教師は多サンプル＋検証器選択と自己修正で作る必要がある（E1 で確認する）。
+- **パス数は効く。** varloop は 1パス 0.59〜0.66、3パス 0.75〜0.81、5パス 0.79〜0.80。1→3 の差が大きく、3→5 はほぼ頭打ちで、速度は 5パスで約3分の2に落ちる。「3パス教師 → 1パス生徒」には蒸留する差があり、1パスは約2倍速い。
+
+## ベースライン（E0 の初回、手続き生成 dev 分割）
+
+`scripts/run_eval.py`。198問 × seed 3 = 594件、Inkling 2 Mini、effort medium、出力上限 16,000。
+
+| | 正解率 |
+|---|---|
+| 全体 | 0.754 |
+| 難易度 0 / 1 / 2 | 0.949 / 0.773 / 0.540 |
+| algo_trace / combinatorics / sequences | 0.889 / 0.880 / 0.778 |
+| big_arithmetic / number_theory | 0.627 / 0.619 |
+
+平均出力 6,554 トークン、打ち切り 114件（19%）、GPU 1枚で34分。難易度と領域で差が出ており、改善を測る余地がある。信頼区間は未算出。
+
+## 計画（docs/PLAN.md）からの変更点
+
+| 計画 | 実際 | 理由 |
+|---|---|---|
+| GPU 4枚 | 8枚ある。当面は計画どおり4枚相当の予算で設計し、残りは並行実験に使う | 実機確認 |
+| 標準推論 `reasoning_effort: 0.7` | API は名前のみ。`medium` を使う | vLLM が数値を拒否 |
+| LoRA 対象は attention＋expert を比較 | **既定は attention のみ**。expert は配信経路ができるまで保留 | expert を含むと vLLM で配信できない |
+| BUILD はマージ → NVFP4 再量子化 | アダプタの名前変換のみ。ベース重みは変えず、世代はアダプタで表す | マージ後の配信ができない。量子化誤差の蓄積も起きない |
+| 教師の第1段は effort 0.99 単発 | effort 引き上げ単独は教師として採用しない見込み（E1 で判定） | 上の計測 |
+| サンドボックスは nsjail | bubblewrap | コンテナ内の非特権ユーザーで動作を確認できた |
+
 ## 未実施（GPUが必要）
 
-- ⏳ 4レプリカ同時起動、同時256本超でのスループット上限、DSpark 有無の差
+- ⏳ 4レプリカ同時起動、DSpark 有無の差
 - ⏳ 並行バッチ下での同一seedの再現性
-- ⏳ LoRA アダプタの動的ロード（vLLM）
-- ⏳ `TML-d24-varloop-research`（重みは取得済み）のパス数指定、Unsloth／PEFT でのロード
+- ⏳ expert LoRA を vLLM の形式に変換して配信できるか
 - ⏳ Transformers のフックでパス別 logit を取得できるか（LoopCD 用）
-- ⏳ 学習後のアダプタをマージして NVFP4 に書き出し、vLLM で配信できるか
+- ⏳ varloop の Unsloth／PEFT でのロードと学習
 - ⏳ 長い系列・大きいバッチでの学習VRAMと `t_step`
 
 ## 未実施（GPU不要）
 
 - ⏳ Acceptable Use Policy 本文の確認
 - ⏳ Terminal-Bench 2.0 の採点に LLM が要るか
-- ⏳ nsjail のビルドと red-team テスト
+- ✅ サンドボックス（bubblewrap）と red-team テスト
