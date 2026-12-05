@@ -1,0 +1,19 @@
+# 学習用イメージ。Unsloth の公式ガイドは必要バージョンを明記していないため、
+# ここでは最新を入れ、Phase 0 で動作確認した版を requirements-train.lock に固定する。
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git curl make build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG UID=1000
+ARG GID=1000
+RUN groupadd -g ${GID} rsi && useradd -m -u ${UID} -g ${GID} rsi
+
+RUN pip install --no-cache-dir unsloth trl peft datasets
+
+WORKDIR /workspace
+COPY pyproject.toml ./
+COPY rsi ./rsi
+RUN pip install --no-cache-dir -e ".[dev]"
+
+USER rsi

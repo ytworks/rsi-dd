@@ -1,0 +1,87 @@
+# RSI 実行環境。すべてのデータは ${RSI_DATA_ROOT}（既定 /mnt/nvme/rsi-dd）に置く。
+# 使い方は Makefile を参照。
+name: rsi
+
+x-vllm: &vllm
+  # Inkling 2 Mini は vLLM 0.35.0 リリースまで nightly が必要（公式レシピ）。
+  # 再現性のため、Phase 0 で動作確認した digest に固定すること（.env の VLLM_IMAGE）。
+  image: ${VLLM_IMAGE:-vllm/vllm-openai:nightly}
+  profiles: ["serve"]
+  ipc: host
+  # 公式レシピは --privileged を指定している。必要性は未確認のため既定は無効にし、
+  # 起動に失敗する場合のみ .env で VLLM_PRIVILEGED=true にする。
+  privileged: ${VLLM_PRIVILEGED:-false}
+  environment:
+    HF_HOME: /hf
+    HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+  volumes:
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+  command:
+    - ${RSI_MODEL:-thinkingmachines/Inkling-2-Mini}
+    - --tensor-parallel-size=1
+    - --reasoning-parser=inkling
+    - --tool-call-parser=inkling
+    - --enable-auto-tool-choice
+    - --seed=0
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+    interval: 20s
+    timeout: 5s
+    retries: 60
+    start_period: 300s
+
+x-gpu: &gpu
+  driver: nvidia
+  capabilities: [gpu]
+
+services:
+  # GPU 1枚に TP1 のレプリカを1つ（レシピが TP1 を推奨）。ポートは 8000〜8003。
+  vllm0:
+    <<: *vllm
+    ports: ["127.0.0.1:8000:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["0"]}]}}}
+  vllm1:
+    <<: *vllm
+    ports: ["127.0.0.1:8001:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["1"]}]}}}
+  vllm2:
+    <<: *vllm
+    ports: ["127.0.0.1:8002:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["2"]}]}}}
+  vllm3:
+    <<: *vllm
+    ports: ["127.0.0.1:8003:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["3"]}]}}}
+
+  # 学習（Unsloth / PEFT / TRL）。使うGPUは TRAIN_GPUS で指定。
+  train:
+    profiles: ["train"]
+    build: {context: .., dockerfile: docker/Dockerfile.train}
+    image: rsi-train:local
+    ipc: host
+    environment:
+      HF_HOME: /hf
+      RSI_DATA_ROOT: /data
+    volumes:
+      - ..:/workspace
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
+    working_dir: /workspace
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRAIN_GPUS:-0}"]}]}}}
+    command: ["sleep", "infinity"]
+
+  # GPU不要の開発・テスト・モデル取得用。
+  dev:
+    profiles: ["dev"]
+    build: {context: .., dockerfile: docker/Dockerfile.dev}
+    image: rsi-dev:local
+    environment:
+      HF_HOME: /hf
+      RSI_DATA_ROOT: /data
+    volumes:
+      - ..:/workspace
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
+    working_dir: /workspace
+    network_mode: host
+    command: ["sleep", "infinity"]

@@ -1,0 +1,15 @@
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git curl make \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG UID=1000
+ARG GID=1000
+RUN groupadd -g ${GID} rsi && useradd -m -u ${UID} -g ${GID} rsi
+
+WORKDIR /workspace
+COPY pyproject.toml ./
+COPY rsi ./rsi
+RUN pip install --no-cache-dir -e ".[dev]"
+
+USER rsi
