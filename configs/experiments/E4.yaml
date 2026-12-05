@@ -4,7 +4,7 @@ phase: 3
 hypothesis: Training the revision role first (Revision-SD), then distilling on-policy, beats OPSD alone.
 control: E3 - OPSD without the revision phase.
 independent_variables:
-  - {name: what is trained, values: [opsd, srt], key: strategy.train.params.loss}
+  - {name: what is trained, values: [opsd, srt, srt_then_opsd], key: strategy.train.params.loss}
   - {name: steps between teacher syncs, values: [100, 200, 400], key: strategy.train.params.steps_per_round}
 metrics: [paired gate difference against E3, self-correction success rate of the teacher ladder level 3]
 budget_gpu_hours: 200
@@ -21,9 +21,8 @@ arms:
     description: SD-Zero phase 1 alone - generation and revision examples from the student's failed answers, the verifier's feedback and the verified solution.
     overrides: [strategy.train.params.loss=srt]
   two-phase:
-    description: Phase 1 (srt), then the OPSD rounds from its result.
+    description: Phase 1 (srt), then the OPSD rounds from its result; the rounds' teacher is the adapter the generation started from.
     overrides: [strategy.train.params.loss=srt_then_opsd, strategy.train.params.steps_per_round=200]
-    needs: ["train.params.loss=srt_then_opsd in rsi/pipeline/train.py (it has sft_then_opsd and srt, not their combination)"]
   opsd-sync100:
     overrides: [strategy.train.params.loss=opsd, strategy.train.params.steps_per_round=100, strategy.train.params.rounds=6]
   opsd-sync400:

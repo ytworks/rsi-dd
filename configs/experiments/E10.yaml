@@ -19,13 +19,21 @@ arms:
     description: The parent on the dev split (the edit loop grades every candidate against it on hidden items of its own).
     args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "{seed}", --n-per-template, "30",
            --effort, "0.7", --out, "/data/runs/{run}.jsonl"]
+  # scripts/run_selfwrite.sh sequences the steps of scripts/run_selfwrite.py in their containers
+  # (review / propose / grade on the replicas, extract / build in the training image on $RSI_TRAIN_GPU)
+  # until the loop's own stop rule fires: three generations in a row without an accepted edit.
+  # It loads adapters into the replicas it is given, so those must not serve a pipeline run meanwhile.
   edit-k4-r4:
-    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "4", --max-rank, "4"]
-    needs: &edit ["a host driver for rsi.edit (review and grade on the replicas, extract and build in the training image): scripts/run_edit.sh does not exist"]
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "4", --max-rank, "4"]
   edit-k8-r4:
-    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "8", --max-rank, "4"]
-    needs: *edit
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "8", --max-rank, "4"]
   edit-k4-r16:
-    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "4", --max-rank, "16"]
-    needs: *edit
-notes: rsi.edit is isolated from the pipeline by design (PLAN §2); it keeps its own run directory and never enters the main lineage.
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "4", --max-rank, "16"]
+analysis:
+  - "scripts/run_selfwrite.sh --run <run> --status: per generation the build status and the paired difference of every candidate, and the accepted ones"
+  - "<data root>/selfwrite/<run>/gen_NNN/record.json: full provenance (programs, sandbox and validation reports, grades, decision)"
+notes: >-
+  rsi.edit is isolated from the pipeline by design (PLAN §2); it keeps its own run directory and never
+  enters the main lineage. The GPU-hour budget is not enforced by the loop (it stops by its barren-generation
+  rule, or by --max-generations), and the sealed non-inferiority check of the final parent is not part of the
+  driver: run it by hand on the accepted adapter.

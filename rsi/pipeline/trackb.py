@@ -18,8 +18,9 @@ scripts/serve_trackb.sh), and every request has to go to the right group:
 every stage that knows nothing about Track B talks to the student-pass replicas. The other
 groups are in the `track_b` section of the configuration (configs/track_b.yaml).
 
-What is here, as functions for the stages to call (the stage files themselves do not know
-Track B; the call sites are listed in each section):
+What is here, as functions the stages call when the run's track is B (`ctx.track`; the call
+sites in rsi/pipeline/{train,build,teach,evaluate}.py and rsi/orchestrator/promoter.py are
+listed in each section; nothing else in those files knows Track B):
 
     configuration   `TrackBConfig`, `load_trackb_config`, `trackb_config`
     groups          `TrackB` (`group`, `resolve`, `client`, `serve`), `Endpoint`
@@ -76,7 +77,7 @@ from rsi.eval.promote import (
     PublicBenchBound,
     decide,
 )
-from rsi.orchestrator.config import ConfigError, RunConfig, StrategySpec, load_strategy
+from rsi.orchestrator.config import ConfigError, RunConfig, StrategySpec, load_config
 from rsi.orchestrator.stages import (
     BuildInput,
     BuildOutput,
@@ -273,29 +274,42 @@ def _read_yaml(path: Path) -> dict:
     return data
 
 
+def check_supported(run: RunConfig, tb: TrackBConfig) -> None:
+    """Combinations of settings that Track B cannot honour yet: `NotImplementedError` with the reason."""
+    ecfg = getattr(run, "eval", None)
+    if tb.eval.teacher_passes_check and ecfg is not None and ecfg.isolation.enabled:
+        raise NotImplementedError(
+            "Track B with eval.isolation.enabled: the eval box evaluates on the student-pass replicas only, and "
+            "the teacher-pass non-inferiority guard (track_b.eval.teacher_passes_check, PLAN E5) is not wired "
+            "into it (rsi.pipeline.evaluate box_run / BoxPromoter), so PROMOTE would decide without the guard. "
+            "Run Track B with eval.isolation.enabled: false, or give the guard up explicitly with "
+            "track_b.eval.teacher_passes_check: false")
+
+
+def check_run_config(run: RunConfig, where: str = "the run config") -> TrackBConfig:
+    """Checks of a run configuration that has a `track_b` section (`rsi.orchestrator.config.load_config`
+    calls this): the section's own schema, `track` is B, and `replicas.urls` are exactly the
+    student-pass group (the stages that do not know Track B use them)."""
+    tb = _validated(TrackBConfig, run.track_b, f"{where}: track_b")
+    if run.track != Track.b:
+        raise ConfigError(f"{where}: a `track_b` section needs `track: B`, got {run.track.value}")
+    if set(run.replicas.urls) != set(tb.urls(tb.student_passes)):
+        raise ConfigError(f"{where}: replicas.urls must be the replicas of the student-pass group "
+                          f"(track_b.replica_groups, passes = {tb.student_passes})")
+    check_supported(run, tb)
+    return tb
+
+
 def load_trackb_config(path: str | os.PathLike[str], data_root_override: str | None = None,
                        stage_set: str | None = None) -> TrackBSetup:
     """A Track B configuration file: the keys of the run config (`rsi.orchestrator.config.RunConfig`)
-    plus a `track_b` section. Checks beyond the two schemas: `track` is B, and `replicas.urls`
-    are exactly the student-pass group (the stages that do not know Track B use them)."""
+    with its `track_b` section, which must be there. The orchestrator's own loader reads the same
+    file (`check_run_config` runs inside it); this adds the parsed section."""
     p = Path(path)
-    data = _read_yaml(p)
-    section = data.pop("track_b", None)
-    if section is None:
+    if _read_yaml(p).get("track_b") is None:
         raise ConfigError(f"{p}: no `track_b` section")
-    if data_root_override is not None:
-        data["data_root"] = data_root_override
-    if stage_set is not None:
-        data["stage_set"] = stage_set
-    run = _validated(RunConfig, data, str(p))
-    run.promotion.resolve()
-    tb = _validated(TrackBConfig, section, f"{p}: track_b")
-    if run.track != Track.b:
-        raise ConfigError(f"{p}: a `track_b` section needs `track: B`, got {run.track.value}")
-    if set(run.replicas.urls) != set(tb.urls(tb.student_passes)):
-        raise ConfigError(f"{p}: replicas.urls must be the replicas of the student-pass group "
-                          f"(track_b.replica_groups, passes = {tb.student_passes})")
-    return TrackBSetup(run, load_strategy(p.parent / run.strategy), tb)
+    run, strategy = load_config(p, data_root_override, stage_set)
+    return TrackBSetup(run, strategy, trackb_config(run))
 
 
 def trackb_config(config: RunConfig) -> TrackBConfig:
@@ -358,9 +372,11 @@ class TrackB:
         if rt.config.track != Track.b:
             raise StageFailure(f"Track B stage logic was called in a track {rt.config.track.value} run")
         try:
-            return cls(rt, cfg or trackb_config(rt.config), client_factory)
+            cfg = cfg or trackb_config(rt.config)
         except ConfigError as e:
             raise StageFailure(str(e)) from e
+        check_supported(rt.config, cfg)  # also for settings that came through $RSI_TRACKB_CONFIG
+        return cls(rt, cfg, client_factory)
 
     def group_urls(self, passes: int) -> tuple[str, ...]:
         if passes == self.cfg.student_passes:
@@ -1176,6 +1192,11 @@ class MorePasses:
                                  reasoning_effort=self.reasoning_effort, max_tokens=self.max_tokens,
                                  max_parallel=self.max_parallel, sample=self._sample, feedback_fn=feedback_fn)
         return merge_results(res, more)
+
+    @property
+    def exceeded(self) -> BaseException | None:
+        """The budget refusal one of the level-5 clients met, if any (as `RecordingClient.exceeded`)."""
+        return next((c.exceeded for c in self._clients.values() if c.exceeded is not None), None)
 
     def raise_if_exceeded(self) -> None:
         for c in self._clients.values():

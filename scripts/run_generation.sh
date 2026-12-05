@@ -13,6 +13,19 @@
 # RSI_MAX_HOPS times, default 64). With the default strategy (loss = sft) TRAIN is one pass in the
 # train container, as the three steps above say.
 #
+# Track B (--config configs/track_b.yaml; the variable-loop checkpoint, rsi/pipeline/trackb.py): the
+# same three steps. --urls are the student-pass replicas, the other replica groups are in the
+# config's `track_b` section (scripts/serve_trackb.sh starts them; $RSI_TRACKB_TEACHER_URLS moves the
+# teacher-pass group). TEACH with LoopCD (track_b.teach.loopcd.enabled) generates in the train
+# container on the training GPU, so in step 1 the train container may run TEACH - and nothing else -
+# when that stage hands over. --restart-servers is for Track A only.
+#
+# Evaluation isolation: when the run's configuration has eval.isolation.enabled, EVAL and PROMOTE
+# are not done by step 3 but before it, through the eval box (scripts/eval_isolation.sh run: BUILD in
+# the dev container, the gate in the box, EVAL + PROMOTE applied from its report); step 3 then goes
+# on with META. The box takes both decisions in one pass, so --until EVAL also records PROMOTE.
+# With isolation off that script does nothing.
+#
 # Serving: the stages talk to vLLM replicas that are ALREADY RUNNING (--urls, or `replicas.urls`
 # of the config) and load the adapters they need into them at run time (POST
 # /v1/load_lora_adapter; see rsi/pipeline/runtime.py). The replicas must have been started with
@@ -127,20 +140,27 @@ run() { if [[ $DRY -eq 1 ]]; then { printf 'DRY:'; printf ' %q' "$@"; printf '\n
 # which one it is, so that a stage can ask for the other one (rsi/orchestrator/stages.py). TRAIN is
 # allowed in both: its sub-steps are split between them.
 CENV=(-e "RSI_CKPT_DIR=$CKPT_DIR" -e "RSI_CKPT_SERVE_PREFIX=$SERVE_PREFIX" -e "RSI_CONFIG=$CONF")
-# passed through when set: a fixed code version, and how many adapters a replica holds (--max-loras)
-for v in RSI_CODE_VERSION RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_VERIFY_CONCURRENCY; do
+# passed through when set: a fixed code version, how many adapters a replica holds (--max-loras), and
+# Track B's settings file and teacher-pass replicas (rsi/pipeline/trackb.py)
+for v in RSI_CODE_VERSION RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_VERIFY_CONCURRENCY RSI_TRACKB_CONFIG \
+         RSI_TRACKB_TEACHER_URLS; do
   if [[ -n "${!v:-}" ]]; then CENV+=(-e "$v=${!v}"); fi
 done
 DEV=("${COMPOSE[@]}" --profile dev run --rm -T "${CENV[@]}" -e "RSI_CONTAINER=dev"
      -e "RSI_ONLY_STATES=ANALYZE,PROPOSE,STUDENT,TEACH,VERIFY,SELECT,TRAIN,BUILD,EVAL,PROMOTE,META")
-TRAIN=("${COMPOSE[@]}" --profile train run --rm -T "${CENV[@]}" -e "RSI_CONTAINER=train" -e "RSI_ONLY_STATES=TRAIN")
+TRAIN=("${COMPOSE[@]}" --profile train run --rm -T "${CENV[@]}" -e "RSI_CONTAINER=train")
+# What the train container may run: TRAIN. Only during step 1 it is TEACH instead (Track B: LoopCD
+# generation); no stage of Track A hands over there, so the train container is not started in step 1.
+TRAIN_STATES=TRAIN
 RSI=(python -m rsi.cli --config "$CONF" --data-root "$ROOT")
 HANDOFF=75  # rsi.orchestrator.state_machine.EXIT_NEEDS_CONTAINER: the same command in the other container
 MAX_HOPS="${RSI_MAX_HOPS:-64}"
 
 # rsi_dev [--until STATE]: exit status 2 means the generation needs attention (and stops this script)
 rsi_dev() { run "${DEV[@]}" -e "RSI_REPLICA_URLS=$URLS" dev "${RSI[@]}" run --gen "$GEN" "$@"; }
-rsi_train() { TRAIN_GPUS="$TRAIN_GPU" run "${TRAIN[@]}" train "${RSI[@]}" run --gen "$GEN" "$@"; }
+rsi_train() {
+  TRAIN_GPUS="$TRAIN_GPU" run "${TRAIN[@]}" -e "RSI_ONLY_STATES=$TRAIN_STATES" train "${RSI[@]}" run --gen "$GEN" "$@"
+}
 
 # run_span CONTAINER [--until STATE]: `rsi run` starting in CONTAINER (dev | train), following a stage
 # that hands over (status 75) to the other container and back until the command ends otherwise.
@@ -267,6 +287,7 @@ if [[ "$PHASE" == done ]]; then log "nothing to do"; exit 0; fi
 if [[ "$PHASE" == pre || "$PHASE" == insufficient ]]; then
   if [[ $RESTART -eq 1 ]]; then serve_phase pre; fi
   until_arg=SELECT; if [[ $stop_rank -lt 6 ]]; then until_arg="$UNTIL"; fi
+  TRAIN_STATES=TEACH
   for pass in 1 2 3 4; do
     log "step 1 (pass $pass): ANALYZE..$until_arg"
     run_span "${WAITING:-dev}" --until "$until_arg"
@@ -277,6 +298,7 @@ if [[ "$PHASE" == pre || "$PHASE" == insufficient ]]; then
   if [[ $stop_rank -ge 6 && $DRY -eq 0 && "$PHASE" != train ]]; then
     echo "run_generation: generation $GEN is at '$PHASE' after step 1, expected 'train'" >&2; exit 2
   fi
+  TRAIN_STATES=TRAIN
 fi
 if [[ $stop_rank -le 6 ]]; then log "stopped after $UNTIL as requested"; exit 0; fi
 
@@ -298,6 +320,20 @@ if [[ $stop_rank -le 7 ]]; then log "stopped after TRAIN as requested"; exit 0; 
 # 3. BUILD (the adapter is converted already; load it into the replicas, check GET /models), EVAL,
 # PROMOTE, META. In the fallback the servers are restarted with the manifest's modules first.
 if [[ $RESTART -eq 1 ]]; then serve_phase eval; fi
+# With eval.isolation.enabled the gate is drawn and judged in the eval box, never in the dev
+# container: BUILD, the box, and EVAL + PROMOTE from its report happen here, and the `rsi run` below
+# finds them done. The script decides by the run's configuration and does nothing with isolation
+# off. Not while a stage is in the middle of a hand-over: the loop below finishes that one first.
+if [[ $stop_rank -ge 9 && -z "$WAITING" ]]; then
+  iso=(scripts/eval_isolation.sh run --gen "$GEN" --run "$RUN")
+  if [[ -n "$URLS" ]]; then iso+=(--urls "$URLS"); fi
+  if [[ $DRY -eq 1 ]]; then iso+=(--dry-run); fi
+  log "evaluation isolation: ${iso[*]}"
+  rc=0; "${iso[@]}" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    echo "run_generation: the isolated evaluation of generation $GEN ended with status $rc" >&2; exit "$rc"
+  fi
+fi
 log "step 3: BUILD..${UNTIL:-META}"
 if [[ -n "$UNTIL" ]]; then run_span "${WAITING:-dev}" --until "$UNTIL"; else run_span "${WAITING:-dev}"; fi
 

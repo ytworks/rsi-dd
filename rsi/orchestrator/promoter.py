@@ -1,4 +1,10 @@
-"""PROMOTE stage backed by `rsi.eval.promote.decide` (thresholds stay in rsi.eval)."""
+"""PROMOTE stage backed by `rsi.eval.promote.decide` (thresholds stay in rsi.eval).
+
+Track B (`ctx.track`): the decision on the student-pass results gets one more guard, the
+candidate's non-inferiority at the teacher pass count (PLAN E5; `rsi.pipeline.trackb.guard_promotion`,
+from the results EVAL left for this candidate). It fails closed: without those results the
+candidate is rejected.
+"""
 from __future__ import annotations
 
 import dataclasses
@@ -10,6 +16,7 @@ from rsi.eval.promote import PublicBenchBound, decide
 from rsi.orchestrator.config import PromotionPointer
 from rsi.orchestrator.stages import PromoteInput, PromoteOutput, StageContext
 from rsi.store.artifacts import ArtifactStore
+from rsi.store.schemas import Track
 
 
 def dump_results(results: list[ItemResult]) -> bytes:
@@ -34,6 +41,11 @@ class DecidePromoter:
         d = decide(load(inp.cand_results_ref), load(inp.parent_results_ref),
                    best_ancestor=load(inp.ancestor_results_ref) if inp.ancestor_results_ref else None,
                    public_bench=public, config=cfg)
+        if ctx.track == Track.b:
+            # imported here: the orchestrator does not depend on the stages
+            from rsi.pipeline import trackb
+
+            d = trackb.guard_promotion(self.artifacts, d, inp.cand_results_ref, config=cfg)
         blob = json.dumps(dataclasses.asdict(d), sort_keys=True).encode()
         if ctx.replay:
             (ctx.work_dir / "decision.json").write_bytes(blob)

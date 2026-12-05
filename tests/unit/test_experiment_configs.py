@@ -6,11 +6,22 @@ import pytest
 
 from rsi import cli
 from rsi.orchestrator.config import ConfigError, ExperimentSpec, experiments_dir, load_config, load_experiment
+from rsi.pipeline import trackb
+from rsi.pipeline import train as train_stage
 from rsi.pipeline.runconfig import derive
+from rsi.store.schemas import Track
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = REPO / "configs" / "base.yaml"
 IDS = [f"E{i}" for i in range(11)] + ["ablation"]
+# the arms today's pipeline cannot realise, and the file whose owner has to add the missing piece
+NEEDS = {("E2", "any-solution"): "rsi/pipeline/select.py", ("E3", "opsd-jsd"): "rsi.train.opsd"}
+
+
+def base_config(*arg_lists) -> Path:
+    """The run configuration a generation arm starts from: its `--config` argument, else configs/base.yaml."""
+    args = [w for words in arg_lists for w in words]
+    return REPO / args[args.index("--config") + 1] if "--config" in args else BASE
 
 
 def test_every_planned_experiment_has_a_file():
@@ -27,7 +38,8 @@ def test_experiment_loads_and_its_overrides_are_accepted(exp_id, tmp_path):
     assert any(a.control for a in arms.values())
     for name, arm in arms.items():
         overrides = list(spec.arm_overrides(name))
-        conf = derive(BASE, tmp_path / name, overrides)  # raises ConfigError for a key or value the loader rejects
+        # raises ConfigError for a key or value the loader rejects
+        conf = derive(base_config(spec.args, arm.args), tmp_path / name, overrides)
         cfg, strategy = load_config(conf)
         for item in overrides:  # and the value really arrived where the key points
             key, _, _ = item.partition("=")
@@ -38,7 +50,54 @@ def test_experiment_loads_and_its_overrides_are_accepted(exp_id, tmp_path):
     for v in spec.independent_variables:
         if v.key is not None:  # a variable that names a key names one the loader knows
             for value in v.values:
-                derive(BASE, tmp_path / "var", [f"{v.key}={json.dumps(value)}"])
+                derive(base_config(spec.args), tmp_path / "var", [f"{v.key}={json.dumps(value)}"])
+
+
+def test_only_the_listed_arms_are_left_out_and_say_precisely_why():
+    left = {(e, name): arm.needs for e in IDS for name, arm in load_experiment(e).all_arms().items() if arm.needs}
+    assert set(left) == set(NEEDS)
+    for key, where in NEEDS.items():
+        assert len(left[key]) == 1 and where in left[key][0]
+
+
+@pytest.mark.parametrize("exp_id", IDS)
+def test_runnable_generation_arms_are_understood_by_the_stages(exp_id, tmp_path):
+    """An arm without `needs` names only settings the stages implement: its loss and selection mode
+    are ones TRAIN has (Track A) or its `track_b` section is a valid Track B configuration whose loss
+    is a loop-SD loss (Track B)."""
+    spec = load_experiment(exp_id)
+    for name, arm in spec.all_arms().items():
+        if arm.needs or (arm.driver or spec.driver) not in ("generation", "lineage"):
+            continue
+        base = base_config(spec.args, arm.args)
+        cfg, strategy = load_config(derive(base, tmp_path / name, list(spec.arm_overrides(name))))
+        if cfg.track == Track.b:
+            tb = trackb.trackb_config(cfg)  # the section travels in the derived run config
+            plan = trackb.train_plan(tb, strategy, cfg.base_model)
+            assert plan.loss in trackb.LOSSES and not plan.notes, f"{exp_id}/{name}: {plan.notes}"
+            assert {s.passes for s in tb.steps()} <= {g.passes for g in tb.replica_groups}
+            assert cfg.replicas.urls == tb.urls(tb.student_passes)
+        else:
+            assert base == BASE and cfg.track_b is None
+            settings = train_stage.TrainSettings.from_spec(strategy)  # StageFailure for an unknown loss or mode
+            assert settings.loss in train_stage.LOSSES + train_stage.EXTRA_LOSSES
+
+
+def test_track_b_arms_carry_their_settings():
+    e5 = load_experiment("E5")
+    assert all("--config" in e5.args for _ in e5.all_arms()) and base_config(e5.args).name == "track_b.yaml"
+    cmd = cli.experiment_commands(e5, "teacher3", seeds=1)
+    assert cmd == [["host", "scripts/run_generation.sh", "--gen", "0", "--run", "E5-teacher3-s0", "--config",
+                    "configs/track_b.yaml", "--set", "strategy.train.params.loss=loop_sd", "--set",
+                    "strategy.select.min_experiences=1", "--set", "track_b.teacher_passes=3", "--set",
+                    "strategy.train.params.rounds=3"]]
+    assert len(cli.experiment_commands(e5)) == 9
+    e1 = load_experiment("E1")
+    for name in ("passes", "passes-k4", "passes5", "loopcd", "loopcd-w0.5", "loopcd-w2.0"):
+        (cmd,) = cli.experiment_commands(e1, name, seeds=1)
+        assert cmd[cmd.index("--until") + 1] == "VERIFY" and cmd[cmd.index("--config") + 1] == "configs/track_b.yaml"
+        assert ("track_b.teach.loopcd.enabled=true" in cmd) == name.startswith("loopcd")
+    assert "--config" not in cli.experiment_commands(e1, "L2-k8", seeds=1)[0]  # the Track A arms are as before
 
 
 def test_budgets_follow_the_plan():
@@ -82,8 +141,16 @@ def test_commands_of_an_experiment(monkeypatch):
     assert len(cli.experiment_commands(e2)) == 9 and len(cli.experiment_commands(e2, seeds=1)) == 3  # 3 runnable arms
     with pytest.raises(NotImplementedError, match="SELECT honouring"):
         cli.experiment_commands(e2, "any-solution")
+    blocked = e2.model_copy(update={"arms": {"only": e2.arms["any-solution"].model_copy(update={"control": True})}})
     with pytest.raises(NotImplementedError, match="no arm"):
-        cli.experiment_commands(load_experiment("E5"))
+        cli.experiment_commands(blocked)
+    e4 = cli.experiment_commands(load_experiment("E4"), "two-phase", seeds=1)[0]
+    assert "strategy.train.params.loss=srt_then_opsd" in e4
+    e7 = cli.experiment_commands(load_experiment("E7"), "random-0.5", seeds=1)[0]
+    assert "strategy.select.params.gradient_mode=random" in e7 and "strategy.select.params.fraction=0.5" in e7
+    e10 = cli.experiment_commands(load_experiment("E10"), "edit-k8-r4", seeds=2)
+    assert e10 == [["host", "scripts/run_selfwrite.sh", "--run", f"E10-edit-k8-r4-s{s}", "--urls", "http://h:1/v1",
+                    "--candidates", "8", "--max-rank", "4"] for s in (0, 1)]
     assert len(cli.experiment_commands(load_experiment("E3"), seeds=1)) == 6  # every arm but the JSD one
     with pytest.raises(ConfigError, match="no arm"):
         cli.experiment_commands(e2, "nope")

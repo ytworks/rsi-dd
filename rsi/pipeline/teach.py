@@ -26,6 +26,19 @@ The per-task token budget is the strategy's `teacher.b_max_tokens` (the stage in
 The cost policy and the pool come from the profile of this generation (`profile["state"]`,
 written by ANALYZE from the previous generation's results), so they are fixed for the whole
 generation: a generation without history starts every task at `start_level` and has no pool.
+
+Track B (`ctx.track`, `rsi.pipeline.trackb`): the ladder above runs on the student-pass replicas;
+a task it leaves unsolved goes on to ladder level 5 within the same token budget - the same
+weights with more loop passes, on the replica group of that pass count (`track_b.teach.more_passes`)
+- and what is still unsolved after that to LoopCD (`track_b.teach.loopcd`, off by default).
+LoopCD decodes in-process with torch, so with it enabled the stage works as sub-steps in two
+containers (`ctx.steps`, see `rsi.orchestrator.stages`):
+
+    ladder            [dev]    L1-L5 on every task; the summaries are recorded
+    loopcd.generate   [train]  LoopCD answers for the unsolved tasks, on the training GPU
+    (then, back in the dev image, their verification and the stage's output)
+
+scripts/run_generation.sh follows the hand-overs. Track A does none of this.
 """
 from __future__ import annotations
 
@@ -45,7 +58,15 @@ from rsi.pipeline.runtime import (
     verify_text,
     write_json_atomic,
 )
-from rsi.store.schemas import Attempt, Role, Task, Verdict, content_hash, derive_seed
+from rsi.store.schemas import (
+    Attempt,
+    Role,
+    Task,
+    Track,
+    Verdict,
+    content_hash,
+    derive_seed,
+)
 from rsi.teacher import search
 from rsi.teacher.cost_policy import CostPolicy
 from rsi.teacher.ladder import LadderPolicy, TeacherResult, solve
@@ -101,6 +122,10 @@ def _cache_name(task_id: str) -> str:
 class Teach:
     def __init__(self, rt: Runtime):
         self.rt = rt
+        if rt.config.track == Track.b:  # a Track B run without its settings stops here, before any stage has run
+            from rsi.pipeline import trackb
+
+            trackb.trackb_config(rt.config)
 
     def __call__(self, ctx: StageContext, inp: TeachInput) -> TeachOutput:
         rt = self.rt
@@ -127,8 +152,11 @@ class Teach:
         cost = cost_policy(policy, params, state)
         min_runs = int(params.get("cost_min_runs", 8))
         score_fn = search.visible_example_score if policy.max_level >= search.LEVEL else None
-        if todo:
-            rt.ensure_served([teacher])
+        l5 = None  # Track B: ladder level 5 (more loop passes) for what L1-L4 leave unsolved
+        if ctx.track == Track.b:
+            from rsi.pipeline import trackb
+
+            l5 = trackb.MorePasses(trackb.TrackB.open(rt), ctx)
         done_dir = ctx.work_dir / "teach"  # one summary per finished task: a rerun skips those
         done_dir.mkdir(parents=True, exist_ok=True)
 
@@ -160,10 +188,14 @@ class Teach:
                                       policy=dataclasses.replace(policy, start_level=start_level(task)),
                                       budget_tokens=inp.b_max_tokens, attempt_fn=attempt_fn,
                                       feedback_fn=family_for(task).feedback, score_fn=score_fn)
+                    if l5 is not None:
+                        res = await l5.extend(res, task, verify_fn, seed=ctx.seed, budget_tokens=inp.b_max_tokens,
+                                              feedback_fn=family_for(task).feedback)
                 for v in res.verdicts:
                     rt.put_verdict(ctx, v)
                 s = _summary(res, families[task.task_id], carried.get(task.task_id))
-                if (res.solved or res.n_errors == 0) and client.exceeded is None and not ctx.replay:
+                within = client.exceeded is None and (l5 is None or l5.exceeded is None)
+                if (res.solved or res.n_errors == 0) and within and not ctx.replay:
                     write_json_atomic(cache, s)
                 return s
 
@@ -171,15 +203,40 @@ class Teach:
                 out = await asyncio.gather(*[one(t) for t in todo])
             finally:
                 await client.aclose()
+                if l5 is not None:
+                    await l5.aclose()
             client.raise_if_exceeded()
+            if l5 is not None:
+                l5.raise_if_exceeded()
             return out
 
-        summaries = asyncio.run(main())
+        def run_ladder() -> list[dict]:
+            """The ladder on every task of `todo`: one summary each, in that order."""
+            if todo:
+                rt.ensure_served([teacher])
+                if l5 is not None:
+                    l5.prepare()
+            summaries = asyncio.run(main())
+            broken = [s for s in summaries if not s["solved"] and s["n_errors"] and not s["attempts"]]
+            if todo and len(broken) > len(todo) / 2:
+                raise StageFailure(f"every teacher request failed for {len(broken)} of {len(todo)} tasks; is the "
+                                   f"server at {rt.urls} up? Rerun to retry them.")
+            return summaries
+
+        if l5 is not None and l5.tb.cfg.teach.loopcd.enabled:
+            # LoopCD continues in the training image: the ladder's result is recorded as a sub-step, so the
+            # process there (and the one that verifies afterwards) reads it instead of asking the servers.
+            step = ctx.steps.run("ladder", lambda: {"task_ids": [t.task_id for t in todo], "summaries": run_ladder()},
+                                 container="dev")
+            if step["task_ids"] != [t.task_id for t in todo]:
+                raise StageFailure("the tasks of this TEACH differ from those its recorded ladder sub-step worked "
+                                   "on (the registry or the task families changed between the containers)")
+            summaries = step["summaries"]
+        else:
+            summaries = run_ladder()
         results = {t.task_id: s for t, s in zip(todo, summaries)}
-        broken = [tid for tid, s in results.items() if not s["solved"] and s["n_errors"] and not s["attempts"]]
-        if todo and len(broken) > len(todo) / 2:
-            raise StageFailure(f"every teacher request failed for {len(broken)} of {len(todo)} tasks; is the "
-                               f"server at {rt.urls} up? Rerun to retry them.")
+        if l5 is not None:
+            results = trackb.loopcd_teach(rt, ctx, todo, results, b_max_tokens=inp.b_max_tokens, tb=l5.tb)
         unsolved = sorted(tid for tid, s in results.items() if not s["solved"])
         starts: dict[str, int] = {}
         for s in results.values():
@@ -196,6 +253,15 @@ class Teach:
             "n_carried": len(carried), "n_carried_solved": sum(results[t]["solved"] for t in carried),
             "results": results,
         }
+        if l5 is not None:
+            cfg = l5.tb.cfg
+            out["track_b"] = {"student_passes": cfg.student_passes, "teacher_passes": cfg.teacher_passes,
+                              "teacher_weights": cfg.teacher_weights,
+                              "more_passes": [s.model_dump(mode="json") for s in cfg.steps()],
+                              "loopcd": cfg.teach.loopcd.enabled,
+                              "n_solved_at_level_5": sum(
+                                  s["solved"] and s["final_level"] == trackb.MORE_PASSES_LEVEL
+                                  for s in results.values())}
         return TeachOutput(
             attempt_set_ref=rt.put_json(ctx, "teacher_attempts.json", out), n_attempted=len(todo),
             n_solved=len(todo) - len(unsolved),

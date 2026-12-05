@@ -45,6 +45,10 @@ budgets:                   # null or absent = unlimited. Placeholders until Phas
 
 strategy: strategy/default.yaml   # initial strategy, relative to this file
 
+# Track B (track: B) also needs a `track_b` section - pass counts, replica groups, teacher and training
+# settings. It is not written here: configs/track_b.yaml is the Track B run configuration
+# (scripts/run_generation.sh --config configs/track_b.yaml).
+
 eval:                      # all defaults = the behaviour before this section existed
   isolation:               # PLAN §4.9 "評価への漏洩対策": rsi/eval/isolation.py, scripts/eval_isolation.sh
     enabled: false         # true: the gate is drawn and evaluated in the eval box only (separate uid,

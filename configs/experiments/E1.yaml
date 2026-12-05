@@ -6,8 +6,8 @@ control: The student at C_std on the same tasks (measured in every arm by the ST
 independent_variables:
   - {name: last ladder level, values: [1, 2, 3], key: strategy.teacher.params.max_level}
   - {name: L2 samples k, values: [4, 8, 16], key: strategy.teacher.params.l2_samples}
-  - {name: LoopCD omega, values: [0.5, 1.0, 2.0]}
-  - {name: loop passes, values: [1, 3, 5]}
+  - {name: LoopCD omega, values: [0.5, 1.0, 2.0]}    # track_b.teach.loopcd.omega of configs/track_b.yaml
+  - {name: loop passes, values: [1, 3, 5]}           # track_b.teach.more_passes; 1 = the student itself
 metrics: [teacher solve rate on tasks with p_S < 1, tokens per verified solution by ladder level]
 budget_gpu_hours: 150
 seeds: 3
@@ -36,13 +36,43 @@ arms:
     description: Samples, then revision with the verifier's failure flags (the default ladder).
     overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=3,
                 strategy.teacher.params.l2_samples=16, strategy.teacher.params.l3_revisions=3]
-  loopcd:
-    description: LoopCD logit extrapolation between the first and the last loop pass (Track B, PLAN §4.4 L5).
-    overrides: [track=B, base_model=thinkingmachines/TML-d24-varloop-research]
-    needs: ["a Track B teacher: rsi/serve/loop_runner.py (pass-wise logits) and ladder level 5 in rsi.teacher.ladder"]
+  # Track B arms (PLAN §4.4 L5): the variable-loop checkpoint, student at 1 pass. They use
+  # configs/track_b.yaml and its replicas - start them with scripts/serve_trackb.sh up and do not
+  # export the Inkling replicas as RSI_REPLICA_URLS. Every arm runs L2 with 4 samples at the student
+  # pass count first; level 5 gets what that leaves unsolved, within the same token budget.
   passes:
-    description: More loop passes as the teacher (1 -> 3 -> 5).
-    overrides: [track=B, base_model=thinkingmachines/TML-d24-varloop-research]
-    needs: ["a Track B server that accepts loop_num_passes, and ladder level 5 in rsi.teacher.ladder"]
+    description: More loop passes as the teacher - one sample of the same weights at 3 passes.
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                    strategy.teacher.params.l2_samples=4, "track_b.teach.more_passes=[{passes: 3, samples: 1}]"]
+  passes-k4:
+    description: Four samples at 3 passes, the verifier picks.
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                strategy.teacher.params.l2_samples=4, "track_b.teach.more_passes=[{passes: 3, samples: 4}]"]
+  passes5:
+    description: One sample at 5 passes. The teacher-pass replicas must serve 5 passes (scripts/serve_trackb.sh up --teacher-passes 5).
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                strategy.teacher.params.l2_samples=4, track_b.teacher_passes=5,
+                "track_b.replica_groups=[{passes: 1, urls: [http://127.0.0.1:8010/v1, http://127.0.0.1:8011/v1]}, {passes: 5, urls: [http://127.0.0.1:8012/v1, http://127.0.0.1:8013/v1]}]",
+                "track_b.teach.more_passes=[{passes: 5, samples: 1}]"]
+  loopcd:
+    description: LoopCD logit extrapolation between the first and the third loop pass, omega 1.0, in place of the more-passes step. It decodes in the training image (rsi/serve/loop_runner.py); the driver moves TEACH there and back.
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                strategy.teacher.params.l2_samples=4, "track_b.teach.more_passes=[]",
+                track_b.teach.loopcd.enabled=true, track_b.teach.loopcd.omega=1.0]
+  loopcd-w0.5:
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                strategy.teacher.params.l2_samples=4, "track_b.teach.more_passes=[]",
+                track_b.teach.loopcd.enabled=true, track_b.teach.loopcd.omega=0.5]
+  loopcd-w2.0:
+    args: [--config, configs/track_b.yaml]
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2,
+                strategy.teacher.params.l2_samples=4, "track_b.teach.more_passes=[]",
+                track_b.teach.loopcd.enabled=true, track_b.teach.loopcd.omega=2.0]
 analysis:
   - "python -m rsi.pipeline.report --gen <seed> on each run: TEACH n_solved / n_attempted and solved_at_level against STUDENT p_s"
+  - "Track B arms: the TEACH output (teacher_attempts.json) has `track_b.n_solved_at_level_5`; per task, `levels` and `loopcd.attempts` say which step solved it"

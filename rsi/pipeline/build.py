@@ -18,6 +18,10 @@ Fallback when runtime loading is unavailable: start vLLM with the manifest's mod
 `--lora-modules` (scripts/run_generation.sh --restart-servers does that); step 3 then finds
 the names already listed and loads nothing.
 
+Track B (`ctx.track`): the same, with step 3 on every replica group that needs the candidate -
+the student-pass replicas, and the teacher-pass ones when EVAL compares there or ladder level 5
+uses the adapter (`rsi.pipeline.trackb.build_trackb`).
+
 Hashes of the resulting checkpoint: `served_hash` is the sha256 of the converted
 safetensors file; `master_hash` is a hash of (base model id, adapter hash) because no
 separate BF16 master exists in this representation.
@@ -55,7 +59,7 @@ from rsi.orchestrator.stages import (
 )
 from rsi.orchestrator.state_machine import pending_container
 from rsi.pipeline.runtime import Runtime, adapter_name, write_json_atomic
-from rsi.store.schemas import content_hash
+from rsi.store.schemas import Track, content_hash
 from rsi.train.adapter_convert import UnsupportedAdapter, convert
 
 MAX_LORA_RANK = 64
@@ -144,6 +148,10 @@ class Build:
 
     def __call__(self, ctx: StageContext, inp: BuildInput) -> BuildOutput:
         rt = self.rt
+        if ctx.track == Track.b:
+            from rsi.pipeline import trackb  # imported here: trackb imports this module
+
+            return trackb.build_trackb(rt, ctx, inp)
         try:
             man = prepare(rt, ctx.gen, inp.adapter_hash, inp.adapter_path, inp.parent_ckpt, ctx.best_ancestor_ckpt)
         except (UnsupportedAdapter, FileNotFoundError) as e:

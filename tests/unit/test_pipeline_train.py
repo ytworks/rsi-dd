@@ -2,6 +2,7 @@
 
 The stages up to SELECT are the real ones on a scripted fake model; the trainers and the
 gradient scorer are fakes with the real signatures (`rsi.pipeline.testing`)."""
+import dataclasses
 import inspect
 import json
 import sys
@@ -611,3 +612,80 @@ def test_proposer_examples_join_the_sft_set_when_the_strategy_says_so(tmp_path):
     inp = off.inp().model_copy(update={"selected_set_ref": fixed})
     assert tr.select_work_dir(off.rt, off.ctx(), inp) is None
     assert tr.select_work_dir(off.rt, off.ctx(), off.inp()) == off.select_dir
+
+
+# ------------------------------------------------ srt_then_opsd, the random-selection control, Track B
+
+def test_srt_then_opsd_is_sd_zero_in_two_phases(tmp_path):
+    """Revision-SD first (generation + revision examples), then the on-policy rounds from its result."""
+    w = World(tmp_path, "strategy.train.params={loss: srt_then_opsd, rounds: 1, steps_per_round: 5}")
+    n0 = len(w.pool.calls)
+    out = w.stage(w.ctx(), w.inp())
+    assert w.ctx().steps.names() == ["sft", "r1.rollouts", "r1.train"]
+    rec = w.record(out)
+    assert rec["loss"] == "srt_then_opsd" and [p["name"] for p in rec["phases"]] == ["srt", "r1"]
+    examples = load_examples(w.sft.calls[0]["examples_path"])
+    assert sum(e.id.endswith(":gen") for e in examples) == sum(e.id.endswith(":rev") for e in examples) == 8
+    srt_sha = rec["phases"][0]["adapter_hash"]
+    (call,) = w.rounds.calls
+    assert call["init_adapter"] == w.rt.adapter_dir(srt_sha) / "peft" and call["teacher_adapter"] is None
+    assert {c["model"] for c in requests(w, n0)} == {adapter_name(srt_sha)}  # the rollouts are the srt adapter's
+    assert out.adapter_hash == rec["phases"][1]["adapter_hash"] and out.n_steps == 3 * 16 + 5
+    # it is a composition a strategy file may name; what the meta-controller searches is unchanged
+    assert "srt_then_opsd" in tr.EXTRA_LOSSES and "srt_then_opsd" not in tr.LOSSES
+    cfg = tr.TrainSettings.from_spec(spec({"loss": "srt_then_opsd", "rounds": 2, "steps_per_round": 50}))
+    per = tr.STEP_COST_S[0] + tr.STEP_COST_S[1] * 2.0
+    assert tr.estimate_train_gpu_s(cfg, {}, [2000]) == pytest.approx(
+        tr.MODEL_LOAD_S + 3 * per + 2 * (tr.MODEL_LOAD_S + 50 * per * tr.OPSD_COST_FACTOR))
+
+
+def test_random_selection_is_the_control_of_gradient_selection(tmp_path):
+    """gradient_mode random: the same candidates and the same count as a gradient mode, drawn with the
+    stage seed; no model is loaded, so the sub-step runs in whichever container comes first."""
+    w = World(tmp_path, "strategy.select.params={gradient_mode: random, fraction: 0.5}")
+    assert len(w.examples) == 8  # as with a gradient mode, SELECT leaves the size cut to TRAIN
+    with pytest.raises(NeedsContainer) as err:
+        w.stage(w.ctx(container="dev"), w.inp())
+    assert err.value.container == "train" and w.ctx().steps.names() == ["select"] and not w.grad.calls
+    out = w.stage(w.ctx(container="train"), w.inp())
+    assert w.ctx().steps.names() == ["select", "sft"] and not w.grad.calls
+    trained = [e.id for e in load_examples(w.sft.calls[0]["examples_path"])]
+    assert len(trained) == 4 and set(trained) < {e.id for e in w.examples}
+    scores = [json.loads(x) for x in
+              (w.root / "pipeline" / "gen_0000" / "experience_scores-tr.jsonl").read_text().splitlines()]
+    assert len(scores) == 8 and [s["exp_id"] for s in scores if s["selected"]] != [] and all(
+        s["gradient_mode"] == "random" and 0 <= s["scores"]["random"] < 1
+        and s["task_id"] == w.experiences()[s["exp_id"]].task_id for s in scores)
+    chosen = sorted((s["rank"], s["exp_id"]) for s in scores if s["selected"])
+    assert [i for _, i in chosen] == trained  # in the order of the draw
+    assert max(s["scores"]["random"] for s in scores if s["selected"]) < min(
+        s["scores"]["random"] for s in scores if not s["selected"])
+    rec = w.record(out)
+    assert rec["selection"]["report"]["used_mode"] == "random" and rec["selection"]["n_candidates"] == 8
+    assert rec["metrics"]["data"]["n_examples"] == 4 and rec["substeps"] == ["select", "sft"]
+    # the draw depends on the stage seed and the experience ids only: another execution repeats it
+    w.stage(w.ctx("again", container="train"), w.inp())
+    assert [e.id for e in load_examples(w.sft.calls[1]["examples_path"])] == trained
+    # max_examples caps it, as it caps the gradient modes; the name is no gradient plan of the scorer
+    w2 = World(tmp_path / "cap", "strategy.select.params={gradient_mode: random, fraction: 0.5, max_examples: 3}")
+    w2.stage(w2.ctx(container="train"), w2.inp())
+    assert w2.sft.calls[0]["n_examples"] == 3
+    assert tr.RANDOM_MODE not in tr.GRADIENT_MODES
+    assert tr.TrainSettings.from_spec(spec(select={"gradient_mode": "random"})).gradient_mode == "random"
+    w3 = World(tmp_path / "bad", "strategy.select.params={gradient_mode: random, fraction: 1.5}")
+    with pytest.raises(StageFailure, match=r"select.params.fraction: expected a number in \(0, 1\]"):
+        w3.stage(w3.ctx(container="train"), w3.inp())
+
+
+def test_track_b_goes_to_loop_self_distillation_and_track_a_never_does(tmp_path, monkeypatch):
+    from rsi.pipeline import trackb
+    from rsi.store.schemas import Track
+
+    w = World(tmp_path)
+    seen = []
+    monkeypatch.setattr(trackb, "train_trackb", lambda rt, ctx, inp, **kw: seen.append((rt, ctx.track, kw)) or "B")
+    out = w.stage(w.ctx(container="train"), w.inp())  # Track A: the stage above, as before
+    assert not seen and len(w.sft.calls) == 1 and out.adapter_hash
+    ctx_b = dataclasses.replace(w.ctx("b", container="train"), track=Track.b)
+    assert w.stage(ctx_b, w.inp()) == "B" and len(w.sft.calls) == 1
+    assert seen == [(w.rt, Track.b, {"trainers": w.stage.trainers})]

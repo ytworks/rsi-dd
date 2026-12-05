@@ -31,7 +31,7 @@ arms:
   opsd-jsd:
     description: Jensen-Shannon divergence instead of reverse KL.
     overrides: [strategy.train.params.loss=opsd, "strategy.train.params.opsd={divergence: jsd}"]
-    needs: ["a JSD loss in rsi.train.opsd (it implements reverse KL only)"]
+    needs: ["a JSD option in rsi.train.opsd.train_opsd: its loss (kl_from_teacher) is the reverse KL on the teacher's top-K tokens plus a tail bucket, and the trainer has no `divergence` argument"]
   grpo:
     description: GRPO / DAPO at the same budget (comparison group of PLAN §8).
     overrides: [strategy.train.params.loss=grpo]

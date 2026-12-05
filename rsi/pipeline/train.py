@@ -4,7 +4,7 @@ Generation g+1 continues from generation g's adapter, so every checkpoint is one
 the unchanged base. What is trained is chosen by the strategy:
 
     train.learning_rate            peak learning rate (the state machine halves it for the one retry)
-    train.params.loss              sft (default) | opsd | sft_then_opsd | srt | grpo
+    train.params.loss              sft (default) | opsd | sft_then_opsd | srt | srt_then_opsd | grpo
         sft            NLL on the verified solutions (`rsi.train.sft.train_sft`)
         srt            SD-Zero phase 1: generation + revision examples built from the student's
                        failed answers, the verifier's feedback and the verified solution
@@ -12,6 +12,9 @@ the unchanged base. What is trained is chosen by the strategy:
         opsd           on-policy rounds of `rsi.train.opsd.train_opsd`; the teacher is the
                        adapter the generation started from, shown the verified solution
         sft_then_opsd  sft, then the opsd rounds from its result
+        srt_then_opsd  SD-Zero in two phases: srt, then the opsd rounds from its result (the teacher
+                       of the rounds is still the adapter the generation started from). A strategy
+                       file may name it; the meta-controller does not search it.
         grpo           on-policy rounds of `rsi.train.grpo.train_grpo`; the samples of a task are
                        a group, R = 1[verified] * (1 - lambda_len * tokens / B_std)
     train.params.rank | lora_rank  LoRA rank of a new adapter (an adapter that is continued keeps its rank)
@@ -27,7 +30,10 @@ the unchanged base. What is trained is chosen by the strategy:
     stop.params.patience (2)       rounds without a better probe score before the rounds stop
     select.params.gradient_mode    none (default) | lora | last4_layers | random_projection: select the
                                    experiences by gradient alignment (`rsi.select`) before training;
-                                   the modes are a@4, b and c@4 of `rsi.select.grad_align`
+                                   the modes are a@4, b and c@4 of `rsi.select.grad_align`.
+                                   random: the control of that selection (PLAN §8 E7) - a seeded random
+                                   subset of the same size (`fraction`, `max_examples`), no gradient and
+                                   no model; a strategy file may name it, the meta-controller does not.
     select.params.fraction (1.0), max_examples, w_align, w_novelty, w_brevity, w_redundancy, w_harm,
                   sketch_dim, fallback_modes, reference_max (64), retain_max (32), previous_max (256)
 
@@ -49,6 +55,7 @@ container that can do it; a completed one is never repeated:
                            gradient, then to cluster representatives, and says so in its report.
                            Scores and report are written next to the experiences:
                            <root>/pipeline/gen_NNNN/experience_scores-<input hash>.jsonl / .report.json
+                           With gradient_mode random the sub-step runs anywhere and only draws.
     sft           [train]  the sft / srt phase
     rN.rollouts   [dev]    round N: the current adapter is loaded into the replicas and samples
                            the selected tasks at the standard config (`rsi.pipeline.rollout`).
@@ -70,6 +77,11 @@ the configuration, every phase, the probe scores and the GPU seconds of the sub-
 
 Not done here: an adapter cannot change its rank between generations (`StageFailure`); the
 gradient of a candidate is always that of its SFT loss, also when the rounds use another loss.
+
+Track B (`ctx.track`): none of the above. The stage is `rsi.pipeline.trackb.train_trackb` - loop
+self-distillation of the student pass count towards the teacher pass count on the student's own
+rollouts (losses loop_sd, loop_sd_then_sft; settings in the run config's `track_b.train`), with the
+same sub-step names and the same result (`TrainOutput`, `train_record.json`).
 """
 from __future__ import annotations
 
@@ -99,7 +111,7 @@ from rsi.orchestrator.stages import (
 from rsi.pipeline import rollout as ro
 from rsi.pipeline.build import checkpoint_hashes, convert_adapter
 from rsi.pipeline.runtime import Runtime, adapter_name, adapter_rel, write_json_atomic
-from rsi.store.schemas import Attempt, DistillKind, Experience, Role, Task, content_hash, derive_seed
+from rsi.store.schemas import Attempt, DistillKind, Experience, Role, Task, Track, content_hash, derive_seed
 from rsi.train.adapter_convert import UnsupportedAdapter
 from rsi.train.data import SFTExample, load_examples, served_effort_name
 
@@ -109,13 +121,16 @@ PASS_THROUGH = ("base", "rank", "alpha", "epochs", "max_steps", "batch_size", "g
 # of those, the ones every trainer and the gradient selection of a generation share (model and memory)
 SHARED = ("base", "alpha", "max_seq_len", "gc_keep_layers")
 
-LOSSES = ("sft", "opsd", "sft_then_opsd", "srt", "grpo")
-SFT_PHASE = ("sft", "sft_then_opsd", "srt")
-ROUND_TRAINER = {"opsd": "opsd", "sft_then_opsd": "opsd", "grpo": "grpo"}
+LOSSES = ("sft", "opsd", "sft_then_opsd", "srt", "grpo")  # what the meta-controller may choose (its whitelist)
+EXTRA_LOSSES = ("srt_then_opsd",)  # compositions a strategy file may name as well
+SFT_PHASE = ("sft", "sft_then_opsd", "srt", "srt_then_opsd")
+SRT_PHASE = ("srt", "srt_then_opsd")  # the sft phase trains on generation + revision examples
+ROUND_TRAINER = {"opsd": "opsd", "sft_then_opsd": "opsd", "srt_then_opsd": "opsd", "grpo": "grpo"}
 # strategy value of select.params.gradient_mode -> gradient plan of rsi.select.grad_align.GradConfig.parse:
 # (a) LoRA tensors of the last 4 layers, (b) all parameters of the last 4 layers, (c) sketch of (a)
 GRADIENT_MODES: dict[str, str | None] = {"none": None, "lora": "a@4", "last4_layers": "b",
                                          "random_projection": "c@4"}
+RANDOM_MODE = "random"  # select.params.gradient_mode of the random-selection control; not a gradient plan
 SELECT_COST_FRACTION = 0.2  # PLAN §4.6: selection may use this share of the training GPU time
 # written by SELECT into its work directory (rsi/pipeline/select.py)
 PROPOSER_EXAMPLES = "proposer_examples.jsonl"
@@ -175,12 +190,13 @@ class TrainSettings:
     def from_spec(cls, spec: StrategySpec) -> TrainSettings:
         t, s, stop = spec.train.params, spec.select.params, spec.stop.params
         loss = t.get("loss", WHITELIST["train.loss"].default)
-        if loss not in LOSSES:
-            raise StageFailure(f"strategy train.params.loss: {loss!r} is not one of {', '.join(LOSSES)}")
+        if loss not in LOSSES + EXTRA_LOSSES:
+            raise StageFailure(f"strategy train.params.loss: {loss!r} is not one of "
+                               f"{', '.join(LOSSES + EXTRA_LOSSES)}")
         mode = s.get("gradient_mode", "none")
-        if mode not in GRADIENT_MODES:
+        if mode not in GRADIENT_MODES and mode != RANDOM_MODE:
             raise StageFailure(f"strategy select.params.gradient_mode: {mode!r} is not one of "
-                               f"{', '.join(GRADIENT_MODES)}")
+                               f"{', '.join([*GRADIENT_MODES, RANDOM_MODE])}")
         ranks = {_param("train", t, k, int, None, 1) for k in ("rank", "lora_rank") if k in t}
         if len(ranks) > 1:
             raise StageFailure(f"strategy train.params: rank ({t['rank']}) and lora_rank ({t['lora_rank']}) disagree")
@@ -482,6 +498,11 @@ class Train:
         self.trainers = dict(trainers or {})
 
     def __call__(self, ctx: StageContext, inp: TrainInput) -> TrainOutput:
+        if ctx.track == Track.b:  # loop self-distillation: its own losses, rounds and sub-steps
+            # imported here: only a Track B run needs rsi.train.loop_sd
+            from rsi.pipeline import trackb
+
+            return trackb.train_trackb(self.rt, ctx, inp, trainers=self.trainers)
         return _Execution(self, ctx, inp).run()
 
 
@@ -507,7 +528,9 @@ class _Execution:
         start = self._start_adapter()
         selected = load_examples(rt.artifacts.get_path(self.inp.selected_set_ref))
         selection = None
-        if cfg.gradient_mode != "none":
+        if cfg.gradient_mode == RANDOM_MODE:
+            selection, selected = self._select_random(selected)
+        elif cfg.gradient_mode != "none":
             selection, selected = self._select(selected, start)
         items = self._items(selected)
 
@@ -689,20 +712,62 @@ class _Execution:
             return json.loads(json.dumps(out, default=str))  # whatever the report holds, the record can be written
 
         res = self.steps.run("select", fn, container="train")
-        path = rt.root / "pipeline" / f"gen_{ctx.gen:04d}" / f"experience_scores-{ctx.input_hash}.jsonl"
-        if not ctx.replay and not path.is_file():  # next to the experiences: their records are immutable
-            task_of = {ex.id: tid for ex, tid in cands}
-            write_json_atomic(path.with_suffix(".report.json"), {
-                "train_input_hash": ctx.input_hash, "gradient_mode": cfg.gradient_mode,
-                **{k: v for k, v in res.items() if k not in ("ids", "scores", "selected", "rank")}})
-            _write_lines(path, [{"exp_id": i, "task_id": task_of.get(i), "scores": sc, "selected": ok, "rank": r,
-                                 "train_input_hash": ctx.input_hash, "gradient_mode": cfg.gradient_mode}
-                                for i, sc, ok, r in zip(res["ids"], res["scores"], res["selected"], res["rank"], strict=True)])
+        self._write_scores(res, {ex.id: tid for ex, tid in cands})
         by_id = {ex.id: ex for ex, _ in cands}
         chosen = sorted((r, i) for i, ok, r in zip(res["ids"], res["selected"], res["rank"], strict=True) if ok)
         examples = [by_id[i] for _, i in chosen]  # best first
         examples += [e for e in selected if e.id not in by_id]  # not an experience: nothing to score it with
         return res, examples
+
+    def _select_random(self, selected: Sequence[SFTExample]) -> tuple[dict | None, list[SFTExample]]:
+        """The control of gradient selection: a random subset of the candidates, as large as a gradient
+        mode would keep (`fraction` of them, at most `max_examples`: `rsi.select.scorer.n_to_select`).
+        The draw is a hash of the stage seed and the experience id, so it does not depend on the
+        order of the candidates and a rerun repeats it. Examples that are no experiences are kept,
+        as `_select` keeps them."""
+        ctx, params = self.ctx, self.select_params
+        fraction = _param("select", params, "fraction", float, float(WHITELIST["select.fraction"].default))
+        if not 0.0 < fraction <= 1.0:
+            raise StageFailure(f"strategy select.params.fraction: expected a number in (0, 1], got {fraction!r}")
+        cap = _param("select", params, "max_examples", int, None, 0) if params.get("max_examples") is not None else None
+        task_of = {it.exp_id: it.task.task_id for it in self._items(selected)}
+        ids = list(task_of)
+        if not ids:
+            self.notes.append("random selection skipped: none of the examples is an experience of the registry")
+            return None, list(selected)
+
+        def fn() -> dict:
+            keep = min(len(ids), math.ceil(fraction * len(ids) - 1e-9))
+            if cap is not None:
+                keep = min(keep, cap)
+            draw = {i: int(content_hash([ctx.seed, "random-select", i])[:12], 16) / 16 ** 12 for i in ids}
+            order = sorted(ids, key=lambda i: (draw[i], i))[:keep]
+            rank = {i: n for n, i in enumerate(order)}
+            return {"ids": ids, "scores": [{"random": draw[i]} for i in ids], "selected": [i in rank for i in ids],
+                    "rank": [rank.get(i) for i in ids], "n_candidates": len(ids), "sets": "none (random control)",
+                    "report": {"used_mode": RANDOM_MODE, "fallback": "none", "top_fraction": fraction, "top_k": cap,
+                               "n_selected": len(order), "gpu_s": 0.0}}
+
+        res = self.steps.run("select", fn)
+        self._write_scores(res, task_of)
+        by_id = {e.id: e for e in selected}
+        chosen = sorted((r, i) for i, ok, r in zip(res["ids"], res["selected"], res["rank"], strict=True) if ok)
+        examples = [by_id[i] for _, i in chosen]
+        examples += [e for e in selected if e.id not in task_of]  # not an experience: kept, as `_select` keeps it
+        return res, examples
+
+    def _write_scores(self, res: Mapping[str, Any], task_of: Mapping[str, str]) -> None:
+        """Scores and report of a selection, next to the experiences (their records are immutable)."""
+        rt, ctx, cfg = self.rt, self.ctx, self.cfg
+        path = rt.root / "pipeline" / f"gen_{ctx.gen:04d}" / f"experience_scores-{ctx.input_hash}.jsonl"
+        if ctx.replay or path.is_file():
+            return
+        write_json_atomic(path.with_suffix(".report.json"), {
+            "train_input_hash": ctx.input_hash, "gradient_mode": cfg.gradient_mode,
+            **{k: v for k, v in res.items() if k not in ("ids", "scores", "selected", "rank")}})
+        _write_lines(path, [{"exp_id": i, "task_id": task_of.get(i), "scores": sc, "selected": ok, "rank": r,
+                             "train_input_hash": ctx.input_hash, "gradient_mode": cfg.gradient_mode}
+                            for i, sc, ok, r in zip(res["ids"], res["scores"], res["selected"], res["rank"], strict=True)])
 
     # ------------------------------------------------------------------- sft
 
@@ -716,7 +781,7 @@ class _Execution:
             src = None if d is None or not (d / PROPOSER_EXAMPLES).is_file() else d / PROPOSER_EXAMPLES
             extra = [ex for ex, _ in _read_with_meta(src)] if src is not None else []
             info["proposer_examples"] = {"path": None if src is None else str(src), "n": len(extra)}
-        if cfg.loss == "srt":
+        if cfg.loss in SRT_PHASE:
             experiences = {it.exp_id for it in items}
             records = srt_records(rt, ctx.gen, items, cfg.srt_failures_per_task)
             lines = list(self._trainer("srt_examples")(records, reasoning_effort=self.effort))
@@ -744,7 +809,7 @@ class _Execution:
             return {**m, "data": info}
 
         m = self.steps.run("sft", fn, container="train")
-        return self._trained("srt" if self.cfg.loss == "srt" else "sft", m, out_dir, phases)
+        return self._trained("srt" if self.cfg.loss in SRT_PHASE else "sft", m, out_dir, phases)
 
     # ---------------------------------------------------------------- rounds
 

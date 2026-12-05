@@ -4,9 +4,11 @@
 #
 #   python -m rsi.pipeline.trackb check configs/track_b.yaml      validate and print
 #   scripts/serve_trackb.sh up                                    start the replicas listed below
+#   scripts/run_generation.sh --gen N --run NAME --config configs/track_b.yaml    one generation
 #
-# The orchestrator's own loader (`rsi --config ...`) rejects the `track_b` key until its RunConfig
-# has that field; until then give it this file without the section and point $RSI_TRACKB_CONFIG here.
+# The orchestrator's own loader (`rsi --config ...`, scripts/run_generation.sh --config) reads this
+# file as it is: the `track_b` section is part of the run configuration and is checked when it is
+# loaded. (A run configuration without the section can still get it from the file $RSI_TRACKB_CONFIG names.)
 
 data_root: null            # null: $RSI_DATA_ROOT, else ./data
 track: B

@@ -16,6 +16,13 @@
 # Runs are resumable: after an interruption give the same command again. The commands use the
 # replicas of the config; export RSI_REPLICA_URLS / RSI_TRAIN_GPU to choose others.
 #
+# Track B arms (E5, and `passes*` / `loopcd*` of E1) are generation arms with
+# `--config configs/track_b.yaml`: the variable-loop checkpoint on its own replicas, which
+# scripts/serve_trackb.sh starts. For them RSI_REPLICA_URLS must be unset or name the student-pass
+# replicas - not the Inkling replicas of the other experiments.
+# The self-editing arms of E10 are host arms: scripts/run_selfwrite.sh, one run per seed, on the
+# replicas of RSI_REPLICA_URLS and the training GPU RSI_TRAIN_GPU.
+#
 # Usage: scripts/run_experiment.sh ID [options]
 #   ID              E0 .. E10, ablation, or the path of an experiment file
 #   --arm NAME      one arm (default: every arm that can be run)

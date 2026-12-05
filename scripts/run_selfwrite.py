@@ -15,8 +15,14 @@ only wires real services into `rsi.edit.loop.SelfWriteLoop`.
     grade    dev              replicas                      each built candidate vs parent, once, hidden set
     decide   dev or train     -                             best strictly positive -> new parent; stop rule
     status / prompt           -                             show the run / print the next prompt
+    next                      -                             which step the run needs now (for the host driver)
 
-From the host, one generation (C = docker compose --env-file .env -f docker/compose.yaml):
+From the host, scripts/run_selfwrite.sh runs the steps in their containers, generation after
+generation, until `decide` reports that the loop has stopped:
+
+    scripts/run_selfwrite.sh --run e10 --urls http://localhost:8000/v1,http://localhost:8001/v1 --train-gpu 4
+
+By hand, one generation (C = docker compose --env-file .env -f docker/compose.yaml):
 
     U=http://localhost:8000/v1,http://localhost:8001/v1
     $C --profile dev   run --rm dev   python scripts/run_selfwrite.py init    --run e10
@@ -62,6 +68,8 @@ from typing import Any
 from rsi.edit import api
 from rsi.edit.api import Caps
 from rsi.edit.loop import (
+    BUILT,
+    PENDING,
     BuildRequest,
     GradeRequest,
     LoopConfig,
@@ -472,6 +480,48 @@ def cmd_status(a: argparse.Namespace, paths: Paths) -> int:
     return 0
 
 
+STEPS = ("review", "extract", "propose", "build", "grade", "decide")  # of one generation, in order
+
+
+def next_step(paths: Paths) -> tuple[str, int, str]:
+    """(step, generation, detail): what the run needs next, read from what is on disk.
+
+    The step is `init` for a run without settings, one of `STEPS` for the generation in
+    progress (the first one whose work is not complete; every step skips what is done, so
+    running it is always safe), or `stopped` once the loop's stop rule has fired. Nothing is
+    written and no server or model is needed."""
+    if not (paths.run_dir / "run.json").is_file():
+        return "init", 0, "the run has no settings yet"
+    loop = make_loop(paths, load_settings(paths))
+    st = loop.state()
+    gen, rec = st.next_gen, loop.record(st.next_gen)
+    if rec is not None and rec.get("decision"):
+        return "decide", gen, "decided; the run state has not been advanced yet"
+    if st.stopped:
+        return "stopped", gen, st.stop_reason
+    gdir = paths.gen(gen)
+    if not (gdir / "review.jsonl").is_file():
+        return "review", gen, ""
+    if not (gdir / "inputs" / api.MANIFEST_NAME).is_file():
+        return "extract", gen, ""
+    cands = (rec or {}).get("candidates") or []
+    if rec is None or not rec.get("prepared") or not cands or any(c["raw_output_path"] is None for c in cands):
+        return "propose", gen, ""
+    if any(c["status"] == PENDING for c in cands):
+        return "build", gen, ""
+    if any(c["status"] == BUILT for c in cands):
+        return "grade", gen, ""
+    return "decide", gen, ""
+
+
+def cmd_next(a: argparse.Namespace, paths: Paths) -> int:
+    step, gen, detail = next_step(paths)
+    print(f"{step} {gen}")
+    if detail:
+        print(detail, file=sys.stderr)
+    return 0
+
+
 def cmd_prompt(a: argparse.Namespace, paths: Paths) -> int:
     settings = load_settings(paths)
     loop = make_loop(paths, settings, prepare=prepare_from_disk(paths))
@@ -550,6 +600,7 @@ def parser() -> argparse.ArgumentParser:
             ("grade", cmd_grade, True, "[dev] grade each built candidate once against the parent"),
             ("decide", cmd_decide, False, "accept the best strictly positive candidate, or none"),
             ("status", cmd_status, False, "print the run state"),
+            ("next", cmd_next, False, "print `<step> <generation>`: what the run needs next (init, a step, stopped)"),
             ("prompt", cmd_prompt, False, "print the prompt of the current generation")):
         sp = sub.add_parser(name, help=text)
         common(sp)

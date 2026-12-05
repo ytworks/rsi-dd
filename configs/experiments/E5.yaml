@@ -2,29 +2,37 @@ id: E5
 title: Loop distillation on Track B (3 passes into 1)
 phase: 3
 hypothesis: Distilling the 3-pass (or 5-pass) model into its 1-pass configuration raises 1-pass accuracy without hurting 3 passes.
-control: The varloop checkpoint at 1 pass, untrained.
+control: The varloop checkpoint at 1 pass, untrained - the parent of every run, measured on the same fresh gate as the candidate.
 independent_variables:
-  - {name: teacher passes, values: [3, 5], key: strategy.train.params.teacher_passes}
+  - {name: teacher passes, values: [3, 5]}           # track_b.teacher_passes, with a replica group at that count
   - {name: rounds, values: [3, 10], key: strategy.train.params.rounds}
-metrics: [paired 1-pass gate difference, 3-pass non-inferiority, active parameters per token]
+metrics: [paired 1-pass gate difference, non-inferiority at the teacher pass count (the Track B guard of PROMOTE), active parameters per token]
 budget_gpu_hours: 200
 seeds: 3
 success: The lower bound of the 1-pass difference is above 0 and 3 passes stay non-inferior.
 stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
 driver: generation
+# Track B: configs/track_b.yaml (track B, the varloop checkpoint, the replica groups of
+# scripts/serve_trackb.sh). Start the replicas first and do not export the Inkling replicas as
+# RSI_REPLICA_URLS. Loop-SD trains on the student's own rollouts, so one selected experience is
+# enough for the state machine to go on to TRAIN.
+args: [--config, configs/track_b.yaml]
 overrides:
-  - track=B
-  - base_model=thinkingmachines/TML-d24-varloop-research
   - strategy.train.params.loss=loop_sd
+  - strategy.select.min_experiences=1
 arms:
   teacher3:
     control: true
-    description: 3-pass teacher, 1-pass student; the gate's parent is the untrained 1-pass model.
-    overrides: [strategy.train.params.teacher_passes=3, strategy.train.params.rounds=3]
-    needs: &b ["Track B in the pipeline: a server that accepts loop_num_passes, and train.params.loss=loop_sd in rsi/pipeline/train.py (rsi.train.loop_sd is a stand-alone trainer)"]
+    description: 3-pass teacher, 1-pass student, 3 on-policy rounds; the gate's parent is the untrained 1-pass model.
+    overrides: [track_b.teacher_passes=3, strategy.train.params.rounds=3]
   teacher5:
-    overrides: [strategy.train.params.teacher_passes=5, strategy.train.params.rounds=3]
-    needs: *b
+    description: 5-pass teacher. The teacher-pass replicas must serve 5 passes (scripts/serve_trackb.sh up --teacher-passes 5); PROMOTE's guard is then non-inferiority at 5 passes.
+    overrides: [track_b.teacher_passes=5,
+                "track_b.replica_groups=[{passes: 1, urls: [http://127.0.0.1:8010/v1, http://127.0.0.1:8011/v1]}, {passes: 5, urls: [http://127.0.0.1:8012/v1, http://127.0.0.1:8013/v1]}]",
+                strategy.train.params.rounds=3]
   teacher3-rounds10:
-    overrides: [strategy.train.params.teacher_passes=3, strategy.train.params.rounds=10]
-    needs: *b
+    description: 10 rounds (LoOPSD's upper end); the rounds stop early after stop.params.patience rounds without a better probe score.
+    overrides: [track_b.teacher_passes=3, strategy.train.params.rounds=10]
+analysis:
+  - "rsi status on each run: the gate line (1 pass) and the PROMOTE decision; its checks trackb.teacher_passes[.base] are the teacher-pass non-inferiority"
+  - "<data root>/ckpt/pipeline/<run>/adapters/<hash16>/train_record.json: per round the held-out KL to the teacher and the probe score"

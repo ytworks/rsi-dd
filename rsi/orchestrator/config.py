@@ -209,6 +209,9 @@ class RunConfig(_Strict):
     roles: RolesConfig = RolesConfig()
     lineage: LineageConfig = LineageConfig()
     eval: EvalSection = EvalSection()  # not part of result_hash: all defaults reproduce the earlier behaviour
+    # Track B only (configs/track_b.yaml): pass counts, replica groups, teacher and training settings.
+    # Kept as written; its schema is `rsi.pipeline.trackb.TrackBConfig` and `load_config` checks it.
+    track_b: dict[str, Any] | None = None
     strategy: str  # path of the initial strategy file, relative to this file
 
     def root(self) -> Path:
@@ -218,11 +221,17 @@ class RunConfig(_Strict):
         """Hash of the settings that change what stages compute (not budgets, urls or paths).
 
         Role overrides are part of it only when one is set, so the hash of a run without
-        overrides is what it was before `roles` existed.
+        overrides is what it was before `roles` existed. The same holds for the `track_b`
+        section: when there is one, its settings without the replica URLs are part of the hash.
         """
         d = self.model_dump(mode="json", include={"track", "base_model", "inference", "gate", "promotion"})
         if self.roles.overridden():
             d["roles"] = self.roles.overridden()
+        if self.track_b is not None:
+            # imported here: the orchestrator does not depend on the stages
+            from rsi.pipeline.trackb import trackb_config
+
+            d["track_b"] = trackb_config(self).result_fields()
         return content_hash(d)
 
 
@@ -382,6 +391,11 @@ def load_config(path: str | os.PathLike[str], data_root_override: str | None = N
         data["stage_set"] = stage_set
     cfg = _validate(RunConfig, data, p)
     cfg.promotion.resolve()
+    if cfg.track_b is not None:  # checked now, not at the first stage that asks for the Track B settings
+        # imported here: see `RunConfig.result_hash`
+        from rsi.pipeline.trackb import check_run_config
+
+        check_run_config(cfg, str(p))
     return cfg, load_strategy(p.parent / cfg.strategy)
 
 

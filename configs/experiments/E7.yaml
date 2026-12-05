@@ -4,7 +4,7 @@ phase: 4
 hypothesis: Experiences chosen by gradient alignment train better than all experiences or a random subset of the same size, selection cost included.
 control: No selection (every frontier experience), the best half by the frontier score (accuracy-based selection), and a random half.
 independent_variables:
-  - {name: gradient, values: [lora, last4_layers, random_projection], key: strategy.select.params.gradient_mode}
+  - {name: gradient, values: [lora, last4_layers, random_projection, random], key: strategy.select.params.gradient_mode}
   - {name: fraction kept, values: [0.25, 0.5], key: strategy.select.params.fraction}
 metrics: [paired gate difference against the control arms, selection GPU time as a share of training GPU time (limit 20%)]
 budget_gpu_hours: 200
@@ -21,9 +21,8 @@ arms:
     description: The best half by the frontier score f = p_T (1 - p_S) - selection by accuracy, no gradients.
     overrides: [strategy.select.params.gradient_mode=none, strategy.select.params.fraction=0.5]
   random-0.5:
-    description: A random half of the same size.
-    overrides: [strategy.select.params.gradient_mode=none, strategy.select.params.fraction=0.5, strategy.select.params.order=random]
-    needs: ["a random order in SELECT (rsi/pipeline/select.py keeps the best fraction by the frontier score)"]
+    description: A random half of the candidates the alignment arms score (SELECT's frontier and redundancy filters, no size cut), drawn by TRAIN with the stage seed - the same count as align-*-0.5, no gradient.
+    overrides: [strategy.select.params.gradient_mode=random, strategy.select.params.fraction=0.5]
   align-lora-0.5:
     overrides: [strategy.select.params.gradient_mode=lora, strategy.select.params.fraction=0.5]
   align-lora-0.25:

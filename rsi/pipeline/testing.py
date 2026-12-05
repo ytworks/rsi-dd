@@ -422,7 +422,7 @@ class FakeGradSelect:
 # ------------------------------------------------------------------- META trials
 
 META_PROPOSAL = json.dumps({"candidates": [{"changes": {"train.learning_rate": 0.0002}},
-                                           {"changes": {"teacher.l2_samples": 8, "train.lora_rank": 32}},
+                                           {"changes": {"teacher.l2_samples": 8, "teacher.max_level": 4}},
                                            {"changes": {"train.learning_rate": 5}}]})
 """A model's answer to the META proposal prompt: two valid candidates and one out of range."""
 
