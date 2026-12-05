@@ -34,6 +34,7 @@ import os
 import re
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -204,11 +205,15 @@ def main(argv: list[str] | None = None) -> int:
     report["metrics_after"] = {u: metrics(u) for u in urls}
     report["gpus"] = sampler.report()
     text = json.dumps(report, indent=1, sort_keys=True)
+    print(text, flush=True)  # first: an hour of measurement is not lost to an unwritable file
     out = Path(a.out) if a.out else Path(os.environ.get("RSI_DATA_ROOT", "./data")) / "measure" / \
         f"4gpu-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text + "\n", encoding="utf-8")
-    print(text)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+    except OSError as e:
+        print(f"measure_4gpu: the report is on stdout only, {out} could not be written: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
