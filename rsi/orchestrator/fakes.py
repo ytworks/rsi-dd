@@ -35,6 +35,9 @@ class FakeScript:
     crash_at: str | None = None  # state name; the stage dies after charging its budget
     crash_mode: str = "raise"  # "raise" SimulatedCrash, or "exit" the process
     usage: dict = field(default_factory=dict)  # state -> [gpu_s, tokens]
+    # TRAIN done as sub-steps in two containers: (container or "any", name) in order; each charges 1 GPU-s
+    train_substeps: tuple[tuple[str, str], ...] | None = None
+    crash_in_substep: str | None = None  # name of a TRAIN sub-step; the stage dies inside it, after it charged
 
     @classmethod
     def from_env(cls) -> "FakeScript":
@@ -44,6 +47,8 @@ class FakeScript:
             raise ValueError(f"RSI_FAKE_SCRIPT: unknown keys {sorted(unknown)}")
         if raw.get("selected_per_round") is not None:
             raw["selected_per_round"] = tuple(raw["selected_per_round"])
+        if raw.get("train_substeps") is not None:
+            raw["train_substeps"] = tuple((str(where), str(name)) for where, name in raw["train_substeps"])
         return cls(**raw)
 
 
@@ -52,6 +57,7 @@ class FakeStages:
         self.artifacts, self.strategies = artifacts, strategies
         self.script = script or FakeScript()
         self.calls: Counter[str] = Counter()
+        self.substep_calls: Counter[str] = Counter()  # TRAIN sub-steps actually executed by this object
 
     def bundle(self) -> Stages:
         return Stages(analyze=self._analyze, propose=self._propose, student=self._student, teach=self._teach,
@@ -117,8 +123,19 @@ class FakeStages:
         limit = self.script.diverge_at_lr_scale
         if limit is not None and inp.lr_scale >= limit:
             raise TrainDiverged(f"loss is NaN at lr {inp.learning_rate:g}")
+        for where, name in self.script.train_substeps or ():
+            ctx.steps.run(name, lambda name=name: self._substep(ctx, name), container=None if where == "any" else where)
         h = self._put(ctx, "adapter", inp)
         return TrainOutput(adapter_hash=h, adapter_path=f"adapters/{h}", n_steps=100, final_loss=0.5)
+
+    def _substep(self, ctx, name: str) -> dict:
+        self.substep_calls[name] += 1
+        ctx.budget.charge(gpu_s=1.0)
+        if self.script.crash_in_substep == name and not ctx.replay:
+            if self.script.crash_mode == "exit":
+                os._exit(70)
+            raise SimulatedCrash(f"TRAIN sub-step {name}")
+        return {"name": name, "seed": ctx.seed}
 
     def _build(self, ctx, inp):
         self._enter(ctx)

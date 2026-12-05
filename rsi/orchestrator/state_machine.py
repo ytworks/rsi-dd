@@ -13,6 +13,19 @@ calls an interrupted one again from its start. The parent checkpoint, strategy
 and code version are pinned in a manifest when the generation first starts, so
 that a resume after PROMOTE changed the lineage still computes the same hashes.
 
+A stage may need more than one container (`rsi.orchestrator.stages`, module docstring).
+When it raises `NeedsContainer` the execution is not marked done: what its processes spent
+so far is kept in `<work dir>/handoff.json`, `<generation dir>/handoff.json` says which
+container is wanted, and `GenerationRunner.run` ends by raising `ContainerHandoff`, a
+`SystemExit` with status `EXIT_NEEDS_CONTAINER`. The same command in the other container
+skips the completed executions, calls the stage again with the same work directory (its
+completed sub-steps are on disk there) and goes on from that point.
+
+The candidate `Checkpoint` is registered when TRAIN completes if the trainer reports the
+hashes of the served model (`TrainOutput.master_hash` / `served_hash`), else after BUILD.
+Its `train_budget_gpu_s` is what the budget ledger holds for the generation's TRAIN
+executions: every accepted charge of every process that worked on them.
+
 Rules of §5 implemented here (constants below, deliberately not configurable
 by a strategy): PROPOSE retry with the fallback difficulty when the valid rate
 is under 20%; SELECT looping back to PROPOSE at most twice; TRAIN retry with a
@@ -25,6 +38,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -37,9 +51,9 @@ from rsi.orchestrator.budget import BudgetExceeded, BudgetLedger, GenerationBudg
 from rsi.orchestrator.config import RunConfig, StrategySpec, StrategyStore
 from rsi.orchestrator.generation import Lineage
 from rsi.orchestrator.stages import (
-    IO_TYPES, STATE_ORDER, AnalyzeInput, BuildInput, EvalInput, MetaInput, PromoteInput, ProposeInput,
-    SelectInput, StageContext, StageFailure, Stages, State, StudentInput, TeachInput, TrainDiverged,
-    TrainInput, VerifyInput,
+    CONTAINERS, IO_TYPES, STATE_ORDER, AnalyzeInput, BuildInput, EvalInput, MetaInput, NeedsContainer,
+    PromoteInput, ProposeInput, SelectInput, StageContext, StageFailure, Stages, State, StudentInput,
+    TeachInput, TrainDiverged, TrainInput, TrainOutput, VerifyInput,
 )
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
@@ -50,6 +64,9 @@ MAX_PROPOSE_LOOPS = 2  # SELECT: loops back to PROPOSE at most this many times
 DIVERGENCE_LR_FACTOR = 0.5  # TRAIN: learning-rate factor of the single retry
 FORCE_META_AFTER = 3  # consecutive rejected generations that force META
 HALT_AFTER = 4  # consecutive rejected generations that stop the run
+# Process exit status that asks for the same command in the other container (EX_TEMPFAIL of
+# sysexits.h: "try again"). Not one of the command line's own 0 / 1 / 2.
+EXIT_NEEDS_CONTAINER = 75
 
 
 class GenStatus(str, Enum):
@@ -61,6 +78,7 @@ class GenStatus(str, Enum):
     train_diverged = "train_diverged"
     budget_exceeded = "budget_exceeded"
     failed = "failed"  # a stage raised StageFailure
+    needs_container = "needs_container"  # a stage continues in the other container (`ContainerHandoff`)
 
 
 OK_STATUSES = (GenStatus.promoted, GenStatus.rejected, GenStatus.paused)
@@ -115,9 +133,31 @@ class GenerationResult:
         return {e.label: e.output_ref for e in self.executions}
 
 
+class ContainerHandoff(SystemExit):
+    """`GenerationRunner.run` stopped because a stage needs the other container.
+
+    It is a `SystemExit` with status `EXIT_NEEDS_CONTAINER`, so a process that does not
+    catch it ends with that exit status whatever its entry point is; the host driver then
+    runs the same command in `container`. Nothing is lost and nothing is marked done.
+    `result` is the `GenerationResult` (status `needs_container`) for callers that catch it.
+    """
+
+    def __init__(self, result: GenerationResult, state: State, label: str, container: str):
+        super().__init__(EXIT_NEEDS_CONTAINER)
+        self.result, self.state, self.label, self.container = result, state, label, container
+
+    def __str__(self) -> str:
+        return f"generation {self.result.gen}: {self.result.detail}"
+
+
 class _Halt(Exception):
     def __init__(self, status: GenStatus, detail: str):
         self.status, self.detail = status, detail
+
+
+class _Handoff(Exception):
+    def __init__(self, state: State, label: str, container: str, detail: str):
+        self.state, self.label, self.container, self.detail = state, label, container, detail
 
 
 @dataclass
@@ -180,6 +220,33 @@ def read_envelope(artifacts: ArtifactStore, ref: str) -> dict:
     return json.loads(artifacts.get_bytes(ref))
 
 
+def read_handoff(root: Path, gen: int) -> dict | None:
+    """The last hand-over of a generation: state, label, input_hash, container (the one that is
+    wanted), from. It is removed when that execution completes; None if there is none."""
+    p = gen_dir(root, gen) / "handoff.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def pending_container(registry: Registry, gen: int) -> str | None:
+    """The container a stage of this generation is waiting for, or None."""
+    h = read_handoff(registry.root, gen)
+    if h is None or registry.is_done(gen, h["state"], h["input_hash"]):
+        return None
+    return h["container"]
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, sort_keys=True, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def compute_input_hash(manifest: GenManifest, state: State, upstream: dict[str, str], inp: BaseModel) -> str:
     return content_hash({
         "v": 1, "gen": manifest.gen, "state": state.value, "upstream": upstream,
@@ -205,13 +272,18 @@ class RunLog:
 
 class GenerationRunner:
     def __init__(self, *, config: RunConfig, strategy: StrategySpec, stages: Stages, registry: Registry,
-                 artifacts: ArtifactStore, version: str | None = None):
+                 artifacts: ArtifactStore, version: str | None = None, container: str | None = None):
+        """`container`: where this process runs ("dev" or "train"; default $RSI_CONTAINER).
+        None means it is not bound to one: stages then do all of their work here."""
         self.config, self.default_strategy, self.stages = config, strategy, stages
         self.registry, self.artifacts = registry, artifacts
         self.root = registry.root
         self.lineage = Lineage(registry)
         self.strategies = StrategyStore(self.root)
         self.version = version or code_version()
+        self.container = container or os.environ.get("RSI_CONTAINER") or None
+        if self.container is not None and self.container not in CONTAINERS:
+            raise ValueError(f"unknown container {self.container!r} (RSI_CONTAINER); expected one of {CONTAINERS}")
 
     # ------------------------------------------------------------------ public
 
@@ -228,7 +300,10 @@ class GenerationRunner:
         return ck.ckpt_id
 
     def run(self, gen: int, until: State | None = None, allow_drift: bool = False) -> GenerationResult:
-        """Run generation `gen`, or continue it. Completed stage executions are never repeated."""
+        """Run generation `gen`, or continue it. Completed stage executions are never repeated.
+
+        Raises `ContainerHandoff` (a `SystemExit`) when a stage has to continue in the other container.
+        """
         gdir = gen_dir(self.root, gen)
         gdir.mkdir(parents=True, exist_ok=True)
         lock = os.open(gdir / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
@@ -246,15 +321,24 @@ class GenerationRunner:
             self.log.write("generation_start", gen=gen, parent=manifest.parent_ckpt, strategy=manifest.strategy_id,
                            code=manifest.code_version, until=until.value if until else None)
             t0 = time.monotonic()
+            handoff = None
             try:
                 status, detail = self._flow(run)
             except _Halt as h:
                 status, detail = h.status, h.detail
+            except _Handoff as h:
+                handoff = h
+                status = GenStatus.needs_container
+                detail = (f"{h.label} continues in the {h.container} container" + (f" ({h.detail})" if h.detail else "")
+                          + "; run the same command there")
             result = GenerationResult(gen, status, detail, manifest.parent_ckpt, run.candidate,
                                       self.lineage.current(manifest.track), tuple(run.executions))
             self.log.write("generation_end", gen=gen, status=status.value, detail=detail,
                            candidate=run.candidate, current=result.current_ckpt,
                            duration_s=round(time.monotonic() - t0, 3))
+            if handoff is not None:
+                print(f"rsi: generation {gen}: {detail} (exit status {EXIT_NEEDS_CONTAINER})", file=sys.stderr)
+                raise ContainerHandoff(result, handoff.state, handoff.label, handoff.container)
             return result
         finally:
             os.close(lock)
@@ -372,29 +456,27 @@ class GenerationRunner:
                               pause=False)
 
         tr = train(1.0, {})
-        train_usage = tr.usage
         if tr.status == "diverged":
             self.log.write("retry", gen=gen, state="TRAIN",
                            detail=f"diverged; retrying once with the learning rate x{DIVERGENCE_LR_FACTOR}")
             tr = train(DIVERGENCE_LR_FACTOR, {"TRAIN.diverged": tr.ref})
-            train_usage = train_usage + tr.usage
             if tr.status == "diverged":
                 raise _Halt(GenStatus.train_diverged, "training diverged again with the halved learning rate; "
                             "no candidate was built")
+        ckpt = None
+        if tr.out.master_hash is not None and tr.out.served_hash is not None:
+            ckpt = self._register_candidate(run, tr.out, tr.out.master_hash, tr.out.served_hash, "trained")
         self._pause(run, State.TRAIN)
 
         b = self._step(run, State.BUILD, "", BuildInput(
             parent_ckpt=m.parent_ckpt, adapter_hash=tr.out.adapter_hash, adapter_path=tr.out.adapter_path),
             {"TRAIN": tr.ref}, pause=False)
-        ident = content_hash([m.parent_ckpt, tr.out.adapter_hash, b.out.master_hash, b.out.served_hash,
-                              m.strategy_id])
-        ckpt = Checkpoint(ckpt_id=f"g{gen:04d}-{ident}", parent_id=m.parent_ckpt, track=m.track,
-                          adapter_hash=tr.out.adapter_hash, master_hash=b.out.master_hash,
-                          served_hash=b.out.served_hash, strategy_id=m.strategy_id,
-                          train_budget_gpu_s=train_usage.gpu_s, distill_kind=tr.out.distill_kind)
-        if self.lineage.register_candidate(ckpt, gen, reason=f"built in generation {gen}"):
-            self.log.write("candidate_registered", gen=gen, ckpt=ckpt.ckpt_id, parent=m.parent_ckpt)
-        run.candidate = ckpt.ckpt_id
+        if ckpt is None:
+            ckpt = self._register_candidate(run, tr.out, b.out.master_hash, b.out.served_hash, "built")
+        elif (b.out.master_hash, b.out.served_hash) != (ckpt.master_hash, ckpt.served_hash):
+            raise _Halt(GenStatus.failed, f"BUILD produced master {b.out.master_hash} / served {b.out.served_hash}, "
+                        f"but candidate {ckpt.ckpt_id} was registered after TRAIN with master {ckpt.master_hash} / "
+                        f"served {ckpt.served_hash}; the adapter changed between TRAIN and BUILD")
         self._pause(run, State.BUILD)
 
         anc = None if m.best_ancestor_ckpt == m.parent_ckpt else m.best_ancestor_ckpt
@@ -439,6 +521,38 @@ class GenerationRunner:
         detail = reason + (" | META was forced" if forced else "")
         return outcome, detail
 
+    # --------------------------------------------------------------- candidate
+
+    def _train_gpu_s(self, run: _Run) -> float:
+        """GPU seconds the generation's TRAIN executions consumed (a diverged first attempt included).
+
+        Taken from the budget ledger, i.e. every accepted charge of every process that worked
+        on them: both containers, and processes that crashed after doing part of the work.
+        """
+        done = [e for e in run.executions if e.state == State.TRAIN]
+        hashes = {e.input_hash for e in done}
+        ledger = run.budget.ledger
+        if ledger is None:
+            return sum(read_envelope(self.artifacts, e.output_ref)["usage"]["gpu_s"] for e in done)
+        return sum(x["gpu_s"] for x in ledger.entries() if x["state"] == State.TRAIN.value and x["input_hash"] in hashes)
+
+    def _register_candidate(self, run: _Run, out: TrainOutput, master_hash: str, served_hash: str,
+                            when: str) -> Checkpoint:
+        """Store the candidate and its `registered` lineage event (both idempotent)."""
+        m, gen = run.manifest, run.manifest.gen
+        ident = content_hash([m.parent_ckpt, out.adapter_hash, master_hash, served_hash, m.strategy_id])
+        ckpt = self.registry.get(Checkpoint, f"g{gen:04d}-{ident}")
+        if ckpt is None:  # the first registration fixes the record; a later run does not recompute the budget
+            ckpt = Checkpoint(ckpt_id=f"g{gen:04d}-{ident}", parent_id=m.parent_ckpt, track=m.track,
+                              adapter_hash=out.adapter_hash, master_hash=master_hash, served_hash=served_hash,
+                              strategy_id=m.strategy_id, train_budget_gpu_s=self._train_gpu_s(run),
+                              distill_kind=out.distill_kind)
+        if self.lineage.register_candidate(ckpt, gen, reason=f"{when} in generation {gen}"):
+            self.log.write("candidate_registered", gen=gen, ckpt=ckpt.ckpt_id, parent=m.parent_ckpt,
+                           train_gpu_s=ckpt.train_budget_gpu_s)
+        run.candidate = ckpt.ckpt_id
+        return ckpt
+
     # ------------------------------------------------------------------- steps
 
     def _pause(self, run: _Run, state: State) -> None:
@@ -470,7 +584,8 @@ class GenerationRunner:
         return StageContext(gen=m.gen, state=state, track=m.track, parent_ckpt=m.parent_ckpt,
                             best_ancestor_ckpt=m.best_ancestor_ckpt, strategy_id=m.strategy_id,
                             seed=derive_seed(m.gen, state.value, key), code_version=m.code_version,
-                            input_hash=ihash, work_dir=work_dir, budget=budget, replay=replay)
+                            input_hash=ihash, work_dir=work_dir, budget=budget, replay=replay,
+                            container=self.container)
 
     def _call(self, state: State, ctx: StageContext, inp: BaseModel) -> tuple[str, dict | None, str | None]:
         """(status, output, error). Only a diverged TRAIN is a recorded non-ok result."""
@@ -496,15 +611,36 @@ class GenerationRunner:
         work = self.root / "work" / f"gen_{gen:04d}" / f"{state.value}-{ihash}"
         work.mkdir(parents=True, exist_ok=True)
         ctx = self._context(m, state, key, ihash, work, budget)
-        self.log.write("start", **common, seed=ctx.seed)
+        # What earlier processes of this execution spent before they handed over to another container.
+        carry_path = work / "handoff.json"
+        carry = json.loads(carry_path.read_text(encoding="utf-8")) if carry_path.is_file() else {
+            "handoffs": 0, "usage": {"gpu_s": 0.0, "tokens": 0}}
+        self.log.write("start", **common, seed=ctx.seed, container=self.container,
+                       resumed_after_handoffs=carry["handoffs"] or None)
         t0 = time.monotonic()
 
         def spent() -> dict:
             return {"duration_s": round(time.monotonic() - t0, 3), "gpu_s": budget.spent.gpu_s,
                     "tokens": budget.spent.tokens}
 
+        def total() -> dict:
+            return {"gpu_s": carry["usage"]["gpu_s"] + budget.spent.gpu_s,
+                    "tokens": carry["usage"]["tokens"] + budget.spent.tokens}
+
         try:
             status, output, error = self._call(state, ctx, inp)
+        except NeedsContainer as e:
+            if self.container is None:
+                raise RuntimeError(f"{label} asked for the {e.container} container, but this process is not "
+                                   "bound to one (RSI_CONTAINER is not set)") from e
+            if e.container == self.container:
+                raise RuntimeError(f"{label} asked for the {e.container} container while running in it") from e
+            _write_json(carry_path, {"handoffs": carry["handoffs"] + 1, "usage": total(), "from": self.container,
+                                     "container": e.container, "detail": e.detail, "ts": time.time()})
+            _write_json(gen_dir(self.root, gen) / "handoff.json", {
+                **common, "from": self.container, "container": e.container, "detail": e.detail, "ts": time.time()})
+            self.log.write("handoff", **common, **spent(), container=e.container, detail=e.detail or None)
+            raise _Handoff(state, label, e.container, e.detail) from e
         except BudgetExceeded as e:
             self.log.write("budget_exceeded", **common, **spent(), detail=str(e))
             raise _Halt(GenStatus.budget_exceeded, f"{label} stopped: {e}. Raise the budget and rerun; "
@@ -517,9 +653,12 @@ class GenerationRunner:
             raise
         env = {"v": 1, "gen": gen, "state": state.value, "label": label, "key": key, "input_hash": ihash,
                "seed": ctx.seed, "status": status, "input": inp.model_dump(mode="json"), "output": output,
-               "error": error, "usage": {"gpu_s": budget.spent.gpu_s, "tokens": budget.spent.tokens}}
+               "error": error, "usage": total()}
         ref = self.artifacts.put_bytes(json.dumps(env, sort_keys=True, ensure_ascii=False).encode())
         self.registry.mark_done(gen, state.value, ihash, ref)
+        pointer = read_handoff(self.root, gen)
+        if pointer is not None and (pointer["state"], pointer["input_hash"]) == (state.value, ihash):
+            (gen_dir(self.root, gen) / "handoff.json").unlink(missing_ok=True)
         self.log.write("done" if status == "ok" else "diverged", **common, output_ref=ref, **spent(),
                        detail=error)
         return ref
@@ -546,7 +685,12 @@ class GenerationRunner:
             work = Path(scratch) / f"gen_{gen:04d}" / f"{state.value}-{ihash}"
             work.mkdir(parents=True, exist_ok=True)
             ctx = self._context(m, state, env["key"], ihash, work, budgets.open(state.value, ihash), replay=True)
-            status, output, _ = self._call(state, ctx, inp)
+            try:
+                status, output, _ = self._call(state, ctx, inp)
+            except NeedsContainer as e:  # a replay is one process; it cannot follow the stage to the other container
+                reports.append({"label": env["label"], "input_hash": ihash, "match": False, "scratch": str(work),
+                                "differences": [f"not replayable in one process: the stage {e}"]})
+                continue
             diffs = []
             if status != env["status"]:
                 diffs.append(f"status: stored {env['status']!r}, replayed {status!r}")

@@ -3,7 +3,10 @@
 There is no merge and no re-quantisation (docs/compat.md: vLLM rejects a BF16-merged model
 and NVFP4 export is unavailable). BUILD
 
-1. converts the adapter's tensor names for vLLM (`rsi.train.adapter_convert`),
+1. converts the adapter's tensor names for vLLM (`rsi.train.adapter_convert`; TRAIN has
+   normally done it already, see `convert_adapter`: the conversion is a pure function of the
+   adapter, which is why TRAIN can report the served hash and the state machine can
+   register the candidate before BUILD),
 2. writes a serve manifest, <data root>/serve/gen_NNNN/manifest.json, listing the LoRA
    modules EVAL needs (candidate, parent, best ancestor) with their paths as vLLM sees them,
 3. loads the candidate (and the parent's adapter) into every running replica through
@@ -27,9 +30,11 @@ for `eval`, converts the trained adapter and writes the manifest. Only the fallb
 
     python -m rsi.pipeline.build phase --gen N
 
-prints which container the generation needs next: `pre` (ANALYZE..SELECT, dev image),
-`train` (enough experiences are selected), `eval` (an adapter is trained), `done`, or
-`insufficient` (SELECT came up short after the last allowed loop back to PROPOSE).
+prints where the generation is: `pre` (ANALYZE..SELECT), `train` (enough experiences are
+selected; TRAIN is next or under way), `eval` (an adapter is trained), `done`, or
+`insufficient` (SELECT came up short after the last allowed loop back to PROPOSE). When a
+stage has handed over to the other container (`rsi.orchestrator.stages.NeedsContainer`) and
+is waiting for it, the container follows after a colon: `train:dev`, `train:train`.
 """
 from __future__ import annotations
 
@@ -48,6 +53,7 @@ from rsi.orchestrator.stages import (
     StageFailure,
     State,
 )
+from rsi.orchestrator.state_machine import pending_container
 from rsi.pipeline.runtime import Runtime, adapter_name, write_json_atomic
 from rsi.store.schemas import content_hash
 from rsi.train.adapter_convert import UnsupportedAdapter, convert
@@ -82,10 +88,11 @@ def lineage_modules(rt: Runtime, ckpts: list[tuple[str, str]]) -> list[dict]:
     return list(out.values())
 
 
-def prepare(rt: Runtime, gen: int, adapter_hash: str, adapter_path: str, parent_ckpt: str,
-            best_ancestor_ckpt: str) -> dict:
-    """Convert the adapter (idempotent) and write the serve manifest. Returns the manifest."""
-    src = rt.ckpt_dir / adapter_path
+def convert_adapter(src: Path) -> Path:
+    """Write the vLLM form of the PEFT adapter in `src` next to it (`<src>/../vllm`) unless it is
+    there, and return that directory. The result depends on the adapter only, so whoever
+    converts first (TRAIN, or BUILD) decides nothing. Raises `UnsupportedAdapter` for tensors
+    or a rank vLLM cannot serve, `FileNotFoundError` when the adapter is missing."""
     dst = src.parent / "vllm"
     if not (dst / "convert.json").is_file():
         tmp = dst.with_name(f".tmp-vllm-{os.getpid()}")
@@ -93,10 +100,31 @@ def prepare(rt: Runtime, gen: int, adapter_hash: str, adapter_path: str, parent_
         summary = convert(src, tmp)
         (tmp / "convert.json").write_text(json.dumps(summary, sort_keys=True))
         shutil.rmtree(dst, ignore_errors=True)
-        os.replace(tmp, dst)
+        try:
+            os.replace(tmp, dst)
+        except OSError:  # another process converted the same adapter first
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not (dst / "convert.json").is_file():
+                raise
     cfg = json.loads((dst / "adapter_config.json").read_text())
     if int(cfg.get("r") or 0) > MAX_LORA_RANK:
         raise UnsupportedAdapter(f"adapter rank {cfg.get('r')} exceeds --max-lora-rank {MAX_LORA_RANK}")
+    return dst
+
+
+def checkpoint_hashes(base_model: str, adapter_hash: str, vllm_dir: Path) -> tuple[str, str]:
+    """(master_hash, served_hash) of an adapter checkpoint: there is no BF16 master of its own, so
+    the first is a hash of (base model id, adapter hash); the second is the sha256 of the file
+    vLLM loads."""
+    return (content_hash({"base": base_model, "adapter": adapter_hash}),
+            _sha256(vllm_dir / "adapter_model.safetensors"))
+
+
+def prepare(rt: Runtime, gen: int, adapter_hash: str, adapter_path: str, parent_ckpt: str,
+            best_ancestor_ckpt: str) -> dict:
+    """Convert the adapter (idempotent) and write the serve manifest. Returns the manifest."""
+    dst = convert_adapter(rt.ckpt_dir / adapter_path)
+    master_hash, served_hash = checkpoint_hashes(rt.config.base_model, adapter_hash, dst)
     cand = _module(rt, adapter_hash, "candidate")
     others = [m for m in lineage_modules(rt, [("parent", parent_ckpt), ("ancestor", best_ancestor_ckpt)])
               if m["name"] != cand["name"]]
@@ -104,8 +132,7 @@ def prepare(rt: Runtime, gen: int, adapter_hash: str, adapter_path: str, parent_
         "gen": gen, "base_model": rt.config.base_model, "candidate": cand["name"],
         "max_lora_rank": MAX_LORA_RANK, "lora_modules": [cand, *others],
         "required_models": sorted({cand["name"], rt.model_name(parent_ckpt), rt.model_name(best_ancestor_ckpt)}),
-        "served_hash": _sha256(dst / "adapter_model.safetensors"),
-        "master_hash": content_hash({"base": rt.config.base_model, "adapter": adapter_hash}),
+        "served_hash": served_hash, "master_hash": master_hash,
     }
     write_json_atomic(manifest_path(rt.root, gen), manifest)
     return manifest
@@ -192,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     rt = _runtime(a.config, a.data_root)
     try:
         if a.cmd == "phase":
-            print(next_phase(rt, a.gen))
+            phase, waiting = next_phase(rt, a.gen), pending_container(rt.registry, a.gen)
+            print(phase if waiting is None or phase == "done" else f"{phase}:{waiting}")
             return 0
         for mod in phase_modules(rt, a.gen, a.phase):
             print(f"{mod['name']}={mod['path']}")

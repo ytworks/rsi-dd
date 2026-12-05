@@ -5,6 +5,14 @@
 #   2. train container  rsi run --until TRAIN    TRAIN on the training GPU
 #   3. dev container    rsi run                  BUILD EVAL PROMOTE META
 #
+# A stage may need both containers: TRAIN with on-policy rounds (strategy train.params.loss = opsd,
+# sft_then_opsd or grpo) trains in the train container and samples rollouts and probes in the dev
+# container, which is the one that reaches the replicas. Such a stage does its work as recorded
+# sub-steps; when the next one belongs to the other container `rsi run` exits with status 75 and
+# this script runs the same command there, back and forth until the stage is complete (at most
+# RSI_MAX_HOPS times, default 64). With the default strategy (loss = sft) TRAIN is one pass in the
+# train container, as the three steps above say.
+#
 # Serving: the stages talk to vLLM replicas that are ALREADY RUNNING (--urls, or `replicas.urls`
 # of the config) and load the adapters they need into them at run time (POST
 # /v1/load_lora_adapter; see rsi/pipeline/runtime.py). The replicas must have been started with
@@ -18,8 +26,11 @@
 # time), first with the parent's adapter, and after TRAIN again with the modules of the serve
 # manifest as --lora-modules. Only containers with that name prefix are ever removed.
 #
-# Every step is idempotent: completed stages are skipped by the state machine and finished model
-# requests are reused from the registry, so after an interruption run the same command again.
+# Every step is idempotent: completed stages and completed sub-steps of a stage are skipped by the
+# state machine and finished model requests are reused from the registry, so after an interruption
+# run the same command again. It continues in the container the generation was waiting for.
+# Exit status: that of `rsi run` (0 done or stopped at --until, 2 needs attention, 3 META trials
+# pending, 1 error).
 #
 # Usage: scripts/run_generation.sh --gen N [options]        (env variable in brackets)
 #   --gen N               generation number                                   [RSI_GEN]
@@ -112,22 +123,53 @@ CONF="$ROOT/config/base.yaml"
 log() { printf '[run_generation %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 run() { if [[ $DRY -eq 1 ]]; then { printf 'DRY:'; printf ' %q' "$@"; printf '\n'; } >&2; else "$@"; fi; }
 
-# Each container may only run the stages that belong in it (rsi/pipeline/__init__.py).
+# Each container may only run the stages that belong in it (rsi/pipeline/__init__.py), and is told
+# which one it is, so that a stage can ask for the other one (rsi/orchestrator/stages.py). TRAIN is
+# allowed in both: its sub-steps are split between them.
 CENV=(-e "RSI_CKPT_DIR=$CKPT_DIR" -e "RSI_CKPT_SERVE_PREFIX=$SERVE_PREFIX" -e "RSI_CONFIG=$CONF")
 # passed through when set: a fixed code version, and how many adapters a replica holds (--max-loras)
 for v in RSI_CODE_VERSION RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_VERIFY_CONCURRENCY; do
   if [[ -n "${!v:-}" ]]; then CENV+=(-e "$v=${!v}"); fi
 done
-DEV=("${COMPOSE[@]}" --profile dev run --rm -T "${CENV[@]}"
-     -e "RSI_ONLY_STATES=ANALYZE,PROPOSE,STUDENT,TEACH,VERIFY,SELECT,BUILD,EVAL,PROMOTE,META")
-TRAIN=("${COMPOSE[@]}" --profile train run --rm -T "${CENV[@]}" -e "RSI_ONLY_STATES=TRAIN")
+DEV=("${COMPOSE[@]}" --profile dev run --rm -T "${CENV[@]}" -e "RSI_CONTAINER=dev"
+     -e "RSI_ONLY_STATES=ANALYZE,PROPOSE,STUDENT,TEACH,VERIFY,SELECT,TRAIN,BUILD,EVAL,PROMOTE,META")
+TRAIN=("${COMPOSE[@]}" --profile train run --rm -T "${CENV[@]}" -e "RSI_CONTAINER=train" -e "RSI_ONLY_STATES=TRAIN")
 RSI=(python -m rsi.cli --config "$CONF" --data-root "$ROOT")
+HANDOFF=75  # rsi.orchestrator.state_machine.EXIT_NEEDS_CONTAINER: the same command in the other container
+MAX_HOPS="${RSI_MAX_HOPS:-64}"
 
 # rsi_dev [--until STATE]: exit status 2 means the generation needs attention (and stops this script)
 rsi_dev() { run "${DEV[@]}" -e "RSI_REPLICA_URLS=$URLS" dev "${RSI[@]}" run --gen "$GEN" "$@"; }
 rsi_train() { TRAIN_GPUS="$TRAIN_GPU" run "${TRAIN[@]}" train "${RSI[@]}" run --gen "$GEN" "$@"; }
-# gen_phase: prints pre | train | eval | done | insufficient
+
+# run_span CONTAINER [--until STATE]: `rsi run` starting in CONTAINER (dev | train), following a stage
+# that hands over (status 75) to the other container and back until the command ends otherwise.
+# Returns that status; a non-zero one stops this script with it.
+run_span() {
+  local where="$1" rc hops=0; shift
+  while :; do
+    rc=0
+    if [[ "$where" == train ]]; then rsi_train "$@" || rc=$?; else rsi_dev "$@" || rc=$?; fi
+    if [[ $rc -ne $HANDOFF ]]; then return "$rc"; fi
+    hops=$((hops + 1))
+    if [[ $hops -ge $MAX_HOPS ]]; then
+      echo "run_generation: generation $GEN handed over between the containers $hops times without finishing" >&2
+      return 1
+    fi
+    if [[ "$where" == train ]]; then where=dev; else where=train; fi
+    log "the stage continues in the $where container (hand-over $hops)"
+  done
+}
+
+# gen_phase: prints pre | train | eval | done | insufficient, followed by ":dev" or ":train" when a
+# stage has handed over and waits for that container. read_phase puts the two parts into PHASE and WAITING.
 gen_phase() { "${DEV[@]}" dev python -m rsi.pipeline.build --config "$CONF" --data-root "$ROOT" phase --gen "$GEN"; }
+read_phase() {
+  local out
+  out="$(gen_phase)"
+  PHASE="${out%%:*}"; WAITING=""
+  if [[ "$out" == *:* ]]; then WAITING="${out#*:}"; fi
+}
 
 # ------------------------------------------------------------- fallback: servers of our own
 NAME_PREFIX="rsi-pipe-$RUN-serve"
@@ -215,46 +257,49 @@ set_args=(); for s in ${SETS[@]+"${SETS[@]}"}; do set_args+=(--set "$s"); done
 "${DEV[@]}" dev python -m rsi.pipeline.runconfig --base "$BASE_CONFIG" --out "$ROOT/config" \
   ${set_args[@]+"${set_args[@]}"} > /dev/null
 
-state="$(gen_phase)"
-log "generation $GEN is at: $state"
-if [[ "$state" == done ]]; then log "nothing to do"; exit 0; fi
+read_phase
+log "generation $GEN is at: $PHASE${WAITING:+ (a stage waits for the $WAITING container)}"
+if [[ "$PHASE" == done ]]; then log "nothing to do"; exit 0; fi
 
 # 1. ANALYZE .. SELECT (dev image). `--until SELECT` stops after every SELECT, also one that came
 # up short and loops back to PROPOSE (at most twice), so this repeats until enough experiences
 # are selected; the loop must not continue in the training image.
-if [[ "$state" == pre || "$state" == insufficient ]]; then
+if [[ "$PHASE" == pre || "$PHASE" == insufficient ]]; then
   if [[ $RESTART -eq 1 ]]; then serve_phase pre; fi
   until_arg=SELECT; if [[ $stop_rank -lt 6 ]]; then until_arg="$UNTIL"; fi
   for pass in 1 2 3 4; do
     log "step 1 (pass $pass): ANALYZE..$until_arg"
-    rsi_dev --until "$until_arg"
+    run_span "${WAITING:-dev}" --until "$until_arg"
     if [[ $stop_rank -lt 6 || $DRY -eq 1 ]]; then break; fi
-    state="$(gen_phase)"
-    if [[ "$state" != pre ]]; then break; fi
+    read_phase
+    if [[ "$PHASE" != pre ]]; then break; fi
   done
-  if [[ $stop_rank -ge 6 && $DRY -eq 0 && "$state" != train ]]; then
-    echo "run_generation: generation $GEN is at '$state' after step 1, expected 'train'" >&2; exit 2
+  if [[ $stop_rank -ge 6 && $DRY -eq 0 && "$PHASE" != train ]]; then
+    echo "run_generation: generation $GEN is at '$PHASE' after step 1, expected 'train'" >&2; exit 2
   fi
 fi
 if [[ $stop_rank -le 6 ]]; then log "stopped after $UNTIL as requested"; exit 0; fi
 
-# 2. TRAIN (training image). In the fallback, free the training GPU if one of our servers is on it.
-if [[ "$state" == train || $DRY -eq 1 ]]; then
+# 2. TRAIN. It starts in the training image, or where an interrupted TRAIN was waiting, and moves
+# between the two images as its sub-steps need. In the fallback, free the training GPU if one of
+# our servers is on it (the on-policy rounds need run-time adapter loading and do not work there).
+if [[ "$PHASE" == train || $DRY -eq 1 ]]; then
   if [[ $RESTART -eq 1 ]]; then
     for g in "${GPUS[@]}"; do
       if [[ "$g" == "$TRAIN_GPU" ]]; then stop_servers; fi
     done
   fi
   log "step 2: TRAIN on GPU $TRAIN_GPU"
-  rsi_train --until TRAIN
+  run_span "${WAITING:-train}" --until TRAIN
+  WAITING=""
 fi
 if [[ $stop_rank -le 7 ]]; then log "stopped after TRAIN as requested"; exit 0; fi
 
-# 3. BUILD (convert, load the adapter into the replicas, check GET /models), EVAL, PROMOTE, META.
-# In the fallback the servers are restarted with the manifest's modules first.
+# 3. BUILD (the adapter is converted already; load it into the replicas, check GET /models), EVAL,
+# PROMOTE, META. In the fallback the servers are restarted with the manifest's modules first.
 if [[ $RESTART -eq 1 ]]; then serve_phase eval; fi
 log "step 3: BUILD..${UNTIL:-META}"
-if [[ -n "$UNTIL" ]]; then rsi_dev --until "$UNTIL"; else rsi_dev; fi
+if [[ -n "$UNTIL" ]]; then run_span "${WAITING:-dev}" --until "$UNTIL"; else run_span "${WAITING:-dev}"; fi
 
 if [[ $RESTART -eq 1 && $KEEP -eq 0 ]]; then stop_servers; fi
 log "generation $GEN finished; status: ${RSI[*]} status --gen $GEN"
