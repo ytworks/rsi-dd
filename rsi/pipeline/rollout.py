@@ -32,12 +32,18 @@ followed by the tool results the loop sent back, then `answer` / `reasoning`, th
 sample of a task whose family offers tools carries them (`tools`; `rsi.pipeline.select.offered_tools`).
 The training records render an episode as SELECT renders its examples (`rsi.train.data`): one
 sequence of prompt, model turns, tool results and final reply, every model turn in the loss
-and no tool result; as there, the model's earlier turns keep their reasoning (the loop sends
-them back without it) and the tools are declared throughout (the loop stops offering them once
-the call budget is used up). A sample that cannot be rendered exactly as the server renders it
-(e.g. a call whose arguments are no JSON object), or whose tool calls are not an executed
-episode, becomes no record; `opsd_rollouts` / `grpo_rollouts` count it under its reason
-(`left_out`), and a GRPO group is then formed by the samples that remain.
+and no tool result, the tools declared throughout. That sequence is what the model saw: the
+family's loop declares the tools on every request and sends every earlier turn back with its
+reasoning (`rsi.curriculum.families.tool_use.turn_message`), so the input of turn k is the
+sequence before turn k, and GRPO / OPSD score every turn under the input it was sampled with.
+Each turn rebuilt here from the stored requests is checked against the digest the loop recorded
+of what it sent (`turn_sha256` of the trace, `tool_use.turn_digest`); an episode whose model saw
+something else (an episode recorded before turns went back with their reasoning, a reasoning
+that was not kept) becomes no record (`NOT_AS_SAMPLED`). A sample that cannot be rendered
+exactly as the server renders it (e.g. a call whose arguments are no JSON object), or whose
+tool calls are not an executed episode, becomes no record either; `opsd_rollouts` /
+`grpo_rollouts` count it under its reason (`left_out`), and a GRPO group is then formed by the
+samples that remain.
 """
 from __future__ import annotations
 
@@ -50,6 +56,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rsi.curriculum.families.tool_use import turn_digest, turn_message
 from rsi.eval.harness import evaluate
 from rsi.eval.holdout_gen import generate, split_of
 from rsi.orchestrator.budget import BudgetExceeded
@@ -168,13 +175,17 @@ class Requests:
         self.sampler = sampler
         self.made: list[Completion] = []
 
-    async def complete(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
-                       role: Role = Role.student, level: int = 0, ckpt: str = "",
-                       messages: list[dict] | None = None, tools: list[dict] | None = None) -> Attempt:
+    async def complete_full(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
+                            role: Role = Role.student, level: int = 0, ckpt: str = "",
+                            messages: list[dict] | None = None, tools: list[dict] | None = None) -> Completion:
+        """One request, with its reasoning (a tool loop sends it back with the turn)."""
         full = await self.sampler.request(task_id=task_id, prompt=prompt, config=config, seed=seed, role=role,
                                           level=level, ckpt=ckpt, messages=messages, tools=tools)
         self.made.append(full)
-        return full.attempt
+        return full
+
+    async def complete(self, **kw: Any) -> Attempt:
+        return (await self.complete_full(**kw)).attempt
 
 
 def _sample_record(task_id: str, index: int, *, answer: str, reasoning: str | None, out_tokens: int,
@@ -192,16 +203,23 @@ class EpisodeError(ValueError):
     """The requests of an attempt do not make up the episode its tool trace describes."""
 
 
+class NotAsSampled(EpisodeError):
+    """A model turn rebuilt from the stored requests is not what the loop sent back to the model."""
+
+
 def episode_turns(att: Attempt, requests: Sequence[tuple[Attempt, str | None]]) -> tuple[list[dict], int | None]:
     """(the messages between the task prompt and the final reply, the index of the final reply's
     request or None) of an attempt made of `requests` (in the order they were made, each with
     its reasoning).
 
     A request with tool calls is a model turn: an assistant message with its text, its reasoning
-    and its calls as the server returned them, followed by one tool result per call as the
-    family's loop sent it back (`tool_call_id` and `content` of the trace records of that
-    request, `Attempt.tool_calls` of the attempt). A request without tool calls is the final
-    reply; nothing may follow it, and its text is the attempt's answer. `EpisodeError` otherwise.
+    and its calls as the server returned them (`tool_use.turn_message`), followed by one tool
+    result per call as the family's loop sent it back (`tool_call_id` and `content` of the trace
+    records of that request, `Attempt.tool_calls` of the attempt). A request without tool calls
+    is the final reply; nothing may follow it, and its text is the attempt's answer.
+    `EpisodeError` otherwise, and `NotAsSampled` when a turn's message differs from what the
+    loop sent back with the later requests (its trace records' `turn_sha256`; a trace without
+    one was recorded before the loop sent turns back with their reasoning).
     """
     by_request: dict[str, list[Mapping[str, Any]]] = {}
     for rec in att.tool_calls:
@@ -220,10 +238,9 @@ def episode_turns(att: Attempt, requests: Sequence[tuple[Attempt, str | None]]) 
         recs = by_request.pop(req.attempt_id, [])
         if len(recs) != len(req.tool_calls):
             raise EpisodeError(f"turn {k} made {len(req.tool_calls)} tool call(s), the trace records {len(recs)}")
-        msg: dict[str, Any] = {"role": "assistant", "content": req.text or ""}
-        if reasoning:
-            msg["reasoning_content"] = reasoning
-        msg["tool_calls"] = [dict(c) for c in req.tool_calls]
+        msg = turn_message(req.text, reasoning, req.tool_calls)
+        if {r.get("turn_sha256") for r in recs} != {turn_digest(msg)}:
+            raise NotAsSampled(f"turn {k} is not the message the loop sent back to the model")
         turns.append(msg)
         turns += [{"role": "tool", "tool_call_id": r.get("id") or "", "content": r["content"]} for r in recs]
     if by_request:
@@ -240,11 +257,15 @@ def sample_record(task_id: str, index: int, att: Attempt, requests: Sequence[tup
     reasoning, finish reason). A single request gives the record of `_sample_record`; an episode
     adds `turns`, and `answer` / `reasoning` / `complete` are those of its final reply. `tools`
     (the family's) are added when given. Tool calls that are not an executed episode give a
-    record with `tool_calls` true and no `turns`, which never becomes a training record."""
+    record with `tool_calls` true and no `turns`, which never becomes a training record; one
+    whose turns the model saw otherwise also has `not_as_sampled` true."""
     turns: list[dict] = []
     final = None
+    not_as_sampled = False
     try:
         turns, final = episode_turns(att, [(a, r) for a, r, _ in requests])
+    except NotAsSampled:
+        not_as_sampled = True
     except EpisodeError:
         pass
     reasoning, complete = None, True
@@ -258,6 +279,8 @@ def sample_record(task_id: str, index: int, att: Attempt, requests: Sequence[tup
         rec["tools"] = [dict(t) for t in tools]
     if turns:
         rec["turns"] = turns
+    if not_as_sampled:
+        rec["not_as_sampled"] = True
     return rec
 
 
@@ -431,12 +454,16 @@ def student_samples(rt: Runtime, gen: int, items: Sequence[Item], k: int, adapte
 
 NO_TEXT = "no text"
 NOT_AN_EPISODE = "tool calls that are not an executed episode"
+NOT_AS_SAMPLED = "turns the model saw otherwise than training renders them"
 UNRENDERABLE = "cannot be rendered as the server renders it"
 
 
 def _unusable(sample: Mapping[str, Any]) -> str | None:
     """Why a sample cannot become a training record, or None. It needs something the model
-    wrote (text, reasoning or a tool-call turn); tool calls must come with their episode."""
+    wrote (text, reasoning or a tool-call turn); tool calls must come with their episode, as
+    the model saw it."""
+    if sample.get("not_as_sampled"):
+        return NOT_AS_SAMPLED
     if sample.get("tool_calls") and not sample.get("turns"):
         return NOT_AN_EPISODE
     if not (sample["answer"] or sample["reasoning"] or sample.get("turns")):

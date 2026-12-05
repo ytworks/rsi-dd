@@ -33,6 +33,18 @@ tool call is executed by the simulator in this process (no model-written code ru
 the simulator rejects (malformed, or beyond the budget) ends the episode without an answer, so
 an answer that verifies always comes from a clean trace; ``Attempt.tool_calls`` records every call.
 
+What the model sees at every turn is the episode so far as ONE conversation, the one the training
+records render (``rsi.train.data``: SFT examples, OPSD and GRPO rollouts): the tools are declared
+on every request (also once the call budget is spent: a call beyond it is rejected), and every
+earlier model turn goes back with its reasoning, its text and its calls as the server returned
+them (``turn_message``). Both renderers of the model keep an earlier assistant turn's reasoning
+when the request carries it (the chat template renders ``reasoning_content``; vLLM's native
+Inkling renderer takes it as ``reasoning``), so turn k's input is exactly the prefix of the
+episode's training sequence before turn k. Each trace record carries ``turn_sha256``, the digest
+(``turn_digest``) of its turn's message as it was sent back: who rebuilds the episode from the
+stored requests checks it, and leaves out an episode whose model saw other inputs (one recorded
+before turns were sent back with their reasoning has no digest).
+
 Verification is an exact match of the final answer with the reference program's result; when a
 trace is supplied (``verify(..., tool_calls=...)`` or ``verify_attempt``) a rejected call fails it.
 """
@@ -519,6 +531,52 @@ def world_seed(call_seed: int) -> int:
     return derive_seed(call_seed, "tool-world")
 
 
+# --- what a turn puts into the conversation -----------------------------------
+
+def turn_message(text: str | None, reasoning: str | None, tool_calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The assistant message of a model turn that called tools, as the loop sends it back with every
+    later request of the episode: its text, its reasoning when the server returned one, and its
+    calls as the server returned them (OpenAI format)."""
+    msg: dict[str, Any] = {"role": "assistant", "content": text or ""}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    msg["tool_calls"] = [dict(c) for c in tool_calls]
+    return msg
+
+
+def _call_parts(call: Any) -> dict[str, Any]:
+    fn = call.get("function") if isinstance(call, Mapping) else None
+    fn = fn if isinstance(fn, Mapping) else {}
+    args = fn.get("arguments")
+    if isinstance(args, str):  # the wire format: the JSON text of an object; the renderers parse it
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except (ValueError, RecursionError):
+            pass  # rendered by nobody; kept as the text it is
+    return {"id": (call.get("id") if isinstance(call, Mapping) else None) or "", "name": fn.get("name"),
+            "arguments": {} if args is None else args}
+
+
+def turn_digest(message: Mapping[str, Any]) -> str:
+    """Digest of what the renderers use of an assistant turn: its text, its reasoning and, per
+    call, its id, name and arguments (the JSON text of the arguments and the object it encodes
+    are the same). `turn_message(...)` of a turn and the same turn rebuilt from its stored parts
+    have the same digest exactly when they render alike."""
+    return _sha(json.dumps({"content": message.get("content") or "", "reasoning": message.get("reasoning_content") or "",
+                            "calls": [_call_parts(c) for c in message.get("tool_calls") or ()]},
+                           sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+async def _request(client: Any, **kw: Any) -> tuple[Attempt, str]:
+    """One request of the loop: (its attempt, the reasoning the server returned with it). A client
+    without `complete_full` does not report reasoning ("")."""
+    full = getattr(client, "complete_full", None)
+    if full is None:
+        return await client.complete(**kw), ""
+    got = await full(**kw)
+    return got.attempt, got.reasoning or ""
+
+
 # --- the family --------------------------------------------------------------
 
 class ToolUseFamily(ProposalFamily):
@@ -612,12 +670,17 @@ class ToolUseFamily(ProposalFamily):
                       messages: list[dict] | None = None) -> Attempt:
         """One episode of the function-calling loop, returned as a single ``Attempt``.
 
-        Every model turn is a ``client.complete`` with ``task_id = "<task id>/turn<k>"`` and a seed
-        derived from ``seed``, so the turns have their own deterministic attempt ids. The returned
-        attempt has the id ``client.complete(task_id=task.task_id, ...)`` would have; its ``text``
-        is the final reply ("" if the episode ended without one), ``out_tokens`` the sum over the
-        turns (they share ``config.max_tokens``), and ``tool_calls`` one record per executed call:
-        ``{"turn", "attempt_id", "id", "name", "arguments", "status", "content"}``.
+        Every model turn is a ``client.complete`` (``client.complete_full`` when the client has it:
+        the turn's reasoning goes back with it) with ``task_id = "<task id>/turn<k>"`` and a seed
+        derived from ``seed``, so the turns have their own deterministic attempt ids. Every request
+        declares the tools when ``config.max_tool_calls > 0`` (none otherwise), and carries the
+        conversation so far: ``messages`` (default: the task prompt), then per earlier turn its
+        ``turn_message`` and its tool results. The returned attempt has the id
+        ``client.complete(task_id=task.task_id, ...)`` would have; its ``text`` is the final reply
+        ("" if the episode ended without one), ``out_tokens`` the sum over the turns (they share
+        ``config.max_tokens``), and ``tool_calls`` one record per executed call:
+        ``{"turn", "attempt_id", "id", "name", "arguments", "status", "content", "turn_sha256"}``
+        (``turn_sha256``: ``turn_digest`` of the turn's message as it was sent back).
         """
         spec = self._spec(task, TYPE)
         if spec["world"].get("generator") != toolsim.VERSION:
@@ -631,16 +694,19 @@ class ToolUseFamily(ProposalFamily):
         wall = gpu = 0.0
         text = ""
         calls_left = config.max_tool_calls
+        # declared on every turn, as the training records declare them: the declaration opens the
+        # conversation, so a request without it would not be a prefix of the episode's sequence
+        offered = toolsim.TOOL_SPECS if config.max_tool_calls > 0 else None
         for turn in range(config.max_tool_calls + 1):
             remaining = config.max_tokens - used
             if remaining < min(MIN_TURN_TOKENS, config.max_tokens):
                 break
             turn_cfg = config if remaining == config.max_tokens else \
                 InferenceConfig(**{**config.model_dump(), "max_tokens": remaining})
-            att = await client.complete(
-                task_id=f"{task.task_id}/turn{turn}", prompt=task.prompt, config=turn_cfg,
+            att, reasoning = await _request(
+                client, task_id=f"{task.task_id}/turn{turn}", prompt=task.prompt, config=turn_cfg,
                 seed=derive_seed(seed, task.task_id, "turn", turn), role=role, level=level, ckpt=ckpt,
-                messages=convo, tools=toolsim.TOOL_SPECS if calls_left > 0 else None)
+                messages=convo, tools=offered)
             n_api += att.n_api_calls
             used += att.out_tokens
             wall += att.wall_s
@@ -648,7 +714,9 @@ class ToolUseFamily(ProposalFamily):
             if not att.tool_calls:
                 text = att.text
                 break
-            convo = convo + [{"role": "assistant", "content": att.text or "", "tool_calls": list(att.tool_calls)}]
+            sent = turn_message(att.text, reasoning, att.tool_calls)
+            digest = turn_digest(sent)
+            convo = convo + [sent]
             stop = False
             for raw in att.tool_calls:
                 call_id, name, arguments, problem = toolsim.parse_openai_call(raw)
@@ -666,7 +734,7 @@ class ToolUseFamily(ProposalFamily):
                     and isinstance(raw.get("function"), dict) else None
                 trace.append({"turn": turn, "attempt_id": att.attempt_id, "id": call_id, "name": name,
                               "arguments": raw_args if isinstance(raw_args, (str, dict)) else None,
-                              "status": result.status, "content": content})
+                              "status": result.status, "content": content, "turn_sha256": digest})
                 convo.append({"role": "tool", "tool_call_id": call_id, "content": content})
                 stop = stop or result.status == "rejected"
             if stop and self.stop_on_rejected_call:

@@ -83,7 +83,12 @@ from rsi.train.data import (
     render_prompt,
     write_jsonl,
 )
-from rsi.train.opsd import DEFAULT_TOP_K, kl_from_teacher, teacher_topk
+from rsi.train.opsd import (
+    DEFAULT_TOP_K,
+    kl_from_teacher,
+    rollout_batch_weight,
+    teacher_topk,
+)
 
 TEACHER_KINDS = ("base", "snapshot", "live")
 
@@ -313,9 +318,13 @@ def teacher_targets(model: Any, batch: Sequence[EncodedRollout], *, teacher_pass
 
 def loop_sd_batch_loss(model: Any, batch: Sequence[EncodedRollout], *, student_passes: int = 1,
                        teacher_passes: int = 3, teacher: str = "base",
-                       top_k: int | None = DEFAULT_TOP_K, cache: dict[int, tuple] | None = None):
-    """Weighted token-mean KL(student at `student_passes` ‖ teacher at `teacher_passes`)
-    over the rollout tokens of one batch. Returns (loss, input tokens, extras)."""
+                       top_k: int | None = DEFAULT_TOP_K, cache: dict[int, tuple] | None = None,
+                       denominator: float | None = None):
+    """Weighted KL(student at `student_passes` ‖ teacher at `teacher_passes`) over the rollout
+    tokens of one batch, Σ_i w_i Σ_t KL_it divided by `denominator`; None: by this batch's own
+    Σ_i w_i T_i (its weighted token mean). Training passes 1 and lets `run_loop` divide by the
+    whole optimiser step's Σ w_i T_i (`rsi.train.opsd.rollout_batch_weight`).
+    Returns (loss, input tokens, extras)."""
     import torch
 
     idx, t_top, t_tail = teacher_targets(model, batch, teacher_passes=teacher_passes, teacher=teacher,
@@ -324,7 +333,7 @@ def loop_sd_batch_loss(model: Any, batch: Sequence[EncodedRollout], *, student_p
     s_logits = _logits_at(model, [r.student_ids for r in batch], rows, cols, student_passes)
     kl = kl_from_teacher(s_logits, idx, t_top, t_tail)
     w = torch.tensor([r.weight for r in batch], device=kl.device, dtype=torch.float32)[rows]
-    loss = (kl * w).sum() / w.sum().clamp_min(1e-8)
+    loss = (kl * w).sum() / (w.sum().clamp_min(1e-8) if denominator is None else denominator)
     return loss, sum(len(r.student_ids) for r in batch), {}
 
 
@@ -673,9 +682,9 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
             model, micro,
             lambda b, cache=cache: loop_sd_batch_loss(
                 model, b, student_passes=student_passes, teacher_passes=teacher_passes,
-                teacher=teacher, top_k=top_k, cache=cache),
+                teacher=teacher, top_k=top_k, cache=cache, denominator=1.0),
             lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
-            weight_decay=weight_decay, max_grad_norm=max_grad_norm, log=log)
+            weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=rollout_batch_weight, log=log)
         for c in loop["curve"]:
             curve.append({"round": rnd, **c})
         rec.update({k: v for k, v in loop.items() if k != "curve"},

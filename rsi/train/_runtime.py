@@ -219,16 +219,35 @@ def teacher_mode(model: Any, frozen_adapter: bool) -> Iterator[None]:
         _set_trainable(model)
 
 
+def step_groups(n_micro: int, grad_accum: int) -> list[range]:
+    """The micro-batch indices of each optimiser step: `grad_accum` consecutive ones, the last
+    step takes what is left."""
+    if grad_accum < 1:
+        raise ValueError("grad_accum must be >= 1")
+    return [range(s, min(s + grad_accum, n_micro)) for s in range(0, n_micro, grad_accum)]
+
+
 def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], tuple[Any, int, dict]],
              *, lr: float, grad_accum: int = 1, warmup_steps: int = 0, schedule: str = "cosine",
              weight_decay: float = 0.0, max_grad_norm: float | None = 1.0,
+             norm_fn: Callable[[Any], float] | None = None,
              log_every: int = 10, log: Callable[[str], None] = print) -> dict[str, Any]:
     """Optimise the trainable parameters. One optimiser step consumes `grad_accum`
-    micro-batches; `loss_fn(batch)` returns (loss, n_tokens, extras-for-the-curve)."""
+    micro-batches; `loss_fn(batch)` returns (loss, n_tokens, extras-for-the-curve).
+
+    With `norm_fn`, the loss of a step is a mean over everything in its micro-batches:
+    `loss_fn(batch)` returns the batch's SUM (of weighted per-token losses, say) and
+    `norm_fn(batch)` what that sum is a sum over (the batch's weighted token count, computed
+    without a forward pass); the step minimises Σ sums / Σ norms over its micro-batches, and
+    the extras are sums divided the same way. So splitting the same examples into more, smaller
+    micro-batches gives the same gradient. Without it, each `loss_fn(batch)` is already a mean
+    and the step averages the micro-batches equally (a micro-batch of one short example then
+    weighs as much as one of many long ones)."""
     import torch
 
     params = [p for p in model.parameters() if p.requires_grad]
-    n_steps = math.ceil(len(micro_batches) / grad_accum)
+    groups = step_groups(len(micro_batches), grad_accum)
+    n_steps = len(groups)
     out: dict[str, Any] = {"steps": n_steps, "micro_batches": len(micro_batches), "curve": []}
     if n_steps == 0:
         return out | {"tokens": 0, "train_s": 0.0, "step_s_median": None, "peak_vram_gb": None}
@@ -242,17 +261,22 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
         cur_lr = lr_at(step, n_steps, lr, warmup_steps, schedule)
         for g in opt.param_groups:
             g["lr"] = cur_lr
-        group = micro_batches[step * grad_accum:(step + 1) * grad_accum]
+        group = [micro_batches[i] for i in groups[step]]
+        if norm_fn is None:
+            scale = 1.0 / len(group)
+        else:  # the step's normaliser, known before the first backward pass
+            total = float(sum(norm_fn(mb) for mb in group))
+            scale = 1.0 / total if total > 0 else 0.0
         loss_sum, tokens, extras = 0.0, 0, {}
         for mb in group:
             loss, n_tok, ex = loss_fn(mb)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
-            (loss / len(group)).backward()
-            loss_sum += loss.item()
+            (loss * scale).backward()
+            loss_sum += loss.item() * scale
             tokens += n_tok
             for k, v in ex.items():
-                extras[k] = extras.get(k, 0.0) + v / len(group)
+                extras[k] = extras.get(k, 0.0) + v * scale
             del loss
         grad_norm = None
         if max_grad_norm is not None:
@@ -261,7 +285,7 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
         opt.zero_grad(set_to_none=True)
         torch.cuda.synchronize()
         tokens_total += tokens
-        rec = {"step": step + 1, "loss": round(loss_sum / len(group), 6), "lr": cur_lr,
+        rec = {"step": step + 1, "loss": round(loss_sum, 6), "lr": cur_lr,
                "tokens": tokens, "step_s": round(time.perf_counter() - t0, 4)}
         if grad_norm is not None:
             rec["grad_norm"] = round(grad_norm, 5)

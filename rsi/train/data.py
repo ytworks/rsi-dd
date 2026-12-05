@@ -35,7 +35,11 @@ template; the trainers call it before training.
 A rollout of a function-calling episode (`Rollout.turns`) is one sequence on
 each side: the prompt, every model turn with the tool results after it, and the
 final reply. Student and teacher see the same tools and the same turns; only
-the prompt differs (the teacher's carries the privileged context). The loss
+the prompt differs (the teacher's carries the privileged context). On the
+student's side this is what the model saw while sampling: the tool-use family's
+loop declares the tools on every request and sends every earlier turn back with
+its reasoning (`rsi.curriculum.families.tool_use.turn_message`), so the input of
+turn k is this sequence up to turn k, in an SFT example of an episode too. The loss
 positions are the tokens of the model turns and of the final reply
 (`EncodedRollout.student_pos` / `teacher_pos`); tool results are context.
 

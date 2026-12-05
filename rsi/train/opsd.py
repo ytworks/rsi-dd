@@ -5,6 +5,10 @@ solution placed in the teacher's prompt):
 
     L = (1/T) Σ_t KL( p_θ(·|x, y_<t) ‖ sg[ p_teacher(·|x, c, y_<t) ] )
 
+An optimiser step minimises the weighted token mean of that per-token loss over all the
+rollouts of its micro-batches, Σ_i w_i Σ_t KL_it / Σ_i w_i T_i, so a rollout's weight and
+its length count however the step is split into micro-batches.
+
 The teacher is the SAME base weights in the same process — with the adapter
 disabled, or with a frozen earlier adapter — run by teacher forcing on the
 student's tokens under `no_grad`. One copy of the base, two forward passes.
@@ -368,11 +372,19 @@ def teacher_targets(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
     return out
 
 
+def rollout_batch_weight(batch: Sequence[EncodedRollout]) -> float:
+    """Σ_i w_i T_i of a batch of rollouts: what its weighted divergence sum is a sum over."""
+    return float(sum(r.weight * r.n_output for r in batch))
+
+
 def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
                     frozen_teacher: bool = False, cache: TeacherCache | None = None,
-                    divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA):
-    """Weighted token-mean divergence over the rollout tokens of one batch:
-    Σ_i w_i Σ_t D_it / Σ_i w_i T_i, D the reverse KL or the JSD_β (`divergence`).
+                    divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA,
+                    denominator: float | None = None):
+    """Weighted divergence over the rollout tokens of one batch, Σ_i w_i Σ_t D_it divided by
+    `denominator`, D the reverse KL or the JSD_β (`divergence`); None: by this batch's own
+    Σ_i w_i T_i (its weighted token mean). Training passes 1 and lets `run_loop` divide by the
+    whole optimiser step's Σ w_i T_i (`rollout_batch_weight`).
     Returns (loss, input tokens, extras)."""
     import torch
 
@@ -383,7 +395,7 @@ def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
     s_logits = _forward_at(model, [r.student_ids for r in batch], rows, cols)
     kl = divergence_from_teacher(s_logits, idx, t_top, t_tail, divergence=divergence, jsd_beta=jsd_beta)
     w = torch.tensor([r.weight for r in batch], device=kl.device, dtype=torch.float32)[rows]
-    loss = (kl * w).sum() / w.sum().clamp_min(1e-8)
+    loss = (kl * w).sum() / (w.sum().clamp_min(1e-8) if denominator is None else denominator)
     n_in = sum(len(r.student_ids) + len(r.teacher_ids) for r in batch)
     return loss, n_in, {}
 
@@ -509,9 +521,9 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     rt.seed_everything(seed)
     loop = rt.run_loop(
         model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen, cache=cache,
-                                                divergence=divergence, jsd_beta=jsd_beta),
+                                                divergence=divergence, jsd_beta=jsd_beta, denominator=1.0),
         lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
-        weight_decay=weight_decay, max_grad_norm=max_grad_norm, log=log)
+        weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=rollout_batch_weight, log=log)
     after = evaluate()
     drift = float((_teacher_probe(model, encoded[0], frozen) - probe_before).abs().max())
     saved = rt.save_adapter(model, out_dir)

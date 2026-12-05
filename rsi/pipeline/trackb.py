@@ -24,7 +24,7 @@ listed in each section; nothing else in those files knows Track B):
 
     configuration   `TrackBConfig`, `load_trackb_config`, `trackb_config`
     groups          `TrackB` (`group`, `resolve`, `client`, `serve`), `Endpoint`
-    loop-SD data    `student_stage_samples`, `choose_tasks`, `loop_sd_records`
+    loop-SD data    `student_stage_attempts`, `student_stage_samples`, `choose_tasks`, `loop_sd_records`
     TRAIN           `train_trackb`: rounds of `rsi.train.loop_sd.train_loop_sd` on student rollouts
                     (teacher "base" by default), optionally followed by SFT at the student pass
                     count on the verified solutions (`train_sft_at_passes`)
@@ -84,6 +84,7 @@ from rsi.orchestrator.stages import (
     EvalInput,
     StageContext,
     StageFailure,
+    State,
     TrainDiverged,
     TrainInput,
     TrainOutput,
@@ -94,6 +95,7 @@ from rsi.pipeline.runtime import (
     Runtime,
     adapter_name,
     adapter_rel,
+    stage_runs,
     write_json_atomic,
 )
 from rsi.store.schemas import (
@@ -451,17 +453,43 @@ class TrackB:
 # "Samples" are dicts in the format of `rsi.pipeline.rollout` (task_id, index, answer, reasoning,
 # out_tokens, complete, passed, flags, source).
 
+def student_stage_attempts(rt: Runtime, gen: int) -> dict[str, list[str]]:
+    """task id -> attempt ids, as the STUDENT stage's outputs of generation `gen` name them (every
+    completed execution, in completion order; an id once). These are the canonical attempts: one
+    per sample of a task. The registry also holds the requests a family's function-calling loop
+    made on its own (task id "<task id>/turn<k>"), which are no samples of any task."""
+    out: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for _, output in stage_runs(rt, gen, State.STUDENT):
+        for task_id, ids in rt.get_json(output["attempt_set_ref"]).get("attempts", {}).items():
+            got = out.setdefault(task_id, [])
+            for aid in ids:
+                if aid not in seen:
+                    seen.add(aid)
+                    got.append(aid)
+    return out
+
+
 def student_stage_samples(rt: Runtime, gen: int, ckpt: str, config: InferenceConfig | None = None) -> list[dict]:
-    """What the STUDENT stage sampled from `ckpt` in generation `gen`, ordered by task, then by
-    sampling order. Only single plain requests (no tool loop); with `config`, only samples
-    drawn at exactly that inference config."""
+    """What the STUDENT stage sampled from `ckpt` in generation `gen` (`student_stage_attempts`),
+    ordered by task, then by sampling order. Only single plain requests with the task prompt, as
+    loop self-distillation renders them: an attempt of a task whose family offers tools (its
+    request declared them) and one composed from several requests are left out. With `config`,
+    only samples drawn at exactly that inference config."""
+    from rsi.pipeline.rollout import task_tools
+
     by_task: dict[str, list[Attempt]] = {}
-    for a in rt.registry.iter_records(Attempt, gen):
-        if a.role != Role.student or a.level != 0 or a.ckpt != ckpt or a.n_api_calls != 1 or a.tool_calls:
+    for task_id, ids in student_stage_attempts(rt, gen).items():
+        task = rt.registry.get(Task, task_id)
+        if task is None or task_tools(task):
             continue
-        if config is not None and a.config != config:
-            continue
-        by_task.setdefault(a.task_id, []).append(a)
+        for a in (rt.registry.get(Attempt, aid) for aid in ids):
+            if a is None or a.task_id != task_id or a.role != Role.student or a.level != 0 or a.ckpt != ckpt \
+                    or a.n_api_calls != 1 or a.tool_calls:
+                continue
+            if config is not None and a.config != config:
+                continue
+            by_task.setdefault(task_id, []).append(a)
     extra = rt.extras.load(gen, [a.attempt_id for atts in by_task.values() for a in atts])
     verdicts = rt.verdict_index(gen)
     out = []

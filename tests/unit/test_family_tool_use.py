@@ -5,7 +5,7 @@ import pytest
 from rsi.curriculum import registry
 from rsi.curriculum.families import tool_use as tu
 from rsi.curriculum.families.testing import ScriptedClient, tool_call
-from rsi.serve.client import attempt_id_for
+from rsi.serve.client import Completion, attempt_id_for
 from rsi.store.schemas import InferenceConfig, Role, derive_seed
 from rsi.verify import toolsim
 from rsi.verify.sandbox import SandboxLimits
@@ -178,7 +178,7 @@ async def test_attempt_runs_the_loop_and_returns_one_attempt(tmp_path):
     n_files = len([p for p in world.files if p.startswith("/inventory/")])
     assert [c["name"] for c in att.tool_calls] == ["list_dir"] + ["read_file"] * n_files
     assert all(c["status"] == "ok" and set(c) == {"turn", "attempt_id", "id", "name", "arguments", "status",
-                                                 "content"} for c in att.tool_calls)
+                                                 "content", "turn_sha256"} for c in att.tool_calls)
     assert [c["turn"] for c in att.tool_calls] == [0] + [1] * n_files
     json.dumps(att.model_dump(mode="json"))
 
@@ -194,11 +194,62 @@ async def test_attempt_runs_the_loop_and_returns_one_attempt(tmp_path):
     assert json.loads(last[2]["content"])["result"] == sorted(p.split("/")[-1] for p in world.files
                                                              if p.startswith("/inventory/"))
     assert last[2]["tool_call_id"] == last[1]["tool_calls"][0]["id"]
+    # every trace record names the digest of its turn's message as the loop sent it back
+    assert [c["turn_sha256"] for c in att.tool_calls] == \
+        [tu.turn_digest(last[1])] + [tu.turn_digest(last[3])] * n_files
+    # this client reports no reasoning: none goes back
+    assert not any("reasoning_content" in m for m in last)
     # token budget is shared: later turns may only use what is left
     assert [c["config"].max_tokens for c in client.calls] == [1000, 950, 900]
 
     assert FAM.verify(task, att.text, attempt_id=att.attempt_id).passed
     assert FAM.verify_attempt(task, att).passed
+
+
+class ReasoningClient(ScriptedClient):
+    """A ScriptedClient that also reports the reasoning of every reply (`complete_full`), as the
+    serving client, RecordingClient and the rollout sampler do."""
+
+    async def complete_full(self, **kw):
+        att = await self.complete(**kw)
+        return Completion(attempt=att, reasoning=f"thinking at turn {len(self.calls) - 1}", finish_reason="stop")
+
+
+async def test_every_earlier_turn_goes_back_with_its_reasoning(tmp_path):
+    """The model sees its earlier turns as the training records render them: with their reasoning
+    (the served renderer and the chat template both render an earlier turn's reasoning)."""
+    task = await make_task(tmp_path)
+    world = world_of(task)
+    script = honest_script(world)
+    client = ReasoningClient(script)
+    att = await FAM.attempt(client, task, config=SOLVE_CFG, seed=7, ckpt="ck1")
+    assert att.n_api_calls == 3 and FAM.verify_attempt(task, att).passed
+    second, last = client.calls[1]["messages"], client.calls[2]["messages"]
+    assert last[:len(second)] == second  # every request extends the previous one
+    turn0, turn1 = last[1], last[3]
+    assert turn0 == tu.turn_message("", "thinking at turn 0", script[0]["tool_calls"])
+    assert turn1 == tu.turn_message("Reading all files.", "thinking at turn 1", script[1]["tool_calls"])
+    assert turn0["reasoning_content"] == "thinking at turn 0" and turn1["reasoning_content"] == "thinking at turn 1"
+    assert [m["role"] for m in last] == ["user", "assistant", "tool", "assistant"] + ["tool"] * (len(last) - 4)
+    # the digest of what was sent is in the trace, and it changes with the reasoning
+    assert att.tool_calls[0]["turn_sha256"] == tu.turn_digest(turn0) != tu.turn_digest(
+        {k: v for k, v in turn0.items() if k != "reasoning_content"})
+    assert {c["turn_sha256"] for c in att.tool_calls[1:]} == {tu.turn_digest(turn1)}
+
+
+def test_turn_digest_is_what_the_renderers_use():
+    raw = tool_call("read_file", "c1", path="/a.csv")
+    msg = tu.turn_message("text", "why", [raw])
+    assert msg == {"role": "assistant", "content": "text", "reasoning_content": "why", "tool_calls": [raw]}
+    assert tu.turn_message(None, "", [raw]) == {"role": "assistant", "content": "", "tool_calls": [raw]}
+    # the arguments as the JSON text the server returned, or as the object it encodes: the same turn
+    parsed = {**raw, "function": {"name": "read_file", "arguments": {"path": "/a.csv"}}}
+    assert tu.turn_digest(msg) == tu.turn_digest({**msg, "tool_calls": [parsed]})
+    assert tu.turn_digest({**msg, "tool_calls": [{**raw, "type": "function", "index": 0}]}) == tu.turn_digest(msg)
+    for other in ({**msg, "reasoning_content": "other"}, {**msg, "content": "x"},
+                  {**msg, "tool_calls": [{**raw, "id": "c2"}]}, {**msg, "tool_calls": [raw, raw]},
+                  {k: v for k, v in msg.items() if k != "reasoning_content"}):
+        assert tu.turn_digest(other) != tu.turn_digest(msg)
 
 
 async def test_a_rejected_call_ends_the_episode_without_an_answer(tmp_path):
@@ -224,12 +275,17 @@ async def test_a_rejected_call_ends_the_episode_without_an_answer(tmp_path):
 
 async def test_tool_call_and_token_budgets_bound_the_loop(tmp_path):
     task = await make_task(tmp_path)
-    looping = ScriptedClient(lambda call: {"tool_calls": [tool_call("kv_keys")]} if call["tools"] else "Answer: 1")
+    looping = ScriptedClient(lambda call: {"tool_calls": [tool_call("kv_keys")]})
     cfg = InferenceConfig(reasoning_effort=0.2, max_tokens=1000, max_tool_calls=3)
     att = await FAM.attempt(looping, task, config=cfg, seed=1, ckpt="c")
-    assert len(att.tool_calls) == 3 and len(looping.calls) == 4
-    assert [c["tools"] is None for c in looping.calls] == [False, False, False, True]   # last turn: no tools left
-    assert att.text == "Answer: 1"
+    # the tools stay declared on every turn (as training renders the episode); a call beyond the cap
+    # is rejected and ends the episode
+    assert len(looping.calls) == 4 and all(c["tools"] == toolsim.TOOL_SPECS for c in looping.calls)
+    assert [c["status"] for c in att.tool_calls] == ["ok", "ok", "ok", "rejected"] and att.text == ""
+    assert json.loads(att.tool_calls[-1]["content"]) == {"error": "invalid call: no tool calls left"}
+    answers = ScriptedClient([{"tool_calls": [tool_call("kv_keys")]}, "Answer: 1"])
+    att = await FAM.attempt(answers, task, config=cfg.model_copy(update={"max_tool_calls": 1}), seed=1, ckpt="c")
+    assert [c["tools"] for c in answers.calls] == [toolsim.TOOL_SPECS] * 2 and att.text == "Answer: 1"
 
     two_at_once = ScriptedClient([{"tool_calls": [tool_call("kv_keys"), tool_call("kv_keys", prefix="a")]}, "x"])
     att = await FAM.attempt(two_at_once, task, config=cfg.model_copy(update={"max_tool_calls": 1}), seed=1, ckpt="c")

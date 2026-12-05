@@ -263,27 +263,20 @@ def encode_grpo(r: GRPORollout, encode: Encode, advantage: float) -> EncodedGRPO
 
 @dataclass(frozen=True)
 class GRPOBatch:
-    """One micro-batch with what its loss needs from the rest of the optimiser step."""
+    """One micro-batch: its rollouts and their cached log π_old."""
     items: tuple[EncodedGRPO, ...]
     old_logps: tuple[Any, ...]  # per item: (T_i,) log π_old of its output tokens
-    step_tokens: int            # model-turn tokens of the whole optimiser step
-    step_micro: int             # micro-batches in that step
+
+    @property
+    def n_output(self) -> int:
+        """Model-turn tokens of the batch: what its loss sum is a sum over."""
+        return sum(e.n_output for e in self.items)
 
 
-def step_batches(micro: Sequence[Sequence[int]], encoded: Sequence[EncodedGRPO], old_logps: Sequence[Any],
-                 grad_accum: int) -> list[GRPOBatch]:
-    """Attach to every micro-batch (lists of indices into `encoded`) the token count
-    of the optimiser step it belongs to: step s consumes micro-batches
-    [s * grad_accum, (s + 1) * grad_accum), as `rsi.train._runtime.run_loop` does."""
-    if grad_accum < 1:
-        raise ValueError("grad_accum must be >= 1")
-    out: list[GRPOBatch] = []
-    for s in range(0, len(micro), grad_accum):
-        group = micro[s:s + grad_accum]
-        tokens = sum(encoded[i].n_output for b in group for i in b)
-        out.extend(GRPOBatch(tuple(encoded[i] for i in b), tuple(old_logps[i] for i in b), tokens, len(group))
-                   for b in group)
-    return out
+def micro_batches(micro: Sequence[Sequence[int]], encoded: Sequence[EncodedGRPO],
+                  old_logps: Sequence[Any]) -> list[GRPOBatch]:
+    """The micro-batches (lists of indices into `encoded`) with their rollouts' cached log π_old."""
+    return [GRPOBatch(tuple(encoded[i] for i in b), tuple(old_logps[i] for i in b)) for b in micro]
 
 
 # ---------------------------------------------------------------- torch
@@ -319,9 +312,9 @@ def grpo_batch_loss(model: Any, batch: Sequence[EncodedGRPO], old_logps: Sequenc
                     clip_low: float = DEFAULT_CLIP_LOW, clip_high: float = DEFAULT_CLIP_HIGH,
                     n_tokens: int | None = None):
     """−Σ_i Σ_t objective_it / n_tokens over the output tokens of one batch.
-    `n_tokens` defaults to the tokens of this batch; pass the count of the whole
-    optimiser step when the step is split into micro-batches, so that the summed
-    micro-batch losses are the token mean of the step. Returns (loss, input tokens,
+    `n_tokens` defaults to the tokens of this batch; training passes 1 (the sums) and lets
+    `run_loop` divide by the output tokens of the whole optimiser step, so the step's loss is
+    its token mean however it is split into micro-batches. Returns (loss, input tokens,
     extras); the extras are sums over this batch divided by `n_tokens`:
     clip_frac (tokens whose gradient the clip removes), approx_kl (mean of
     log π_old − log π_θ on the sampled tokens: the usual PPO estimate of the
@@ -380,19 +373,17 @@ def grpo_round(model: Any, encoded: Sequence[EncodedGRPO], *, steps: int, lr: fl
              "old_logp_s": round(time.perf_counter() - t0, 2)}
     idx = epoch_batches([len(e) for e in encoded], batch_size, seed=seed, n_batches=steps * grad_accum,
                         max_batch_tokens=max_batch_tokens)
-    micro = step_batches(idx, encoded, old, grad_accum)
+    micro = micro_batches(idx, encoded, old)
     stats["micro_batches"] = len(micro)
 
     def loss_fn(mb: GRPOBatch):
-        loss, n_in, ex = grpo_batch_loss(model, mb.items, mb.old_logps, clip_low=clip_low,
-                                         clip_high=clip_high, n_tokens=mb.step_tokens)
-        # run_loop averages the micro-batches of a step; times their number, that
-        # average is their sum: the token mean over the whole step
-        return loss * mb.step_micro, n_in, {k: v * mb.step_micro for k, v in ex.items()}
+        # sums over this micro-batch; run_loop divides them by the output tokens of the step
+        return grpo_batch_loss(model, mb.items, mb.old_logps, clip_low=clip_low, clip_high=clip_high, n_tokens=1)
 
     rt.seed_everything(seed)
     loop = rt.run_loop(model, micro, loss_fn, lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps,
-                       schedule=schedule, weight_decay=weight_decay, max_grad_norm=max_grad_norm, log=log)
+                       schedule=schedule, weight_decay=weight_decay, max_grad_norm=max_grad_norm,
+                       norm_fn=lambda mb: mb.n_output, log=log)
     return loop, stats
 
 

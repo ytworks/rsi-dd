@@ -229,18 +229,17 @@ def test_token_logps_and_loss_of_an_episode_are_taken_at_its_model_turns():
     assert loss.item() == pytest.approx(ref, abs=1e-5)  # the token mean over both rollouts' model-written tokens
 
 
-def test_step_batches_carry_the_token_count_of_their_optimiser_step():
+def test_micro_batches_carry_their_old_logps_and_token_count():
     enc = [G.EncodedGRPO(tuple(range(3 + n - 1)), 3, tuple(range(n)), 0.0, str(n)) for n in (2, 5, 1, 4, 3)]
     old = [f"old{i}" for i in range(5)]
-    mbs = G.step_batches([[0, 1], [2], [3], [4, 0]], enc, old, grad_accum=2)
-    assert [mb.step_tokens for mb in mbs] == [8, 8, 9, 9] and [mb.step_micro for mb in mbs] == [2] * 4
+    mbs = G.micro_batches([[0, 1], [2], [3], [4, 0]], enc, old)
     assert [[e.id for e in mb.items] for mb in mbs] == [["2", "5"], ["1"], ["4"], ["3", "2"]]
     assert mbs[3].old_logps == ("old4", "old0")
-    # a last step with fewer micro-batches counts only its own
-    tail = G.step_batches([[0], [1], [2]], enc, old, grad_accum=2)
-    assert [(mb.step_tokens, mb.step_micro) for mb in tail] == [(7, 2), (7, 2), (1, 1)]
+    # what run_loop normalises a step's summed losses by: the output tokens of its micro-batches
+    assert [mb.n_output for mb in mbs] == [7, 1, 4, 5]
+    assert rt.step_groups(len(mbs), 2) == [range(2), range(2, 4)]
     with pytest.raises(ValueError):
-        G.step_batches([[0]], enc, old, grad_accum=0)
+        rt.step_groups(1, 0)
 
 
 def test_modules_import_without_torch_and_fail_before_loading_a_model(tmp_path, monkeypatch):
@@ -449,8 +448,9 @@ def test_micro_batch_gradients_add_up_to_the_token_mean_gradient():
     params = list(model.parameters())
     full, _, full_ex = G.grpo_batch_loss(model, batch, old)
     want = torch.autograd.grad(full, params)
-    mbs = G.step_batches([[0], [1, 2]], batch, old, grad_accum=2)
-    parts = [G.grpo_batch_loss(model, mb.items, mb.old_logps, n_tokens=mb.step_tokens) for mb in mbs]
+    mbs = G.micro_batches([[0], [1, 2]], batch, old)
+    step_tokens = sum(mb.n_output for mb in mbs)
+    parts = [G.grpo_batch_loss(model, mb.items, mb.old_logps, n_tokens=step_tokens) for mb in mbs]
     assert sum(loss.item() for loss, _, _ in parts) == pytest.approx(full.item(), rel=1e-5)
     for key in full_ex:
         assert sum(ex[key] for _, _, ex in parts) == pytest.approx(full_ex[key], rel=1e-5)

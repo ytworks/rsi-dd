@@ -243,9 +243,9 @@ def test_round_samples_are_episodes_of_the_family_loop_with_its_tool_call_cap(tm
     assert turns[2]["content"] == "Reading all files." and turns[2]["reasoning_content"] == "right thinking at turn 1"
     assert turns[1] == {"role": "tool", "tool_call_id": "right-0",
                         "content": toolsim.ToolSim(WORLD).call("list_dir", {"path": "/inventory"}).content()}
-    # ... the conversation the loop sent with its last request, plus the reasoning of the turns
+    # ... exactly the conversation the loop sent with its last request: the turns went back with their reasoning
     last = next(c for c in env.server.requests if c["task_id"] == f"{task.task_id}/turn2")["messages"]
-    assert last[1:] == [{k: v for k, v in m.items() if k != "reasoning_content"} for m in turns]
+    assert last[1:] == turns
     assert right["answer"] == f"The quantities add up.\nAnswer: {TOTAL}" and right["reasoning"] == "right thinking at turn 2"
     assert (right["passed"], right["complete"], right["out_tokens"], right["tool_calls"]) == (True, True, 150, True)
     assert (wrong["passed"], wrong["flags"]) == (False, ["wrong_answer"])
@@ -395,3 +395,82 @@ def test_srt_trains_the_episode_after_the_task_and_after_a_revision_request(tmp_
     assert enc.input_ids.count(STOP) == 4 and enc.labels.count(STOP) == 3  # the failed reply is context
     # the rejected episode has no reply to show: it is not revised
     assert set(examples) == {"gen", "rev"}
+
+
+# ---------------------------------------------------------------- the tool-call cap and what the model saw
+
+def test_an_explicit_tool_use_cap_wins_over_the_standard_one(tmp_path):
+    """`tool_use.max_tool_calls` bounds the tool tasks even when the standard config allows more calls;
+    every other task keeps the config it is given (the same object)."""
+    from rsi.orchestrator.stages import StudentInput
+    from rsi.pipeline.student import Student
+
+    env = Env(tmp_path, "inference.standard.max_tool_calls=8", "tool_use.max_tool_calls=1")
+    std = env.rt.standard
+    assert std.max_tool_calls == 8 and tool_call_cap(env.rt.config) == 1
+    task = env.task("What is the total quantity of all items in stock?")
+    plain = Task(task_id="plain", gen=0, domain="code", kind="deduction", prompt="What is f(2)?",
+                 verifier_spec={"type": "exact", "answer": "4"}, proposer_ckpt="base", seed=1)
+    assert with_tool_calls(env.rt, task, std).max_tool_calls == 1
+    assert with_tool_calls(env.rt, task, std.model_copy(update={"max_tool_calls": 3})).max_tool_calls == 1
+    assert with_tool_calls(env.rt, plain, std) is std
+    # STUDENT: the "right" behaviour lists the directory, then reads every file in one turn; with one call
+    # allowed the reads are rejected and the episode fails, whatever it would have answered
+    ctx = env.ctx(State.STUDENT)
+    out = Student(env.rt)(ctx, StudentInput(task_set_ref=env.rt.put_json(ctx, "t.json", {"task_ids": [task.task_id]}),
+                                            n_attempts=2, inference=std))
+    student = env.rt.get_json(out.attempt_set_ref)
+    assert student["p_s"] == {task.task_id: 0.0}
+    for aid in student["attempts"][task.task_id]:
+        att = env.rt.registry.get(Attempt, aid)
+        assert att.config.max_tool_calls == 1 and sum(c["status"] == "ok" for c in att.tool_calls) == 1
+        assert [c["status"] for c in att.tool_calls][1:] == ["rejected"] * len(FILES)
+    assert {c["config"].max_tool_calls for c in env.server.requests} == {1}
+    # without the explicit cap the standard one applies, as before
+    free = Env(tmp_path, "inference.standard.max_tool_calls=8", name="free")
+    free_std = free.rt.standard
+    assert with_tool_calls(free.rt, task, free_std) is free_std
+
+
+def test_stored_episodes_replay_their_reasoning_and_unmatched_turns_are_left_out(tmp_path):
+    """A rerun of a STUDENT episode gets every turn's reasoning back from the store, so it sends the
+    same conversation and rebuilds the same record; an episode whose turns do not match what the loop
+    sent back (no digest: recorded before turns went back with their reasoning; a reasoning that was not
+    kept) becomes no training record."""
+    env = Env(tmp_path)
+    task, students, _ = env.experience("What is the total quantity of all items in stock?", ["right", "wrong"])
+    n0 = len(env.server.requests)
+    ctx = env.ctx(State.STUDENT, input_hash="again")
+
+    async def rerun():
+        client = RecordingClient(env.rt, ctx, env.server(env.config.base_model))
+        return [await family_attempt(env.rt, ctx, client, task, config=with_tool_calls(env.rt, task, env.rt.standard),
+                                     seed=a.seed, ckpt=env.base, role=Role.student, level=0) for a, _ in students]
+
+    again = asyncio.run(rerun())  # family_attempt refuses an episode that differs from the stored one
+    assert again == [a for a, _ in students] and len(env.server.requests) == n0  # all from the store
+    item = ro.Item(exp_id="e", task=task, answer=f"Answer: {TOTAL}",
+                   student_attempt_ids=tuple(a.attempt_id for a, _ in students))
+    reused = ro.student_samples(env.rt, 0, [item], 2, None, env.rt.standard, need_verdicts=True)
+    assert all(r["turns"] and "not_as_sampled" not in r for r in reused)
+    left = Counter()
+    assert len(ro.opsd_rollouts([item], reused, effort="medium", round_no=1, left_out=left)) == 2 and not left
+
+    right = students[0][0]
+    reqs = ro.recorded_requests(env.rt, right)
+    extra = env.rt.extras.load(0, [r.attempt_id for r in reqs])
+    made = [(r, extra[r.attempt_id]["reasoning"], "stop") for r in reqs]
+    ok = ro.sample_record(task.task_id, 0, right, made, passed=True, source="t")
+    assert ok["turns"] and "not_as_sampled" not in ok
+    lost = ro.sample_record(task.task_id, 0, right, [(made[0][0], "", "stop"), *made[1:]], passed=True, source="t")
+    old = right.model_copy(update={"tool_calls": tuple({k: v for k, v in c.items() if k != "turn_sha256"}
+                                                       for c in right.tool_calls)})
+    unsigned = ro.sample_record(task.task_id, 0, old, made, passed=True, source="t")
+    for rec in (lost, unsigned):
+        assert rec["not_as_sampled"] and "turns" not in rec
+    left = Counter()
+    assert ro.opsd_rollouts([item], [ok, lost, unsigned], effort="medium", round_no=1, left_out=left)[0].turns
+    assert left == {ro.NOT_AS_SAMPLED: 2}
+    left = Counter()
+    assert len(ro.grpo_rollouts([item], [ok, lost, unsigned], effort="medium", round_no=1, b_std=1000,
+                                lambda_len=0.0, left_out=left)) == 1 and left == {ro.NOT_AS_SAMPLED: 2}

@@ -44,7 +44,7 @@ from rsi.orchestrator.budget import BudgetExceeded
 from rsi.orchestrator.config import RunConfig, StrategySpec, StrategyStore
 from rsi.orchestrator.generation import Lineage
 from rsi.orchestrator.stages import StageContext, StageFailure
-from rsi.serve.client import attempt_id_for
+from rsi.serve.client import Completion, attempt_id_for
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import ConflictError, Registry
 from rsi.store.schemas import (
@@ -150,19 +150,24 @@ def tool_call_cap(config: Any) -> int:
 
 
 def with_tool_calls(rt: Runtime, task: Task, config: InferenceConfig) -> InferenceConfig:
-    """The inference config of one attempt at `task`. A task of the `tool_use` family needs tool calls
-    (`config.max_tool_calls > 0`, or its loop ends before the first call): when `config` allows
-    none it gets `tool_call_cap`. Every other task, and a config that already allows calls, is
-    returned unchanged, so the attempt ids of a run without tool-use tasks are what they were."""
-    if config.max_tool_calls > 0:
-        return config
+    """The inference config of one attempt at `task`. A task of the `tool_use` family gets the cap
+    in `tool_call_cap`'s order: `tool_use.max_tool_calls` of the run configuration when it is set
+    (whatever `config` allows), else the cap `config` already has when above 0, else
+    `tool_call_cap` (`inference.standard.max_tool_calls` when above 0, else `DEFAULT_TOOL_CALLS`);
+    it needs calls allowed, or its loop ends before the first call. Every other task gets `config`
+    itself, unchanged, so the attempt ids of a run without tool-use tasks are what they were."""
     try:
         name = family_for(task).name
     except StageFailure:
         return config
     if name != TOOL_USE_FAMILY:
         return config
-    return config.model_copy(update={"max_tool_calls": tool_call_cap(rt.config)})
+    explicit = getattr(getattr(rt.config, "tool_use", None), "max_tool_calls", None)
+    if explicit is not None:
+        cap = int(explicit)
+    else:
+        cap = config.max_tool_calls if config.max_tool_calls > 0 else tool_call_cap(rt.config)
+    return config if cap == config.max_tool_calls else config.model_copy(update={"max_tool_calls": cap})
 
 
 class ExtraStore:
@@ -416,10 +421,17 @@ class RecordingClient:
     """Wraps a completion client for one stage execution.
 
     * Resume: an `Attempt` with the same deterministic id already in the registry is returned
-      without a request (and without a charge: its cost is in the ledger from the first time).
-    * Budget: `check` for the request's worst case before it is sent, `charge` for what it
-      actually produced afterwards. Requests already in flight are not counted by `check`,
-      so a token limit can be passed by at most the in-flight worst case.
+      without a request. Its cost is charged at most once per generation: a stored response
+      whose consumption the ledger does not hold (the process that stored it stopped before
+      settling, or the settlement was refused by older code) is settled when it is first
+      reused, and that may raise `BudgetExceeded` like a new response.
+    * Budget: `check` for the request's worst case before it is sent; what a response actually
+      consumed is settled afterwards (`StageBudget.settle`): entered in the ledger under its
+      attempt id whatever the limits say (with `store` false, where nothing is reused, without
+      an id), then `BudgetExceeded` if a limit is passed. A response is stored before it is
+      settled, so a settled id always has its record. Requests already in flight are not
+      counted by `check`, so a limit can be passed by at most the in-flight worst case, and
+      the ledger shows by how much.
     * Records: new attempts go to the registry (with their reasoning in the `ExtraStore`)
       unless `store` is false.
 
@@ -434,6 +446,8 @@ class RecordingClient:
         self.n_cached = 0
         self.n_requests = 0
         self.tokens = 0
+        self._full: dict[str, tuple[str, str | None] | None] = {}  # complete_full's requests: id -> what came back
+        self._stored_extras: dict[str, dict] | None = None  # the generation's ExtraStore, read once when needed
 
     def raise_if_exceeded(self) -> None:
         if self.exceeded is not None:
@@ -452,6 +466,7 @@ class RecordingClient:
                 task_id=task_id, ckpt=ckpt, role=role, config=config, level=level, seed=seed))
             if hit is not None:
                 self.n_cached += 1
+                self._settle(hit, reused=True)
                 return hit
         if self.exceeded is not None:
             raise self.exceeded
@@ -469,17 +484,60 @@ class RecordingClient:
             att, reasoning, finish = full.attempt, full.reasoning, full.finish_reason
         else:
             att = await self.inner.complete(**kw)
+        if att.attempt_id in self._full:  # complete_full's request: it hands the reasoning on
+            self._full[att.attempt_id] = (reasoning, finish)
         self.tokens += att.out_tokens
         if self.store and not self.ctx.replay:
             if reasoning or finish:
                 self.rt.extras.append(self.ctx.gen, att.attempt_id, reasoning, finish)
             self.rt.registry.put(att, gen=self.ctx.gen)
+        self._settle(att, reused=False)
+        return att
+
+    async def complete_full(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
+                            role: Role = Role.student, level: int = 0, ckpt: str = "",
+                            messages: list[dict] | None = None, tools: list[dict] | None = None) -> Completion:
+        """`complete`, with the reasoning text and finish reason of the request: what the server
+        returned, or for a stored attempt what the `ExtraStore` kept of it ("" and None when it
+        kept nothing). A function-calling loop sends a turn back with its reasoning
+        (`rsi.curriculum.families.tool_use`), on a rerun the same reasoning as the first time."""
+        aid = attempt_id_for(task_id=task_id, ckpt=ckpt, role=role, config=config, level=level, seed=seed)
+        self._full[aid] = None
         try:
-            self.ctx.budget.charge(tokens=att.out_tokens, gpu_s=att.gpu_s)
+            att = await self.complete(task_id=task_id, prompt=prompt, config=config, seed=seed, role=role,
+                                      level=level, ckpt=ckpt, messages=messages, tools=tools)
+            got = self._full.get(att.attempt_id)
+        finally:
+            self._full.pop(aid, None)
+        if got is None:  # reused from the registry
+            got = self._stored_extra(att.attempt_id)
+        return Completion(attempt=att, reasoning=got[0] or "", finish_reason=got[1])
+
+    def _stored_extra(self, attempt_id: str) -> tuple[str, str | None]:
+        if self._stored_extras is None:
+            self._stored_extras = self.rt.extras.load(self.ctx.gen)
+        if attempt_id not in self._stored_extras:  # stored after the generation's extras were read
+            self._stored_extras[attempt_id] = self.rt.extras.load(self.ctx.gen, [attempt_id]).get(attempt_id, {})
+        e = self._stored_extras[attempt_id]
+        return e.get("reasoning") or "", e.get("finish_reason")
+
+    def _settle(self, att: Attempt, *, reused: bool) -> None:
+        """Enter what `att` consumed (see the class docstring); a reused response only when the
+        ledger does not hold it yet. A budget without settlement (one that only knows `charge`)
+        is charged for new responses only, as before."""
+        budget = self.ctx.budget
+        try:
+            if not hasattr(budget, "settle"):
+                if not reused:
+                    budget.charge(tokens=att.out_tokens, gpu_s=att.gpu_s)
+                return
+            key = att.attempt_id if self.store else None
+            if reused and budget.settled(att.attempt_id):
+                return
+            budget.settle(key, tokens=att.out_tokens, gpu_s=att.gpu_s)
         except BudgetExceeded as e:
             self.exceeded = e
             raise
-        return att
 
 
 def write_json_atomic(path: Path, obj: Any) -> None:

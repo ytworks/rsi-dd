@@ -125,7 +125,8 @@ class Env:
 
     def student_sample(self, task: Task, i: int, text: str, *, ckpt=None, tokens=40, finish="stop", n_calls=1,
                        reasoning="thinking"):
-        """An attempt, its verdict and its reasoning, as the STUDENT stage leaves them."""
+        """An attempt, its verdict and its reasoning, as the STUDENT stage leaves them, and a completed
+        STUDENT execution that names it (`student_stage_output`)."""
         cfg, ckpt = self.rt.standard, ckpt or self.base
         seed = derive_seed(7, task.task_id, "student", i)
         att = Attempt(attempt_id=attempt_id_for(task_id=task.task_id, ckpt=ckpt, role=Role.student, config=cfg,
@@ -135,7 +136,16 @@ class Env:
         self.rt.extras.append(0, att.attempt_id, reasoning, finish)
         self.rt.registry.put(att, gen=0)
         self.rt.registry.put(self.rt.verify(task, text, attempt_id=att.attempt_id), gen=0)
+        self.student_stage_output({task.task_id: [att.attempt_id]}, ckpt=ckpt)
         return att
+
+    def student_stage_output(self, attempts: dict[str, list[str]], *, ckpt=None, gen=0):
+        """A completed STUDENT execution whose output names `attempts` (task id -> attempt ids)."""
+        out = {"gen": gen, "ckpt": ckpt or self.base, "attempts": attempts}
+        ref = self.rt.artifacts.put_bytes(json.dumps(out).encode())
+        envelope = {"status": "ok", "input": {}, "output": {"attempt_set_ref": ref}}
+        self.rt.registry.mark_done(gen, State.STUDENT.value, content_hash(out),
+                                   self.rt.artifacts.put_bytes(json.dumps(envelope).encode()))
 
     def adapter_ckpt(self, fill: int, parent=None) -> tuple[str, str]:
         """A promoted checkpoint with an installed, converted adapter: (checkpoint id, adapter hash)."""
@@ -242,6 +252,76 @@ def test_student_stage_samples_come_from_the_registry(tmp_path):
     assert trackb.student_stage_samples(env.rt, 1, env.base) == []
     strict = env.rt.standard.model_copy(update={"max_tokens": 5})
     assert trackb.student_stage_samples(env.rt, 0, env.base, strict) == []
+    # an attempt in the registry that no STUDENT output names is no sample
+    c = env.task("c")
+    att = env.rt.registry.get(Attempt, env.student_sample(c, 0, "C").attempt_id)
+    env.rt.registry.put(att.model_copy(update={"attempt_id": "loose", "seed": 99}), gen=0)
+    assert [s["attempt_id"] for s in trackb.student_stage_samples(env.rt, 0, env.base) if s["task_id"] == "c"] == [
+        att.attempt_id]
+
+
+class LoopModel:
+    """A served model that plays the tool-use family's loop: on a tool task one call, then an answer
+    (or the answer at once when the question says "directly"); any other task is answered at once,
+    wrongly."""
+
+    def __init__(self, model):
+        self.model = model
+
+    async def complete_full(self, *, task_id, prompt, config, seed, role=Role.student, level=0, ckpt="",
+                            messages=None, tools=None, extra_body=None):
+        from rsi.curriculum.families.testing import tool_call
+
+        first = task_id.endswith("/turn0") and "directly" not in prompt
+        calls = (tool_call("list_dir", "c0", path="/inventory"),) if tools and first else ()
+        text = "" if calls else ("Answer: 1" if "/turn" in task_id else "wrong")
+        att = Attempt(attempt_id=attempt_id_for(task_id=task_id, ckpt=ckpt, role=role, config=config, level=level,
+                                                seed=seed),
+                      task_id=task_id, ckpt=ckpt, role=role, config=config, level=level, text=text, tool_calls=calls,
+                      n_api_calls=1, out_tokens=40, wall_s=0.1, gpu_s=0.1, seed=seed)
+        return Completion(attempt=att, reasoning="thinking", finish_reason="stop")
+
+    async def complete(self, **kw):
+        return (await self.complete_full(**kw)).attempt
+
+    async def aclose(self):
+        pass
+
+
+def test_train_takes_its_tasks_from_the_student_output_not_from_a_tool_loops_requests(tmp_path):
+    """The requests a tool loop makes on its own ("<task id>/turn<k>", the last one a single request
+    without tool calls) are in the registry but are no tasks: TRAIN distils on the STUDENT stage's
+    canonical samples of the plain tasks only (a tool task's request declared the tools)."""
+    from rsi.curriculum.families import tool_use as tu
+    from rsi.orchestrator.stages import StudentInput
+    from rsi.pipeline.student import Student
+    from rsi.verify import toolsim
+
+    env, inp = train_env(tmp_path, n_tasks=0)
+    plain = [env.task(f"p{i}") for i in range(3)]
+    tools = []
+    for q in ("What is the total quantity of all items in stock?", "Answer directly: how many files are there?"):
+        spec = {"type": tu.TYPE, "version": tu.VERSION, "answer_type": "int", "expected": 1, "answer": "x",
+                "world": {"seed": 5, "value_seed": 5, "generator": toolsim.VERSION}, "question": q}
+        t = Task(task_id="tool-" + content_hash(spec), gen=0, domain="tool_use", kind=tu.KIND,
+                 prompt=tu.task_prompt(q, "int"), verifier_spec=spec, proposer_ckpt=env.base, seed=1)
+        env.rt.registry.put(t)
+        tools.append(t)
+    rt = dataclasses.replace(env.rt, client_factory=LoopModel)
+    ctx = env.ctx(State.STUDENT)
+    ids = [t.task_id for t in plain + tools]
+    out = Student(rt)(ctx, StudentInput(task_set_ref=rt.put_json(ctx, "t.json", {"task_ids": ids}), n_attempts=2,
+                                        inference=rt.standard))
+    env.student_stage_output(rt.get_json(out.attempt_set_ref)["attempts"])  # as the state machine records it
+    loose = [a for a in rt.registry.iter_records(Attempt, 0) if "/turn" in a.task_id]
+    assert any(a.n_api_calls == 1 and not a.tool_calls for a in loose)  # what the old selection took for tasks
+    samples = trackb.student_stage_samples(rt, 0, env.base)
+    assert {s["task_id"] for s in samples} == {t.task_id for t in plain} | {"easy"} and len(samples) == 8
+    trainer = LoopSD()
+    trackb.train_trackb(rt, env.ctx(State.TRAIN), inp, tb=env.tb, trainers={"loop_sd": trainer})
+    (call,) = trainer.calls
+    held = {r.id.split(":")[0] for r in ls.load_loop_data(call["heldout_path"])}
+    assert {r["id"].split(":")[0] for r in call["rollouts"]} | held == {t.task_id for t in plain}
 
 
 # =============================================================================== TRAIN

@@ -769,3 +769,153 @@ def test_encoded_episodes_with_the_real_tokenizer():
                                     answer=r.answer, reasoning=r.reasoning, reasoning_effort=r.reasoning_effort,
                                     id=r.id), encode, 0.5)
         assert (g.input_ids, tuple(g.positions), g.output_ids) == (e.student_ids, tuple(e.student_pos), e.output_ids)
+
+
+# ---------------------------------------------------------------- the tool loop's inputs are the training prefixes
+
+class _ThinkingClient:
+    """Plays the built-in tool-use family's loop and reports reasoning, as the serving client does:
+    list the inventory, read every file (with a remark), answer. Keeps every request."""
+
+    def __init__(self, files):
+        self.files, self.requests, self.made = files, [], []
+
+    async def complete_full(self, *, task_id, prompt, config, seed, role, level=0, ckpt="", messages=None, tools=None):
+        from rsi.serve.client import Completion, attempt_id_for
+        from rsi.store.schemas import Attempt
+
+        turn = len(self.requests)
+        self.requests.append({"messages": json.loads(json.dumps(messages)), "tools": tools, "config": config})
+        text, calls = "", ()
+        if turn == 0:
+            calls = (call("call-0", "list_dir", path="/inventory"),)
+        elif turn == 1:
+            text, calls = "Reading all files.", tuple(call(f"call-1-{i}", "read_file", path=p)
+                                                      for i, p in enumerate(self.files))
+        else:
+            text = "The quantities add up.\nAnswer: 42"
+        att = Attempt(attempt_id=attempt_id_for(task_id=task_id, ckpt=ckpt, role=role, config=config, level=level,
+                                                seed=seed),
+                      task_id=task_id, ckpt=ckpt, role=role, config=config, level=level, text=text, tool_calls=calls,
+                      n_api_calls=1, out_tokens=40, wall_s=0.1, gpu_s=0.1, seed=seed)
+        full = Completion(attempt=att, reasoning=f"thinking at turn {turn}", finish_reason="stop")
+        self.made.append(full)
+        return full
+
+    async def complete(self, **kw):
+        return (await self.complete_full(**kw)).attempt
+
+
+def loop_episode_records():
+    """One episode of the real tool-use loop (`ToolUseFamily.attempt`) and every training record made
+    of it: (the requests the loop sent, the reasoning effort the client sends, [(name, record)]) with
+    the SFT example as SELECT builds it, the OPSD rollout and the GRPO line as TRAIN's rounds build them."""
+    import asyncio
+
+    from rsi.curriculum.families import tool_use as tu
+    from rsi.pipeline import rollout as ro
+    from rsi.pipeline import select as sel
+    from rsi.store.schemas import InferenceConfig, Role, Task, content_hash
+    from rsi.train.grpo import GRPORollout
+    from rsi.verify import toolsim
+
+    world = toolsim.World(5)
+    files = sorted(p for p in world.files if p.startswith("/inventory/"))
+    spec = {"type": tu.TYPE, "version": tu.VERSION, "answer_type": "int", "expected": 42,
+            "world": {"seed": 5, "value_seed": 5, "generator": toolsim.VERSION}}
+    task = Task(task_id="tool-" + content_hash(spec), gen=0, domain="tool_use", kind=tu.KIND,
+                prompt=tu.task_prompt("What is the total quantity of all items in stock?", "int"), verifier_spec=spec,
+                proposer_ckpt="base", seed=1)
+    client = _ThinkingClient(files)
+    cfg = InferenceConfig(reasoning_effort=0.7, max_tokens=1000, max_tool_calls=16)
+    att = asyncio.run(tu.ToolUseFamily().attempt(client, task, config=cfg, seed=3, ckpt="c", role=Role.student))
+    assert att.n_api_calls == 3 and len(att.tool_calls) == 1 + len(files)
+    effort = D.served_effort_name(cfg.reasoning_effort)
+    made = [(c.attempt, c.reasoning, c.finish_reason) for c in client.made]
+    # OPSD and GRPO: the sample as TRAIN's rounds record it
+    sample = ro.sample_record(task.task_id, 0, att, made, passed=True, source="sampled", tools=toolsim.TOOL_SPECS)
+    item = ro.Item(exp_id="e", task=task, answer="Answer: 42", tools=tuple(toolsim.TOOL_SPECS))
+    (opsd,) = ro.opsd_rollouts([item], [sample], effort=effort, round_no=1)
+    (line,) = ro.grpo_rollouts([item], [sample], effort=effort, round_no=1, b_std=1000, lambda_len=0.0)
+    # SFT: the example as SELECT builds it from the stored requests and their reasoning
+    reqs = {c.attempt.attempt_id: c.attempt for c in client.made}
+    turns = sel.episode_turns(sel.trace_records(att), reqs, {c.attempt.attempt_id: c.reasoning for c in client.made})
+    sft = D.SFTExample(messages=[{"role": "user", "content": task.prompt}, *turns], answer=att.text,
+                       reasoning=client.made[-1].reasoning, reasoning_effort=effort, tools=toolsim.TOOL_SPECS,
+                       train_turns="all", id="sft")
+    return client.requests, effort, [("sft", sft), ("opsd", opsd), ("grpo", GRPORollout.from_dict(line).rollout())]
+
+
+def test_every_turn_of_the_tool_loop_saw_its_training_prefix(real_template):
+    """What the model saw at every turn of a tool episode (the request the loop sent, rendered by the real
+    chat template, as the server renders it) is exactly the sequence that SFT, OPSD and GRPO train on, up
+    to that turn: the earlier turns with their reasoning, the tools declared, the same effort."""
+    template, _ = real_template
+    requests, effort, records = loop_episode_records()
+    seen = [template.render(messages=D.canonical_messages(r["messages"]), tools=r["tools"], reasoning_effort=effort,
+                            add_generation_prompt=False) for r in requests]
+    assert all(r["tools"] == requests[0]["tools"] and r["tools"] for r in requests)
+    assert "thinking at turn 0" in seen[1] and "thinking at turn 1" in seen[2]  # earlier reasoning went back
+    for name, rec in records:
+        pieces = rec.segments()
+        whole = "".join(text for text, _ in pieces)
+        starts, at = [], 0
+        for text, trained in pieces:
+            if trained:
+                starts.append(at)
+            at += len(text)
+        assert len(starts) == len(requests), name  # one trained piece per model turn
+        for k, prefix in enumerate(seen):
+            assert whole[:starts[k]] == prefix, f"{name}: turn {k} was sampled after another input"
+        # and the template renders the whole sequence as the trainers do
+        msgs = [*D.canonical_messages(requests[-1]["messages"]),
+                {"role": "assistant", "content": rec.answer, "reasoning_content": rec.reasoning}]
+        assert template.render(messages=msgs, tools=requests[-1]["tools"], reasoning_effort=effort,
+                               add_generation_prompt=False) == whole, name
+
+
+def test_every_turn_of_the_tool_loop_saw_its_training_tokens():
+    """The same with the model's tokenizer (training image): the tokens of every request the loop sent are
+    the encoded training record up to that turn's first token in the loss, for SFT, OPSD and GRPO."""
+    transformers = pytest.importorskip("transformers")
+    from rsi.train.grpo import GRPORollout, encode_grpo
+
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini", local_files_only=True)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"tokenizer not available: {e}")
+    encode = D.make_encoder(tok)
+    requests, effort, records = loop_episode_records()
+    seen = []
+    for r in requests:
+        ids = tok.apply_chat_template(D.canonical_messages(r["messages"]), tools=r["tools"], reasoning_effort=effort,
+                                      tokenize=True, add_generation_prompt=False)
+        seen.append(list(ids["input_ids"] if hasattr(ids, "keys") else ids))
+    res = D.check_against_template(tok, [rec for _, rec in records], limit=3)
+    assert res.n_checked == 3 and res.ok, res.mismatches
+
+    def turn_starts(ids, in_loss):
+        """Index of the first token of every model turn: where a run of loss tokens begins."""
+        return [j for j in range(len(ids)) if in_loss[j] and (j == 0 or not in_loss[j - 1])]
+
+    for name, rec in records:
+        if name == "sft":
+            e = D.encode_example(rec, encode)
+            ids, in_loss = list(e.input_ids), [t != D.IGNORE_INDEX for t in e.labels]
+        else:
+            if name == "opsd":
+                e = D.encode_rollout(rec, encode)
+                inp, pos, out = e.student_ids, e.student_pos, e.output_ids
+            else:
+                g = encode_grpo(GRPORollout(group="g", reward=1.0, messages=rec.messages, turns=rec.turns,
+                                            tools=rec.tools, answer=rec.answer, reasoning=rec.reasoning,
+                                            reasoning_effort=rec.reasoning_effort), encode, 1.0)
+                inp, pos, out = g.input_ids, g.positions, g.output_ids
+            ids = list(inp) + [out[-1]]
+            in_loss = [False] * len(ids)
+            for p in pos:
+                in_loss[p + 1] = True
+        starts = turn_starts(ids, in_loss)
+        assert len(starts) == len(seen), name
+        for k, want in enumerate(seen):
+            assert ids[:starts[k]] == want, f"{name}: turn {k} was sampled after other tokens"

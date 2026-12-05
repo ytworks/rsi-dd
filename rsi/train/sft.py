@@ -2,8 +2,11 @@
 
     L = − Σ_t log p_θ(y*_t | x, y*_<t)
 
-on verified solutions y*, computed only on the model's turn. The loss of a batch
-is the weighted token mean  Σ_i w_i Σ_t nll_it / Σ_i w_i T_i.
+on verified solutions y*, computed only on the model's turn. The loss of an
+optimiser step is the weighted token mean over ALL its examples,
+Σ_i w_i Σ_t nll_it / Σ_i w_i T_i, however they are split into micro-batches
+(`batch_size` x `grad_accum`): an example's weight and its number of target
+tokens count in every split, including `batch_size=1`.
 
     python scripts/train_sft.py EXAMPLES.jsonl OUT_DIR --rank 16 --lr 2e-4 --epochs 3
 """
@@ -30,8 +33,16 @@ from rsi.train.data import (
 )
 
 
-def sft_batch_loss(model: Any, batch: list[EncodedExample]):
-    """Weighted token-mean NLL over the label positions of one padded batch."""
+def sft_batch_weight(batch: list[EncodedExample]) -> float:
+    """Σ_i w_i T_i of a batch: what its weighted NLL sum is a sum over."""
+    return float(sum(e.weight * e.n_target for e in batch))
+
+
+def sft_batch_loss(model: Any, batch: list[EncodedExample], *, denominator: float | None = None):
+    """Weighted NLL over the label positions of one padded batch, Σ_i w_i Σ_t nll_it divided by
+    `denominator`; None: by this batch's own Σ_i w_i T_i (its weighted token mean). Training
+    passes 1 and lets `run_loop` divide by the whole optimiser step's Σ w_i T_i
+    (`sft_batch_weight`)."""
     import torch
     import torch.nn.functional as F
 
@@ -46,7 +57,8 @@ def sft_batch_loss(model: Any, batch: list[EncodedExample]):
     keep = tgt != IGNORE_INDEX
     nll = F.cross_entropy(logits[:, :-1][keep].float(), tgt[keep], reduction="none")
     tok_w = w[:, None].expand_as(tgt)[keep]
-    loss = (nll * tok_w).sum() / tok_w.sum().clamp_min(1e-8)
+    total = (nll * tok_w).sum()
+    loss = total / (tok_w.sum().clamp_min(1e-8) if denominator is None else denominator)
     return loss, int(ids.numel()), {}
 
 
@@ -95,9 +107,10 @@ def train_sft(examples_path: str | Path, out_dir: str | Path, *, base: str = rt.
         f"{len(micro)} micro-batches, longest {max(lengths)} tokens")
 
     rt.seed_everything(seed)
-    loop = rt.run_loop(model, micro, lambda b: sft_batch_loss(model, b), lr=lr, grad_accum=grad_accum,
-                       warmup_steps=warmup_steps, schedule=schedule, weight_decay=weight_decay,
-                       max_grad_norm=max_grad_norm, log=log)
+    loop = rt.run_loop(model, micro, lambda b: sft_batch_loss(model, b, denominator=1.0), lr=lr,
+                       grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
+                       weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=sft_batch_weight,
+                       log=log)
     saved = rt.save_adapter(model, out_dir)
     metrics = {
         "kind": "sft", "config": config, "seed": seed, **info, **saved,
