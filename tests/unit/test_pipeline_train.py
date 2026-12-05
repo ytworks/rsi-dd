@@ -711,6 +711,7 @@ def test_build_records_a_reference_that_the_served_candidate_reproduces(tmp_path
     w.probe_schedule[w.probe_models.index(name)] = 1.0 - summary["accuracy"]  # now it answers the others right
     other = rp.reproduce(w.rt, "cand:0", tolerance=0.0)
     assert not other["reproduced"] and other["agreement"] < 1.0
+    assert len(summary["seeds"]) == rp.REFERENCE_SEEDS
     # an adapter bound to another domain is refused before anything is loaded
     ck = w.rt.lineage.checkpoint(rep["ckpt"])
     p = w.rt.adapter_dir(ck.adapter_hash) / binding.BINDING_FILE
@@ -718,3 +719,20 @@ def test_build_records_a_reference_that_the_served_candidate_reproduces(tmp_path
     p.write_text(json.dumps({**b, "domain": {"id": "other", "profile_hash": "x"}}))
     with pytest.raises(StageFailure, match="trained for domain 'other'"):
         rp.reproduce(w.rt, "cand:0")
+
+
+def test_reproduction_compares_verdicts_and_tolerates_sampling_noise():
+    from rsi.eval.harness import ItemResult
+    from rsi.serve import reproduce as rp
+
+    def cells(correct):
+        return [ItemResult(task_id=f"t{i}", domain="d", cluster="k", difficulty=None, ckpt="c", seed=1, correct=c,
+                           out_tokens=10, wall_s=1.0) for i, c in enumerate(correct)]
+
+    ref = cells([True] * 10 + [False])
+    noisy = rp.compare(ref, cells([False, False] + [True] * 9))   # the acceptance run: 2 lost, 1 gained
+    assert (noisy["lost"], noisy["gained"], noisy["agreement"]) == (2, 1, round(8 / 11, 6))
+    assert noisy["loss_p_value"] == 0.5
+    broken = rp.compare(ref, cells([False] * 11))                 # a wrong adapter or template: 10 lost
+    assert broken["loss_p_value"] == round(1 / 1024, 6) < 0.05
+    assert rp.loss_p_value(0, 0) == 1.0 and rp.loss_p_value(0, 3) == 1.0

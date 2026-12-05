@@ -431,6 +431,9 @@ class Runtime:
                     "domain": self.config.domain_pin() if self.config.domain is not None else None}
         for h in adapter_hashes:
             bad = binding.problems(binding.read(self.adapter_dir(h)), expected)
+            if bad and not self.adapter_dir(h).is_dir():  # not a missing binding: the wrong place is looked in
+                bad = [f"it is not under this run's checkpoint directory ({self.adapter_dir(h)}); is $RSI_CKPT_DIR "
+                       "the run's (the scripts set <data root>/ckpt/pipeline/<run>)?"]
             if bad:
                 raise StageFailure(f"adapter {h[:16]} cannot be served in this run: {'; '.join(bad)}")
 

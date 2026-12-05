@@ -7,17 +7,21 @@ tasks in `reference_tasks.jsonl` - with a target domain its train_dev held-out s
 (`rsi.pipeline.domain_dev`: the TRAIN stage's set when there is one, else the operator's train_dev
 items, else a few proposals from train_dev material), without one procedural dev tasks.
 
-    python -m rsi.serve.reproduce --config C [--data-root D] [--ckpt current] [--tolerance 0.1]
-                                  [--reset-prefix-cache]
+    python -m rsi.serve.reproduce --config C [--data-root D] [--ckpt current] [--alpha 0.05]
+                                  [--tolerance T] [--reset-prefix-cache]
 
 takes a checkpoint (default the promoted one in force), checks that its adapter belongs to this
 run (`rsi.serve.binding`: another domain or base model is refused), unloads it from every replica of
 `replicas.urls` (a local OpenAI-compatible vLLM) and loads it again from its file, optionally empties
 the replicas' prefix cache (POST /reset_prefix_cache; vLLM serves it in dev mode), answers the same
 tasks with the same seeds without reusing any stored response, and compares with the reference:
-accuracy of both and the share of (task, seed) cells with the same verdict. Exit 0 when that share
-is at least 1 - tolerance (sampling on a GPU server is not bit-exact; the tolerance is the noise
-the operator accepts), 1 otherwise, 2 on an error. The report goes to stdout (JSON) and to
+accuracy of both, the share of (task, seed) cells with the same verdict, and the cells it lost (right
+then, wrong now) and gained. Sampling on these servers is not reproducible even with the same seed
+(measured: 2 of 11 outputs identical sent one at a time, none under concurrent batching; docs/compat.md),
+so the verdicts are compared, not the texts: the checkpoint is reproduced when it lost no more cells than
+it gained beyond chance (one-sided exact McNemar test at `--alpha`) and no cell is missing; `--tolerance T`
+also requires at least 1 - T of the cells to have the same verdict (for servers that sample reproducibly).
+Exit 0 when reproduced, 1 otherwise, 2 on an error. The report goes to stdout (JSON) and to
 `serve/gen_NNNN/reproduced-<time>.json`.
 """
 from __future__ import annotations
@@ -40,6 +44,7 @@ REFERENCE = "reference.jsonl"
 REFERENCE_TASKS = "reference_tasks.jsonl"
 MAX_TASKS = 32
 PROPOSAL_CALLS = 16
+REFERENCE_SEEDS = 3  # inference seeds per reference task: the verdicts are compared, so more cells than tasks
 
 
 def serve_dir(root: Path, gen: int) -> Path:
@@ -107,7 +112,8 @@ def record_reference(rt: Runtime, ctx: StageContext, adapter_hash: str) -> dict:
         tasks = _procedural_tasks(ctx.gen)
     tasks_path.write_text("".join(t.model_dump_json() + "\n" for t in tasks), encoding="utf-8")
     rt.ensure_served([ctx.parent_ckpt], adapter_hashes=[adapter_hash])  # a proposal round may have unloaded it
-    seeds = [derive_seed(ctx.gen, "reference", "infer")]
+    seeds = [derive_seed(ctx.gen, "reference", "infer")] + [derive_seed(ctx.gen, "reference", "infer", i)
+                                                           for i in range(1, REFERENCE_SEEDS)]
     res = answer(rt, ctx, model=adapter_name(adapter_hash), ckpt=adapter_hash, tasks=tasks, seeds=seeds)
     summary = {"adapter_hash": adapter_hash, "n_tasks": len(tasks), "seeds": seeds,
                "accuracy": round(sum(r.correct for r in res) / max(len(res), 1), 6),
@@ -118,12 +124,24 @@ def record_reference(rt: Runtime, ctx: StageContext, adapter_hash: str) -> dict:
     return summary
 
 
+def loss_p_value(lost: int, gained: int) -> float:
+    """One-sided exact McNemar test: P(at least `lost` of the lost + gained discordant cells are losses)
+    when losing and gaining a cell are equally likely (no change but sampling noise)."""
+    from math import comb
+
+    n = lost + gained
+    return 1.0 if n == 0 else round(sum(comb(n, k) for k in range(lost, n + 1)) / 2 ** n, 6)
+
+
 def compare(reference: Sequence[ItemResult], again: Sequence[ItemResult]) -> dict:
-    """Accuracy of both and the share of (task, seed) cells with the same verdict."""
+    """Accuracy of both, the share of (task, seed) cells with the same verdict, and the cells lost (right
+    in the reference, wrong now) and gained, with the p-value of losing that many by chance."""
     ref = {(r.task_id, r.seed): r for r in reference}
     now = {(r.task_id, r.seed): r for r in again}
     cells = sorted(set(ref) & set(now))
     same = sum(ref[c].correct == now[c].correct for c in cells)
+    lost = sum(ref[c].correct and not now[c].correct for c in cells)
+    gained = sum(now[c].correct and not ref[c].correct for c in cells)
 
     def acc(rs: Sequence[ItemResult]) -> float | None:
         return round(sum(r.correct for r in rs) / len(rs), 6) if rs else None
@@ -131,7 +149,8 @@ def compare(reference: Sequence[ItemResult], again: Sequence[ItemResult]) -> dic
     return {"cells": len(cells), "missing": len(set(ref) - set(now)), "agreement": round(same / len(cells), 6)
             if cells else None, "accuracy_reference": acc(list(reference)), "accuracy_now": acc(list(again)),
             "mean_tokens_reference": round(sum(r.out_tokens for r in reference) / max(len(reference), 1), 2),
-            "mean_tokens_now": round(sum(r.out_tokens for r in again) / max(len(again), 1), 2)}
+            "mean_tokens_now": round(sum(r.out_tokens for r in again) / max(len(again), 1), 2),
+            "lost": lost, "gained": gained, "loss_p_value": loss_p_value(lost, gained)}
 
 
 def gen_of(rt: Runtime, served_hash: str) -> int | None:
@@ -145,7 +164,7 @@ def gen_of(rt: Runtime, served_hash: str) -> int | None:
     return None
 
 
-def reproduce(rt: Runtime, ckpt_spec: str = "current", *, tolerance: float = 0.1,
+def reproduce(rt: Runtime, ckpt_spec: str = "current", *, alpha: float = 0.05, tolerance: float | None = None,
               reset_prefix_cache: bool = False) -> dict:
     from rsi.pipeline.meta import resolve_ckpt
 
@@ -177,10 +196,10 @@ def reproduce(rt: Runtime, ckpt_spec: str = "current", *, tolerance: float = 0.1
             httpx.post(url.removesuffix("/v1") + "/reset_prefix_cache", timeout=30).raise_for_status()
     rt.ensure_served(adapter_hashes=[ck.adapter_hash])
     again = answer(rt, None, model=name, ckpt=ck.adapter_hash, tasks=tasks, seeds=seeds)
-    report = {"ckpt": ckpt, "gen": gen, "served_hash": ck.served_hash, "tolerance": tolerance,
+    report = {"ckpt": ckpt, "gen": gen, "served_hash": ck.served_hash, "alpha": alpha, "tolerance": tolerance,
               **compare(reference, again)}
-    report["reproduced"] = report["agreement"] is not None and report["agreement"] >= 1.0 - tolerance \
-        and report["missing"] == 0
+    report["reproduced"] = report["agreement"] is not None and report["missing"] == 0 \
+        and report["loss_p_value"] >= alpha and (tolerance is None or report["agreement"] >= 1.0 - tolerance)
     write_json_atomic(d / f"reproduced-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json", report)
     return report
 
@@ -191,14 +210,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--data-root", default=None)
     ap.add_argument("--ckpt", default="current")
-    ap.add_argument("--tolerance", type=float, default=0.1)
+    ap.add_argument("--alpha", type=float, default=0.05, help="one-sided level of the test for lost cells")
+    ap.add_argument("--tolerance", type=float, default=None,
+                    help="also require this share of cells at most to change verdict (reproducible samplers)")
     ap.add_argument("--reset-prefix-cache", action="store_true")
     a = ap.parse_args(argv)
     from rsi.pipeline.build import _runtime
 
     rt = _runtime(a.config, a.data_root)
     try:
-        report = reproduce(rt, a.ckpt, tolerance=a.tolerance, reset_prefix_cache=a.reset_prefix_cache)
+        report = reproduce(rt, a.ckpt, alpha=a.alpha, tolerance=a.tolerance,
+                           reset_prefix_cache=a.reset_prefix_cache)
     except (StageFailure, LookupError, ValueError) as e:
         print(f"rsi.serve.reproduce: {e}", file=sys.stderr)
         return 2

@@ -463,7 +463,7 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 
 ## 16.6 配信と再現（指示 1/2 の手順 6）
 
-TRAIN が入れた全アダプタの横の `binding.json` が、領域のプロファイルとデータ版、ベースモデル、ツール仕様、標準推論、配信イメージ、chat template を記録する（`rsi/serve/binding.py`）。配信・運用者向けの `adapter` コマンド・評価ボックスの受け入れは、別の領域・プロファイルの版・ベースのアダプタを拒む。BUILD は候補の代表課題への応答を記録し、`python -m rsi.serve.reproduce` がアダプタをファイルから読み直して同じ課題・seed で再現を確かめる。
+TRAIN が入れた全アダプタの横の `binding.json` が、領域のプロファイルとデータ版、ベースモデル、ツール仕様、標準推論、配信イメージ、chat template を記録する（`rsi/serve/binding.py`）。配信・運用者向けの `adapter` コマンド・評価ボックスの受け入れは、別の領域・プロファイルの版・ベースのアダプタを拒む。BUILD は候補の代表課題への応答を記録し、`python -m rsi.serve.reproduce` がアダプタをファイルから読み直して同じ課題・seed に答え直し、判定の入れ替わり（正→誤が誤→正より偶然以上に多いか、片側の正確 McNemar 検定）で再現を確かめる（同じ seed でも出力は一致しない、compat.md）。
 
 ## 17. 計画からの変更点
 

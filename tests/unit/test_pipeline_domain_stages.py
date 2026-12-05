@@ -481,6 +481,9 @@ def test_an_adapter_is_bound_to_its_domain_and_refused_elsewhere(env):
     (env.rt.adapter_dir(h) / binding.BINDING_FILE).write_text(json.dumps({**b, "domain": other["domain"]}))
     with pytest.raises(StageFailure, match="cannot be served in this run: trained for domain 'ja_procedures'"):
         env.rt.ensure_served(adapter_hashes=[h])
+    # an adapter that is not where this process looks: said so, not reported as carrying no binding
+    with pytest.raises(StageFailure, match="not under this run's checkpoint directory"):
+        env.rt.check_bindings(["cd" * 32])
     with pytest.raises(binding.BindingError, match="already bound elsewhere"):
         write_adapter(env.rt.adapter_dir(h) / "peft", fill=4)
         binding.write(env.rt.adapter_dir(h), env.config, env.rt.adapter_dir(h) / "peft")

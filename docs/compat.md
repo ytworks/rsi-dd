@@ -53,7 +53,7 @@
 | `reasoning_effort` | ✅ `none / minimal / low / medium / high / xhigh / max` の**名前のみ**受け付ける。数値（0.7 など）は 400 で拒否 |
 | `logprobs` | ✅ `top_logprobs=20` で20件返る |
 | ツール呼び出し | ✅ `--tool-call-parser inkling` で `tool_calls` が返る |
-| 同一seedの再現性 | ✅ 逐次実行では temperature 0 と 1.0 のどちらも3回一致。並行バッチ下では未確認 |
+| 同一seedの再現性 | 短い出力の逐次実行では temperature 0 と 1.0 のどちらも3回一致。**アダプタ配信・数百トークンの出力では再現しない**（2026-12-05、下の「未実施」の項） |
 | スループット（出力1,024トークン、effort medium） | 同時32本 1,179 / 64本 2,094 / 128本 2,811 / 256本 4,006・4,175 tok/s。256本でもまだ伸びている |
 
 `reasoning_effort` 別の精度と出力量（整数答の数学6問 × seed 8、答は総当たりで算出）:
@@ -216,7 +216,7 @@ vLLM を `--enable-lora --max-lora-rank=64 --max-loras=4` と環境変数 `VLLM_
 
 - ✅ 4レプリカ同時起動（GPU 0〜3、ポート 8000〜8003）
 - ⏳ DSpark 有無の差、同時512本で崩れる原因
-- ⏳ 並行バッチ下での同一seedの再現性
+- ❌ 同一seedの再現性（アダプタ配信時）: 受け入れ試験 acc-ja の候補アダプタ（`rsi-06192bbbd6c57e5d`、GPU 0 の1レプリカ）で、ja_procedures の参照課題11問（出力 200〜700 トークン、temperature 1.0、effort medium、seed 7）を2回ずつ送った。出力（推論＋本文）が一致したのは、1件ずつ順に送って **11問中2問**、11問同時に送って **0問**、順と同時の間で0問。判定（正誤）は4回の再実行で参照との一致が 0.82〜0.91、正答率 0.82〜1.0 と揺れた。したがって配信の復元確認（`rsi.serve.reproduce`）は出力の一致ではなく判定を比べ、「参照で正しく今回誤ったセルが、逆向きより偶然以上に多くない」（片側の正確 McNemar 検定）で合否を決める
 - ⏳ expert LoRA を vLLM の形式に変換して配信できるか
 - ✅ パス別 logit の取得（LoopCD 用）: パス数は forward のたびに `config.text_config.loop_num_passes` から読まれるので、1つのモデルで1パスと3パスを両方計算できる（`rsi/train/loop_utils.py` の `forward_passes`）。`model(..., loop_num_passes=1)` という引数は受け付けられるが無視されるので使わないこと
 - ✅ varloop のロードと学習: Unsloth（16-bit、20秒、49.3 GB）、Transformers＋PEFT（17秒、49.2 GB）のどちらでも可。attention のみの LoRA でループ自己蒸留（3パス教師→1パス生徒）を40ステップ学習し、アダプタを vLLM の1パス構成で配信できた（`/mnt/nvme/rsi-dd/runs/loop_sd_smoke/`）。タスク正解率への効果は未測定

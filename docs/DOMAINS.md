@@ -221,7 +221,7 @@ run の設定に `domain` があるときだけ働く。無い run は以前と�
 | META | 戦略は領域の `meta_dev`（`meta.domain_dev_calls`、48）で比べる | `meta.evaluate_domain_dev` |
 | EVAL / PROMOTE | 評価パッケージの gate 項目を、プロファイルのタスク型の課題に変えて（`DomainFamily.eval_task`）、ベンチマーク `domain-<id>`（`use: main`）として採点する。手順の項目はツールを使う1エピソード。採点器のフラグ（誤った出典・版、根拠の欠落、禁止ツール、最終状態の誤りなど）を項目ごとに残し、率を報告に並べる。重要技能ごとの `min_eval_items` と `required.min_clusters` が必須 suite になり、足りなければ insufficient_evidence。隔離した run ではボックスが自分の写し（要求が指すデータ版）を使う | `rsi.domain.bench`、`evaluate.box_domain_benchmark` |
 | 共通評価・Level 2 | 実験の共通評価に領域の suite が加わり、表の target 列になる（手続き生成の suite は汎用能力）。Level 2 の各測定もボックスで領域の項目を答えさせ、同じ指標を出す | `compare.DOMAIN`、`l2._box_domain` |
-| 配信・再現 | TRAIN が入れた全アダプタの横に `binding.json`（領域の id・版・hash・データ版、ベースモデル、ツール仕様の hash、標準推論、配信イメージ、chat template）。配信（`ensure_served`）、運用者向けの `rsi.pipeline.meta adapter --ckpt`、ボックスの受け入れが、別領域・別版・別ベースのアダプタを拒む。BUILD は候補の代表課題への応答を記録し、`python -m rsi.serve.reproduce --config C --ckpt current` がアダプタをファイルから読み直して（任意でプレフィックスキャッシュも消して）同じ課題・seed で再現を確かめる。前世代への戻しは `rsi rollback` | `rsi.serve.binding`、`rsi.serve.reproduce` |
+| 配信・再現 | TRAIN が入れた全アダプタの横に `binding.json`（領域の id・版・hash・データ版、ベースモデル、ツール仕様の hash、標準推論、配信イメージ、chat template）。配信（`ensure_served`）、運用者向けの `rsi.pipeline.meta adapter --ckpt`、ボックスの受け入れが、別領域・別版・別ベースのアダプタを拒む。BUILD は候補の代表課題への応答を記録し、`python -m rsi.serve.reproduce --config C --ckpt current` がアダプタをファイルから読み直して（任意でプレフィックスキャッシュも消して）同じ課題・seed（参照は1課題3 seed）に答え直し、判定を参照と比べる。同じ seed でも出力は一致しないので（compat.md）、参照で正しく今回誤ったセルが逆向きより偶然以上に多いとき（片側の正確 McNemar 検定、`--alpha`）だけ「再現しない」とする。前世代への戻しは `rsi rollback` | `rsi.serve.binding`、`rsi.serve.reproduce` |
 
 ホストからの短縮コマンド：`scripts/eval_isolation.sh import-domain <id>`（学習側の取り込みと、評価パッケージの
 ボックスへのパイプ）、`scripts/eval_isolation.sh import-private <name>`。
