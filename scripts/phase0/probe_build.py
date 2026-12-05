@@ -26,7 +26,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--rank", type=int, default=16)
-    ap.add_argument("--save-method", default="nvfp4")
+    ap.add_argument("--save-method", default="nvfp4", help="or \"none\" to save only the adapter")
+    ap.add_argument("--attention-only", action="store_true")
     a = ap.parse_args()
     out: dict = {"args": vars(a)}
 
@@ -34,7 +35,7 @@ def main():
         model_name=a.model, max_seq_length=512, load_in_4bit=False, full_finetuning=False)
     model = FastModel.get_peft_model(
         model, finetune_vision_layers=False, finetune_language_layers=True,
-        finetune_attention_modules=True, finetune_mlp_modules=True,
+        finetune_attention_modules=True, finetune_mlp_modules=not a.attention_only,
         r=a.rank, lora_alpha=a.rank, lora_dropout=0, bias="none",
         use_gradient_checkpointing="unsloth", random_state=3407)
 
@@ -63,6 +64,9 @@ def main():
     out["adapter_save_s"] = round(time.perf_counter() - t, 1)
     out["adapter_bytes"] = sum(os.path.getsize(os.path.join(adapter_dir, f)) for f in os.listdir(adapter_dir))
 
+    if a.save_method == "none":
+        print("PROBE_JSON " + json.dumps(out, default=str))
+        return
     merged_dir = os.path.join(a.out, f"merged_{a.save_method}")
     t = time.perf_counter()
     try:
