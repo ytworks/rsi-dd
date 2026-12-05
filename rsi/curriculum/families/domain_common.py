@@ -386,6 +386,10 @@ class DomainFamily(ProposalFamily):
     def usable(self, m: MaterialView) -> bool:
         return m.kind in self.material_kinds
 
+    def serves(self, m: MaterialView, skill: str) -> bool:
+        """Whether a usable material can give tasks of `skill` (default: it is tagged with it, or untagged)."""
+        return m.serves(skill)
+
     # -- loop -------------------------------------------------------------------
     async def propose(self, client: Any, n_calls: int, *, gen: int, ckpt: str, seed: int, difficulty: float,
                       state_dir: Path, inference: InferenceConfig, capability_hint: str = "",
@@ -405,7 +409,7 @@ class DomainFamily(ProposalFamily):
         self.check_profile(pv)
         every = train_materials(pv, profile, manifest, materials, role=material_role)
         mats = [m for m in every if self.usable(m)]
-        usable_skills = {s.id for s in pv.skills if any(m.serves(s.id) for m in mats)}
+        usable_skills = {s.id for s in pv.skills if any(self.serves(m, s.id) for m in mats)}
         skills = plan_skills(pv.skills, n_calls, skill_quotas, derive_seed(seed, self.name, gen), usable_skills)
 
         bound = copy.copy(self)
@@ -414,7 +418,7 @@ class DomainFamily(ProposalFamily):
         d = min(1.0, max(0.0, float(difficulty)))
         sent = 0
         for skill in skills:
-            cands = [m for m in mats if m.serves(skill)]
+            cands = [m for m in mats if bound.serves(m, skill)]
             cs = self.call_seed(seed, gen, sent)
             plan = bound.plan_call(sent, cs, skill, d, cands) if cands else "no_material"
             plans.append(plan)

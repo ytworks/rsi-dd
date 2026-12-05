@@ -220,7 +220,8 @@ def test_a_relative_profile_path_is_resolved_against_the_config_file(tmp_path, r
     assert load_config(run_config(tmp_path, domain="ja_procedures"))[0].domain == "ja_procedures"  # an id stays one
 
 
-def test_the_domain_is_part_of_the_result_hash_only_when_set(tmp_path, registered):
+def test_the_domain_is_part_of_the_result_hash_only_when_set(tmp_path, registered, monkeypatch):
+    monkeypatch.setenv("RSI_DATA_ROOT", str(tmp_path / "shared"))  # no domain imported anywhere this run looks
     plain, _ = load_config(run_config(tmp_path))
     base, _ = load_config(REPO / "configs" / "base.yaml")
     assert "domain" not in plain.optional_result_fields() and plain.domain_pin() is None

@@ -338,3 +338,46 @@ async def test_version_skills_contrast_two_revisions_of_one_document(tmp_path):
     line = f"回答: 5営業日 | 出典: addr 第1版 | 根拠: 「{Q_ADDR['evidence']}」"
     assert registry.get("doc_qa").verify(task, line).flags == ("wrong_version",)
     assert registry.get("doc_qa").verify(task, line.replace("第1版", "第2版")).passed
+
+
+async def test_an_abstention_skill_is_served_by_documents_tagged_with_other_skills(tmp_path):
+    # the real profile tags every document with its answerable skills only; the abstention skill is trained by
+    # evidence-removed variants, which any document gives in open-book mode
+    prof = profile(skills=[{"id": "lookup_step", "description": "手順の期限や窓口を引く"},
+                           {"id": "abstain", "description": "根拠がない照会には保留で答える"}])
+    batch, _ = await run({"addr": [Q_ADDR]}, mats=[M_ADDR], n=1, prof=prof, quotas={"abstain": 1},
+                         state_dir=tmp_path)
+    (rec,) = batch.records
+    assert rec["skill"] == "abstain" and rec["status"] == "accepted" and rec["variant"] == "unanswerable_only"
+    closed = dq.DocQaFamily(context="closed_book")
+    batch, client = await run({}, mats=[M_ADDR], fam=closed, prof=prof, quotas={"abstain": 1},
+                              state_dir=tmp_path / "closed")
+    assert batch.records[0]["status"] == "unavailable:no_material" and client.calls == []
+
+
+STEPS = ("出張の手続き\n"
+         "1. 出張の3日前までに出張申請を所属長へ提出してください。\n"
+         "2. 承認後、旅費の仮払いを経理課へ申請してください。\n"
+         "3. 出張中の領収書はすべて保管してください。\n"
+         "4. 出張から戻ったら、7日以内に出張報告書を提出してください。\n")
+
+
+@pytest.mark.parametrize("answer,status", [("4番目", "accepted"), ("手順4", "accepted"), ("ステップ４", "accepted"),
+                                           ("3番目", "ambiguous:answer_not_in_evidence")])
+async def test_an_ordinal_answer_is_accepted_when_the_quote_is_that_numbered_step(tmp_path, answer, status):
+    m = doc("manual/trip", "trip", "2026-11", ["lookup_step"], STEPS)
+    q = {"question": "出張報告書の提出は、出張手続きの何番目の手順ですか。", "answer": answer,
+         "evidence": "4. 出張から戻ったら、7日以内に出張報告書を提出してください。"}
+    batch, _ = await run({"trip": [q]}, mats=[m], quotas={"lookup_step": 1}, state_dir=tmp_path)
+    (rec,) = batch.records
+    assert rec["status"] == status
+    if status == "accepted":
+        assert "derived:ordinal" in rec["flags"]
+
+
+def test_ordinal_of_step_needs_the_same_number_and_a_list_marker():
+    assert dq.ordinal_of_step("4番目", "4. 出張から戻ったら", "ja")
+    assert dq.ordinal_of_step("step 2", "2) Approve the request", "en")
+    assert not dq.ordinal_of_step("4番目", "出張から戻ったら4日以内", "ja")        # a number, not a list marker
+    assert not dq.ordinal_of_step("7日", "4. 出張から戻ったら、7日以内", "ja")     # not an ordinal answer
+    assert not dq.ordinal_of_step("14番目", "4. 出張から", "ja")

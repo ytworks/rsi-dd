@@ -48,6 +48,7 @@ import hashlib
 import json
 import random
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -97,6 +98,18 @@ _LANGUAGE_NAMES = {"ja": "Japanese", "en": "English", "zh": "Chinese", "ko": "Ko
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+_ORDINAL_ANSWER = re.compile(r"^(?:手順|ステップ|step)?(\d+)(?:番目|つ目|段階目|番|st|nd|rd|th)?$")
+_STEP_MARKER = re.compile(r"^\s*(?:手順|ステップ|step)?\s*(\d+)\s*[.．、,)）:：]")
+
+
+def ordinal_of_step(answer: str, quote: str, language: str) -> bool:
+    """True when the answer names a step by its number ("4番目", "4", "step 4") and the quoted evidence is
+    that step of a numbered list (it starts with the same number and a list marker: "4. ...", "４．...")."""
+    a = _ORDINAL_ANSWER.match(normalize_value(answer, language).replace(" ", ""))
+    q = _STEP_MARKER.match(unicodedata.normalize("NFKC", quote))
+    return bool(a and q and int(a.group(1)) == int(q.group(1)))
 
 
 def _version_key(version: str) -> tuple:
@@ -299,6 +312,11 @@ class DocQaFamily(DomainFamily):
     def usable(self, m: MaterialView) -> bool:
         return m.kind in self.material_kinds and isinstance(m.text, str) and bool(m.text.strip())
 
+    def serves(self, m: MaterialView, skill: str) -> bool:
+        """An abstention skill is trained by evidence-removed variants, which any document gives (open
+        book), whatever skills the document is tagged with."""
+        return (skill in self.abstain_skills and self.context == "open_book") or m.serves(skill)
+
     # -- planning ---------------------------------------------------------------------
     def plan_call(self, index: int, call_seed: int, skill: str, difficulty: float,
                   candidates: list[MaterialView]) -> CallPlan | str:
@@ -384,10 +402,13 @@ class DocQaFamily(DomainFamily):
         s, e = spans[0]
         flags: list[str] = [VALIDATED]
         if na not in normalize_value(text[s:e], lang):
-            if p.derivation is None or not check_derivation(p.derivation, text[s:e], p.answer, lang):
+            if ordinal_of_step(p.answer, text[s:e], lang):  # "4番目" for a quote that is step 4 of a list
+                flags.append("derived:ordinal")
+            elif p.derivation is None or not check_derivation(p.derivation, text[s:e], p.answer, lang):
                 return Reject("ambiguous:answer_not_in_evidence",
                               ("bad_derivation",) if p.derivation is not None else ())
-            flags.append("derived")
+            else:
+                flags.append("derived")
         for m in plan.materials[1:]:                 # a copy of the evidence elsewhere makes the citation ambiguous
             if find_spans((m.text or "")[slice(*plan.extra["windows"][m.id])], p.evidence):
                 return Reject("ambiguous:evidence_in_other_document", (m.id,))

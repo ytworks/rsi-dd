@@ -217,7 +217,8 @@ def test_a_track_b_generation_flows_through_every_stage(tmp_path, monkeypatch):
     assert all(r["levels"] == [2, 2, 5] and r["final_level"] == 5 for r in by_step["passes"])       # L2, then 3 passes
     assert all(r["levels"] == [2, 2, 5, 5] and r["winner"] == r["loopcd"]["attempts"][0] for r in by_step["loopcd"])
     assert teach["track_b"] == {"student_passes": 1, "teacher_passes": 3, "teacher_weights": "base",
-                                "more_passes": [{"passes": 3, "samples": 1}], "loopcd": True, "n_solved_at_level_5": 8}
+                                "more_passes": [{"passes": 3, "samples": 1}], "loopcd": True, "n_solved_at_level_5": 8,
+                                "serving": None}  # the fake servers are not checked (rsi.serve.passcheck)
     # who was asked: the ladder's own levels on the student-pass replicas, level 5 on the teacher-pass ones
     teacher_calls = [c for c in w.calls if c["role"] == Role.teacher and c["level"] > 0]  # level 0: the proposer
     assert {(c["level"], c["urls"], c["config"].loop_num_passes) for c in teacher_calls} == {
