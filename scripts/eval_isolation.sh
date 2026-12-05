@@ -33,7 +33,8 @@
 #       `python -m rsi.pipeline.meta adapter` prints), both as the containers see them (/data/...).
 #       PATH defaults to /data/pipeline/NAME/config/base.yaml. Further options go to
 #       python -m rsi.eval.sealed (--no-public, --max-public-requests N, --limit N, --accept-config).
-#       Servers: --urls, else $RSI_REPLICA_URLS, else eval.isolation.replica_urls / replicas.urls of PATH.
+#       Servers: --urls, else $RSI_EVAL_REPLICA_URLS, else eval.isolation.replica_urls of PATH, else
+#       $RSI_REPLICA_URLS, else replicas.urls of PATH (evaluation-only servers before the stages' replicas).
 #
 #   scripts/eval_isolation.sh status | audit --run NAME --gen N [--reveal] | import-bench
 #       status: what the store holds (counts). audit: the gate ledger of a generation with its
@@ -67,14 +68,14 @@ CMD="${1:-}"; [[ -n "$CMD" ]] || { usage; exit 64; }
 if [[ "$CMD" == -h || "$CMD" == --help ]]; then usage; exit 0; fi
 shift
 
-GEN=""; RUN=""; URLS="${RSI_REPLICA_URLS:-}"; CONFIG=""; DRY=0
+GEN=""; RUN=""; URLS="${RSI_REPLICA_URLS:-}"; URLS_GIVEN=""; CONFIG=""; DRY=0
 BOX_ARGS=(); APPLY_ARGS=(); REST=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gen) need "$@"; GEN="$2"; shift 2 ;;
     --run|--lineage) need "$@"; RUN="$2"; shift 2 ;;
     --config) need "$@"; CONFIG="$2"; shift 2 ;;
-    --urls) need "$@"; URLS="$2"; shift 2 ;;
+    --urls) need "$@"; URLS="$2"; URLS_GIVEN="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --allow-new-candidate|--accept-config|--accept-code) BOX_ARGS+=("$1"); REST+=("$1"); shift ;;
     --allow-drift) APPLY_ARGS+=("$1"); shift ;;
@@ -140,8 +141,15 @@ case "$CMD" in
 
   sealed)
     need_run; need_home
-    box python -m rsi.eval.sealed --lineage "$RUN" --config "${CONFIG:-/data/pipeline/$RUN/config/base.yaml}" \
-      ${URLS:+--urls "$URLS"} ${REST[@]+"${REST[@]}"}
+    # only an explicit --urls is passed on; otherwise rsi.eval.sealed picks evaluation-only servers first
+    # ($RSI_EVAL_REPLICA_URLS, eval.isolation.replica_urls) and the stages' replicas only after them
+    SEALED_ENV=()
+    for v in RSI_EVAL_REPLICA_URLS RSI_REPLICA_URLS; do
+      if [[ -n "${!v:-}" ]]; then SEALED_ENV+=(-e "$v=${!v}"); fi
+    done
+    run "${BOX[@]}" ${SEALED_ENV[@]+"${SEALED_ENV[@]}"} evalbox python -m rsi.eval.sealed --lineage "$RUN" \
+      --config "${CONFIG:-/data/pipeline/$RUN/config/base.yaml}" ${URLS_GIVEN:+--urls "$URLS_GIVEN"} \
+      ${REST[@]+"${REST[@]}"}
     ;;
 
   status) box python -m rsi.eval.isolation status ;;

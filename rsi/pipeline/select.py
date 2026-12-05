@@ -38,10 +38,15 @@ effort. Steps, in order:
    - `select.params.include_tool_traces` is false (default true, for every loss);
    - the tools its family offers are not known here (`offered_tools`);
    - the trace cannot be rendered exactly as the server renders it (`rsi.train.data` refuses
-     it), or is not a trace of executed calls.
-   The conversation is the one the family's loop sends, except that the model's earlier
-   turns keep their reasoning (the loop sends them back without it), and the tools are
-   declared throughout (the loop stops offering them once the call budget is used up).
+     it), or is not a trace of executed calls;
+   - a turn is not what the family's loop sent back to the model (its recorded digest,
+     `turn_sha256`, differs from the rebuilt turn's; traces recorded before turns were sent
+     back with their reasoning have none). This also leaves out episodes whose turns had
+     reasoning when `select.params.include_reasoning` is false: without it the earlier turns
+     are not what the model saw.
+   The conversation is exactly the one the family's loop sent: every earlier model turn with
+   its reasoning, and the tools declared on every turn - the same rule as the on-policy
+   rounds of TRAIN (`rsi.pipeline.rollout.episode_turns`).
 3. Frontier: tasks are ranked by f = p_T * (1 - p_S) (`rsi.curriculum.frontier`); the scorer
    hook (`ExperienceScorer`) may reorder or drop them.
 4. Redundancy: going down the ranking, an example whose token n-grams (prompt and answer)
@@ -103,6 +108,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from rsi.curriculum.families.tool_use import turn_digest
 from rsi.curriculum.frontier import (
     DEFAULT_LAMBDA,
     TaskStats,
@@ -265,11 +271,19 @@ def direct_reply_id(rt: Runtime, att: Attempt) -> str | None:
     return rid if req is not None and req.text == att.text and not req.tool_calls else None
 
 
+class NotAsSampled(ValueError):
+    """A turn of a tool episode differs from what the family's loop sent back to the model."""
+
+
+NOT_AS_SAMPLED = "turns the model saw otherwise than training renders them"
+
+
 def episode_turns(recs: Sequence[Mapping[str, Any]], turn_attempts: Mapping[str, Attempt],
                   reasoning: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
     """The messages of a function-calling episode between the task prompt and the final answer:
     per turn the model's message (its text, its reasoning when recorded, its calls) and one
-    tool result per call, as the family's loop sent them."""
+    tool result per call, as the family's loop sent them. `NotAsSampled` when a rebuilt turn's
+    digest differs from the one the loop recorded for it (`tool_use.turn_digest`)."""
     out: list[dict[str, Any]] = []
     by_turn: dict[int, list[Mapping[str, Any]]] = {}
     for r in recs:
@@ -283,6 +297,10 @@ def episode_turns(recs: Sequence[Mapping[str, Any]], turn_attempts: Mapping[str,
             msg["reasoning_content"] = reasoning[aid]
         msg["tool_calls"] = [{"id": r.get("id") or "", "type": "function",
                               "function": {"name": r["name"], "arguments": r.get("arguments") or {}}} for r in calls]
+        # the turn must be what the family's loop sent back to the model with its later requests (the
+        # trace's `turn_sha256`); a trace without it predates turns sent back with their reasoning
+        if {r.get("turn_sha256") for r in calls} != {turn_digest(msg)}:
+            raise NotAsSampled(f"turn {turn} is not the message the loop sent back to the model")
         out.append(msg)
         out += [{"role": "tool", "tool_call_id": r.get("id") or "", "content": r["content"]} for r in calls]
     return tuple(out)
@@ -325,9 +343,12 @@ class _Episodes:
         if tools is None:
             return f"the tools offered by family {plain.family or '?'} are not known", None
         final = reasoning.get(self.final.get(att.attempt_id, ""))
+        try:
+            turns = episode_turns(recs, self.requests, reasoning)
+        except NotAsSampled:
+            return NOT_AS_SAMPLED, None
         return "", Candidate(plain.task_id, plain.prompt, plain.answer, final, plain.out_tokens,
-                             plain.frontier_score, plain.p_s, plain.family, plain.kind,
-                             turns=episode_turns(recs, self.requests, reasoning), tools=tools)
+                             plain.frontier_score, plain.p_s, plain.family, plain.kind, turns=turns, tools=tools)
 
 
 # ---------------------------------------------------------------- benchmark items stay out

@@ -193,13 +193,13 @@ def test_a_verified_tool_episode_becomes_one_example_that_trains_every_model_tur
     assert exp.scores["solution_tokens"] == att.out_tokens == 150
     ((again, meta),) = sel.load_experiences(ctx.work_dir / sel.EXPERIENCES)
     assert again == ex and meta["family"] == "tool_use" and meta["selected"]
-    # select.params.include_reasoning: false leaves the reasoning of every turn out
+    # select.params.include_reasoning: false would drop the reasoning the earlier turns had when the model
+    # saw them, so the episode is no longer as sampled: it is left out (review #1, 4810501685)
     bare = World(tmp_path / "bare", ["strategy.select.params={include_reasoning: false}"])
     again_task = bare.tool_task()
     bare.candidate(again_task, bare.episode(again_task, episode_script()), family="tool_use")
-    (plain,) = bare.select()[3]
-    assert plain.reasoning is None and not any("reasoning_content" in m for m in plain.messages)
-    assert plain.train_turns == "all" and len(plain.messages) == len(ex.messages)
+    _, _, bare_summary, bare_examples = bare.select()
+    assert bare_examples == [] and bare_summary["tool_traces"]["left_out"] == {sel.NOT_AS_SAMPLED: 1}
 
 
 def test_a_tool_episode_the_student_always_solves_is_kept_for_the_retain_set(tmp_path):
@@ -420,8 +420,9 @@ def test_traces_that_cannot_be_rendered_faithfully_are_left_out_with_the_reason(
     cases = {
         # the server's raw tool calls of a single request: nothing was executed
         "not a trace of executed tool calls": (tool_call("list_dir", path="/inventory"),),
-        # a call id used twice: the template and the server's renderer name the results differently
-        "cannot be rendered as the server renders it": tuple({**c, "id": "same"} for c in good.tool_calls),
+        # a trace edited after the fact (here: a call id used twice) no longer matches the digests the loop
+        # recorded of what it sent; the renderer's own refusal of such a trace is tested in test_train_data
+        sel.NOT_AS_SAMPLED: tuple({**c, "id": "same"} for c in good.tool_calls),
     }
     for i, (why, trace) in enumerate(cases.items()):
         t = w.tool_task(f"Question number {i}: what is the total quantity of all items?")
@@ -454,13 +455,14 @@ def test_offered_tools_and_the_final_request_of_an_episode(tmp_path, monkeypatch
     final = w.rt.registry.get(Attempt, sel.final_turn_id(att, turns))
     assert final.text == att.text and final.task_id == f"{task.task_id}/turn2" and final.config.max_tokens == 900
     assert sel.final_turn_id(att, [turns[0], None]) is None
-    # an episode whose requests were never recorded still gives its tool turns, without text or reasoning
+    # an episode whose requests were never recorded cannot be rebuilt as the model saw it (its turns had
+    # text and reasoning): it is left out rather than trained without them
     lone = att.model_copy(update={"attempt_id": "lone", "tool_calls": tuple(
         {**c, "attempt_id": "gone-" + c["attempt_id"]} for c in att.tool_calls)})
     eps = sel._Episodes(w.rt, [lone])
     why, cand = eps.build(lone, sel.Candidate(task.task_id, task.prompt, lone.text, "r", 150, 1.0, 0.0, "tool_use",
                                                tu.KIND), {})
-    assert why == "" and cand.reasoning is None and [m["content"] for m in cand.turns if m["role"] == "assistant"] == ["", ""]
+    assert why == sel.NOT_AS_SAMPLED and cand is None
 
 
 @pytest.mark.parametrize("overrides,n_selected", [
