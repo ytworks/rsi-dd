@@ -14,11 +14,19 @@ remaining probability mass (K=256 by default). That is the KL between the two
 coarsened distributions, so it never exceeds the exact KL and equals it when K is
 the vocabulary size; `top_k=None` computes the exact full-vocabulary KL.
 
+Teacher targets can be kept on disk (`TeacherCache`, `teacher_cache_dir`; off by
+default; docs/PLAN.md §6.1 "Teacher Logit Cache"): the teacher is frozen, so its
+top-K targets for a rollout never change and later passes over the same rollouts
+skip the teacher forward.
+
     python scripts/train_opsd.py ROLLOUTS.jsonl OUT_DIR --steps 200
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -104,6 +112,91 @@ def kl_topk_tail(student_logits: Any, teacher_logits: Any, top_k: int | None = D
     return kl_from_teacher(student_logits, idx, t_top, t_tail)
 
 
+class TeacherCache:
+    """Directory of teacher targets: the `teacher_topk` triple of one rollout per file.
+
+    A file is named by the SHA-256 of what its content depends on: `teacher` (a
+    string that identifies the teacher weights), `top_k`, and the rollout's teacher
+    input tokens and positions. A changed teacher, K, prompt or rollout therefore
+    reads as a miss, never as a stale hit; the rollout id is kept in the file's
+    metadata only.
+
+    Tensors are stored as computed (float32 log-probs; indices as int32, read back
+    as int64), so a read returns exactly what was written: 8 bytes per kept token,
+    about 2 kB per rollout token at K=256. Files are written atomically.
+    """
+
+    FORMAT = 1
+
+    def __init__(self, cache_dir: str | Path, *, teacher: str, top_k: int | None):
+        self.dir = Path(cache_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.teacher, self.top_k = teacher, top_k
+        self.hits = self.misses = self.written = 0  # rollouts read / computed / stored
+
+    def path(self, r: EncodedRollout) -> Path:
+        key = json.dumps([self.FORMAT, self.teacher, self.top_k, r.n_teacher_prompt, r.n_output,
+                          list(r.teacher_ids)])
+        return self.dir / f"{hashlib.sha256(key.encode()).hexdigest()}.safetensors"
+
+    def has(self, r: EncodedRollout) -> bool:
+        return self.path(r).is_file()
+
+    def get(self, r: EncodedRollout, device: Any = None):
+        """The stored (indices, top log-probs, tail log-prob) of `r`, or None."""
+        import torch
+        from safetensors.torch import load_file
+
+        path = self.path(r)
+        if not path.is_file():
+            return None
+        t = load_file(str(path))
+        idx, top, tail = t.get("idx"), t["top"], t.get("tail")
+        if top.shape[0] != r.n_output or (idx is None) != (tail is None):
+            raise RuntimeError(f"teacher cache file {path} does not match its rollout")
+        if idx is not None:
+            idx = idx.to(torch.long)
+        return tuple(x if x is None or device is None else x.to(device) for x in (idx, top, tail))
+
+    def put(self, r: EncodedRollout, idx: Any, top: Any, tail: Any) -> None:
+        import torch
+        from safetensors.torch import save_file
+
+        tensors = {"top": top.detach().cpu().contiguous()}
+        if idx is not None:
+            tensors["idx"] = idx.detach().to("cpu", torch.int32).contiguous()
+            tensors["tail"] = tail.detach().cpu().contiguous()
+        path = self.path(r)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        save_file(tensors, str(tmp), metadata={"id": r.id, "teacher": self.teacher,
+                                               "top_k": str(self.top_k)})
+        os.replace(tmp, path)
+        self.written += 1
+
+    def stats(self) -> dict[str, Any]:
+        return {"dir": str(self.dir), "teacher": self.teacher, "top_k": self.top_k,
+                "hits": self.hits, "misses": self.misses, "written": self.written}
+
+
+def _split_targets(batch: Sequence[EncodedRollout], targets: tuple) -> list[tuple]:
+    """Cut the targets of a batch (rows ordered by rollout) into one triple per rollout."""
+    idx, top, tail = targets
+    out, s = [], 0
+    for r in batch:
+        e = s + r.n_output
+        out.append((None if idx is None else idx[s:e], top[s:e], None if tail is None else tail[s:e]))
+        s = e
+    return out
+
+
+def _cat_targets(parts: Sequence[tuple]) -> tuple:
+    import torch
+
+    idx, top, tail = zip(*parts)
+    return (None if idx[0] is None else torch.cat(idx), torch.cat(top),
+            None if tail[0] is None else torch.cat(tail))
+
+
 def _positions(batch: list[EncodedRollout], which: str, dev: Any):
     import torch
 
@@ -122,22 +215,45 @@ def _forward_at(model: Any, seqs: list[tuple[int, ...]], rows: Any, cols: Any):
 
 
 def teacher_targets(model: Any, batch: list[EncodedRollout], *, top_k: int | None,
-                    frozen_teacher: bool):
-    """Teacher pass (no grad): top-K log-probs at every rollout position."""
+                    frozen_teacher: bool, cache: TeacherCache | None = None):
+    """Teacher pass (no grad): top-K log-probs at every rollout position.
+
+    With `cache`, a batch whose rollouts are all stored is read from disk and the
+    forward is skipped. Otherwise the forward runs exactly as without a cache, its
+    result is returned and the rollouts not yet stored are written. A stored value
+    is what the teacher computed the first time it saw the rollout, so training
+    with and without the cache is the same computation as long as the teacher
+    forward of a rollout does not depend on its batch partners: always with
+    `batch_size=1`; with larger batches the padded forward is equal in exact
+    arithmetic but may differ in the last bits.
+    """
     import torch
 
+    if cache is not None:
+        if cache.top_k != top_k:
+            raise ValueError(f"teacher cache was built for top_k={cache.top_k}, not {top_k}")
+        if all(cache.has(r) for r in batch):
+            cache.hits += len(batch)
+            return _cat_targets([cache.get(r, model.device) for r in batch])
     rows, cols = _positions(batch, "teacher_pos", model.device)
     with torch.no_grad(), rt.teacher_mode(model, frozen_teacher):
-        return teacher_topk(_forward_at(model, [r.teacher_ids for r in batch], rows, cols), top_k)
+        out = teacher_topk(_forward_at(model, [r.teacher_ids for r in batch], rows, cols), top_k)
+    if cache is not None:
+        cache.misses += len(batch)
+        for r, part in zip(batch, _split_targets(batch, out)):
+            if not cache.has(r):
+                cache.put(r, *part)
+    return out
 
 
 def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
-                    frozen_teacher: bool = False):
+                    frozen_teacher: bool = False, cache: TeacherCache | None = None):
     """Weighted token-mean KL over the rollout tokens of one batch:
     Σ_i w_i Σ_t KL_it / Σ_i w_i T_i. Returns (loss, input tokens, extras)."""
     import torch
 
-    idx, t_top, t_tail = teacher_targets(model, batch, top_k=top_k, frozen_teacher=frozen_teacher)
+    idx, t_top, t_tail = teacher_targets(model, batch, top_k=top_k, frozen_teacher=frozen_teacher,
+                                         cache=cache)
     rows, cols = _positions(batch, "student_pos", model.device)
     s_logits = _forward_at(model, [r.student_ids for r in batch], rows, cols)
     kl = kl_from_teacher(s_logits, idx, t_top, t_tail)
@@ -148,7 +264,7 @@ def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
 
 
 def evaluate_kl(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
-                frozen_teacher: bool = False) -> float:
+                frozen_teacher: bool = False, cache: TeacherCache | None = None) -> float:
     """Token-mean KL over a whole rollout set, no gradients (unweighted)."""
     import torch
 
@@ -157,7 +273,8 @@ def evaluate_kl(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None
     total, n = 0.0, 0
     with torch.no_grad():
         for r in rollouts:
-            idx, t_top, t_tail = teacher_targets(model, [r], top_k=top_k, frozen_teacher=frozen_teacher)
+            idx, t_top, t_tail = teacher_targets(model, [r], top_k=top_k, frozen_teacher=frozen_teacher,
+                                                 cache=cache)
             rows, cols = _positions([r], "student_pos", model.device)
             kl = kl_from_teacher(_forward_at(model, [r.student_ids], rows, cols), idx, t_top, t_tail)
             total += float(kl.sum().item())
@@ -185,6 +302,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
                max_grad_norm: float | None = 1.0, seed: int = 0, attention_only: bool = True,
                init_adapter: str | Path | None = None, teacher_adapter: str | Path | None = None,
                gc_keep_layers: str | int | None = 0, eval_kl: bool = True,
+               teacher_cache_dir: str | Path | None = None,
                log: Callable[[str], None] = print) -> dict[str, Any]:
     """One OPSD round: `steps` optimiser steps on a fixed rollout set, then save
     `out_dir/adapter` + `out_dir/metrics.json`. 200 steps is one round of the plan's
@@ -196,10 +314,15 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     `max_seq_len` bounds the longer of the student/teacher inputs; longer rollouts
     are dropped. `attention_only=False`: NOT SERVABLE YET. `gc_keep_layers` as in
     `train_sft` (0 = lowest VRAM; None = Unsloth's default, which fills free VRAM).
+    `teacher_cache_dir` keeps the teacher targets of every rollout in that directory
+    (`TeacherCache`) and reuses them, in this run and in later runs with the same
+    base name, teacher adapter and `top_k`; it needs a `top_k`.
     Returns the metrics dict.
     """
     t_wall = time.perf_counter()
     config = {k: v for k, v in locals().items() if k not in ("log", "t_wall")}
+    if teacher_cache_dir is not None and top_k is None:
+        raise ValueError("teacher_cache_dir needs top_k: full-vocabulary targets are not cached")
     rollouts = load_rollouts(rollouts_path)
     model, tok, info = rt.load_model(base, max_seq_len=max_seq_len, rank=rank, alpha=alpha,
                                      attention_only=attention_only, seed=seed,
@@ -207,6 +330,10 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     frozen = teacher_adapter is not None
     if frozen:
         rt.add_frozen_teacher(model, teacher_adapter)
+    cache = None
+    if teacher_cache_dir is not None:
+        weights = f"adapter:{rt.tensors_sha256(teacher_adapter)}" if frozen else "base"
+        cache = TeacherCache(teacher_cache_dir, teacher=f"{base}|{weights}", top_k=top_k)
     check = check_against_template(tok, rollouts)
     if not check.ok:
         raise RuntimeError(f"rollout prompts differ from the chat template: {check.mismatches[:3]}")
@@ -224,13 +351,15 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         f"{'frozen adapter' if frozen else 'base (adapter disabled)'}")
 
     probe_before = _teacher_probe(model, encoded[0], frozen)
-    kl_before = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen) if eval_kl else None
+    kl_before = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen,
+                            cache=cache) if eval_kl else None
     rt.seed_everything(seed)
     loop = rt.run_loop(
-        model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen),
+        model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen, cache=cache),
         lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
         weight_decay=weight_decay, max_grad_norm=max_grad_norm, log=log)
-    kl_after = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen) if eval_kl else None
+    kl_after = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen,
+                           cache=cache) if eval_kl else None
     drift = float((_teacher_probe(model, encoded[0], frozen) - probe_before).abs().max())
     saved = rt.save_adapter(model, out_dir)
     metrics = {
@@ -247,5 +376,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         "wall_s": round(time.perf_counter() - t_wall, 1),
         "loss_curve": loop["curve"],
     }
+    if cache is not None:
+        metrics["teacher_cache"] = cache.stats()
     rt.write_metrics(out_dir, metrics)
     return metrics

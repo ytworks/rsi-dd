@@ -30,6 +30,9 @@ def main():
     ap.add_argument("--init-adapter", default=None, help="PEFT adapter dir the student starts from")
     ap.add_argument("--teacher-adapter", default=None,
                     help="frozen PEFT adapter used as teacher (default: base model, adapter disabled)")
+    ap.add_argument("--teacher-cache-dir", default=None,
+                    help="keep the teacher's top-K targets per rollout here so later epochs skip the "
+                         "teacher forward (needs --top-k > 0; bit-identical to no cache only at batch size 1)")
     ap.add_argument("--gc-keep-layers", default="0",
                     help="UNSLOTH_GC_KEEP_LAYERS: 0 = lowest VRAM (default), K, max, auto, "
                          "or 'unset' for Unsloth's default (fills free VRAM)")
@@ -45,7 +48,8 @@ def main():
                    max_output_tokens=a.max_output_tokens, top_k=a.top_k or None,
                    warmup_steps=a.warmup_steps, schedule=a.schedule, seed=a.seed,
                    attention_only=not a.with_experts, init_adapter=a.init_adapter,
-                   teacher_adapter=a.teacher_adapter, gc_keep_layers=None if a.gc_keep_layers == "unset" else a.gc_keep_layers)
+                   teacher_adapter=a.teacher_adapter, teacher_cache_dir=a.teacher_cache_dir,
+                   gc_keep_layers=None if a.gc_keep_layers == "unset" else a.gc_keep_layers)
     print("TRAIN_JSON " + json.dumps({k: v for k, v in m.items() if k != "loss_curve"}, default=str))
 
 
