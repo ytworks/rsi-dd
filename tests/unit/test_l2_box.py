@@ -295,3 +295,82 @@ def test_in_the_data_root_layout_a_run_costs_what_the_experiment_ledger_says(tmp
     BudgetLedger(trial).append("TRAIN", "h", Usage(30.0, 0))  # a META trial's own ledger counts too
     got = l2.run_gpu_seconds(root)
     assert got["gpu_s"] == 130.0 and "run_spent" in got["source"] and got["by_state"] == {"TRAIN": 100.0}
+
+
+def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(tmp_path):
+    """Dev instruction 1/2 step 5, Level 2: fixed, evolved and random strategies from the same model and budget,
+    compared on the domain's evaluation items in the box as well (the specialised accuracy), with the GPU time."""
+    import shutil
+
+    from rsi.domain import bench, data
+    from rsi.domain.profile import load_profile
+    from rsi.eval import isolation as iso
+    from rsi.eval.benchmarks import target
+
+    src = tmp_path / "prof"
+    shutil.copytree(REPO / "configs" / "domains" / "ja_procedures", src / "ja_procedures")
+    shutil.copy(REPO / "configs" / "domains" / "ja_procedures.yaml", src / "ja_procedures.yaml")
+    profile = load_profile(src / "ja_procedures.yaml")
+
+    class Sink:
+        location = "box"
+
+        def put(self, pid, dv, files):
+            self.files = dict(files)
+
+    sink = Sink()
+    manifest = data.import_domain(profile, tmp_path / "data", eval_sink=sink)
+    box = Box(tmp_path)
+    iso.import_domain_package(box.store, sink.files)
+    box.cfg = box.cfg.model_copy(update={"domain": str(src / "ja_procedures.yaml")})
+    req = l2c_request(box)
+    req["config"] = result_config(box.cfg)
+    req["domain"] = {**profile.identity(), "data_version": manifest.data_version}
+
+    def cite(spec):
+        if not spec["answerable"]:
+            return "回答: 保留"
+        ref = spec["reference"]
+        return (f"回答: {ref['value']} | 出典: {ref['source_id']} 第{ref['source_version']}版 | "
+                f"根拠: 「{spec['document'][slice(*ref['span'])]}」")
+
+    base_factory = box.factory
+
+    def factory(model):
+        inner = base_factory(model)
+
+        class Solver:
+            async def complete_full(self, *, task_id, prompt, config, seed, **kw):
+                name = bench.bench_name("ja_procedures")
+                items = {it.prompt: it for it in target.gate_items(name)} if bench.registered(name) else {}
+                if prompt not in items:
+                    return await inner.complete_full(task_id=task_id, prompt=prompt, config=config, seed=seed, **kw)
+                from rsi.serve.client import Completion
+
+                ok = u(task_id, seed) < box.p[model]
+                text = cite(items[prompt].payload.verifier_spec) if ok else "回答: 不明 | 出典: x 第1版 | 根拠: 「x」"
+                return Completion(Attempt(attempt_id=f"{model}:{task_id}:{seed}", task_id=task_id, ckpt="", role=Role.student,
+                                          config=config, level=0, text=text, n_api_calls=1, out_tokens=10, wall_s=0.1,
+                                          gpu_s=0.05, seed=seed), finish_reason="stop")
+
+            async def complete(self, **kw):
+                return (await self.complete_full(**kw)).attempt
+
+            async def aclose(self):
+                pass
+
+        return Solver()
+
+    box.factory = factory
+    try:
+        rep = box.run(req)
+    finally:
+        for b in bench.registered_all():
+            bench.forget(b.name)
+    dom = rep["domain"]
+    assert dom["benchmark"] == "domain-ja_procedures" and dom["n_items"] == 3
+    general = {k: v for k, v in rep.items() if k in dom and k not in ("benchmark", "n_items")}
+    assert general and set(general) == set(dom) - {"benchmark", "n_items"}  # the same measures, on the domain items
+    files = sorted(p.name for p in (box.store.root / "l2" / "L" / "l2c").rglob("domain/*.jsonl"))
+    assert len(files) == len({m["served_hash"] for m in req["models"]})  # one per model (base included), in the box
+    assert "per_item" in rep and rep["per_item"] == "kept in the eval box"

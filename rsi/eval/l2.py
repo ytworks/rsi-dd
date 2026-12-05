@@ -843,7 +843,9 @@ def build_request(run_root: Path, measure: str, env: Mapping[str, str] | None = 
     return {"v": REQUEST_VERSION, "kind": "l2", "lineage": lineage_id(run_root), "measure": measure,
             "run_root": str(run_root), "config": result_config(cfg), "plan": plan,
             "conditions": json.loads(conditions.pop()), "models": models,
-            "strategy_costs": {str(g): c for g, c in costs.items()}, "replica_urls": urls}
+            "strategy_costs": {str(g): c for g, c in costs.items()}, "replica_urls": urls,
+            # a run with a target domain: every model also answers the domain's evaluation items in the box
+            "domain": cfg.domain_pin() if cfg.domain is not None else None}
 
 
 def write_request(run_root: Path, measure: str, env: Mapping[str, str] | None = None) -> Path:
@@ -1029,6 +1031,8 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
                 if not iso.chunks_done(gdir, group, len(tasks), BOX_CHUNK_TASKS):
                     serving.ensure([admitted[x] for x in group if x != "base"], base_model if "base" in group else None)
                 results[g] |= asyncio.run(run_pass(group))
+        domain_results = _box_domain(store, request, cfg, mdir, models, names, admitted, serving, client_factory,
+                                     budget, inference, base_model, concurrency) if cfg.domain is not None else None
     finally:
         save_usage()
         serving.release()
@@ -1089,6 +1093,23 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
         except ValueError as e:
             scale_state = {"status": "failed", "reason": f"the ability scale could not be applied: {e}"}
 
+    domain_block = None
+    if domain_results is not None:  # the specialised accuracy: the same measures on the domain's items
+        dby: dict[int, dict[str, dict[int, Results]]] = {}
+        dstart: dict[int, Results] = {}
+        for m in models:
+            res = domain_results["results"][m["label"]]
+            if m["seed"] is None:
+                if m["arm"] == "start":
+                    dstart[m["g"]] = res
+                continue
+            dby.setdefault(m["g"], {}).setdefault(m["arm"], {})[int(m["seed"])] = res
+        dextra = {**extra, **({"start": dstart} if measure == "l2c" else {})}
+        if measure == "l2b":
+            dextra["control_tree"] = _complete(dby, (*MEASURES[measure], "control"), plan["seeds"])
+        domain_block = {"benchmark": domain_results["benchmark"], "n_items": domain_results["n_items"],
+                        **measure_report(measure, _complete(dby, MEASURES[measure], plan["seeds"]), plan, **dextra, **kw)}
+
     missing = missing_seeds(tree, plan)
     report_ = {
         "v": 1, "kind": "l2", "lineage": lineage, "measure": measure, "per_item": "kept in the eval box",
@@ -1099,7 +1120,7 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
                     "evaluated_as": names[m["label"]],
                     **{k: v for k, v in iso.rates(results[m["g"]][m["label"]]).items()
                        if k in ("n", "accuracy", "mean_tokens", "failed", "truncated")}} for m in models],
-        **accuracy, "scale": scale_state, "ability": ability,
+        **accuracy, "scale": scale_state, "ability": ability, "domain": domain_block,
         "strategy_costs": request.get("strategy_costs") or {}, "usage": budget.usage(),
         "pins": {"config": hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest(),
                  "evaluator_code": hashlib.sha256(json.dumps(code, sort_keys=True).encode()).hexdigest()},
@@ -1107,6 +1128,52 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
     store.write_json(mdir / "record.json", {"report": report_, "request": dict(request)})
     store.export(outbox_name(lineage, measure), report_)
     return report_
+
+
+def _box_domain(store: Any, request: Mapping[str, Any], cfg: Any, mdir: Path, models: Sequence[Mapping[str, Any]],
+                names: Mapping[str, str], admitted: Mapping[str, Any], serving: Any,
+                client_factory: Callable[[str], Any], budget: Any, inference: Any, base_model: str,
+                concurrency: int) -> dict:
+    """Every model of a Level 2 request on the target domain's gate items (the box's own package for the
+    data version the request names), the same seeds for all; per-item results stay under `mdir/domain`
+    (a finished model is reused). Returns {"benchmark", "n_items", "results": label -> results}."""
+    import asyncio
+
+    from rsi.eval import isolation as iso
+    from rsi.eval.benchmarks import target
+    from rsi.eval.benchmarks.runner import evaluate_bench
+    from rsi.orchestrator.config import ConfigError
+    from rsi.pipeline.evaluate import box_domain_benchmark
+    from rsi.pipeline.runtime import load_domain_benchmark
+    from rsi.store.schemas import derive_seed
+
+    try:
+        name = box_domain_benchmark(store, request, cfg, load_domain_benchmark)
+    except ConfigError as e:
+        raise iso.IsolationError(str(e)) from e
+    items = target.gate_items(name)
+    seeds = [derive_seed("l2-domain", request["measure"], i) for i in range(int(request["conditions"]["inference_seeds"]))]
+    ddir = store.dir("l2", *mdir.relative_to(store.root / "l2").parts, "domain")
+    out: dict[str, list[ItemResult]] = {}
+    labels = list(dict.fromkeys(m["label"] for m in models))
+    for lab in labels:
+        path = ddir / f"{lab}.jsonl"
+        if path.is_file():
+            out[lab] = load_results(path)
+            continue
+        serving.ensure([admitted[lab]] if lab != "base" else [], base_model if lab == "base" else None)
+
+        async def one(lab: str = lab) -> list[ItemResult]:
+            solver = iso.RecordingSolver(client_factory(names[lab]), budget)
+            try:
+                return await evaluate_bench(solver, items, inference, seeds, lab, concurrency=min(concurrency, 64))
+            finally:
+                await solver.aclose()
+
+        out[lab] = asyncio.run(one())
+        store.write_bytes(path, "".join(json.dumps(dataclasses.asdict(r), sort_keys=True) + "\n"
+                                        for r in out[lab]).encode())
+    return {"benchmark": name, "n_items": len(items), "results": out}
 
 
 def fetch(request_file: Path, home: str | None = None) -> dict:
