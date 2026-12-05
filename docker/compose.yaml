@@ -14,10 +14,15 @@ x-vllm: &vllm
   environment:
     HF_HOME: /hf
     HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+    # 起動中のサーバーに /v1/load_lora_adapter でアダプタを載せ替えられるようにする。
+    # 認証のない管理APIなので、ポートは必ず 127.0.0.1 にだけ公開すること。
+    VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
   volumes:
     - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
     # FlashInfer の自動調整結果などを残し、2回目以降の起動を速くする
     - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/cache/vllm:/root/.cache
+    # 学習済みアダプタ（vLLM 用に変換済みのもの）を読み取り専用で見せる
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt:/ckpt:ro
   command:
     - ${RSI_MODEL:-thinkingmachines/Inkling-2-Mini}
     - --tensor-parallel-size=1
@@ -25,6 +30,10 @@ x-vllm: &vllm
     - --tool-call-parser=inkling
     - --enable-auto-tool-choice
     - --seed=0
+    # 世代はベース重みの上の LoRA アダプタで表す。候補・親・最良祖先を同時に評価できるよう4枠。
+    - --enable-lora
+    - --max-lora-rank=64
+    - --max-loras=4
   healthcheck:
     test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
     interval: 20s
@@ -59,10 +68,6 @@ services:
   # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand
   vllm-adhoc:
     <<: *vllm
-    volumes:
-      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
-      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/cache/vllm:/root/.cache
-      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt:/ckpt:ro
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${VLLM_GPU:-0}"]}]}}}
 
   # 学習（Unsloth / PEFT / TRL）。使うGPUは TRAIN_GPUS で指定。
