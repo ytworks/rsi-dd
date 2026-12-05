@@ -29,9 +29,13 @@ A sub-run has no seed of its own: seeds derive from the generation number, so "s
 an arm is generation s of a fresh sub-run.
 
 Strategy representations. `strategy_of` / `spec_with` convert between a strategy file's
-`StrategySpec` and the controller's `Strategy` (on top of `rsi.meta.stage`). Three whitelist
-fields can also be given under the name the stages have always read; `spec_with` writes that
-name too and `strategy_of` reads it when the whitelist name is absent (`NATIVE`, `curriculum.kinds`).
+`StrategySpec` and the controller's `Strategy` (on top of `rsi.meta.stage`). Every whitelist
+field is read by a stage under its own name (typed field or `<section>.params[<name>]`). Two
+teacher fields and the task-kind mix also have an older name that the stages prefer when it is
+set (`NATIVE`: `k_schedule`, `max_revisions`; `curriculum.params.kinds`): `spec_with` writes
+that name too and `strategy_of` reads it when the whitelist name is absent, so META and the
+stages never disagree about a strategy. The LoRA rank (`train.params.rank` / `lora_rank`) is
+not a whitelist field: it is a setting of the lineage that META carries along unchanged.
 
     python -m rsi.pipeline.meta state|trials|prepare|collect --gen N ...      META trials
     python -m rsi.pipeline.meta branch|eval|train-fixed|build-fixed|match ...   sub-run tools
@@ -90,11 +94,10 @@ class MetaTrialsPending(StageFailure):
 # ------------------------------------------------------- strategy file <-> rsi.meta Strategy
 
 _L2_STEPS = (4, 8, 16, 32)
-# whitelist field -> (params key the stage reads, value written there, how the field is read back from it)
+# whitelist field -> (params key the stage prefers, value written there, how the field is read back from it)
 NATIVE: dict[str, tuple[str, Callable[[Any], Any], Callable[[Any], Any]]] = {
     "teacher.l2_samples": ("k_schedule", lambda v: [k for k in _L2_STEPS if k <= v], lambda ks: max(ks)),
     "teacher.l3_revisions": ("max_revisions", lambda v: v, lambda v: v),
-    "train.lora_rank": ("rank", lambda v: v, lambda v: v),
 }
 _MIX = tuple(f"mix_{k}" for k in TASK_KINDS)
 
@@ -426,7 +429,7 @@ class Meta:
         return MetaOutput(next_strategy_id=next_id, n_candidates_tried=result.n_challengers_run)
 
 
-NoOpMeta = Meta  # the name rsi.pipeline.build_stages imports; a no-op unless strategy.meta.enabled
+NoOpMeta = Meta  # the stage's name from before META was implemented; kept for code that imports it
 
 
 # ---------------------------------------------------------------------------- sub-runs

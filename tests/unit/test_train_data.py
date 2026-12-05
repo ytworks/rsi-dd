@@ -1,3 +1,6 @@
+import glob
+import json
+import os
 import re
 
 import pytest
@@ -20,6 +23,56 @@ def fake_encode(text):
 
 
 U = {"role": "user", "content": "Hi there"}
+TOOLS = [{"type": "function", "function": {
+    "name": "read_file", "description": "Return the content of a text file.",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "calc"}}]
+
+
+def call(cid, name, **args):
+    """A tool call as the server returns it (OpenAI format: the arguments are a JSON string)."""
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+# a function-calling episode as rsi.curriculum.families.tool_use sends it, with the reasoning of the turns
+EPISODE = [
+    U,
+    {"role": "assistant", "content": "", "reasoning_content": "look first",
+     "tool_calls": [call("c1", "read_file", path="/a.csv"), call("c2", "calc", expression="2*3")]},
+    {"role": "tool", "tool_call_id": "c1", "content": '{"result": "x,1"}'},
+    {"role": "tool", "tool_call_id": "c2", "content": '{"result": 6}'},
+    {"role": "assistant", "content": "One more.", "tool_calls": [call("c3", "calc", expression="6+1")]},
+    {"role": "tool", "tool_call_id": "c3", "content": '{"result": 7}'},
+]
+# The pieces of that episode with the final answer. Token for token what vLLM's native Inkling renderer
+# builds (vllm.renderers.inkling_encoding.render_inkling2_messages, 0.35.0rc1.dev208, checked 2026-12-05
+# with the model's tokenizer) and what chat_template.jinja renders.
+EPISODE_PIECES = [
+    (False, '<|message_system|>tool_declare<|content_xml|>[{"description":"Return the content of a text file.",'
+            '"name":"read_file","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],'
+            '"type":"object"},"type":"function"},{"description":"","name":"calc","parameters":{},'
+            '"type":"function"}]<|end_message|>'
+            "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|>"
+            "<|message_user|><|content_text|>Hi there<|end_message|>"),
+    (True, "<|message_model|><|content_thinking|>look first<|end_message|>"
+           '<|message_model|>read_file<|content_invoke_tool_json|>{"name":"read_file","args":{"path":"/a.csv"}}'
+           "<|end_message|>"
+           '<|message_model|>calc<|content_invoke_tool_json|>{"name":"calc","args":{"expression":"2*3"}}'
+           "<|end_message|><|content_model_end_sampling|>"),
+    (False, '<|message_tool|>read_file<|content_text|>{"result": "x,1"}<|end_message|>'
+            '<|message_tool|>calc<|content_text|>{"result": 6}<|end_message|>'),
+    (True, "<|message_model|><|content_text|>One more.<|end_message|>"
+           '<|message_model|>calc<|content_invoke_tool_json|>{"name":"calc","args":{"expression":"6+1"}}'
+           "<|end_message|><|content_model_end_sampling|>"),
+    (False, '<|message_tool|>calc<|content_text|>{"result": 7}<|end_message|>'),
+    (True, "<|message_model|><|content_thinking|>6+1<|end_message|>"
+           "<|message_model|><|content_text|>Answer: 7<|end_message|><|content_model_end_sampling|>"),
+]
+
+
+def episode_example(**kw):
+    return D.SFTExample(**{"messages": EPISODE, "answer": "Answer: 7", "reasoning": "6+1",
+                           "reasoning_effort": "medium", "tools": TOOLS, "train_turns": "all", "id": "ep", **kw})
 
 
 def test_prompt_matches_what_the_server_tokenises():
@@ -80,6 +133,194 @@ def test_history_with_assistant_turn_and_tool_result():
     assert ("<|message_model|><|content_thinking|>greet<|end_message|>"
             "<|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|>"
             "<|message_tool|>calc<|content_text|>4<|end_message|>") in text
+
+
+def test_tool_episode_renders_as_the_server_does():
+    ex = episode_example()
+    assert ex.segments() == [(text, trained) for trained, text in EPISODE_PIECES]
+    assert ex.prompt_text() == "".join(text for _, text in EPISODE_PIECES[:-1])
+    assert ex.target_text() == EPISODE_PIECES[-1][1]
+    assert D.render_prompt(EPISODE, "medium", TOOLS) == ex.prompt_text()
+    # without tools nothing is declared; the effort line is still the first thing after leading system messages
+    assert D.render_prompt([{"role": "system", "content": "s"}, U], "low", TOOLS).startswith(
+        D.TOOL_DECLARE + "[{") and D.render_tools(None) == D.render_tools([]) == ""
+    assert D.render_prompt(EPISODE, "medium").startswith("<|message_system|><|content_text|>Thinking effort")
+
+
+def test_tool_calls_are_written_canonically():
+    def rendered(arguments):
+        tc = {"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}
+        return D.render_prompt([U, {"role": "assistant", "content": None, "tool_calls": [tc]}]).split(
+            "<|content_invoke_tool_json|>")[1].split("<|end_message|>")[0]
+
+    # top-level argument names sorted, nested objects as given, compact, no ASCII escapes
+    args = {"zeta": {"b": 1, "a": [True, None, 2.5, -7]}, "Alpha": 'q"uote', "beta": "caf\u00e9 \u65e5\u672c"}
+    want = '{"name":"f","args":{"Alpha":"q\\"uote","beta":"caf\u00e9 \u65e5\u672c","zeta":{"b":1,"a":[true,null,2.5,-7]}}}'
+    assert rendered(args) == rendered(json.dumps(args)) == want  # the wire format (a JSON string) is parsed
+    assert rendered("") == rendered(None) == rendered({}) == rendered("  ") == '{"name":"f","args":{}}'
+    # the caller's messages are not modified
+    msgs = [U, {"role": "assistant", "content": "", "tool_calls": [call("c1", "f", x=1)]}]
+    before = json.dumps(msgs)
+    assert D.canonical_messages(msgs)[1]["tool_calls"][0]["function"]["arguments"] == {"x": 1}
+    assert json.dumps(msgs) == before
+    # an empty tool_calls list is an ordinary assistant message
+    assert D.render_prompt([U, {"role": "assistant", "content": "a", "tool_calls": []}]) == \
+        D.render_prompt([U, {"role": "assistant", "content": "a"}])
+    # text next to calls is kept, an empty text is not a block; a result names its call's function
+    text = D.render_prompt(EPISODE, "medium")
+    assert "<|message_model|><|content_text|>One more.<|end_message|><|message_model|>calc<|content_invoke" in text
+    assert "<|message_model|><|content_text|><|end_message|>" not in text
+    assert '<|message_tool|>read_file<|content_text|>{"result": "x,1"}<|end_message|>' in text
+    # a result without a known call has a bare header, an explicit name wins
+    assert "<|message_tool|><|content_text|>r<|end_message|>" in D.render_prompt(
+        [U, {"role": "tool", "tool_call_id": "nobody", "content": "r"}])
+    assert "<|message_tool|>mine<|content_text|>r<|end_message|>" in D.render_prompt(
+        [*EPISODE[:2], {"role": "tool", "tool_call_id": "c1", "name": "mine", "content": "r"}])
+
+
+BAD_TOOL_CONVERSATIONS = {
+    "JSON that is no object": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": "[1, 2]"}}]}],
+    "invalid JSON": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": "{oops"}}]}],
+    "no function name": [U, {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": {}}]}],
+    "tool_calls is no list": [U, {"role": "assistant", "content": "", "tool_calls": {"id": "c"}}],
+    "assistant name differs from the call": [U, {"role": "assistant", "name": "g", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": {}}}]}],
+    # what the chat template and vLLM's renderer spell differently is not rendered at all
+    "number with an exponent": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": {"x": 1e-7}}}]}],
+    "float beyond 1e16": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": {"x": [1e16]}}}]}],
+    "non-finite number": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": {"x": float("nan")}}}]}],
+    "integer beyond 64 bits": [U, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "function": {"name": "f", "arguments": {"x": {"y": 1 << 64}}}}]}],
+    "call id used twice": [*EPISODE[:3], {"role": "assistant", "content": "", "tool_calls": [call("c1", "calc")]},
+                           {"role": "tool", "tool_call_id": "c1", "content": "r"}],
+    "result before its call": [U, {"role": "tool", "tool_call_id": "c9", "content": "r"},
+                               {"role": "assistant", "content": "", "tool_calls": [call("c9", "calc")]}],
+    "call id that is no string": [*EPISODE[:2], {"role": "tool", "tool_call_id": 7, "content": "r"}],
+}
+
+
+@pytest.mark.parametrize("why", BAD_TOOL_CONVERSATIONS)
+def test_tool_conversations_that_cannot_be_rendered_faithfully_are_refused(why):
+    with pytest.raises(D.RenderError):
+        D.render_prompt(BAD_TOOL_CONVERSATIONS[why])
+    with pytest.raises(ValueError):  # ... and an example is refused when it is built, not in the trainer
+        D.SFTExample(messages=[*BAD_TOOL_CONVERSATIONS[why], U], answer="a")
+
+
+@pytest.mark.parametrize("tools", [
+    [{"type": "function"}], [{"function": {"name": 3}}], ["read_file"], [{"name": "flat", "parameters": {}}],
+    [{"function": {"name": "f", "parameters": [1]}}], [{"function": {"name": "f", "parameters": {"minimum": 1e-9}}}],
+    [{"function": {"name": "f", "description": 3}}],
+])
+def test_tool_declarations_that_cannot_be_rendered_are_refused(tools):
+    with pytest.raises(D.RenderError):
+        D.render_tools(tools)
+    with pytest.raises(ValueError):
+        D.SFTExample(messages=[U], answer="a", tools=tools)
+
+
+def test_tool_declaration_fields():
+    # absent or null description / parameters / type take the template's defaults; other fields are not declared
+    full = [{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}]
+    for same in ([{"function": {"name": "f"}}], [{"type": None, "function": {"name": "f", "description": None,
+                                                                             "parameters": None, "strict": True}}]):
+        assert D.render_tools(same) == D.render_tools(full) == (
+            D.TOOL_DECLARE + '[{"description":"","name":"f","parameters":{},"type":"function"}]<|end_message|>')
+    # keys sorted at every depth
+    deep = [{"function": {"name": "f", "parameters": {"z": {"b": 1, "a": 2}, "a": ["y", "x"]}}}]
+    assert '"parameters":{"a":["y","x"],"z":{"a":2,"b":1}}' in D.render_tools(deep)
+
+
+def test_loss_covers_every_model_turn_and_never_a_tool_result():
+    ex = episode_example()
+    enc = D.encode_example(ex, fake_encode)
+    assert list(enc.input_ids) == fake_encode(ex.prompt_text() + ex.target_text())  # split == joint tokenisation
+    want: list[int] = []
+    for trained, text in EPISODE_PIECES:
+        ids = fake_encode(text)
+        want += ids if trained else [D.IGNORE_INDEX] * len(ids)
+    assert list(enc.labels) == want
+    assert enc.n_prompt == len(fake_encode(EPISODE_PIECES[0][1])) and enc.n_target == sum(t != D.IGNORE_INDEX for t in want)
+    # every model turn starts with <|message_model|> and ends with the end-of-sampling token, both in the loss
+    start, stop, tool = (fake_encode(t)[0] for t in (D.MESSAGE_MODEL, D.END_SAMPLING, "<|message_tool|>"))
+    runs = re.findall(r"1+", "".join("1" if t != D.IGNORE_INDEX else "0" for t in enc.labels))
+    assert len(runs) == 3 and enc.labels.count(stop) == enc.input_ids.count(stop) == 3
+    pos = 0
+    for trained, text in EPISODE_PIECES:
+        ids = fake_encode(text)
+        if trained:
+            assert enc.labels[pos] == start and enc.labels[pos + len(ids) - 1] == stop
+        pos += len(ids)
+    assert tool not in enc.labels and enc.input_ids.count(tool) == 3
+    declared = fake_encode(D.render_tools(TOOLS))
+    assert list(enc.input_ids[:len(declared)]) == declared and set(enc.labels[:len(declared)]) == {D.IGNORE_INDEX}
+    # train_turns="last" (the default): the same tokens, only the final turn in the loss
+    last = D.encode_example(episode_example(train_turns="last"), fake_encode)
+    assert last.input_ids == enc.input_ids and last.n_target == len(fake_encode(EPISODE_PIECES[-1][1]))
+    assert last.n_prompt == len(last) - last.n_target and set(last.labels[:last.n_prompt]) == {D.IGNORE_INDEX}
+    # an earlier answer of the model that is context only (a failed answer before a revision) stays out of the loss
+    rev = D.SFTExample(messages=[U, {"role": "assistant", "content": "wrong"}, U], answer="right")
+    assert D.encode_example(rev, fake_encode).n_target == len(fake_encode(rev.target_text()))
+    both = D.SFTExample(messages=[U, {"role": "assistant", "content": "first"}, U], answer="right", train_turns="all")
+    assert D.encode_example(both, fake_encode).n_target == len(fake_encode(
+        D.render_target("first") + D.render_target("right")))
+
+
+def test_tool_example_roundtrip_and_unchanged_plain_records(tmp_path):
+    ex = episode_example()
+    d = ex.to_dict()
+    assert d["tools"] == TOOLS and d["train_turns"] == "all"
+    # stored canonically: the arguments are objects
+    assert d["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"path": "/a.csv"}
+    assert D.SFTExample.from_dict(json.loads(json.dumps(d))) == ex
+    D.write_jsonl(tmp_path / "t.jsonl", [ex, D.SFTExample(messages=[U], answer="a", id="plain")])
+    assert D.load_examples(tmp_path / "t.jsonl") == [ex, D.SFTExample(messages=[U], answer="a", id="plain")]
+    # a record without tools is written exactly as before the fields existed
+    assert set(D.SFTExample(messages=[U], answer="a").to_dict()) == {"messages", "answer", "reasoning",
+                                                                      "reasoning_effort", "weight", "id"}
+    assert D.SFTExample(messages=[U], answer="a", tools=[]).tools is None
+    with pytest.raises(ValueError, match="train_turns"):
+        D.SFTExample(messages=[U], answer="a", train_turns="some")
+    with pytest.raises(ValueError, match="tools must be a list"):
+        D.SFTExample(messages=[U], answer="a", tools={"name": "f"})
+
+
+class TemplateTokenizer:
+    """A tokenizer whose chat template is this module's own rendering, optionally with a twist."""
+
+    def __init__(self, twist=lambda text, tools: text):
+        self.twist, self.seen = twist, []
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": fake_encode(text)}
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None,
+                            reasoning_effort=None):
+        self.seen.append(tools)
+        return self.twist(D.render_prompt(messages, reasoning_effort, tools), tools)
+
+
+def test_template_check_reaches_tool_examples_wherever_they_are():
+    plain = [D.SFTExample(messages=[U], answer=f"a{i}", id=f"p{i}") for i in range(20)]
+    tk = TemplateTokenizer()
+    res = D.check_against_template(tk, [*plain, episode_example()])
+    assert res.ok and res.n_checked == 9 and TOOLS in tk.seen  # the first 8, and the tool example at index 20
+    # a template that writes tool calls differently is noticed although the first 8 examples are plain
+    other = TemplateTokenizer(lambda text, tools: text.replace('"args":', '"arguments":'))
+    res = D.check_against_template(other, [*plain, episode_example()])
+    assert res.mismatches == ["ep: prompt differs from the chat template"]
+    # ... and one that refuses the conversation is a mismatch, not a crash
+    def refuse(text, tools):
+        if tools:
+            raise RuntimeError("no tools here")
+        return text
+    res = D.check_against_template(TemplateTokenizer(refuse), [episode_example()])
+    assert len(res.mismatches) == 1 and "refuses the conversation" in res.mismatches[0]
 
 
 def test_labels_cover_exactly_the_models_turn():
@@ -180,6 +421,98 @@ def test_pad_and_drop():
     assert D.drop_too_long(["ab"], None) == (["ab"], 0)
 
 
+SYS = {"role": "system", "content": "Be brief."}
+
+
+def real_examples():
+    """Conversations of every shape this module renders, for the checks against the real template."""
+    odd = [
+        U,
+        {"role": "assistant", "content": None, "tool_calls": [
+            call("x1", "weird", zeta={"b": 1, "a": [True, None, 2.5, -7]}, Alpha='q"uote <tag> & \\',
+                 beta="caf\u00e9 \u65e5\u672c\n", gamma=1 << 62, delta=0.001),
+            {"id": "x2", "type": "function", "function": {"name": "noargs", "arguments": ""}},
+            {"id": "x3", "type": "function", "function": {"name": "objargs", "arguments": {"k": "v"}}}]},
+        {"role": "tool", "tool_call_id": "x1", "content": ""},
+        {"role": "tool", "tool_call_id": "x2", "content": "ok \u2014 fine"},
+        {"role": "tool", "name": "objargs", "content": "named result"},
+        {"role": "tool", "tool_call_id": "unknown-id", "content": "orphan"},
+    ]
+    odd_tools = [
+        {"type": "function", "function": {"name": "weird", "description": None, "parameters": None}},
+        {"type": "function", "function": {"name": "noargs"}},
+        {"type": "function", "function": {"name": "objargs", "description": "d\u00e9j\u00e0 vu <b>", "strict": True,
+                                          "parameters": {"type": "object", "zz": 1, "aa": [3, 1], "properties": {
+                                              "k": {"type": "string", "minimum": 0.5, "enum": ["z", "a"]}}}}},
+    ]
+    return [
+        D.SFTExample(messages=[U], answer="22", id="plain"),
+        D.SFTExample(messages=[SYS, U], answer="22", reasoning="17+5", reasoning_effort="low", id="r"),
+        D.SFTExample(messages=[U, {"role": "assistant", "content": "a", "reasoning_content": "b"}, U],
+                     answer="", reasoning="only thinking", reasoning_effort="none", id="hist"),
+        D.SFTExample(messages=[U], answer="x", reasoning_effort=0.5, id="num"),
+        D.Rollout(messages=[U], teacher_messages=[SYS, U], answer="x", reasoning="y", reasoning_effort="max",
+                  id="ro"),
+        episode_example(),
+        episode_example(messages=[SYS, *EPISODE], reasoning=None, reasoning_effort="high", id="ep-sys"),
+        D.SFTExample(messages=[U], answer="Answer: 3", reasoning="no tool needed", tools=TOOLS, id="offered"),
+        D.SFTExample(messages=odd, answer="done", reasoning_effort=0.25, tools=odd_tools, train_turns="all", id="odd"),
+    ]
+
+
+def test_rendering_matches_the_real_template_file():
+    """The renderer against thinkingmachines/Inkling-2-Mini/chat_template.jinja itself, compiled as
+    transformers compiles chat templates. Needs jinja2 and the model's files in the HF cache; the
+    tokenizer is not needed, so this runs in the dev image."""
+    jinja2 = pytest.importorskip("jinja2")
+    from jinja2.ext import Extension, loopcontrols
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    found = sorted(glob.glob(os.path.join(home, "hub", "models--thinkingmachines--Inkling-2-Mini", "snapshots", "*",
+                                          "chat_template.jinja")))
+    if not found:
+        pytest.skip("chat_template.jinja of thinkingmachines/Inkling-2-Mini is not in the HF cache")
+
+    class Generation(Extension):  # `{% generation %}` marks the model's turns; it renders its body unchanged
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return jinja2.nodes.CallBlock(self.call_method("_pass"), [], [], body).set_lineno(lineno)
+
+        def _pass(self, caller):
+            return caller()
+
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[Generation, loopcontrols])
+    env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(
+        x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+    env.globals["raise_exception"] = raise_exception
+    with open(found[-1], encoding="utf-8") as f:
+        template = env.from_string(f.read())
+
+    def render(messages, ex, effort):
+        kw = {} if effort is None else {"reasoning_effort": effort}
+        return template.render(messages=messages, tools=list(ex.tools) if getattr(ex, "tools", None) else None,
+                               add_generation_prompt=False, **kw)
+
+    for ex in real_examples():
+        turn = {"role": "assistant", "content": ex.answer, **({"reasoning_content": ex.reasoning} if ex.reasoning else {})}
+        assert render(list(ex.messages), ex, ex.reasoning_effort) == ex.prompt_text(), ex.id
+        target = ex.target_text() if isinstance(ex, D.SFTExample) else ex.output_text()
+        assert render([*ex.messages, turn], ex, ex.reasoning_effort) == ex.prompt_text() + target, ex.id
+        if isinstance(ex, D.Rollout):
+            assert render(list(ex.teacher_messages), ex, ex.reasoning_effort) == ex.teacher_prompt_text()
+    # what the template refuses, the renderer refuses too
+    for why in ("JSON that is no object", "no function name", "assistant name differs from the call"):
+        with pytest.raises(jinja2.exceptions.TemplateError):
+            template.render(messages=BAD_TOOL_CONVERSATIONS[why], tools=None)
+
+
 def test_template_check_with_the_real_tokenizer():
     """Runs only where transformers + the model's tokenizer files exist (training image)."""
     transformers = pytest.importorskip("transformers")
@@ -188,16 +521,32 @@ def test_template_check_with_the_real_tokenizer():
                                                          local_files_only=True)
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"tokenizer not available: {e}")
-    sys_m = {"role": "system", "content": "Be brief."}
-    exs = [D.SFTExample(messages=[U], answer="22", id="plain"),
-           D.SFTExample(messages=[sys_m, U], answer="22", reasoning="17+5", reasoning_effort="low", id="r"),
-           D.SFTExample(messages=[U, {"role": "assistant", "content": "a", "reasoning_content": "b"}, U],
-                        answer="", reasoning="only thinking", reasoning_effort="none", id="hist"),
-           D.SFTExample(messages=[U], answer="x", reasoning_effort=0.5, id="num"),
-           D.Rollout(messages=[U], teacher_messages=[sys_m, U], answer="x", reasoning="y",
-                     reasoning_effort="max", id="ro")]
-    res = D.check_against_template(tok, exs)
-    assert res.n_checked == 5 and res.ok, res.mismatches
-    enc = D.encode_example(exs[1], D.make_encoder(tok))
+    exs = real_examples()
+    res = D.check_against_template(tok, exs, limit=len(exs))
+    assert res.n_checked == len(exs) and res.ok, res.mismatches
+    encode = D.make_encoder(tok)
+    enc = D.encode_example(exs[1], encode)
     assert tok.convert_ids_to_tokens(enc.labels[enc.n_prompt]) == "<|message_model|>"
     assert enc.labels[-1] == D.EOS_TOKEN_ID == tok.eos_token_id and tok.pad_token_id == D.PAD_TOKEN_ID
+    # the tool episode with the real tokenizer: the loss is the three model turns, token for token
+    ep = D.encode_example(exs[5], encode)
+    want: list[int] = []
+    for trained, text in EPISODE_PIECES:
+        ids = encode(text)
+        want += ids if trained else [D.IGNORE_INDEX] * len(ids)
+    assert list(ep.labels) == want and list(ep.input_ids) == encode("".join(t for _, t in EPISODE_PIECES))
+    in_loss = [tok.convert_ids_to_tokens(t) for t in ep.labels if t != D.IGNORE_INDEX]
+    assert in_loss.count("<|content_model_end_sampling|>") == 3 and in_loss.count("<|content_invoke_tool_json|>") == 3
+    assert "<|message_tool|>" not in in_loss and "<|message_system|>" not in in_loss
+    assert tok.convert_ids_to_tokens(list(ep.input_ids)).count("<|message_tool|>") == 3
+    # the template's own marking of the model's turns ({% generation %}) agrees with the loss mask
+    try:
+        marked = tok.apply_chat_template(
+            [*exs[5].messages, {"role": "assistant", "content": exs[5].answer, "reasoning_content": exs[5].reasoning}],
+            tools=list(exs[5].tools), reasoning_effort=exs[5].reasoning_effort, tokenize=True, return_dict=True,
+            return_assistant_tokens_mask=True, add_generation_prompt=False)
+    except (TypeError, ValueError):
+        marked = None  # this tokenizer class cannot return the mask
+    if marked is not None and any(marked.get("assistant_masks", ())):
+        assert list(marked["input_ids"]) == list(ep.input_ids)
+        assert [bool(m) for m in marked["assistant_masks"]] == [t != D.IGNORE_INDEX for t in ep.labels]

@@ -1,0 +1,375 @@
+"""SELECT on its own: tool episodes as training examples, and the silent benchmark filter.
+
+The stage runs on hand-made VERIFY output; the tool episodes are produced by the real tool-use
+family through `RecordingClient`, so the records SELECT reads are the ones the pipeline writes."""
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+from rsi.curriculum.families import tool_use as tu
+from rsi.curriculum.families.testing import tool_call
+from rsi.eval import isolation
+from rsi.eval.benchmarks import target
+from rsi.orchestrator.config import StrategyStore, load_config
+from rsi.orchestrator.factories import Services
+from rsi.orchestrator.generation import Lineage
+from rsi.orchestrator.stages import SelectInput, StageFailure, State
+from rsi.pipeline import select as sel
+from rsi.pipeline.runconfig import derive
+from rsi.pipeline.runtime import RecordingClient, Runtime, family_attempt
+from rsi.pipeline.testing import make_ctx
+from rsi.serve.client import Completion, attempt_id_for
+from rsi.store.artifacts import ArtifactStore
+from rsi.store.registry import Registry
+from rsi.store.schemas import Attempt, Experience, Role, Task, content_hash
+from rsi.train import data as D
+from rsi.verify import toolsim
+
+REPO = Path(__file__).resolve().parents[2]
+SPECIAL = re.compile(r"(<\|[a-z_0-9]+\|>)")
+WORLD = toolsim.World(5)
+FILES = sorted(p for p in WORLD.files if p.startswith("/inventory/"))
+TOTAL = sum(int(r.split(",")[1]) for p in FILES for r in WORLD.files[p].splitlines()[1:])
+
+
+def fake_encode(text):
+    ids = []
+    for piece in SPECIAL.split(text):
+        ids += [1000 + sum(piece.encode()) % 997] if SPECIAL.fullmatch(piece) else [ord(c) for c in piece]
+    return ids
+
+
+def episode_script(answer=f"The quantities add up.\nAnswer: {TOTAL}"):
+    """Three requests: list the directory, read every file (with a remark), answer."""
+    return [{"reasoning": "start with the directory", "tool_calls": [tool_call("list_dir", "call-0", path="/inventory")]},
+            {"reasoning": "read them all", "text": "Reading all files.",
+             "tool_calls": [tool_call("read_file", f"call-1-{i}", path=p) for i, p in enumerate(FILES)]},
+            {"reasoning": "sum the second column", "text": answer}]
+
+
+class Scripted:
+    """A server that answers the requests of one conversation from a script, reasoning included."""
+
+    def __init__(self, script):
+        self.script, self.n = script, 0
+        self.requests: list[tuple[list[dict], list[dict] | None]] = []  # (messages, tools) of every request
+
+    async def complete_full(self, *, task_id, prompt, config, seed, role, level, ckpt, messages=None, tools=None):
+        item = self.script[self.n]
+        self.n += 1
+        self.requests.append((json.loads(json.dumps(messages)), tools))
+        att = Attempt(attempt_id=attempt_id_for(task_id=task_id, ckpt=ckpt, role=role, config=config, level=level,
+                                                seed=seed),
+                      task_id=task_id, ckpt=ckpt, role=role, config=config, level=level, text=item.get("text", ""),
+                      tool_calls=tuple(item.get("tool_calls", ())), n_api_calls=1, out_tokens=50, wall_s=0.1,
+                      gpu_s=0.1, seed=seed)
+        return Completion(attempt=att, reasoning=item.get("reasoning", ""), finish_reason="stop")
+
+
+class World:
+    """A data root with a `Runtime`, tasks, recorded answers and the candidates VERIFY would hand over."""
+
+    def __init__(self, tmp_path, overrides=()):
+        self.root = tmp_path / "data"
+        conf = derive(REPO / "configs" / "base.yaml", tmp_path / "conf", [
+            "inference.standard.max_tokens=1000", "inference.standard.max_tool_calls=8",
+            "strategy.select.min_experiences=1", *overrides])
+        self.config, self.strategy = load_config(conf, str(self.root))
+        reg = Registry(self.root)
+        self.sv = Services(self.config, reg, ArtifactStore(self.root), StrategyStore(self.root), Lineage(reg))
+        self.rt = Runtime.from_services(self.sv, urls=("http://fake/v1",), client_factory=lambda model: None)
+        self.sid = self.sv.strategies.put(self.strategy)
+        self.rows: list[dict] = []
+        self.solved: list[dict] = []
+        self.n = 0
+
+    def ctx(self, state=State.SELECT):
+        self.n += 1
+        return make_ctx(self.root, state, parent="base", strategy_id=self.sid, input_hash=f"h{self.n}")
+
+    def tool_task(self, question="What is the total quantity of all items in stock?"):
+        spec = {"type": tu.TYPE, "version": tu.VERSION, "answer_type": "int", "expected": TOTAL,
+                "world": {"seed": 5, "value_seed": 5, "generator": toolsim.VERSION}, "question": question}
+        task = Task(task_id="tool-" + content_hash(spec), gen=0, domain="tool_use", kind=tu.KIND,
+                    prompt=tu.task_prompt(question, "int"), verifier_spec=spec, proposer_ckpt="base", seed=1,
+                    novelty=1.0, est_difficulty=0.3)
+        self.rt.registry.put(task)
+        return task
+
+    def plain_task(self, prompt, kind="deduction"):
+        task = Task(task_id="t-" + content_hash(prompt), gen=0, domain="code", kind=kind, prompt=prompt,
+                    verifier_spec={"type": "x"}, proposer_ckpt="base", seed=1, novelty=1.0, est_difficulty=0.3)
+        self.rt.registry.put(task)
+        return task
+
+    def episode(self, task, script, *, seed=7, role=Role.teacher, level=2):
+        """One function-calling episode of the real tool-use family, recorded as the stages record it."""
+        ctx = self.ctx(State.TEACH)
+        self.server = Scripted(script)
+        client = RecordingClient(self.rt, ctx, self.server)
+        return asyncio.run(family_attempt(self.rt, ctx, client, task, config=self.rt.standard, seed=seed, ckpt="base",
+                                          role=role, level=level))
+
+    def answer(self, task, text, *, reasoning="thought about it", seed=3, role=Role.teacher, level=1, **update):
+        cfg = self.rt.standard
+        att = Attempt(attempt_id=attempt_id_for(task_id=task.task_id, ckpt="base", role=role, config=cfg, level=level,
+                                                seed=seed),
+                      task_id=task.task_id, ckpt="base", role=role, config=cfg, level=level, text=text, n_api_calls=1,
+                      out_tokens=20, wall_s=0.1, gpu_s=0.1, seed=seed).model_copy(update=update)
+        if reasoning:
+            self.rt.extras.append(0, att.attempt_id, reasoning, "stop")
+        self.rt.registry.put(att, gen=0)
+        return att
+
+    def candidate(self, task, att, *, p_s=0.0, family="azr"):
+        row = {"task_id": task.task_id, "family": family, "domain": task.domain, "kind": task.kind, "p_s": p_s,
+               "carried": False, "teacher_cost_tokens": att.out_tokens, "redundancy": 0.0, "student_attempt_ids": [],
+               "solution": {"attempt_id": att.attempt_id, "role": att.role.value, "level": att.level,
+                            "out_tokens": att.out_tokens}}
+        (self.solved if p_s >= 1.0 else self.rows).append(row)
+        return row
+
+    def select(self):
+        ctx = self.ctx()
+        ref = self.rt.artifacts.put_bytes(json.dumps({"gen": 0, "candidates": self.rows, "solved": self.solved,
+                                                      "flagged_families": []}).encode())
+        out = sel.Select(self.rt)(ctx, SelectInput(candidate_refs=(ref,), min_experiences=1))
+        summary = json.loads((ctx.work_dir / "select_summary.json").read_text())
+        return ctx, out, summary, D.load_examples(self.rt.artifacts.get_path(out.selected_set_ref))
+
+
+# ------------------------------------------------------------------- tool episodes
+
+def test_a_verified_tool_episode_becomes_one_example_that_trains_every_model_turn(tmp_path):
+    w = World(tmp_path)
+    task = w.tool_task()
+    att = w.episode(task, episode_script())
+    assert att.n_api_calls == 3 and len(att.tool_calls) == 1 + len(FILES) and tu.ToolUseFamily().verify_attempt(
+        task, att).passed
+    w.candidate(task, att, family="tool_use")
+    ctx, out, summary, (ex,) = w.select()
+    assert (out.n_candidates, out.n_selected, summary["n_tool_trace"]) == (1, 1, 0)
+    assert summary["tool_traces"] == {"include": True, "n_rendered": 1, "left_out": {},
+                                      "reason": "default: train.params.loss=sft trains on the examples as SELECT "
+                                                "writes them"}
+    # the whole episode: the offered tools, both tool-call turns with what the model wrote, every result, the answer
+    assert list(ex.tools) == toolsim.TOOL_SPECS and ex.train_turns == "all"
+    assert [m["role"] for m in ex.messages] == ["user", "assistant", "tool", "assistant"] + ["tool"] * len(FILES)
+    assert ex.messages[0]["content"] == task.prompt and ex.answer == att.text
+    first, second = ex.messages[1], ex.messages[3]
+    assert first == {"role": "assistant", "content": "", "reasoning_content": "start with the directory",
+                     "tool_calls": [{"id": "call-0", "type": "function",
+                                     "function": {"name": "list_dir", "arguments": {"path": "/inventory"}}}]}
+    assert second["content"] == "Reading all files." and second["reasoning_content"] == "read them all"
+    assert [c["function"]["arguments"]["path"] for c in second["tool_calls"]] == FILES
+    assert ex.messages[2] == {"role": "tool", "tool_call_id": "call-0", "content": att.tool_calls[0]["content"]}
+    assert [m["content"] for m in ex.messages[4:]] == [c["content"] for c in att.tool_calls[1:]]
+    # the reasoning of the final turn is that of the request that gave the answer (found by its derived id)
+    assert ex.reasoning == "sum the second column"
+    # it is the conversation the family's loop sent with its last request (the arguments there are JSON
+    # strings, as they came from the server), plus the reasoning of the turns; the same tools were offered
+    sent, tools = w.server.requests[-1]
+    assert tools == toolsim.TOOL_SPECS and isinstance(sent[1]["tool_calls"][0]["function"]["arguments"], str)
+    assert D.canonical_messages(sent) == [{k: v for k, v in m.items() if k != "reasoning_content"}
+                                          for m in ex.messages]
+    assert ex.prompt_text().replace("<|message_model|><|content_thinking|>start with the directory<|end_message|>",
+                                    "").replace("<|message_model|><|content_thinking|>read them all<|end_message|>",
+                                                "") == D.render_prompt(sent, ex.reasoning_effort, tools)
+    # the loss: three model turns, no tool result, no tool declaration
+    enc = D.encode_example(ex, fake_encode)
+    in_loss = "".join("1" if t != D.IGNORE_INDEX else "0" for t in enc.labels)
+    assert len(re.findall("1+", in_loss)) == 3
+    stop, tool = fake_encode(D.END_SAMPLING)[0], fake_encode("<|message_tool|>")[0]
+    assert enc.labels.count(stop) == 3 and tool not in enc.labels and enc.input_ids.count(tool) == 1 + len(FILES)
+    assert enc.n_prompt == len(fake_encode(D.render_prompt([ex.messages[0]], ex.reasoning_effort, ex.tools)))
+    # the record of the experience and the files TRAIN reads carry the same example
+    (exp,) = w.rt.registry.iter_records(Experience, 0)
+    assert exp.selected and exp.exp_id == ex.id and exp.teacher_attempt_id == att.attempt_id
+    assert exp.scores["solution_tokens"] == att.out_tokens == 150
+    ((again, meta),) = sel.load_experiences(ctx.work_dir / sel.EXPERIENCES)
+    assert again == ex and meta["family"] == "tool_use" and meta["selected"]
+    # select.params.include_reasoning: false leaves the reasoning of every turn out
+    bare = World(tmp_path / "bare", ["strategy.select.params={include_reasoning: false}"])
+    again_task = bare.tool_task()
+    bare.candidate(again_task, bare.episode(again_task, episode_script()), family="tool_use")
+    (plain,) = bare.select()[3]
+    assert plain.reasoning is None and not any("reasoning_content" in m for m in plain.messages)
+    assert plain.train_turns == "all" and len(plain.messages) == len(ex.messages)
+
+
+def test_a_tool_episode_the_student_always_solves_is_kept_for_the_retain_set(tmp_path):
+    w = World(tmp_path)
+    task, easy = w.tool_task(), w.plain_task("What is 1 + 1?")
+    w.candidate(task, w.episode(task, episode_script(), role=Role.student, level=0), p_s=1.0, family="tool_use")
+    w.candidate(easy, w.answer(easy, "2", role=Role.student, level=0), p_s=1.0)
+    ctx, out, summary, examples = w.select()
+    assert examples == [] and summary["n_retain"] == 2 and summary["tool_traces"]["n_rendered"] == 1
+    kept = dict((meta["task_id"], ex) for ex, meta in sel.load_experiences(ctx.work_dir / sel.EXPERIENCES))
+    assert kept[task.task_id].train_turns == "all" and kept[task.task_id].tools and kept[easy.task_id].tools is None
+    assert list(w.rt.registry.iter_records(Experience, 0)) == []
+
+
+@pytest.mark.parametrize("overrides,include,why", [
+    ((), True, "default: train.params.loss=sft"),
+    (("strategy.train.params={loss: opsd}",), False, "default: train.params.loss=opsd builds prompt -> answer"),
+    (("strategy.train.params={loss: srt}",), False, "default: train.params.loss=srt"),
+    (("strategy.train.params={loss: grpo}", "strategy.select.params={include_tool_traces: true}"), True,
+     "select.params.include_tool_traces is true"),
+    (("strategy.select.params={include_tool_traces: false}",), False, "select.params.include_tool_traces is false"),
+])
+def test_whether_tool_episodes_are_included_follows_the_strategy_and_is_reported(tmp_path, overrides, include, why):
+    w = World(tmp_path, overrides)
+    task, other = w.tool_task(), w.plain_task("What is 2 + 2?")
+    w.candidate(task, w.episode(task, episode_script()), family="tool_use")
+    w.candidate(other, w.answer(other, "4"))
+    ctx, out, summary, examples = w.select()
+    traces = summary["tool_traces"]
+    assert traces["include"] is include and traces["reason"].startswith(why)
+    assert out.n_candidates == 2 and out.n_selected == len(examples) == 1 + include
+    assert summary["n_tool_trace"] == (0 if include else 1)
+    assert traces["left_out"] == ({} if include else {"not included": 1}) and traces["n_rendered"] == int(include)
+    # never the bare prompt -> answer pair of a tool task
+    assert [ex for ex in examples if ex.messages[0]["content"] == task.prompt and not ex.tools] == []
+    assert summary["keep"] == summary["n_tool_trace"] + summary["n_scored_out"] + summary["n_redundant"] \
+        + summary["n_over_limit"] + summary["n_selected"]
+
+
+def test_include_tool_traces_must_be_a_boolean(tmp_path):
+    w = World(tmp_path, ["strategy.select.params={include_tool_traces: sometimes}"])
+    with pytest.raises(StageFailure, match="include_tool_traces: expected true or false"):
+        w.select()
+
+
+def test_traces_that_cannot_be_rendered_faithfully_are_left_out_with_the_reason(tmp_path):
+    w = World(tmp_path)
+    task = w.tool_task()
+    good = w.episode(task, episode_script())
+    cases = {
+        # the server's raw tool calls of a single request: nothing was executed
+        "not a trace of executed tool calls": (tool_call("list_dir", path="/inventory"),),
+        # a call id used twice: the template and the server's renderer name the results differently
+        "cannot be rendered as the server renders it": tuple({**c, "id": "same"} for c in good.tool_calls),
+    }
+    for i, (why, trace) in enumerate(cases.items()):
+        t = w.tool_task(f"Question number {i}: what is the total quantity of all items?")
+        w.candidate(t, w.answer(t, f"Answer: {TOTAL}", seed=10 + i, tool_calls=trace), family="tool_use")
+    # a family whose tools are not known here
+    foreign = w.plain_task("Use your tools to add 2 and 3.", kind="sum")
+    w.candidate(foreign, w.answer(foreign, "5", tool_calls=tuple(good.tool_calls[:1])), family="sums")
+    ctx, out, summary, examples = w.select()
+    assert examples == [] and summary["n_tool_trace"] == 3 and list(w.rt.registry.iter_records(Experience, 0)) == []
+    assert summary["tool_traces"]["left_out"] == {**dict.fromkeys(cases, 1),
+                                                  "the tools offered by family sums are not known": 1}
+
+
+def test_offered_tools_and_the_final_request_of_an_episode(tmp_path, monkeypatch):
+    from rsi.curriculum import registry
+
+    assert sel.offered_tools("tool_use") == tuple(toolsim.TOOL_SPECS) and sel.offered_tools("azr") is None
+    assert sel.offered_tools("no-such-family") is None
+
+    class Own:
+        name, kinds, tool_specs = "own", ("own",), [{"type": "function", "function": {"name": "f"}}]
+
+    monkeypatch.setitem(registry.FAMILIES, "own", Own())
+    assert sel.offered_tools("own") == ({"type": "function", "function": {"name": "f"}},)
+    # the request that gave the final answer has the id the family's loop gave it; a missing turn record: None
+    w = World(tmp_path)
+    task = w.tool_task()
+    att = w.episode(task, episode_script())
+    turns = [w.rt.registry.get(Attempt, i) for i in dict.fromkeys(c["attempt_id"] for c in att.tool_calls)]
+    final = w.rt.registry.get(Attempt, sel.final_turn_id(att, turns))
+    assert final.text == att.text and final.task_id == f"{task.task_id}/turn2" and final.config.max_tokens == 900
+    assert sel.final_turn_id(att, [turns[0], None]) is None
+    # an episode whose requests were never recorded still gives its tool turns, without text or reasoning
+    lone = att.model_copy(update={"attempt_id": "lone", "tool_calls": tuple(
+        {**c, "attempt_id": "gone-" + c["attempt_id"]} for c in att.tool_calls)})
+    eps = sel._Episodes(w.rt, [lone])
+    why, cand = eps.build(lone, sel.Candidate(task.task_id, task.prompt, lone.text, "r", 150, 1.0, 0.0, "tool_use",
+                                               tu.KIND), {})
+    assert why == "" and cand.reasoning is None and [m["content"] for m in cand.turns if m["role"] == "assistant"] == ["", ""]
+
+
+# ------------------------------------------------------------------- benchmark items stay out
+
+class NearIndex:
+    """Stands in for the index of the benchmarks: a text that holds the marker is 'near' an item."""
+
+    def __init__(self, marker):
+        self.marker, self.seen = marker, []
+
+    def is_near(self, text, **kw):
+        self.seen.append(text)
+        return self.marker in text
+
+
+def bench_world(tmp_path, monkeypatch, marker="LEAKED-ITEM"):
+    bench, home = tmp_path / "bench", tmp_path / "evalbox"
+    (bench / "some_benchmark").mkdir(parents=True)
+    (home / isolation.DROP).mkdir(parents=True)
+    monkeypatch.setenv("RSI_BENCH_ROOT", str(bench))
+    monkeypatch.setenv("RSI_EVAL_HOME", str(home))
+    index = NearIndex(marker)
+    monkeypatch.setattr(target, "training_index", lambda root=None, **kw: index)
+    w = World(tmp_path)
+    tasks = {name: w.plain_task(prompt) for name, prompt in {
+        "clean": "What is 3 + 4? Reply with the number.", "leak": f"{marker}: what does f(2) return?",
+        "leak_in_answer": "Write the first line of a well-known test.",
+        "easy_leak": f"{marker} once more, an easy one."}.items()}
+    answers = {"clean": "7", "leak": "4", "leak_in_answer": f"{marker} begins like this", "easy_leak": "yes"}
+    for i, (name, task) in enumerate(tasks.items()):
+        w.candidate(task, w.answer(task, answers[name], seed=20 + i), p_s=1.0 if name == "easy_leak" else 0.0)
+    return w, tasks, index, home
+
+
+def test_near_duplicates_of_benchmark_items_are_dropped_without_a_trace(tmp_path, monkeypatch):
+    w, tasks, index, home = bench_world(tmp_path, monkeypatch)
+    ctx, out, summary, examples = w.select()
+    # checked on the text that would be trained on: prompt and answer
+    assert f"{tasks['leak_in_answer'].prompt}\nLEAKED-ITEM begins like this" in index.seen
+    assert [ex.answer for ex in examples] == ["7"] and (out.n_candidates, out.n_selected) == (3, 1)
+    # the dropped tasks are in none of the stage's files and have no experience record ...
+    dropped = {tasks[n].task_id for n in ("leak", "leak_in_answer", "easy_leak")}
+    assert [e.task_id for e in w.rt.registry.iter_records(Experience, 0)] == [tasks["clean"].task_id]
+    written = {p.name: p.read_text() for p in ctx.work_dir.iterdir()}
+    assert set(written) == {"experiences.jsonl", "proposer_examples.jsonl", "proposals.jsonl", "select_summary.json"}
+    for text in (*written.values(), w.rt.artifacts.get_bytes(out.selected_set_ref).decode()):
+        assert "LEAKED-ITEM" not in text and not any(tid in text for tid in dropped)
+    # ... and no count of them: the summary has the fields it always has, and the two are among the redundant
+    assert summary["n_redundant"] == 2 and summary["n_retain"] == 0 and summary["labels"]["student_failed"] == 1
+    assert summary["keep"] == summary["n_tool_trace"] + summary["n_scored_out"] + summary["n_redundant"] \
+        + summary["n_over_limit"] + summary["n_selected"]
+    assert not any(word in key for key in summary for word in ("bench", "leak", "filter", "dropped", "near"))
+    # the count is where only the evaluation side reads it
+    (note,) = (home / isolation.DROP).iterdir()
+    assert json.loads(note.read_text()) | {"at": 0} == {"at": 0, "n_in": 4, "n_dropped": 3}
+
+
+def test_without_benchmark_data_nothing_is_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(target, "training_index", lambda *a, **kw: pytest.fail("no benchmark data: no index"))
+    for bench in (None, tmp_path / "missing", tmp_path / "empty"):
+        if bench is not None:
+            monkeypatch.setenv("RSI_BENCH_ROOT", str(bench))
+            (tmp_path / "empty").mkdir(exist_ok=True)
+        assert not os.path.exists(os.environ["RSI_BENCH_ROOT"]) or not os.listdir(os.environ["RSI_BENCH_ROOT"])
+        w = World(tmp_path / f"w-{bench.name if bench else 'default'}")
+        task = w.plain_task("LEAKED-ITEM: what does f(2) return?")
+        w.candidate(task, w.answer(task, "4"))
+        assert [ex.answer for ex in w.select()[3]] == ["4"]
+    assert sel.trainable([]) == []
+
+
+def test_a_benchmark_that_cannot_be_covered_stops_select(tmp_path, monkeypatch):
+    w, *_ = bench_world(tmp_path, monkeypatch)
+
+    def unavailable(root=None, **kw):
+        raise target.FilterUnavailable("benchmark 'mine' is registered but cannot be read here")
+
+    monkeypatch.setattr(target, "training_index", unavailable)
+    with pytest.raises(StageFailure, match="cannot check the training examples against the benchmarks.*'mine'"):
+        w.select()
+    assert list(w.rt.registry.iter_records(Experience, 0)) == []

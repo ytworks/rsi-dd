@@ -20,7 +20,9 @@ dependencies = [
 rsi = "rsi.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "hypothesis", "ruff"]
+# pytest-xdist: `make test` runs the suite in parallel. jinja2: the tests render the model's real chat
+# template (tests/unit/test_train_data.py); the package itself does not need it.
+dev = ["pytest", "pytest-asyncio", "pytest-xdist", "hypothesis", "ruff", "jinja2"]
 
 [tool.setuptools.packages.find]
 include = ["rsi*"]

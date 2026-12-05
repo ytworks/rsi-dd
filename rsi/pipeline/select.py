@@ -9,20 +9,39 @@ verification twice, with the model's reasoning when it was recorded, rendered at
 standard effort. Steps, in order:
 
 1. Tasks of a family whose verifier failed the false-positive probe of VERIFY are excluded.
-   So are answers that were reached through tool calls: the training renderer
-   (`rsi.train.data`) has no tool-call turns, and the bare prompt -> answer pair would teach
-   the model to answer without the tools. They are counted (`n_tool_trace`), not used.
-2. Frontier: tasks are ranked by f = p_T * (1 - p_S) (`rsi.curriculum.frontier`); the scorer
+2. Tool traces. An answer that was reached through tool calls (`Attempt.tool_calls` holds the
+   trace of a family's function-calling loop) becomes ONE example that holds the whole
+   episode: the tools that were offered, every model turn with its calls (and its reasoning
+   and text when they were recorded), every tool result, and the final answer; the loss
+   covers the model's turns and never the tool results (`SFTExample.tools`,
+   `train_turns="all"`). The bare prompt -> answer pair is never written: it would teach the
+   model to answer without the tools. Such an answer is left out, and counted
+   (`n_tool_trace`, with the reasons under `tool_traces`), when
+   - `select.params.include_tool_traces` is false. Its default is true when TRAIN trains on
+     the examples as they are written here (`train.params.loss` in `TOOL_TRACE_LOSSES`) and
+     false otherwise: the srt phase and the on-policy rounds of TRAIN build their own
+     prompt -> answer records and requests without tools from an experience;
+   - the tools its family offers are not known here (`offered_tools`);
+   - the trace cannot be rendered exactly as the server renders it (`rsi.train.data` refuses
+     it), or is not a trace of executed calls.
+   The conversation is the one the family's loop sends, except that the model's earlier
+   turns keep their reasoning (the loop sends them back without it), and the tools are
+   declared throughout (the loop stops offering them once the call budget is used up).
+3. Frontier: tasks are ranked by f = p_T * (1 - p_S) (`rsi.curriculum.frontier`); the scorer
    hook (`ExperienceScorer`) may reorder or drop them.
-3. Redundancy: going down the ranking, an example whose token n-grams (prompt and answer)
+4. Redundancy: going down the ranking, an example whose token n-grams (prompt and answer)
    overlap an already kept example of the same family and kind by more than `max_similarity`
-   (Jaccard) is dropped.
-4. Size: the best `fraction` of what is left, at most `max_examples`. When the strategy asks
+   (Jaccard) is dropped. Before the ranking, examples (and retain-set entries) that are
+   near-duplicates of benchmark items are removed (`rsi.eval.isolation.filter_training_tasks`
+   over every benchmark this process can account for); they get no `Experience` record and
+   are in none of the files below. That removal is silent by contract (PLAN §4.9): nothing
+   here records which examples or how many; in the summary they are part of `n_redundant`.
+5. Size: the best `fraction` of what is left, at most `max_examples`. When the strategy asks
    for gradient selection (`gradient_mode` other than "none") this step is left to TRAIN,
    which applies both to the gradient-alignment score; they are not applied twice.
 
 `select.params` of the strategy: max_similarity (0.9; 1 turns the filter off), fraction (1.0),
-max_examples (none), include_reasoning (true), max_retain (512).
+max_examples (none), include_reasoning (true), include_tool_traces (see 2), max_retain (512).
 `curriculum.params`: proposer_reward_threshold (0.2), lambda_rep (0.5).
 
 Outputs:
@@ -40,7 +59,8 @@ Outputs:
                                proposer reward above the threshold (`proposal_reward`:
                                validity * mean((1 - p_S) * 1[p_T > 0]) - lambda_rep * redundancy)
     proposals.jsonl            the reward of every proposal call
-    select_summary.json        counts, and the artifact digests of the three files above
+    select_summary.json        counts, what happened to tool traces (`tool_traces`: include, reason,
+                               n_rendered, left_out), and the artifact digests of the three files above
 
 The gradient-alignment score of PLAN §4.6 (`rsi.select`) needs the training image; it is not
 computed here. This stage leaves what it needs: the labels above.
@@ -49,7 +69,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Hashable, Sequence
+import os
+from collections import Counter
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -60,15 +82,24 @@ from rsi.curriculum.frontier import (
     proposal_reward,
 )
 from rsi.curriculum.proposer import jaccard, ngram_set
-from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext
-from rsi.pipeline.runtime import Runtime
-from rsi.store.schemas import Attempt, Experience, content_hash
+from rsi.meta.strategy_schema import WHITELIST
+from rsi.orchestrator.config import StrategySpec
+from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext, StageFailure
+from rsi.pipeline.runtime import Runtime, family_registry
+from rsi.serve.client import attempt_id_for
+from rsi.store.schemas import Attempt, Experience, content_hash, derive_seed
 from rsi.train.data import SFTExample, served_effort_name
 
 PROPOSER_EXAMPLES = "proposer_examples.jsonl"
 EXPERIENCES = "experiences.jsonl"
 PROPOSALS = "proposals.jsonl"
 ACCEPTED = "accepted"
+
+# Losses for which TRAIN trains on the selected examples exactly as SELECT writes them, tool turns
+# included. For the others (srt, and the on-policy rounds of opsd / sft_then_opsd / grpo) TRAIN
+# builds prompt -> answer records and tool-less requests from an experience (rsi/pipeline/train.py,
+# rsi/pipeline/rollout.py), so a tool episode is not included by default.
+TOOL_TRACE_LOSSES = ("sft",)
 
 
 @dataclass(frozen=True)
@@ -82,6 +113,13 @@ class Candidate:
     p_s: float
     family: str = ""
     kind: str = ""
+    turns: tuple[dict[str, Any], ...] = ()  # a tool episode: the messages between the prompt and the answer
+    tools: tuple[dict[str, Any], ...] | None = None  # ... and the tools that were offered
+
+    def example(self, effort: str, example_id: str) -> SFTExample:
+        return SFTExample(messages=({"role": "user", "content": self.prompt}, *self.turns), answer=self.answer,
+                          reasoning=self.reasoning, reasoning_effort=effort, weight=1.0, id=example_id,
+                          tools=self.tools, train_turns="all" if self.turns else "last")
 
 
 class ExperienceScorer(Protocol):
@@ -131,6 +169,155 @@ def _jsonl(lines: Sequence[dict]) -> bytes:
     return "".join(json.dumps(ln, ensure_ascii=False, sort_keys=True) + "\n" for ln in lines).encode()
 
 
+# ---------------------------------------------------------------- tool traces
+
+def tool_trace_policy(strategy: StrategySpec) -> tuple[bool, str]:
+    """(whether answers reached through tool calls become training examples, why)."""
+    params = strategy.select.params
+    if "include_tool_traces" in params:
+        value = params["include_tool_traces"]
+        if not isinstance(value, bool):
+            raise StageFailure(f"strategy select.params.include_tool_traces: expected true or false, got {value!r}")
+        return value, f"select.params.include_tool_traces is {str(value).lower()}"
+    loss = strategy.train.params.get("loss", WHITELIST["train.loss"].default)
+    if loss in TOOL_TRACE_LOSSES:
+        return True, f"default: train.params.loss={loss} trains on the examples as SELECT writes them"
+    return False, (f"default: train.params.loss={loss} builds prompt -> answer records and requests without "
+                   "tools from an experience, which would teach answering without the tools "
+                   f"(included by default only for loss in {', '.join(TOOL_TRACE_LOSSES)}; "
+                   "select.params.include_tool_traces: true overrides)")
+
+
+def offered_tools(family: str) -> tuple[dict[str, Any], ...] | None:
+    """The tool specs a family offers in its function-calling loop: its `tool_specs` attribute
+    when it has one, and the simulator's for the built-in tool-use family
+    (`ToolUseFamily.attempt` offers `rsi.verify.toolsim.TOOL_SPECS`). None: not known."""
+    specs = getattr(family_registry().FAMILIES.get(family), "tool_specs", None)
+    if specs is None and family == "tool_use":
+        from rsi.verify import toolsim
+
+        specs = toolsim.TOOL_SPECS
+    return tuple(dict(t) for t in specs) if specs else None
+
+
+def trace_records(att: Attempt) -> list[dict[str, Any]] | None:
+    """The trace of an attempt as a list of executed calls, or None when `Attempt.tool_calls` is
+    not one: a trace record has `turn` (int), `name`, `content` (the result shown to the model)
+    and optionally `attempt_id` (the request of that turn), `id` and `arguments`; a call the
+    family rejected was never part of a clean episode."""
+    recs = [dict(r) for r in att.tool_calls]
+    ok = all(type(r.get("turn")) is int and isinstance(r.get("name"), str) and isinstance(r.get("content"), str)
+             and isinstance(r.get("id") or "", str) and r.get("status") != "rejected" for r in recs)
+    return recs if ok and recs == sorted(recs, key=lambda r: r["turn"]) else None
+
+
+def final_turn_id(att: Attempt, turns: Sequence[Attempt | None]) -> str | None:
+    """Attempt id of the request that gave the final answer of an episode, the way
+    `ToolUseFamily.attempt` makes its requests: task id "<task id>/turn<k>", a seed derived
+    from the episode's, and as token limit what the earlier turns left of the episode's.
+    None when a turn's record is missing. The caller checks the text of what it finds."""
+    if any(t is None for t in turns):
+        return None
+    left = att.config.max_tokens - sum(t.out_tokens for t in turns)
+    if left <= 0:
+        return None
+    cfg = att.config if left == att.config.max_tokens else att.config.model_copy(update={"max_tokens": left})
+    k = len(turns)
+    return attempt_id_for(task_id=f"{att.task_id}/turn{k}", ckpt=att.ckpt, role=att.role, config=cfg,
+                          level=att.level, seed=derive_seed(att.seed, att.task_id, "turn", k))
+
+
+def episode_turns(recs: Sequence[Mapping[str, Any]], turn_attempts: Mapping[str, Attempt],
+                  reasoning: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
+    """The messages of a function-calling episode between the task prompt and the final answer:
+    per turn the model's message (its text, its reasoning when recorded, its calls) and one
+    tool result per call, as the family's loop sent them."""
+    out: list[dict[str, Any]] = []
+    by_turn: dict[int, list[Mapping[str, Any]]] = {}
+    for r in recs:
+        by_turn.setdefault(r["turn"], []).append(r)
+    for turn in sorted(by_turn):
+        calls = by_turn[turn]
+        aid = calls[0].get("attempt_id")
+        request = turn_attempts.get(aid) if isinstance(aid, str) else None
+        msg: dict[str, Any] = {"role": "assistant", "content": request.text if request is not None else ""}
+        if isinstance(aid, str) and reasoning.get(aid):
+            msg["reasoning_content"] = reasoning[aid]
+        msg["tool_calls"] = [{"id": r.get("id") or "", "type": "function",
+                              "function": {"name": r["name"], "arguments": r.get("arguments") or {}}} for r in calls]
+        out.append(msg)
+        out += [{"role": "tool", "tool_call_id": r.get("id") or "", "content": r["content"]} for r in calls]
+    return tuple(out)
+
+
+class _Episodes:
+    """The function-calling episodes among the verified answers of one SELECT: the records of
+    their requests (one registry lookup each), and the example material of an answer."""
+
+    def __init__(self, rt: Runtime, attempts: Sequence[Attempt]):
+        self.records = {a.attempt_id: recs for a in attempts if (recs := trace_records(a)) is not None}
+        self.requests: dict[str, Attempt] = {}
+        self.final: dict[str, str] = {}  # episode attempt id -> attempt id of the request with the final answer
+        self._tools: dict[str, tuple[dict[str, Any], ...] | None] = {}
+        for a in attempts:
+            recs = self.records.get(a.attempt_id)
+            if recs is None:
+                continue
+            ids = list(dict.fromkeys(r.get("attempt_id") for r in recs))
+            turns = [rt.registry.get(Attempt, i) if isinstance(i, str) else None for i in ids]
+            self.requests.update({t.attempt_id: t for t in turns if t is not None})
+            last = final_turn_id(a, turns)
+            got = rt.registry.get(Attempt, last) if last is not None else None
+            if got is not None and got.text == a.text and not got.tool_calls:
+                self.requests[last] = got
+                self.final[a.attempt_id] = last
+
+    @property
+    def request_ids(self) -> list[str]:
+        return list(self.requests)
+
+    def build(self, att: Attempt, plain: Candidate, reasoning: Mapping[str, str]) -> tuple[str, Candidate | None]:
+        """(why not, None), or ("", the candidate with the episode's turns and tools)."""
+        recs = self.records.get(att.attempt_id)
+        if recs is None:
+            return "not a trace of executed tool calls", None
+        if plain.family not in self._tools:
+            self._tools[plain.family] = offered_tools(plain.family)
+        tools = self._tools[plain.family]
+        if tools is None:
+            return f"the tools offered by family {plain.family or '?'} are not known", None
+        final = reasoning.get(self.final.get(att.attempt_id, ""))
+        return "", Candidate(plain.task_id, plain.prompt, plain.answer, final, plain.out_tokens,
+                             plain.frontier_score, plain.p_s, plain.family, plain.kind,
+                             turns=episode_turns(recs, self.requests, reasoning), tools=tools)
+
+
+# ---------------------------------------------------------------- benchmark items stay out
+
+def trainable(cands: list[Candidate]) -> list[Candidate]:
+    """`cands` without the ones whose prompt and answer are a near-duplicate of a benchmark item
+    (bundled benchmarks on disk, registered and installed user benchmarks). Silent by contract:
+    the result says nothing about what was removed, and the caller must not either. Without
+    benchmark data (no bench root, or an empty one, and no registered user benchmark) nothing is
+    checked. `StageFailure` when a registered benchmark cannot be covered: then nothing can
+    be passed as clean."""
+    from rsi.eval.benchmarks import bench_root, plugins, target
+    from rsi.eval.isolation import filter_training_tasks
+
+    root = bench_root()
+    try:
+        on_disk = os.path.isdir(root) and any(True for _ in os.scandir(root))
+    except OSError:
+        on_disk = False
+    if not cands or not (on_disk or plugins.user_benchmarks()):
+        return cands
+    try:
+        index = target.training_index(root)
+    except target.FilterUnavailable as e:
+        raise StageFailure(f"SELECT cannot check the training examples against the benchmarks: {e}") from e
+    return filter_training_tasks(cands, text_of=lambda c: f"{c.prompt}\n{c.answer}", index=index)
+
+
 class Select:
     def __init__(self, rt: Runtime, scorer: ExperienceScorer = identity_scorer):
         self.rt, self.scorer = rt, scorer
@@ -162,20 +349,45 @@ class Select:
         solution_ids = [trusted[a.stats.task_id]["solution"]["attempt_id"] for a in part.keep]
         wanted = solution_ids + [c["solution"]["attempt_id"] for c in retain]
         attempts = {a.attempt_id: a for a in rt.attempts(wanted)}
+        include_traces, trace_reason = tool_trace_policy(strategy)
+        episodes = _Episodes(rt, [a for a in attempts.values() if a.tool_calls] if include_traces else [])
         # one pass over the generation's reasoning file for everything that becomes an example
-        extra = (rt.extras.load(ctx.gen, wanted + [p["attempt_id"] for p in rewarded])
+        extra = (rt.extras.load(ctx.gen, wanted + [p["attempt_id"] for p in rewarded] + episodes.request_ids)
                  if params.get("include_reasoning", True) else {})
+        reasoning = {aid: e["reasoning"] for aid, e in extra.items() if e.get("reasoning")}
         tasks = {t.task_id: t for t in rt.tasks([a.stats.task_id for a in part.keep] + [c["task_id"] for c in retain])}
-        retain = [c for c in retain if not attempts[c["solution"]["attempt_id"]].tool_calls]
-        cands = []
-        for a in part.keep:  # best frontier score first
-            row = trusted[a.stats.task_id]
+        effort = served_effort_name(rt.standard.reasoning_effort)
+        left_out: Counter[str] = Counter()  # tool traces that do not become examples, by reason
+
+        def candidate(row: dict, score: float, p_s: float) -> Candidate | None:
+            """The example material of a task's verified answer; None for a tool trace that is left out."""
             att = attempts[row["solution"]["attempt_id"]]
-            if att.tool_calls:
-                continue
-            cands.append(Candidate(a.stats.task_id, tasks[a.stats.task_id].prompt, att.text,
-                                   extra.get(att.attempt_id, {}).get("reasoning") or None, att.out_tokens,
-                                   a.score, a.stats.p_s, row.get("family", ""), row.get("kind", "")))
+            cand = Candidate(row["task_id"], tasks[row["task_id"]].prompt, att.text,
+                             reasoning.get(att.attempt_id), att.out_tokens, score, p_s, row.get("family", ""),
+                             row.get("kind", ""))
+            if not att.tool_calls:
+                return cand
+            why, episode = ("not included", None) if not include_traces else episodes.build(att, cand, reasoning)
+            if episode is None:
+                left_out[why] += 1
+                return None
+            try:
+                episode.example(effort, "")  # the renderer refuses what it cannot write as the server does
+            except ValueError:
+                left_out["cannot be rendered as the server renders it"] += 1
+                return None
+            return episode
+
+        retain = [(c, cand) for c in retain if (cand := candidate(c, 0.0, c["p_s"])) is not None]
+        n_retain_left_out = sum(left_out.values())
+        cands = [cand for a in part.keep  # best frontier score first
+                 if (cand := candidate(trusted[a.stats.task_id], a.score, a.stats.p_s)) is not None]
+        n_tool_trace = sum(left_out.values()) - n_retain_left_out
+        n_built = len(cands)
+        # silent: what this removes is not recorded anywhere; in the counts below it is part of n_redundant
+        clean = {id(c) for c in trainable([*cands, *(kept for _, kept in retain)])}
+        cands = [c for c in cands if id(c) in clean]
+        retain = [(c, kept) for c, kept in retain if id(kept) in clean]
         scores = self.scorer(cands)
         order = [i for i in sorted(range(len(cands)), key=lambda i: (-scores[i], i)) if scores[i] > 0]
         keep, sims = redundancy_filter([cands[i].prompt + "\n" + cands[i].answer for i in order],
@@ -189,7 +401,6 @@ class Select:
             if "max_examples" in params:
                 limit = min(limit, int(params["max_examples"]))
         rank = {i: r for r, i in enumerate(distinct[:limit])}
-        effort = served_effort_name(rt.standard.reasoning_effort)
 
         selected, experiences = [], []
         for i, c in enumerate(cands):
@@ -207,8 +418,7 @@ class Select:
                         "redundancy": similarity.get(i, 0.0), "carried": float(bool(row.get("carried")))},
                 selected=i in rank)
             rt.put_record(ctx, exp)
-            ex = SFTExample(messages=({"role": "user", "content": c.prompt},), answer=c.answer,
-                            reasoning=c.reasoning, reasoning_effort=effort, weight=1.0, id=exp.exp_id)
+            ex = c.example(effort, exp.exp_id)
             if i in rank:
                 selected.append((rank[i], ex.to_dict()))
             experiences.append({**ex.to_dict(), "meta": {
@@ -218,17 +428,14 @@ class Select:
                 "teacher_cost_tokens": row["teacher_cost_tokens"], "carried": bool(row.get("carried")),
                 "select": scores[i], "redundancy": similarity.get(i, 0.0), "selected": i in rank,
                 "rank": rank.get(i)}})
-        for c in retain:  # tasks the student solved every time: not training material, kept for retain sets
-            att = attempts[c["solution"]["attempt_id"]]
-            text = extra.get(att.attempt_id, {}).get("reasoning") or None
-            if not (att.text or text):
+        for c, kept in retain:  # tasks the student solved every time: not training material, kept for retain sets
+            if not (kept.answer or kept.reasoning):
                 continue
-            ex = SFTExample(messages=({"role": "user", "content": tasks[c["task_id"]].prompt},), answer=att.text,
-                            reasoning=text, reasoning_effort=effort, weight=1.0, id=f"retain:{c['task_id']}")
+            ex = kept.example(effort, f"retain:{c['task_id']}")
             experiences.append({**ex.to_dict(), "meta": {
                 "task_id": c["task_id"], "family": c.get("family", ""), "domain": c["domain"], "kind": c["kind"],
                 "label": "student_solved", "solved_by": "student", "level": 0, "p_s": c["p_s"], "frontier": 0.0,
-                "shortest_tokens": att.out_tokens, "teacher_cost_tokens": 0, "carried": False,
+                "shortest_tokens": kept.out_tokens, "teacher_cost_tokens": 0, "carried": False,
                 "select": 0.0, "redundancy": 0.0, "selected": False, "rank": None}})
 
         proposer = []
@@ -238,8 +445,7 @@ class Select:
                 continue
             p["rewarded"] = True
             proposer.append(SFTExample(
-                messages=tuple(prompts[p["attempt_id"]]), answer=att.text,
-                reasoning=extra.get(att.attempt_id, {}).get("reasoning") or None,
+                messages=tuple(prompts[p["attempt_id"]]), answer=att.text, reasoning=reasoning.get(att.attempt_id),
                 reasoning_effort=served_effort_name(att.config.reasoning_effort), weight=1.0,
                 id=f"proposal:{att.attempt_id}").to_dict())
         data = _jsonl([ex for _, ex in sorted(selected, key=lambda x: x[0])])
@@ -251,9 +457,13 @@ class Select:
                    "n_selected": len(selected), "with_reasoning": sum(cands[i].reasoning is not None for i in rank),
                    "unsolved_pool": sorted(a.stats.task_id for a in part.hold),
                    "flagged_families": sorted(flagged), "n_excluded_flagged": len(excluded),
-                   "n_tool_trace": len(part.keep) - len(cands),
-                   "n_scored_out": len(cands) - len(order), "n_redundant": len(order) - len(distinct),
+                   # keep = n_tool_trace + n_scored_out + n_redundant + n_over_limit + n_selected
+                   "n_tool_trace": n_tool_trace, "n_scored_out": len(cands) - len(order),
+                   "n_redundant": n_built - (len(cands) - len(order)) - len(distinct),
                    "n_over_limit": len(distinct) - len(rank), "n_retain": len(experiences) - len(cands),
+                   "tool_traces": {"include": include_traces, "reason": trace_reason,
+                                   "n_rendered": sum(bool(c.turns) for c in cands) + sum(bool(k.turns) for _, k in retain),
+                                   "left_out": dict(sorted(left_out.items()))},
                    "labels": {lab: sum(e["meta"]["label"] == lab for e in experiences)
                               for lab in ("student_failed", "student_unstable", "student_solved")},
                    "n_proposals": len(proposals), "n_proposer_examples": len(proposer),

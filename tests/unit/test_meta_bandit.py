@@ -12,15 +12,17 @@ ARMS = SPACE.discrete_fields()
 
 
 def test_arms_are_the_fields_with_few_values():
-    assert ARMS["train.loss"] == ("sft", "opsd", "sft_then_opsd") and ARMS["teacher.start_level"] == (1, 2, 3)
-    assert ARMS["train.lora_rank"] == (4, 8, 16, 32, 64) and len(ARMS["curriculum.mix_deduction"]) == 11
+    assert ARMS["train.loss"] == ("sft", "opsd", "sft_then_opsd", "srt", "grpo")
+    assert ARMS["teacher.start_level"] == (1, 2, 3) and ARMS["teacher.max_level"] == (1, 2, 3, 4)
+    assert ARMS["train.top_k"] == (64, 128, 256, 512) and len(ARMS["curriculum.mix_deduction"]) == 11
+    assert ARMS["select.gradient_mode"][0] == "none" and "train.lora_rank" not in ARMS
     assert "train.learning_rate" not in ARMS and "curriculum.n_proposals" not in ARMS
 
 
 def test_without_observations_the_draw_is_uniform():
     choose, rng = ChoiceBandit(ARMS).chooser(), random.Random(0)
-    counts = Counter(choose("train.lora_rank", ARMS["train.lora_rank"], rng) for _ in range(5000))
-    assert set(counts) == set(ARMS["train.lora_rank"]) and all(abs(c - 1000) < 120 for c in counts.values())
+    counts = Counter(choose("train.loss", ARMS["train.loss"], rng) for _ in range(5000))
+    assert set(counts) == set(ARMS["train.loss"]) and all(abs(c - 1000) < 120 for c in counts.values())
     assert choose("not.an.arm", ("x", "y"), rng) in ("x", "y")
 
 
@@ -28,11 +30,12 @@ def test_observations_bias_the_draw_and_are_counted_once():
     b = ChoiceBandit(ARMS)
     for i in range(12):
         assert b.observe(f"win{i}", 3, {"train.loss": "opsd", "train.learning_rate": 3e-4}, True) is True
-        b.observe(f"loss{i}", 3, {"train.loss": "sft_then_opsd", "nonsense.field": 1, "train.lora_rank": 99}, False)
+        b.observe(f"loss{i}", 3, {"train.loss": "sft_then_opsd", "nonsense.field": 1, "train.top_k": 99}, False)
     assert b.observe("win3", 3, {"train.loss": "opsd"}, True) is False  # a rerun of the same trial
     assert len(b) == 24
-    assert b.counts("train.loss") == {"sft": (0, 0), "opsd": (12, 0), "sft_then_opsd": (0, 12)}
-    assert b.counts("train.lora_rank") == {r: (0, 0) for r in ARMS["train.lora_rank"]}
+    assert b.counts("train.loss") == {"sft": (0, 0), "opsd": (12, 0), "sft_then_opsd": (0, 12), "srt": (0, 0),
+                                      "grpo": (0, 0)}
+    assert b.counts("train.top_k") == {k: (0, 0) for k in ARMS["train.top_k"]}
     rng = random.Random(1)
     choose = b.chooser()
     counts = Counter(choose("train.loss", ARMS["train.loss"], rng) for _ in range(2000))
@@ -45,9 +48,9 @@ def test_observations_bias_the_draw_and_are_counted_once():
 
 def test_a_generation_does_not_see_its_own_observations():
     b = ChoiceBandit(ARMS)
-    for i in range(20):
+    for i in range(60):
         b.observe(f"g3-{i}", 3, {"train.loss": "opsd"}, True)
-    assert b.counts("train.loss", before_gen=3)["opsd"] == (0, 0) and b.counts("train.loss", before_gen=4)["opsd"] == (20, 0)
+    assert b.counts("train.loss", before_gen=3)["opsd"] == (0, 0) and b.counts("train.loss", before_gen=4)["opsd"] == (60, 0)
     empty = ChoiceBandit(ARMS).chooser()
     r1, r2, r3 = random.Random(9), random.Random(9), random.Random(9)
     same = [b.chooser(before_gen=3)("train.loss", ARMS["train.loss"], r1) for _ in range(40)]

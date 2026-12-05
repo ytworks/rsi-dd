@@ -54,7 +54,9 @@ def test_prompt_shows_the_whitelist_current_values_and_the_answer_format():
     p = build_prompt(space=SPACE, incumbent=inc, k=4, status={"promoted": False, "consecutive_rejections": 2})
     for name, f in WHITELIST.items():
         assert f"\n{name} | {f.kind} | {f.allowed()} | {json.dumps(inc[name])} | " in p
-    assert 'train.loss | choice | one of "sft", "opsd", "sft_then_opsd" | "opsd"' in p
+    assert 'train.loss | choice | one of "sft", "opsd", "sft_then_opsd", "srt", "grpo" | "opsd"' in p
+    assert 'select.gradient_mode | choice | one of "none", "lora", "last4_layers", "random_projection" | "none"' in p
+    assert "teacher.max_level | int | 1 to 4 | 3" in p and "rank" not in p  # the LoRA rank is not offered
     assert "train.learning_rate | float | 1e-06 to 0.001 | 0.0003" in p
     assert "Propose 4 different candidates" in p and '{"candidates": [{"changes": {' in p
     assert "was rejected; consecutive rejected generations: 2" in p and "(none yet)" in p
@@ -231,7 +233,7 @@ BAD_CANDIDATES = [
     ({"changes": {"teacher.start_level": 3, "teacher.max_level": 1}}, "above teacher.max_level"),
     ({"changes": {"train.rounds": 3}}, "same as the current strategy"),
     ({"changes": {"train.rounds": 3, "train.loss": "sft"}}, "same as the current strategy"),
-    ({"changes": dict.fromkeys((f"x.{i}" for i in range(40)), 1)}, "40 entries, the schema has 25 fields"),
+    ({"changes": dict.fromkeys((f"x.{i}" for i in range(40)), 1)}, "40 entries, the schema has 24 fields"),
 ]
 
 
@@ -620,7 +622,7 @@ def test_bandit_biases_random_search_and_learns_from_rounded_gains(tmp_path):
     again = ctl.propose_and_run(ScriptedClient(text), gen=1, ckpt="ck", seed=4, incumbent=INC, runner=runner,
                                 generation=GEN_BUDGET)
     assert again.plan == res.plan and bandit.counts("train.loss") == counts and len(bandit) == 3
-    assert bandit.counts("train.loss", before_gen=1) == {"sft": (0, 0), "opsd": (0, 0), "sft_then_opsd": (0, 0)}
+    assert bandit.counts("train.loss", before_gen=1) == dict.fromkeys(SPACE.fields["train.loss"].choices, (0, 0))
     # the next generation's draw is biased by what generation 1 saw
     for i in range(30):
         bandit.observe(f"win{i}", 1, {"train.loss": "opsd"}, True)
@@ -703,7 +705,7 @@ def test_spec_bridge_round_trips_and_touches_only_whitelisted_fields():
     more = spec_for_strategy(over, SPACE.apply(strategy_from_spec(over), {"curriculum.n_proposals": 1000}))
     assert (more.curriculum.n_tasks, more.curriculum.params) == (1000, {"n_proposals": 1000})
     # a spec outside the whitelist ranges is not a point of the space
-    for bad in (base_spec(lora_rank=7), base_spec(loss="rl"), base_spec(rounds="3")):
+    for bad in (base_spec(top_k=7), base_spec(loss="rl"), base_spec(rounds="3")):
         with pytest.raises(SchemaError):
             strategy_from_spec(bad)
     with pytest.raises(SchemaError):
@@ -832,12 +834,12 @@ def test_stage_replay_writes_nothing_outside_its_work_dir(tmp_path):
 
 def test_stage_does_not_search_from_a_strategy_outside_the_space(tmp_path):
     h = StageHarness(tmp_path, answer({"train.learning_rate": 3e-4}), by_lr({3e-4: 0.9}))
-    h.current = h.strategies.put(base_spec(lora_rank=7))
+    h.current = h.strategies.put(base_spec(top_k=7))
     _, out = h.call()
     assert out == MetaOutput(next_strategy_id=h.current, n_candidates_tried=0)
     assert not h.client.calls and not h.seen
     (inh,) = records(h.registry, MetaInheritance)
-    assert "outside the strategy space (train.lora_rank: 7 is not one of" in inh.reason and inh.run_id is None
+    assert "outside the strategy space (train.top_k: 7 is not one of" in inh.reason and inh.run_id is None
 
 
 def test_stage_inside_the_generation_state_machine(tmp_path):

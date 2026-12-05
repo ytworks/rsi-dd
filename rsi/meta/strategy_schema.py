@@ -7,6 +7,10 @@ everything else with a `SchemaError` that names the field and the rule it broke.
 Deliberately NOT representable (PLAN §4.8 "不可侵"): evaluation data and the seeds used to
 draw or run it, verifiers, promotion thresholds (owned by `rsi.eval.promote`), generation
 and stage budgets, the inference settings of the evaluation, file paths and model names.
+The LoRA rank is not a field either: it belongs to the lineage. Every generation continues
+the adapter of its parent, and TRAIN cannot change the rank of an adapter that exists
+(`rsi.pipeline.train`), so a trial that drew another rank would fail in every generation but
+the first. It is set once in the strategy file (`train.params.rank`) and carried along.
 There is no free-form string and no nested value anywhere: every field is a bounded number
 or one of a fixed set of choices, so a value that passes validation cannot carry text or
 code. The only token limit in here is the teacher's per-task cap, and it is bounded.
@@ -27,7 +31,7 @@ from typing import Any
 
 from rsi.store.schemas import content_hash
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: train.lora_rank removed, select.gradient_mode "none", five losses, ladder level 4
 SECTIONS: tuple[str, ...] = ("curriculum", "teacher", "select", "train", "stop")
 TASK_KINDS: tuple[str, ...] = ("deduction", "abduction", "induction")  # rsi.curriculum.azr_tasks.KINDS
 MIN_BAND_WIDTH = 0.1
@@ -87,10 +91,14 @@ def _choice(choices: tuple, default: Any, doc: str) -> Field:
     return Field("choice", default, choices=choices, doc=doc)
 
 
-# Defaults are the initial strategy pi_0: configs/strategy/default.yaml and the present pipeline
-# where they have a value, else the guide values of docs/PLAN.md. The selection weights,
-# train.rounds and stop.patience have no source yet: placeholders until Phase 0, like the rest
-# of the default strategy file.
+# Defaults are the initial strategy pi_0, and they are what the stages use when a strategy file
+# says nothing about a field (`rsi.pipeline.{analyze,propose,teach,select,train}` read every
+# field below; TRAIN takes its defaults from this table). The values are those of
+# configs/strategy/default.yaml where it has one, else the guide values of docs/PLAN.md;
+# placeholders until Phase 0, like the rest of the default strategy file.
+# Fields that only act together with another one: select.w_* need a gradient mode other than
+# "none"; train.rounds, train.steps_per_round and stop.patience need a loss with on-policy rounds
+# (opsd, sft_then_opsd, grpo); train.top_k needs OPSD; curriculum.mix_* is the AZR family's mix.
 WHITELIST: dict[str, Field] = {
     # ---- curriculum (PLAN §4.3)
     **{f"curriculum.mix_{k}": _int(0, 10, 1, f"relative weight of {k} tasks in the proposal mix")
@@ -98,26 +106,28 @@ WHITELIST: dict[str, Field] = {
     "curriculum.pass_rate_low": _float(0.05, 0.60, 0.2, "lower edge of the target student pass-rate band"),
     "curriculum.pass_rate_high": _float(0.20, 0.95, 0.6, "upper edge of the target student pass-rate band"),
     "curriculum.n_proposals": _int(250, 16000, 4000, "task proposals per generation"),
-    # ---- teacher (PLAN §4.4). L4 is not implemented in rsi.teacher.ladder, L5 is Track B only.
+    # ---- teacher (PLAN §4.4): 1 single sample, 2 k samples, 3 revision, 4 verifier-guided search.
+    # L5 is Track B only.
     "teacher.start_level": _int(1, 3, 2, "first ladder level tried"),
-    "teacher.max_level": _int(1, 3, 3, "last ladder level tried"),
+    "teacher.max_level": _int(1, 4, 3, "last ladder level tried (4 = verifier-guided search)"),
     "teacher.l2_samples": _choice((4, 8, 16, 32), 16, "L2: largest cumulative number of samples (4, 8, ... up to this)"),
     "teacher.l3_revisions": _int(1, 5, 3, "L3: revision rounds"),
     "teacher.max_tokens_per_task": _int(20_000, 400_000, 200_000, "teacher output-token cap per task (B_max)"),
     # ---- selection (PLAN §4.6): S = w_align*align + w_novelty*novelty + w_brevity*brevity
-    #                                  - w_redundancy*redundancy - w_harm*harm
+    #                                  - w_redundancy*redundancy - w_harm*harm, computed by TRAIN
+    #      when gradient_mode is not "none"; with "none" SELECT's frontier ranking alone decides.
     "select.w_align": _float(0.0, 1.0, 1.0, "weight of gradient alignment"),
     "select.w_novelty": _float(0.0, 1.0, 0.5, "weight of novelty"),
     "select.w_brevity": _float(0.0, 1.0, 0.25, "weight of brevity"),
     "select.w_redundancy": _float(0.0, 1.0, 0.5, "penalty weight of redundancy"),
     "select.w_harm": _float(0.0, 1.0, 0.5, "penalty weight of harm to already solved tasks"),
     "select.fraction": _float(0.05, 1.0, 1.0, "fraction of the scored experiences that is kept"),
-    "select.gradient_mode": _choice(("lora", "last4_layers", "random_projection"), "lora",
-                                    "which gradient the alignment score uses"),
+    "select.gradient_mode": _choice(("none", "lora", "last4_layers", "random_projection"), "none",
+                                    "which gradient the alignment score uses (none: no gradient selection)"),
     # ---- training (PLAN §4.7)
-    "train.loss": _choice(("sft", "opsd", "sft_then_opsd"), "sft", "distillation loss"),
+    "train.loss": _choice(("sft", "opsd", "sft_then_opsd", "srt", "grpo"), "sft",
+                          "training loss (rsi.pipeline.train.LOSSES)"),
     "train.learning_rate": _float(1e-6, 1e-3, 1e-4, "peak learning rate", log=True),
-    "train.lora_rank": _choice((4, 8, 16, 32, 64), 16, "LoRA rank"),
     "train.steps_per_round": _int(50, 1000, 200, "optimiser steps per on-policy round"),
     "train.rounds": _int(1, 16, 3, "on-policy rounds (total steps = rounds * steps_per_round)"),
     "train.top_k": _choice((64, 128, 256, 512), 256, "OPSD: teacher tokens kept before the tail bucket"),

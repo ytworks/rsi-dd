@@ -19,12 +19,13 @@ from rsi.orchestrator.config import (
 from rsi.orchestrator.factories import Services
 from rsi.orchestrator.generation import Lineage
 from rsi.orchestrator.promoter import load_results
-from rsi.orchestrator.stages import MetaInput, MetaOutput, State
+from rsi.orchestrator.stages import MetaInput, MetaOutput, PromoteInput, StageFailure, State
 from rsi.orchestrator.state_machine import GenerationRunner, GenStatus
 from rsi.pipeline import build_stages
 from rsi.pipeline import meta as pm
 from rsi.pipeline.runconfig import derive
 from rsi.pipeline.runtime import Runtime, role_ckpt
+from rsi.pipeline.train import TrainSettings
 from rsi.pipeline.testing import (
     META_PROPOSAL, FakeTrainer, ModelPool, finish_meta_trials, make_ctx, scripted,
 )
@@ -96,31 +97,44 @@ def test_every_whitelisted_field_round_trips_through_a_strategy_file(tmp_path):
 
 def test_names_the_stages_read_are_kept_in_step(tmp_path):
     base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
-    s = SPACE.apply(SPACE.default(), {"teacher.l2_samples": 8, "teacher.l3_revisions": 2, "train.lora_rank": 32,
+    s = SPACE.apply(SPACE.default(), {"teacher.l2_samples": 8, "teacher.l3_revisions": 2,
                                       "curriculum.mix_induction": 0})
     spec = pm.spec_with(base, s)
     assert spec.teacher.params["k_schedule"] == [4, 8] and spec.teacher.params["max_revisions"] == 2
-    assert spec.train.params["rank"] == 32 and spec.curriculum.params["kinds"] == ["deduction", "abduction"]
+    assert spec.curriculum.params["kinds"] == ["deduction", "abduction"]
     # and they are read back when a hand-written file has only those names (as run g0a's does)
     hand = StrategySpec.model_validate(base.model_dump(mode="json") | {
         "teacher": {"b_max_tokens": 200000, "params": {"k_schedule": [4, 8], "max_revisions": 1}},
         "train": {"learning_rate": 1e-4, "params": {"rank": 8, "epochs": 2}},
         "curriculum": base.curriculum.model_dump(mode="json") | {"params": {"kinds": ["deduction"]}}})
     got = pm.strategy_of(hand)
-    assert (got["teacher.l2_samples"], got["teacher.l3_revisions"], got["train.lora_rank"]) == (8, 1, 8)
+    assert (got["teacher.l2_samples"], got["teacher.l3_revisions"]) == (8, 1)
     assert (got["curriculum.mix_deduction"], got["curriculum.mix_abduction"]) == (1, 0)
-    changed = pm.spec_with(hand, SPACE.apply(got, {"train.lora_rank": 16}))
-    assert changed.train.params == {"rank": 16, "epochs": 2, "lora_rank": 16} and pm.strategy_of(changed)["train.lora_rank"] == 16
+    # the LoRA rank is a setting of the lineage: no strategy field, and whatever META writes leaves it alone
+    assert not any("rank" in name for name in got.values)
+    changed = pm.spec_with(hand, SPACE.apply(got, {"train.loss": "grpo", "teacher.max_level": 4,
+                                                   "select.gradient_mode": "lora"}))
+    assert changed.train.params == {"rank": 8, "epochs": 2, "loss": "grpo"}
+    assert changed.teacher.params == {"k_schedule": [4, 8], "max_revisions": 1, "l2_samples": 8, "l3_revisions": 1,
+                                      "max_level": 4}
+    assert changed.select.params["gradient_mode"] == "lora"
+    # ... and what TRAIN and the ladder make of the file is what META meant
+    cfg = TrainSettings.from_spec(changed)
+    assert (cfg.loss, cfg.rank, cfg.gradient_mode) == ("grpo", 8, "lora")
+    assert TrainSettings.from_spec(hand).gradient_mode == got["select.gradient_mode"] == "none"
+    back = pm.spec_with(changed, SPACE.apply(pm.strategy_of(changed), {"select.gradient_mode": "none"}))
+    assert TrainSettings.from_spec(back).gradient_mode == "none" and back.select.params["gradient_mode"] == "none"
     with pytest.raises(SchemaError):  # a schedule the space cannot hold: no search from it
         pm.strategy_of(StrategySpec.model_validate(base.model_dump(mode="json") | {
             "teacher": {"b_max_tokens": 200000, "params": {"k_schedule": [2, 3]}}}))
 
 
 def test_strategy_file_loader_type_checks_whitelisted_params(tmp_path):
-    for ok in ("strategy.train.params.lora_rank=32", "strategy.select.params.w_align=1",
-               "strategy.train.params.loss=grpo", "strategy.train.params.epochs=two"):  # the last is no whitelist name
+    for ok in ("strategy.train.params.top_k=32", "strategy.select.params.w_align=1",
+               "strategy.train.params.loss=grpo", "strategy.train.params.epochs=two",  # epochs: no whitelist name
+               "strategy.train.params.lora_rank=32"):  # nor is the rank; TRAIN checks it
         derive(BASE, tmp_path / "ok", [ok])
-    for bad in ("strategy.train.params.lora_rank=big", "strategy.select.params.w_align=high",
+    for bad in ("strategy.train.params.top_k=big", "strategy.select.params.w_align=high",
                 "strategy.teacher.params.start_level=2.5", "strategy.train.params.loss=3",
                 "strategy.meta.budget_fraction=0.2", "strategy.meta.k=40", "strategy.meta.speed=1"):
         with pytest.raises(ConfigError):
@@ -180,6 +194,35 @@ class Env:
     def meta(self, ctx=None, **kw):
         inp = MetaInput(current_strategy_id=self.sid, promoted=True, consecutive_rejections=0, forced=False)
         return pm.Meta(self.rt)(ctx or self.ctx(**kw), inp)
+
+
+def test_build_stages_wires_the_meta_stage_and_the_promoter_of_the_configuration(tmp_path, monkeypatch):
+    from rsi.orchestrator.promoter import DecidePromoter
+    from rsi.pipeline import evaluate as ev
+
+    monkeypatch.delenv("RSI_ONLY_STATES", raising=False)
+    env = Env(tmp_path)
+    stages = build_stages(env.rt)
+    # META is the real stage (a no-op only while strategy.meta.enabled is false); the old name still imports
+    assert type(stages.meta) is pm.Meta and pm.NoOpMeta is pm.Meta
+    # isolation off (the default): PROMOTE decides on the per-item results, exactly as before
+    assert not ev.isolation_enabled(env.config) and type(stages.promote) is DecidePromoter
+    assert stages.promote.artifacts is env.rt.artifacts and type(stages.eval) is ev.Evaluate
+    # isolation on: PROMOTE applies the decision the eval box took, so a plain `rsi run` can finish the generation
+    boxed = Env(tmp_path / "boxed", ["eval.isolation.enabled=true", f"eval.isolation.home={tmp_path / 'evalbox'}"])
+    assert ev.isolation_enabled(boxed.config)
+    promote = build_stages(boxed.rt).promote
+    assert type(promote) is ev.BoxPromoter and promote.rt is boxed.rt
+    ctx = make_ctx(boxed.root, State.PROMOTE, gen=0, parent=boxed.base, strategy_id=boxed.sid)
+    inp = PromoteInput(ckpt_id="c", parent_ckpt=boxed.base, cand_results_ref="a" * 64, parent_results_ref="b" * 64,
+                       ancestor_results_ref=None, public_bench_ref=None,
+                       promotion_config=boxed.config.promotion.config)
+    with pytest.raises(StageFailure, match="needs the report of an EVAL that came from the eval box"):
+        promote(ctx, inp)  # nothing was evaluated in the box: refused, never decided from results found here
+    # a container restricted to some states refuses the others, PROMOTE included
+    monkeypatch.setenv("RSI_ONLY_STATES", "TRAIN")
+    with pytest.raises(StageFailure, match="PROMOTE is not allowed in this container"):
+        build_stages(boxed.rt).promote(ctx, inp)
 
 
 def test_meta_disabled_carries_the_strategy_forward(tmp_path):
