@@ -465,6 +465,13 @@ def test_an_adapter_is_bound_to_its_domain_and_refused_elsewhere(env):
     later = {**here, "domain": {**here["domain"], "data_version": "0" * 16}}
     assert binding.problems(b, later) == [] and "data version" in binding.notes(b, later)[0]
     assert binding.problems(None, here) and binding.problems(None, {"domain": None, "base_model": "m"}) == []
+    # the serving image is the replicas' ($VLLM_IMAGE, set in every container by docker/compose.yaml); one
+    # that was not known when the adapter was trained is reported, not refused
+    img = {**here, "serving_image": "vllm/vllm-openai@sha256:" + "1" * 64}
+    assert binding.problems({**b, "serving_image": None}, img) == []
+    assert binding.notes({**b, "serving_image": None}, img) == ["serving_image was not recorded when the adapter "
+                                                                "was trained"]
+    assert binding.notes({**b, "serving_image": "other"}, img) == ["serving_image differs from the run's"]
     # the box refuses it for a request of another domain
     assert adapter_binding_problems(peft.parent / "vllm", {"domain": other["domain"]}, env.config.base_model)
     assert adapter_binding_problems(peft.parent / "vllm", {"domain": here["domain"]}, env.config.base_model) == []

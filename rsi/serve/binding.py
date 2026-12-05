@@ -157,5 +157,6 @@ def notes(binding: Mapping[str, Any] | None, expected: Mapping[str, Any]) -> lis
                    f"import is {want.get('data_version')}")
     for key in ("standard_inference", "serving_image", "chat_template", "tools"):
         if key in expected and binding.get(key) != expected.get(key):
-            out.append(f"{key} differs from the run's")
+            out.append(f"{key} was not recorded when the adapter was trained" if binding.get(key) is None
+                       and expected.get(key) is not None else f"{key} differs from the run's")
     return out

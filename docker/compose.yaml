@@ -88,6 +88,7 @@ services:
     environment:
       HF_HOME: /hf
       RSI_DATA_ROOT: /data
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
     volumes:
       - ..:/workspace
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
@@ -109,6 +110,7 @@ services:
     environment:
       HF_HOME: /hf
       RSI_DATA_ROOT: /data
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
     volumes:
       - ..:/workspace
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
@@ -141,6 +143,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       RSI_DATA_ROOT: /data
       RSI_EVAL_HOME: /data/evalbox
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
       RSI_EVAL_SERVE_DIR: /data/ckpt/evalbox
       RSI_EVAL_SERVE_PREFIX: /ckpt/evalbox
     volumes:
