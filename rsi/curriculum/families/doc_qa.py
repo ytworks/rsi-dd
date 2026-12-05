@@ -19,10 +19,12 @@ and the family decides by machine whether the answer is determined:
 - the reference answer must pass the profile's scorer (``doc_grounded``) itself.
 
 Unanswerable variant (open book only): the sentences holding the evidence are removed from the shown
-window; if the normalised answer no longer occurs in anything shown, a second task is made whose
-reference is an abstention (``answerable: false``, labelled ``variant: evidence_removed``); if it
-still occurs, the variant is skipped and counted (``variant_skipped:value_survives_redaction``). The
-model never decides that a question is unanswerable.
+window; if neither the normalised answer nor the evidence passage (also without its list number: an
+ordinal answer such as 「5番目」 never occurs literally) occurs any more in anything shown - another
+document may repeat the passage - a second task is made whose reference is an abstention
+(``answerable: false``, labelled ``variant: evidence_removed``); otherwise the variant is skipped and
+counted (``variant_skipped:value_survives_redaction``). The model never decides that a question is
+unanswerable.
 
 ``context``: ``open_book`` (default) shows the document windows in the task prompt; ``closed_book``
 shows only the catalogue (source ids and versions) and makes no unanswerable variants: the solver
@@ -33,7 +35,8 @@ get only the evidence-removed variant (``ambiguous:value_survives_redaction`` wh
 ``version_skills`` (default ``version_diff``) also show another revision of the same document, and the
 question must name its version (``ambiguous:version_not_named``) and have an answer the other revision
 does not give (``ambiguous:value_in_other_revision``). A quote that also occurs in another shown
-document is ``ambiguous:evidence_in_other_document``.
+document, verbatim or in another spelling (``near_copy``: a notice-board copy with full-width digits and
+「下さい」), is ``ambiguous:evidence_in_other_document``.
 
 A citation names the document id (``meta.doc_id``, the same for every revision; the material id is
 accepted as an alias) and the version (``meta.version``, e.g. the revision). The answer format is the
@@ -110,6 +113,34 @@ def ordinal_of_step(answer: str, quote: str, language: str) -> bool:
     a = _ORDINAL_ANSWER.match(normalize_value(answer, language).replace(" ", ""))
     q = _STEP_MARKER.match(unicodedata.normalize("NFKC", quote))
     return bool(a and q and int(a.group(1)) == int(q.group(1)))
+
+
+NEAR_COPY_RATIO = 0.85  # sentence similarity (difflib ratio after dedup.normalize) that counts as the same passage
+_SENTENCE_END = re.compile(r"[\n。．!?！？]")
+
+
+def near_copy(passage: str, text: str) -> bool:
+    """Whether `text` holds `passage` or a copy of it in another spelling (下さい / ください, full-width
+    digits, punctuation, list numbers): the passage normalised like the benchmark index does
+    (`dedup.normalize`) occurs in the normalised text, or some sentence or pair of consecutive sentences of
+    `text` matches it at a ratio of at least `NEAR_COPY_RATIO`."""
+    from difflib import SequenceMatcher
+
+    from rsi.eval.benchmarks import dedup
+
+    def norm(t: str) -> str:
+        return dedup.normalize(_STEP_MARKER.sub("", unicodedata.normalize("NFKC", t), count=1))
+
+    core = norm(passage)
+    if len(core) < MIN_EVIDENCE_CHARS:
+        return False
+    if core in dedup.normalize(text):
+        return True
+    parts = [norm(x) for x in _SENTENCE_END.split(unicodedata.normalize("NFKC", text))]
+    parts = [x for x in parts if x]
+    spans = parts + [a + b for a, b in zip(parts, parts[1:])]
+    return any(abs(len(x) - len(core)) <= len(core) // 2
+               and SequenceMatcher(None, core, x, autojunk=False).ratio() >= NEAR_COPY_RATIO for x in spans)
 
 
 def _version_key(version: str) -> tuple:
@@ -413,8 +444,9 @@ class DocQaFamily(DomainFamily):
                               ("bad_derivation",) if p.derivation is not None else ())
             else:
                 flags.append("derived")
-        for m in plan.materials[1:]:                 # a copy of the evidence elsewhere makes the citation ambiguous
-            if find_spans((m.text or "")[slice(*plan.extra["windows"][m.id])], p.evidence):
+        others = [(m, (m.text or "")[slice(*plan.extra["windows"][m.id])]) for m in plan.materials[1:]]
+        for m, other in others:                      # a copy of the evidence elsewhere makes the citation ambiguous
+            if find_spans(other, p.evidence) or near_copy(p.evidence, other):
                 return Reject("ambiguous:evidence_in_other_document", (m.id,))
         for m in plan.materials:
             if m.id in plan.extra["revisions"]:
@@ -450,9 +482,11 @@ class DocQaFamily(DomainFamily):
             red = redact(text[ws:we], s - ws, e - ws)
             shown = normalize_value(red, lang) + "".join(
                 normalize_value((m.text or "")[slice(*plan.extra["windows"][m.id])], lang) for m in plan.materials[1:])
-            if (na in shown or find_spans(red, p.evidence)) and not tasks:
+            survives = na in shown or bool(find_spans(red, p.evidence)) or near_copy(p.evidence, red) \
+                or any(near_copy(p.evidence, other) for _, other in others)
+            if survives and not tasks:
                 return Reject("ambiguous:value_survives_redaction")
-            if na in shown or find_spans(red, p.evidence):
+            if survives:
                 flags.append("variant_skipped:value_survives_redaction")
             else:
                 uspec = {**base_spec, "answerable": False, "variant": "evidence_removed", "reference": None,

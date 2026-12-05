@@ -386,3 +386,35 @@ def test_ordinal_of_step_needs_the_same_number_and_a_list_marker():
     assert not dq.ordinal_of_step("4番目", "出張から戻ったら4日以内", "ja")        # a number, not a list marker
     assert not dq.ordinal_of_step("7日", "4. 出張から戻ったら、7日以内", "ja")     # not an ordinal answer
     assert not dq.ordinal_of_step("14番目", "4. 出張から", "ja")
+
+
+async def test_a_copy_in_another_spelling_makes_the_evidence_ambiguous_and_blocks_the_abstention_variant(tmp_path):
+    # the acceptance data has a notice-board copy of the travel procedure (full-width digits, 「下さい」): with it
+    # shown, the citation is ambiguous; a summary line in the document itself keeps the question answerable
+    # once the step is removed, so no "must abstain" task is made (an ordinal answer never occurs literally)
+    q = {"question": "出張報告書の提出は、出張手続きの何番目の手順ですか。", "answer": "4番目",
+         "evidence": "4. 出張から戻ったら、7日以内に出張報告書を提出してください。"}
+    m = doc("manual/trip", "trip", "2026-11", ["lookup_step"], STEPS)
+    board = doc("manual/board", "board", "2026-11", ["lookup_step"],
+                "出張申請の手順（総務部掲示版）\n１．出張の３日前までに出張申請を所属長へ提出して下さい。\n"
+                "４．出張から戻ったら、７日以内に出張報告書を提出して下さい。\n")
+    fam = dq.DocQaFamily(unanswerable_rate=1.0)
+    batch, _ = await run({"trip": [q], "board": [q]}, mats=[m, board], fam=fam, quotas={"lookup_step": 1},
+                         difficulty=1.0, state_dir=tmp_path)
+    (rec,) = batch.records
+    assert rec["status"] == "ambiguous:evidence_in_other_document", rec
+    summary = doc("manual/trip", "trip", "2026-11", ["lookup_step"],
+                  STEPS + "まとめ：出張から戻ったら７日以内に出張報告書を提出して下さい。\n")
+    batch, _ = await run({"trip": [q]}, mats=[summary], fam=fam, quotas={"lookup_step": 1}, state_dir=tmp_path / "s")
+    (rec,) = batch.records
+    assert rec["status"] == "accepted" and "variant_skipped:value_survives_redaction" in rec["flags"], rec
+    assert all(t.verifier_spec.get("answerable", True) for t in batch.tasks)
+    alone, _ = await run({"trip": [q]}, mats=[m], fam=fam, quotas={"lookup_step": 1}, state_dir=tmp_path / "alone")
+    assert "variant:unanswerable" in alone.records[0]["flags"]
+
+
+def test_near_copy_matches_other_spellings_not_other_steps():
+    ev = "4. 出張から戻ったら、7日以内に出張報告書を提出してください。"
+    assert dq.near_copy(ev, "４．出張から戻ったら、７日以内に出張報告書を提出して下さい。")
+    assert not dq.near_copy(ev, "3. 出張中の領収書はすべて保管してください。")
+    assert not dq.near_copy(ev, "5. 仮払金を受け取った場合は、出張報告書と同時に精算してください。")

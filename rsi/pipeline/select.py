@@ -140,7 +140,13 @@ from rsi.curriculum.frontier import (
 )
 from rsi.curriculum.proposer import jaccard, ngram_set
 from rsi.orchestrator.config import StrategySpec
-from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext, StageFailure, State
+from rsi.orchestrator.stages import (
+    SelectInput,
+    SelectOutput,
+    StageContext,
+    StageFailure,
+    State,
+)
 from rsi.pipeline.runtime import Runtime, family_registry, stage_runs, verify_answer
 from rsi.serve.client import attempt_id_for
 from rsi.store.schemas import Attempt, Experience, Task, content_hash, derive_seed
@@ -168,11 +174,12 @@ class Candidate:
     kind: str = ""
     turns: tuple[dict[str, Any], ...] = ()  # a tool episode: the messages between the prompt and the answer
     tools: tuple[dict[str, Any], ...] | None = None  # ... and the tools that were offered
+    revision: bool = False  # `turns` are a teacher revision's conversation: the answer alone is trained
 
     def example(self, effort: str, example_id: str) -> SFTExample:
         return SFTExample(messages=({"role": "user", "content": self.prompt}, *self.turns), answer=self.answer,
                           reasoning=self.reasoning, reasoning_effort=effort, weight=1.0, id=example_id,
-                          tools=self.tools, train_turns="all" if self.turns else "last")
+                          tools=self.tools, train_turns="all" if self.turns and not self.revision else "last")
 
 
 class ExperienceScorer(Protocol):
@@ -607,6 +614,9 @@ class Select:
         solution_ids = [solution[a.stats.task_id]["attempt_id"] for a in part.keep]
         wanted = solution_ids + [c["solution"]["attempt_id"] for c in retain]
         attempts = {a.attempt_id: a for a in rt.attempts(wanted)}
+        revisions = self._revision_turns(
+            [(tasks[a.stats.task_id], solution[a.stats.task_id], attempts) for a in part.keep]
+            + [(tasks[c["task_id"]], c["solution"], attempts) for c in retain])
         include_traces, trace_reason = tool_trace_policy(strategy)
         episodes = _Episodes(rt, [a for a in attempts.values() if a.tool_calls] if include_traces else [])
         tools_of: dict[str, tuple[dict[str, Any], ...] | None] = {}
@@ -642,6 +652,12 @@ class Select:
             cand = Candidate(row["task_id"], tasks[row["task_id"]].prompt, att.text,
                              reasoning.get(replies.get(att.attempt_id, att.attempt_id)), att.out_tokens, score, p_s,
                              family, row.get("kind", ""), tools=task_tools(row))
+            if sol.get("revision_of") is not None:  # trained in the conversation it was written in, or not at all
+                turns = revisions.get(att.attempt_id)
+                if isinstance(turns, str):
+                    left_out[turns] += 1
+                    return None
+                return dataclasses.replace(cand, turns=turns, revision=True)
             if not att.tool_calls:
                 episode = cand
             else:
@@ -768,9 +784,15 @@ class Select:
                    "n_too_long": length["n_too_long"], "length": length,
                    "n_repetition_capped": len(capped),
                    "n_over_limit": len(distinct) - len(rank), "n_retain": len(experiences) - len(cands),
+                   # left_out (counted in n_tool_trace) also holds the teacher revisions that cannot be trained
+                   # in the conversation they were written in (`_revision_turns`)
                    "tool_traces": {"include": include_traces, "reason": trace_reason,
-                                   "n_rendered": sum(bool(c.turns) for c in cands) + sum(bool(k.turns) for _, k in retain),
+                                   "n_rendered": sum(bool(c.turns) and not c.revision for c in cands)
+                                   + sum(bool(k.turns) and not k.revision for _, k in retain),
                                    "left_out": dict(sorted(left_out.items()))},
+                   "revisions": {"n_in_conversation": sum(c.revision for c in cands)
+                                 + sum(k.revision for _, k in retain),
+                                 "n_selected": sum(cands[i].revision for i in rank)},
                    "labels": {lab: sum(e["meta"]["label"] == lab for e in experiences)
                               for lab in ("student_failed", "student_unstable", "student_solved")},
                    "n_proposals": len(proposals), "n_proposer_examples": len(proposer),
@@ -823,6 +845,47 @@ class Select:
         info["gpu_s_too_long"] = round(info["gpu_s_too_long"], 3)
         return kept, info
 
+    def _revision_turns(self, items: Sequence[tuple[Task, dict, Mapping[str, Attempt]]]
+                        ) -> dict[str, tuple[dict[str, Any], ...] | str]:
+        """Per verified answer that is a teacher revision (VERIFY's `solution` names `revision_of`): the turns
+        between the task and that answer as the ladder sent them (`rsi.teacher.ladder._level3`: the answer it
+        revised, then the verifier's feedback, rebuilt by verifying that answer again through the task's
+        family - the verifiers are deterministic), or why they cannot be rebuilt (the reason it is left
+        out under): a search revision (L4, a chain of earlier turns), a tool episode, an unrecorded parent,
+        a parent that passes now."""
+        from rsi.pipeline.runtime import family_for, verify_answer
+        from rsi.pipeline.verify import UNKNOWN_PARENT
+
+        rt = self.rt
+        todo: list[tuple[Task, Attempt, Attempt]] = []
+        out: dict[str, tuple[dict[str, Any], ...] | str] = {}
+        for task, sol, attempts in items:
+            parent_id = sol.get("revision_of")
+            if parent_id is None:
+                continue
+            att = attempts[sol["attempt_id"]]
+            parent = rt.registry.get(Attempt, parent_id) if parent_id != UNKNOWN_PARENT else None
+            if att.level != 3:
+                out[att.attempt_id] = "a search revision (its chain of turns is not rebuilt)"
+            elif att.tool_calls or (parent is not None and parent.tool_calls):
+                out[att.attempt_id] = "a revision of a tool episode"
+            elif parent is None:
+                out[att.attempt_id] = "a revision whose revised answer is not recorded"
+            else:
+                todo.append((task, att, parent))
+
+        async def main() -> list:
+            sem = asyncio.Semaphore(rt.verify_concurrency)
+            return await asyncio.gather(*[verify_answer(rt, task, parent, sem) for task, _, parent in todo])
+
+        for (task, att, parent), verdict in zip(todo, asyncio.run(main()) if todo else []):
+            if verdict.passed:
+                out[att.attempt_id] = "a revision of an answer that passes now"
+                continue
+            out[att.attempt_id] = ({"role": "assistant", "content": parent.text or "(no answer)"},
+                                   {"role": "user", "content": family_for(task).feedback(verdict)})
+        return out
+
     def _any_answers(self, ctx: StageContext, rounds: Sequence[dict], rows: Mapping[str, dict],
                      tasks: Mapping[str, Task]) -> tuple[dict[str, dict], dict[str, Any]]:
         """`select.params.target` any: per task of `rows` a random one of its verified answers that
@@ -834,8 +897,11 @@ class Select:
         VERIFY's recheck are not among them. The order in which they are tried is a shuffle seeded
         by the stage seed and the task id only; VERIFY's shortest answer has passed twice already,
         any other is verified again here through the task's family."""
+        from rsi.pipeline.verify import _solution, revised
+
         rt = self.rt
         pools: dict[str, list[str]] = {}
+        teachers: dict[str, dict] = {}  # the teacher's ladder result per task (which answers are revisions)
         for data in rounds:
             mine = [c for c in data["candidates"] if rows.get(c["task_id"]) is c]  # the row that is in `rows`
             if not mine:
@@ -846,6 +912,7 @@ class Select:
                                    "candidates (student_attempt_set_ref, teacher_attempt_set_ref); these candidates "
                                    "name none, so the task's other verified answers are not known")
             student, teacher = rt.get_json(refs[0]), rt.get_json(refs[1])["results"]
+            teachers.update({c["task_id"]: teacher[c["task_id"]] for c in mine if c["task_id"] in teacher})
             failed = set(data.get("recheck_failed") or ())
             for c in mine:
                 tid, shortest = c["task_id"], c["solution"]["attempt_id"]
@@ -874,8 +941,7 @@ class Select:
                         raise StageFailure(f"verified answer {aid} of task {tid} is not in the registry")
                     counts["n_rechecked"] += 1
                     if (await verify_answer(rt, tasks[tid], att, sem)).passed:
-                        return {"attempt_id": aid, "role": att.role.value, "level": att.level,
-                                "out_tokens": att.out_tokens}
+                        return _solution(att, revised(teachers.get(tid), aid, att.level))
                     counts["n_recheck_failed"] += 1
                 return shortest  # not reached: the shortest answer is in every pool
 

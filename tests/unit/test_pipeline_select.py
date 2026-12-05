@@ -26,7 +26,16 @@ from rsi.pipeline.testing import make_ctx
 from rsi.serve.client import Completion, attempt_id_for
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
-from rsi.store.schemas import Attempt, Experience, Role, Task, Verdict, content_hash, derive_seed
+from rsi.store.schemas import (
+    Attempt,
+    Experience,
+    InferenceConfig,
+    Role,
+    Task,
+    Verdict,
+    content_hash,
+    derive_seed,
+)
 from rsi.train import data as D
 from rsi.verify import toolsim
 
@@ -747,3 +756,58 @@ def test_japanese_items_are_kept_out_of_solver_and_proposer_examples_by_the_inst
             assert "配送予定日" not in text and "西新宿" not in text and "再設定用" not in text
     finally:
         plugins.reset()
+
+
+def test_a_teacher_revision_is_trained_in_the_conversation_it_was_written_in(tmp_path):
+    """A revision (ladder L3) answered the task, its failed answer and the verifier's feedback; its reasoning
+    refers to that feedback ("the previous answer did not pass ..."). It becomes an example of that conversation
+    whose loss covers the revision only - never an answer to the bare task. Found on the COST experiment."""
+    from rsi.pipeline.runtime import family_for
+
+    w = World(tmp_path)
+
+    def verify(task, text, attempt_id=""):
+        return Verdict(attempt_id=attempt_id, passed=text.startswith("right"), verifier_id="t", verifier_version="1",
+                       evidence_hash=content_hash(text), flags=() if text.startswith("right") else ("wrong_answer",))
+
+    w.rt.verify = verify
+    task = w.plain_task("Question: how many lighthouses stand on island number 3?")
+    parent = w.answer(task, "wrong 2", seed=1, level=2)
+    rev = w.answer(task, "right 3", seed=2, level=3, reasoning="The previous answer did not pass; recount: 3.")
+    w.candidate(task, rev)["solution"]["revision_of"] = parent.attempt_id
+    # one whose revised answer passes now cannot be rebuilt, nor can a search revision (L4): left out, counted
+    t2 = w.plain_task("Question: how many lighthouses stand on island number 10?")
+    p2, r2 = w.answer(t2, "right 10", seed=1, level=2), w.answer(t2, "right 10.", seed=2, level=3)
+    w.candidate(t2, r2)["solution"]["revision_of"] = p2.attempt_id
+    t3 = w.plain_task("Question: how many lighthouses stand on island number 17?")
+    p3, r3 = w.answer(t3, "wrong 16", seed=1, level=2), w.answer(t3, "right 17", seed=2, level=4)
+    w.candidate(t3, r3)["solution"]["revision_of"] = p3.attempt_id
+    ctx, out, summary, examples = w.select()
+    (ex,) = examples
+    feedback = family_for(task).feedback(verify(task, parent.text, parent.attempt_id))
+    assert [m["role"] for m in ex.messages] == ["user", "assistant", "user"] and ex.train_turns == "last"
+    assert ex.messages[0]["content"] == task.prompt and ex.messages[1]["content"] == "wrong 2"
+    assert ex.messages[2]["content"] == feedback and "did not pass" in feedback
+    assert ex.answer == "right 3" and ex.reasoning.startswith("The previous answer did not pass")
+    assert summary["revisions"] == {"n_in_conversation": 1, "n_selected": 1}
+    assert summary["tool_traces"]["left_out"] == {"a revision of an answer that passes now": 1,
+                                                  "a search revision (its chain of turns is not rebuilt)": 1}
+    assert summary["tool_traces"]["n_rendered"] == 0
+    # rendered as the server rendered the revision request; the loss starts after the feedback turn
+    sent = [{"role": "user", "content": task.prompt}, {"role": "assistant", "content": "wrong 2"},
+            {"role": "user", "content": feedback}]
+    assert ex.prompt_text() == D.render_prompt(sent, ex.reasoning_effort, None)
+    enc = D.encode_example(ex, fake_encode)
+    assert enc.n_prompt == len(fake_encode(ex.prompt_text())) and enc.n_prompt < len(enc.input_ids)
+
+
+def test_verify_names_the_answer_a_teacher_revision_revised():
+    from rsi.pipeline.verify import UNKNOWN_PARENT, _solution, revised
+
+    res = {"attempts": ["a", "b", "c"], "revision_of": [None, None, "b"]}
+    assert revised(res, "c", 3) == "b" and revised(res, "a", 2) is None and revised(None, "c", 3) is None
+    assert revised({"attempts": ["a", "c"]}, "c", 3) == UNKNOWN_PARENT  # a ladder run before revision_of
+    assert revised({"attempts": ["a", "c"]}, "c", 2) is None
+    att = Attempt(attempt_id="c", task_id="t", ckpt="base", role=Role.teacher, config=InferenceConfig(reasoning_effort=0.7, max_tokens=100), level=3,
+                  text="x", n_api_calls=1, out_tokens=5, wall_s=0.1, gpu_s=0.1, seed=1)
+    assert _solution(att, "b")["revision_of"] == "b" and "revision_of" not in _solution(att)

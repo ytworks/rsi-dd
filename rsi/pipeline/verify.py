@@ -200,7 +200,7 @@ class Verify:
                 "redundancy": round(1.0 - task.novelty, 6) if task.novelty is not None else 0.0,
                 "student_attempt_ids": student_ids,
                 # the shortest answer that passed twice, or None (then the task goes to the unsolved pool)
-                "solution": None if best is None else _solution(best),
+                "solution": None if best is None else _solution(best, revised(res, best.attempt_id, best.level)),
             }
             if p_s < 1.0:
                 candidates.append(row)
@@ -219,5 +219,24 @@ class Verify:
             disabled_verifiers=tuple(flagged))
 
 
-def _solution(att: Attempt) -> dict[str, Any]:
-    return {"attempt_id": att.attempt_id, "role": att.role.value, "level": att.level, "out_tokens": att.out_tokens}
+UNKNOWN_PARENT = "?"
+
+
+def revised(res: dict | None, attempt_id: str, level: int) -> str | None:
+    """The attempt a teacher revision answers (TEACH's `results[task]["revision_of"]`): the revision was written
+    in the conversation (task, that answer, the verifier's feedback), so SELECT trains it in that conversation
+    and never as an answer to the bare task. None for a fresh sample; `UNKNOWN_PARENT` for an L3 / L4 answer
+    whose ladder run did not record its parent."""
+    if not res or attempt_id not in res.get("attempts", ()):
+        return None
+    rev = res.get("revision_of") or []
+    if len(rev) == len(res["attempts"]):
+        return rev[res["attempts"].index(attempt_id)]
+    return UNKNOWN_PARENT if level in (3, 4) else None
+
+
+def _solution(att: Attempt, revision_of: str | None = None) -> dict[str, Any]:
+    out = {"attempt_id": att.attempt_id, "role": att.role.value, "level": att.level, "out_tokens": att.out_tokens}
+    if revision_of is not None:
+        out["revision_of"] = revision_of
+    return out
