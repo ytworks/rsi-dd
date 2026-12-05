@@ -158,7 +158,7 @@ def load_domain_benchmark(config: Any, package_dir: str | os.PathLike[str] | Non
         pin = config.domain_pin()
         if pin["data_version"] is None:  # nothing imported yet: the stages that need the data say so
             return None
-        package_dir = bench.local_package_dir(config.root(), prof.id, pin["data_version"])
+        package_dir = bench.local_package_dir(config.domain_root(), prof.id, pin["data_version"])
         if not (Path(package_dir) / "domain.json").is_file():
             return None
         profile = prof
@@ -310,7 +310,7 @@ class Runtime:
 
             profile = self.config.domain_profile()
             try:
-                self._domain = (profile, require_data(profile, self.root))
+                self._domain = (profile, require_data(profile, self.config.domain_root()))
             except DomainError as e:
                 raise StageFailure(f"domain {profile.id}: {e}") from e
         return self._domain

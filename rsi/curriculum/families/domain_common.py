@@ -223,28 +223,36 @@ class MaterialView:
         return not self.skill_ids or skill in self.skill_ids
 
 
+MEASURE_ROLES = ("train_dev", "meta_dev")  # training-side evaluation sets a proposal may be written from
+
+
 def train_materials(pv: ProfileView, profile: Any, manifest: Any = None,
-                    materials: Sequence[Any] | None = None) -> list[MaterialView]:
-    """The training materials a proposal may draw from, sorted by id. Raises on anything that is
-    not training material (see the module docstring)."""
+                    materials: Sequence[Any] | None = None, role: str = "train") -> list[MaterialView]:
+    """The materials a proposal may draw from, sorted by id. Raises on anything that is not material of
+    ``role``: ``train`` for training tasks (see the module docstring); ``train_dev`` / ``meta_dev`` only for
+    the training side's own held-out measurements (``rsi.pipeline.domain_dev``), whose tasks never train.
+    Gate, sealed and steer material is never a proposal's."""
+    if role != "train" and role not in MEASURE_ROLES:
+        raise ValueError(f"proposals may use train material, or {MEASURE_ROLES} for a held-out measurement; "
+                         f"not {role!r}")
     if materials is None:
         if manifest is None:
             raise ValueError("a domain family needs manifest= (or materials=) to find its training materials")
         from rsi.domain.data import (
             materials as load_materials,  # the domain import's API
         )
-        materials = load_materials(profile, manifest, role="train")
+        materials = load_materials(profile, manifest, role=role)
     out = []
     for m in materials:
         v = MaterialView.of(m)
-        role = pget(m, "role") or v.meta.get("role")
-        if role is not None and role != "train":
-            raise ValueError(f"material {v.id} has role {role!r}; proposals may only use train material")
+        got = pget(m, "role") or v.meta.get("role")
+        if got is not None and got != role:
+            raise ValueError(f"material {v.id} has role {got!r}; these proposals may only use {role} material")
         rule = pv.sources.get(v.source_id)
         if rule is None:
             raise ValueError(f"material {v.id}: source {v.source_id!r} is not in profile {pv.id}")
-        if not rule.trainable or "train" not in rule.roles:
-            raise ValueError(f"material {v.id}: source {v.source_id!r} may not feed proposals "
+        if role not in rule.roles or (role == "train" and not rule.trainable):
+            raise ValueError(f"material {v.id}: source {v.source_id!r} may not feed {role} proposals "
                              f"(trainable={rule.trainable}, roles={list(rule.roles)})")
         out.append(v)
     return sorted(out, key=lambda v: v.id)
@@ -382,7 +390,7 @@ class DomainFamily(ProposalFamily):
     async def propose(self, client: Any, n_calls: int, *, gen: int, ckpt: str, seed: int, difficulty: float,
                       state_dir: Path, inference: InferenceConfig, capability_hint: str = "",
                       profile: Any = None, manifest: Any = None, materials: Sequence[Any] | None = None,
-                      skill_quotas: Mapping[str, Any] | None = None) -> DomainBatch:
+                      skill_quotas: Mapping[str, Any] | None = None, material_role: str = "train") -> DomainBatch:
         if n_calls < 0:
             raise ValueError("n_calls must be >= 0")
         if profile is None:
@@ -395,7 +403,7 @@ class DomainFamily(ProposalFamily):
             raise ValueError(f"family {self.name} makes {self.scorer} tasks; profile {pv.id} names scorer "
                              f"{pv.scorer!r}")
         self.check_profile(pv)
-        every = train_materials(pv, profile, manifest, materials)
+        every = train_materials(pv, profile, manifest, materials, role=material_role)
         mats = [m for m in every if self.usable(m)]
         usable_skills = {s.id for s in pv.skills if any(m.serves(s.id) for m in mats)}
         skills = plan_skills(pv.skills, n_calls, skill_quotas, derive_seed(seed, self.name, gen), usable_skills)

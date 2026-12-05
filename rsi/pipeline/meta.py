@@ -356,6 +356,17 @@ class Meta:
         run = rt.root.name
         dev = {"split": "meta_dev", "seed": derive_seed(ctx.seed, "meta-dev"),
                "n_per_template": base.meta.dev_items_per_template, "n_seeds": base.meta.dev_seeds}
+        if rt.domain() is not None:  # strategies are compared on the target domain's meta_dev set
+            from rsi.pipeline import domain_dev
+
+            path = meta_dir(rt.root, ctx.gen) / "meta_dev_tasks.jsonl"
+            built = domain_dev.build_tasks(rt, ctx, "meta_dev", n_calls=base.meta.domain_dev_calls,
+                                           proposer_ckpt=proposer, path=path, seed=derive_seed(ctx.seed, "meta_dev"))
+            if not built["n_tasks"]:
+                raise StageFailure("the domain's meta_dev set has no task to compare strategies on: give the "
+                                   "profile meta_dev material (splits.meta_dev) or raise meta.domain_dev_calls")
+            dev |= {"domain": rt.config.domain_profile().id, "tasks": str(path.relative_to(rt.root)),
+                    "n_tasks": built["n_tasks"], "built": built}
         # A trial's budget pays for its training and for its meta_dev evaluation (`collect_trial`):
         # the sub-run trains inside the trial budget less a reserve for the evaluation.
         reserve = dev_reserve(rt, ctx.gen, dev, tp.per_trial)
@@ -480,7 +491,24 @@ def branch(rt: Runtime, name: str, ckpts: Sequence[tuple[str, bool]]) -> Path:
                 _copy_tree(rt.adapter_dir(h), sub_ckpt / adapter_rel(h))
     finally:
         reg.close()
+    link_domain_data(rt, sub_root)
     return sub_root
+
+
+def link_domain_data(rt: Runtime, sub_root: Path) -> None:
+    """A sub-run of a run with a target domain reads the same imported data: when the parent imported it
+    into its own data root (`RunConfig.domain_root`), the sub-run's `domains/<id>` and local evaluation
+    package point there (symbolic links); data in the shared root is found by every run anyway."""
+    if rt.config.domain is None or rt.config.domain_root() != rt.root:
+        return
+    from rsi.domain.data import DOMAINS_DIR, LOCAL_EVAL_DIR
+
+    pid = rt.config.domain_profile().id
+    for top in (DOMAINS_DIR, LOCAL_EVAL_DIR):
+        src, dst = rt.root / top / pid, sub_root / top / pid
+        if src.is_dir() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(src.resolve(), dst, target_is_directory=True)
 
 
 def sub_runtime(rt: Runtime, name: str, config_path: Path) -> Runtime:
@@ -738,6 +766,37 @@ def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str
     return summary
 
 
+def evaluate_domain_dev(rt: Runtime, ckpt: str, tasks_path: Path, *, seed: int, n_seeds: int, out_dir: Path,
+                        budget: tuple[StageBudget, BudgetLedger] | None = None) -> dict[str, dict]:
+    """A META trial's candidate on the target domain's meta_dev set (`rsi.pipeline.domain_dev`, made when
+    the plan was), at the standard config with the plan's inference seeds; per-item results to
+    out_dir/results.jsonl (kept when it exists). Paid from `budget` like `evaluate_ckpts`."""
+    from rsi.pipeline import domain_dev
+
+    path = out_dir / "results.jsonl"
+    tasks = domain_dev.load_tasks(tasks_path)
+    if not path.is_file():
+        rt.ensure_served([ckpt])
+        seeds = [derive_seed("eval", "domain_meta_dev", seed, i) for i in range(n_seeds)]
+        metered: list[_Metered] = []
+
+        def wrap(client: Any) -> Any:
+            metered.append(_Metered(client, *budget))
+            return metered[-1]
+
+        res = domain_dev.evaluate(rt, None, model=rt.model_name(ckpt), ckpt=ckpt, tasks=tasks, seeds=seeds,
+                                  wrap=wrap if budget is not None else None)
+        if metered and metered[0].exceeded is not None:
+            raise metered[0].exceeded
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(dump_results(res))
+        os.replace(tmp, path)
+    res = load_results(path.read_bytes())
+    return {"results": {"ckpt": ckpt, "n": len(res), "n_tasks": len(tasks), "correct": sum(r.correct for r in res),
+                        "tokens": sum(r.out_tokens for r in res), **domain_dev.summary(res)}}
+
+
 # ---------------------------------------------------------------------- META trials
 
 def _trial(rt: Runtime, gen: int, trial_id: str) -> tuple[dict, dict]:
@@ -758,7 +817,10 @@ def prepare_trial(rt: Runtime, gen: int, trial_id: str) -> tuple[str, Path]:
 
 
 def dev_requests(dev: dict) -> int:
-    """Requests of a trial's meta_dev evaluation (plan["dev"])."""
+    """Requests of a trial's meta_dev evaluation (plan["dev"]): the domain's meta_dev set when the run has
+    a target domain, else the procedural split's tasks; times the seeds."""
+    if dev.get("tasks"):
+        return int(dev["n_tasks"]) * dev["n_seeds"]
     return len(generate(dev["split"], dev["seed"], dev["n_per_template"])) * dev["n_seeds"]
 
 
@@ -816,9 +878,13 @@ def collect_trial(rt: Runtime, gen: int, trial_id: str, accept_failed: bool = Fa
                                          f"({e})"[:300]}
             if "ok" not in status:
                 try:
-                    got = evaluate_ckpts(srt, [("results", cand)], split=dev["split"], seed=dev["seed"],
-                                         n_per_template=dev["n_per_template"], n_seeds=dev["n_seeds"], out_dir=tdir,
-                                         budget=pay)
+                    if dev.get("tasks"):  # the target domain's meta_dev set, made with the plan
+                        got = evaluate_domain_dev(srt, cand, rt.root / dev["tasks"], seed=dev["seed"],
+                                                  n_seeds=dev["n_seeds"], out_dir=tdir, budget=pay)
+                    else:
+                        got = evaluate_ckpts(srt, [("results", cand)], split=dev["split"], seed=dev["seed"],
+                                             n_per_template=dev["n_per_template"], n_seeds=dev["n_seeds"],
+                                             out_dir=tdir, budget=pay)
                 except BudgetExceeded as e:
                     status |= {"ok": False, "error": GenStatus.budget_exceeded.value, "ckpt": cand,
                                "detail": f"the meta_dev evaluation ran out of the trial's budget ({e})"[:300]}

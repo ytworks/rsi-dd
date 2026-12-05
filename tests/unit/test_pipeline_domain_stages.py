@@ -306,3 +306,58 @@ def test_the_tools_of_a_struct_transform_task_are_its_procedures(tmp_path):
     assert sel.offered_tools("struct_transform", proc) == want and task_tools(proc) == want
     assert sel.offered_tools("struct_transform", plain) is None and task_tools(plain) is None
     assert sel.offered_tools("struct_transform") is None
+
+
+# ---------------------------------------------------------------- held-out sets: train_dev for rounds, meta_dev for META
+
+def held_out(env, role):
+    """The package's gate items re-roled as `role` (the sample data has no operator items in train_dev)."""
+    from rsi.domain.data import SHARED, package_items
+
+    d = bench.local_package_dir(env.root, env.profile.id, env.manifest.data_version)
+    return [m.with_role(role) for m in package_items(d, "gate")] + package_items(d, SHARED)
+
+
+def test_a_held_out_set_holds_the_operator_items_of_its_role_scored_through_the_family(env, monkeypatch):
+    from rsi.pipeline import domain_dev
+    from rsi.pipeline.meta import evaluate_domain_dev
+
+    mats = held_out(env, "train_dev")
+    monkeypatch.setattr(env.rt, "domain_materials", lambda role: mats if role == "train_dev" else [])
+    monkeypatch.setitem(registry.FAMILIES, "struct_transform", registry.StructTransformFamily())
+    path = env.root / "probe" / "train_dev_tasks.jsonl"
+    built = domain_dev.build_tasks(env.rt, env.ctx(State.TRAIN), "train_dev", n_calls=0, proposer_ckpt=env.base,
+                                   path=path, seed=1)
+    tasks = domain_dev.load_tasks(path)
+    assert built["n_tasks"] == built["operator_items"] == len(tasks) == 2 and not built["reused"]
+    assert all(t.verifier_spec["held_out"] == "train_dev" for t in tasks)
+    plain = {t.prompt: "```json\n" + json.dumps(t.verifier_spec["expected"], ensure_ascii=False) + "\n```"
+             for t in tasks if not t.verifier_spec["procedure"]}
+    env.pool.answer = lambda call: plain.get(call["prompt"], "```json\n{}\n```")
+    res = domain_dev.evaluate(env.rt, env.ctx(State.TRAIN), model=env.config.base_model, ckpt=env.base, tasks=tasks,
+                              seeds=[1, 2])
+    s = domain_dev.summary(res)
+    n_plain = len(plain)
+    assert s["n"] == 4 and s["correct"] == 2 * n_plain and s["accuracy"] == round(n_plain / 2, 6)
+    assert set(s["accuracy_by_skill"]) == {t.verifier_spec["skill"] for t in tasks}
+    # the same set again (a resumed stage), and META's trial scoring on a frozen set
+    assert domain_dev.build_tasks(env.rt, env.ctx(State.TRAIN), "train_dev", n_calls=0, proposer_ckpt=env.base,
+                                  path=path, seed=1)["reused"]
+    got = evaluate_domain_dev(env.rt, env.base, path, seed=3, n_seeds=1, out_dir=env.root / "trial")
+    assert got["results"]["n"] == 2 and (env.root / "trial" / "results.jsonl").is_file()
+    assert got["results"]["correct"] == n_plain
+
+
+def test_held_out_proposals_never_use_gate_sealed_or_steer_material(env):
+    from rsi.curriculum.families.domain_common import ProfileView, train_materials
+    from rsi.pipeline import domain_dev
+
+    pv = ProfileView.of(env.profile)
+    gate = held_out(env, "gate")
+    with pytest.raises(ValueError, match="not 'gate'"):
+        train_materials(pv, env.profile, materials=gate, role="gate")
+    with pytest.raises(ValueError, match="only use train_dev material"):
+        train_materials(pv, env.profile, materials=gate, role="train_dev")
+    with pytest.raises(ValueError, match="must be one of"):
+        domain_dev.build_tasks(env.rt, env.ctx(State.TRAIN), "sealed", n_calls=0, proposer_ckpt=env.base,
+                               path=env.root / "x.jsonl", seed=1)

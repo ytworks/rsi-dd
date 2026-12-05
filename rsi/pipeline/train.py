@@ -82,7 +82,11 @@ container that can do it; a completed one is never repeated:
     rN.probe      [dev]    accuracy of the round's adapter on procedural dev-split tasks (never
                            the gate); only with more than one round. The rounds stop after
                            `patience` rounds without improvement and the best round's adapter
-                           is the result.
+                           is the result. With a target domain the domain's train_dev set instead
+                           (`rsi.pipeline.domain_dev`: its operator items and `domain_dev_calls`
+                           (32) tasks the proposer writes from train_dev material, made once),
+                           with the accuracy per skill, so the rounds that improved the domain
+                           are on record.
 
 After every training call the adapter is installed under its hash and converted for vLLM, so
 the next sub-step in the dev image can load it and BUILD has nothing left to convert. The
@@ -198,6 +202,7 @@ class TrainSettings:
     srt_failures_per_task: int
     probe_items_per_template: int
     probe_seeds: int
+    domain_dev_calls: int
     gradient_mode: str
     reference_max: int
     retain_max: int
@@ -245,6 +250,7 @@ class TrainSettings:
             srt_failures_per_task=_param("train", t, "srt_failures_per_task", int, 1, 0),
             probe_items_per_template=_param("train", t, "probe_items_per_template", int, 2, 1),
             probe_seeds=_param("train", t, "probe_seeds", int, 1, 1),
+            domain_dev_calls=_param("train", t, "domain_dev_calls", int, 32, 0),
             gradient_mode=mode, reference_max=_param("select", s, "reference_max", int, 64, 1),
             retain_max=_param("select", s, "retain_max", int, 32, 0),
             previous_max=_param("select", s, "previous_max", int, 256, 0))
@@ -972,6 +978,8 @@ class _Execution:
 
     def _probe(self, r: int, adapter: _Adapter | None, start: _Adapter | None) -> float:
         cfg, rt, ctx = self.cfg, self.rt, self.ctx
+        if rt.domain() is not None:  # the specialised target: the domain's train_dev set, not procedural tasks
+            return self._domain_probe(r, adapter, start)
 
         def fn() -> dict:
             self._serve(adapter)
@@ -979,6 +987,32 @@ class _Execution:
             seeds = [derive_seed(ctx.seed, "probe-infer", i) for i in range(cfg.probe_seeds)]
             return ro.run_probe(rt, ctx, model=self._model(adapter), ckpt=self._label(adapter, start), tasks=tasks,
                                 seeds=seeds)
+
+        return float(self.steps.run(f"r{r}.probe", fn, container="dev")["accuracy"])
+
+    def _domain_probe(self, r: int, adapter: _Adapter | None, start: _Adapter | None) -> float:
+        """Accuracy of the round's adapter on the domain's train_dev set (`rsi.pipeline.domain_dev`: the
+        operator's items of that role and tasks the generation's proposer wrote from its materials, made
+        once per stage execution), with the accuracy per skill in the sub-step's record."""
+        from rsi.pipeline import domain_dev
+
+        cfg, rt, ctx = self.cfg, self.rt, self.ctx
+
+        def fn() -> dict:
+            path = ctx.work_dir / "domain_dev" / "train_dev_tasks.jsonl"
+            built = domain_dev.build_tasks(rt, ctx, "train_dev", n_calls=cfg.domain_dev_calls,
+                                           proposer_ckpt=rt.role_ckpt(ctx, "proposer"), path=path,
+                                           seed=derive_seed(ctx.seed, "train_dev"))
+            tasks = domain_dev.load_tasks(path)
+            if not tasks:
+                raise StageFailure("the domain's train_dev set has no task to pick rounds on: give the profile "
+                                   "train_dev material (splits.train_dev), raise train.params.domain_dev_calls, or "
+                                   "train one round (train.params.rounds: 1)")
+            self._serve(adapter)
+            seeds = [derive_seed(ctx.seed, "probe-infer", i) for i in range(cfg.probe_seeds)]
+            res = domain_dev.evaluate(rt, ctx, model=self._model(adapter), ckpt=self._label(adapter, start),
+                                      tasks=tasks, seeds=seeds)
+            return {**domain_dev.summary(res), "set": "domain:train_dev", "built": built}
 
         return float(self.steps.run(f"r{r}.probe", fn, container="dev")["accuracy"])
 

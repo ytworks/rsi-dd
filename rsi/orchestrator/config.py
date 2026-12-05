@@ -373,6 +373,24 @@ class RunConfig(_Strict):
         except DomainError as e:
             raise ConfigError(f"domain: {e}") from e
 
+    def domain_root(self) -> Path:
+        """Where this run finds its domain's imported data (`<root>/domains/<id>/`, the local evaluation
+        package beside it): its own data root when the domain was imported there, else the shared data
+        root ($RSI_DATA_ROOT, /data in the containers: `rsi domain import ID` without --data-root) that
+        every run under pipeline/<run>, every META trial and every experiment arm reads alike."""
+        from rsi.store.artifacts import data_root as shared_root
+
+        root = self.root()
+        profile = self.domain_profile()
+        if profile is None:
+            return root
+        from rsi.domain.data import DOMAINS_DIR
+
+        if (root / DOMAINS_DIR / profile.id).is_dir():
+            return root
+        shared = shared_root(None)
+        return shared if (shared / DOMAINS_DIR / profile.id).is_dir() else root
+
     def domain_pin(self) -> dict[str, Any] | None:
         """What a generation pins of its domain: profile id, version and hash, and the imported data version
         (`rsi.domain.data.run_pin`; None when no domain is set). A re-import with other data changes it."""
@@ -382,7 +400,7 @@ class RunConfig(_Strict):
         from rsi.domain.data import DomainError, run_pin
 
         try:
-            return run_pin(profile, self.root())
+            return run_pin(profile, self.domain_root())
         except DomainError as e:
             raise ConfigError(f"domain: {e}") from e
 
@@ -452,6 +470,9 @@ class MetaSection(_Strict):
     trial_scale: float | None = Field(default=None, gt=0, le=1)
     dev_items_per_template: int = Field(default=6, gt=0)  # meta_dev tasks per generator template
     dev_seeds: int = Field(default=1, gt=0)  # inference seeds per meta_dev task
+    # with a target domain: proposal calls that write the domain's meta_dev set (rsi.pipeline.domain_dev),
+    # besides the operator's meta_dev items; the procedural meta_dev split is not used then
+    domain_dev_calls: int = Field(default=48, ge=0)
     use_bandit: bool = False  # bias the random-search baseline with earlier generations' trials
 
     @model_validator(mode="after")

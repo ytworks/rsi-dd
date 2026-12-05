@@ -67,7 +67,8 @@ def test_every_family_has_the_agreed_signatures():
         ("inference", "KEYWORD_ONLY", None), ("capability_hint", "KEYWORD_ONLY", "")]
     # the domain families take the profile, its data manifest, the materials and ANALYZE's skill quotas
     domain_extra = [("profile", "KEYWORD_ONLY", None), ("manifest", "KEYWORD_ONLY", None),
-                    ("materials", "KEYWORD_ONLY", None), ("skill_quotas", "KEYWORD_ONLY", None)]
+                    ("materials", "KEYWORD_ONLY", None), ("skill_quotas", "KEYWORD_ONLY", None),
+                    ("material_role", "KEYWORD_ONLY", "train")]
     for fam in registry.FAMILIES.values():
         want = common + (domain_extra if fam.name in DOMAIN_FAMILIES else [])
         assert params(fam.propose)[:len(want)] == want and len(params(fam.propose)) == len(want), fam.name

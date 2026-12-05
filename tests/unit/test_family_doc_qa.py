@@ -219,7 +219,7 @@ async def test_only_training_material_reaches_the_proposer(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="only use train material"):
         await run({}, mats=[M_ADDR, gate], state_dir=tmp_path)
     exam = doc("exam/q1", "q1", "1", ["lookup_step"], ADDR, source="exam")
-    with pytest.raises(ValueError, match="may not feed proposals"):
+    with pytest.raises(ValueError, match="may not feed train proposals"):
         await run({}, mats=[M_ADDR, exam], state_dir=tmp_path)
     fam = dq.DocQaFamily()
     with pytest.raises(ValueError, match="needs manifest="):
