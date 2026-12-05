@@ -9,7 +9,8 @@ ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} rsi && useradd -m -u ${UID} -g ${GID} rsi
 
-RUN pip install --no-cache-dir unsloth trl peft datasets
+RUN pip install --no-cache-dir unsloth trl peft datasets \
+    && pip install --no-cache-dir "transformers==5.25.1"
 
 WORKDIR /workspace
 COPY pyproject.toml ./
