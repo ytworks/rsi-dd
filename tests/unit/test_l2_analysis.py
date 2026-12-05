@@ -54,6 +54,32 @@ def test_self_gain_trend_tells_a_steady_gain_from_a_shrinking_one():
         l2.self_gain_trend({0: (results(0.4), results(0.5))})
 
 
+def test_self_gain_uses_every_training_seed_paired_within_the_seed():
+    """Review 4810501707: with several training seeds every seed enters the gain and its bound."""
+    before = [results(0.40, noise=40 + s) for s in range(2)]  # M_g as each seed's evaluation saw it
+    up, down = results(0.52, noise=50), results(0.30, noise=51)  # seed 1 goes the other way
+    both = l2.self_gain(before, [up, down], **KW)
+    first = l2.self_gain(before[0], up, **KW)
+    assert both.n_train_seeds == 2 and first.n_train_seeds == 1
+    assert both.estimate == pytest.approx((first.estimate + l2.self_gain(before[1], down, **KW).estimate) / 2)
+    assert both.estimate < first.estimate - 0.05 and both.lower < 0 < first.lower
+    assert both.upper - both.lower > 2 * (first.upper - first.lower)  # the seeds disagree: a wider interval
+    with pytest.raises(ValueError):
+        l2.self_gain(before, [up, down, up], **KW)
+    # the trend: a generation whose second seed reverses the gain pulls the slope and its bound down
+    steady = {g: ([results(0.4, noise=60 + g)] * 2, [results(0.5, noise=70 + g), results(0.5, noise=80 + g)])
+              for g in range(3)}
+    t = l2.self_gain_trend(steady, **KW)
+    assert all(e.n_train_seeds == 2 for e in t.gains.values()) and abs(t.slope) < 0.02
+    worse = dict(steady) | {2: ([results(0.4, noise=62)] * 2, [results(0.5, noise=72), results(0.3, noise=82)])}
+    w = l2.self_gain_trend(worse, **KW)
+    assert w.gains[2].estimate < t.gains[2].estimate - 0.05 and w.slope < t.slope - 0.02 and w.lower < t.lower
+    # with one seed per generation the trend is what it was before seeds were pooled
+    one = {g: (b[0], a[0]) for g, (b, a) in steady.items()}
+    assert l2.self_gain_trend(one, **KW).slope == pytest.approx(l2.self_gain_trend(
+        {g: ([b], [a]) for g, (b, a) in one.items()}, **KW).slope)
+
+
 def test_improver_ability_separates_teaching_from_data_volume():
     base = results(0.40)
     improver = [results(0.52, noise=10 + s) for s in range(3)]
@@ -95,14 +121,47 @@ def test_branch_points_compare_the_evolved_strategy_with_both_baselines():
                 "gen0": [results(gen0, noise=100 * g + 10 + s) for s in range(2)],
                 "random": [results(rand, noise=100 * g + 20 + s) for s in range(2)]}
 
-    good = l2.branch_points({g: point(0.60, 0.50, 0.52, g) for g in range(3)}, **KW)
+    plan = dict(branches=(1, 2, 3), seeds=2)
+    good = l2.branch_points({g: point(0.60, 0.50, 0.52, g) for g in (1, 2, 3)}, **plan, **KW)
     assert good.n_positive_vs_gen0 == 3 and good.pooled_vs_random.lower > 0 and good.supported
+    assert good.complete and good.status == l2.SUPPORTED and not good.missing
     assert good.pooled_vs_gen0.estimate == pytest.approx(sum(e.estimate for e in good.vs_gen0.values()) / 3)
-    assert good.pooled_vs_gen0.upper - good.pooled_vs_gen0.lower < good.vs_gen0[0].upper - good.vs_gen0[0].lower
-    lucky = l2.branch_points({g: point(0.60, 0.50, 0.60, g) for g in range(3)}, **KW)
+    assert good.pooled_vs_gen0.upper - good.pooled_vs_gen0.lower < good.vs_gen0[1].upper - good.vs_gen0[1].lower
+    lucky = l2.branch_points({g: point(0.60, 0.50, 0.60, g) for g in (1, 2, 3)}, **plan, **KW)
     assert lucky.n_positive_vs_gen0 == 3 and not lucky.supported  # no better than random search
-    with pytest.raises(ValueError):
-        l2.branch_points({}, **KW)
+    assert lucky.status == l2.NOT_SUPPORTED
+    assert l2.branch_points({}, **plan, **KW).status == l2.INCOMPLETE
+    with pytest.raises(ValueError):  # a branch point is judged or a control, not both
+        l2.branch_points({}, branches=(0, 1), seeds=2, controls=(0,), **KW)
+
+
+def test_branch_points_are_judged_only_when_every_planned_seed_is_there():
+    """Review 4810501634: G3 alone with one seed of each arm used to give supported=True."""
+    point = {"evolved": [results(0.65, noise=1)], "gen0": [results(0.50, noise=2)], "random": [results(0.50, noise=3)]}
+    e9 = dict(branches=(1, 2, 3, 4, 5, 6), seeds=2)
+    alone = l2.branch_points({3: point}, **e9, **KW)
+    assert alone.n_positive_vs_gen0 == 1 and alone.pooled_vs_random.lower > 0  # the aggregates are still there
+    assert alone.status == l2.INCOMPLETE and not alone.supported and not alone.complete
+    assert alone.missing == ("g1: 0 of 2 seeds", "g2: 0 of 2 seeds", "g3: 1 of 2 seeds", "g4: 0 of 2 seeds",
+                             "g5: 0 of 2 seeds", "g6: 0 of 2 seeds")
+    # every branch point with both seeds: judged
+    def full(g):
+        return {"evolved": [results(0.65, noise=10 * g + s) for s in range(2)],
+                "gen0": [results(0.50, noise=10 * g + 5 + s) for s in range(2)],
+                "random": [results(0.50, noise=10 * g + 7 + s) for s in range(2)]}
+    done = l2.branch_points({g: full(g) for g in range(1, 7)}, **e9, **KW)
+    assert done.complete and done.status == l2.SUPPORTED and done.n_positive_vs_gen0 == 6
+    # one arm of one seed missing at one branch point is enough to withhold the judgement
+    gap = {g: full(g) for g in range(1, 7)}
+    gap[4] = {arm: lists[:1] for arm, lists in gap[4].items()}
+    assert l2.branch_points(gap, **e9, **KW).status == l2.INCOMPLETE
+    # branch point 0 is a same-condition control: reported, never judged (evolved == gen0 there)
+    same = {"evolved": [results(0.5, noise=s) for s in range(2)], "gen0": [results(0.5, noise=s) for s in range(2)],
+            "random": [results(0.5, noise=20 + s) for s in range(2)]}
+    with_g0 = l2.branch_points({0: same, **{g: full(g) for g in range(1, 7)}}, **e9, controls=(0,), **KW)
+    assert with_g0.status == l2.SUPPORTED and set(with_g0.vs_gen0) == set(range(1, 7))
+    assert with_g0.same_condition[0]["gen0"].estimate == 0 and 0 not in with_g0.vs_gen0
+    assert with_g0.pooled_vs_gen0 == done.pooled_vs_gen0
 
 
 def test_ability_scale_is_used_when_given_and_optional_otherwise():
@@ -139,7 +198,22 @@ def test_report_reads_the_result_tree(tmp_path, capsys):
     assert set(rep["l2a"]["gains"]) == {"0", "1"} and rep["l2a"]["slope"] == pytest.approx(0.05, abs=0.02)
     row = rep["l2b"]["3"]
     assert row["improver"]["n_train_seeds"] == 2 and row["control"]["n_train_seeds"] == 1 and row["residual"]["estimate"] > 0
+    # no plan recorded: the estimates are there, the judgement is not
+    assert set(rep["l2c"]["vs_gen0"]) == {"0", "1"} and rep["l2c"]["n_positive_vs_gen0"] == 2
+    assert rep["l2c"]["status"] == "incomplete" and not rep["l2c"]["supported"] and "no plan" in rep["l2c"]["missing"][0]
+    assert rep["l2a"]["complete"] is False and "no plan" in rep["l2a"]["missing"][0]
+    # the drivers record the plan before they start (scripts/experiments/l2_*.sh: l2_plan)
+    assert l2.main(["plan", "--dir", str(d), "--measure", "l2c", "--gens", "0 1", "--seeds", "2"]) == 0
+    assert l2.main(["plan", "--dir", str(d), "--measure", "l2a", "--gens", "0 1", "--seeds", "1"]) == 0
+    assert l2.main(["plan", "--dir", str(d), "--measure", "l2b", "--gens", "3", "--seeds", "2"]) == 0
+    capsys.readouterr()
+    rep = l2.report(d, n_boot=100)
     assert set(rep["l2c"]["vs_gen0"]) == {"0", "1"} and rep["l2c"]["supported"] is True
+    assert rep["l2c"]["status"] == "supported" and rep["l2c"]["complete"] and rep["l2c"]["missing"] == []
+    assert rep["l2a"]["complete"] and rep["l2b_coverage"]["complete"]
+    # a plan for more seeds than are there (a third seed of g3 was planned for L2b): incomplete, listed
+    l2.record_plan(d, "l2b", [3], 3)
+    assert l2.report(d, n_boot=100)["l2b_coverage"]["missing"] == ["g3: 2 of 3 seeds"]
     assert l2.main(["report", "--dir", str(d), "--n-boot", "50", "--raw"]) == 0
     assert json.loads((d / "summary.json").read_text())["l2c"]["n_positive_vs_gen0"] == 2
     assert json.loads(capsys.readouterr().out)["n_boot"] == 50
@@ -149,6 +223,17 @@ def test_report_reads_the_result_tree(tmp_path, capsys):
     assert any(ln.startswith("  L2a self-gain at fixed budget: g0 ") for ln in lines)
     assert any("L2b improver ability I(3)" in ln and "beyond matched data" in ln for ln in lines)
     assert any("positive at 2 of 2 branch points" in ln for ln in lines)
+    assert "  L2c (E9) judgement: supported" in lines
+    # the requirement only grows: a driver run for one more branch point keeps the earlier ones
+    l2.record_plan(d, "l2c", [2], 1)
+    assert l2.load_plan(d, "l2c") == {"measure": "l2c", "gens": [0, 1, 2], "seeds": 2, "controls": []}
+    l2.main(["report", "--dir", str(d), "--n-boot", "50", "--raw"])
+    lines = _l2_lines(json.loads((d / "summary.json").read_text()))
+    assert "  L2c (E9) judgement: incomplete; missing: g2: 0 of 2 seeds" in lines  # g2/s0 lacks two arms
+    assert any("positive at 2 of 3 branch points" in ln for ln in lines)
+    with pytest.raises(ValueError):
+        l2.record_plan(d, "l2c", [3], 2, controls=[1])  # g1 is judged already
+    assert l2.main(["plan", "--dir", str(d), "--measure", "l2c", "--gens", "x", "--seeds", "2"]) == 64
     assert len(synthetic_results(0.5)) == 120 and l2.report(tmp_path / "empty") == {"alpha": 0.05, "n_boot": 2000, "scale": "accuracy"}
 
 

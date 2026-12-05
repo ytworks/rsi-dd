@@ -12,7 +12,7 @@ from rsi.meta.controller import MetaDecision, MetaTrialResult
 from rsi.meta.guard import MetaDevGuard
 from rsi.meta.stage import MetaInheritance
 from rsi.meta.strategy_schema import SPACE, WHITELIST, SchemaError
-from rsi.orchestrator.budget import Allotment
+from rsi.orchestrator.budget import Allotment, BudgetLedger, Usage
 from rsi.orchestrator.config import (
     ConfigError, RolesConfig, StrategySpec, StrategyStore, load_config, load_strategy,
 )
@@ -20,7 +20,7 @@ from rsi.orchestrator.factories import Services
 from rsi.orchestrator.generation import Lineage
 from rsi.orchestrator.promoter import load_results
 from rsi.orchestrator.stages import MetaInput, MetaOutput, PromoteInput, StageFailure, State
-from rsi.orchestrator.state_machine import GenerationRunner, GenStatus
+from rsi.orchestrator.state_machine import GenerationRunner, GenStatus, gen_dir
 from rsi.pipeline import build_stages
 from rsi.pipeline import meta as pm
 from rsi.pipeline.runconfig import derive
@@ -31,7 +31,7 @@ from rsi.pipeline.testing import (
 from rsi.pipeline.train import TrainSettings
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
-from rsi.store.schemas import Role, Task
+from rsi.store.schemas import Checkpoint, Role, Task, Track
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = REPO / "configs" / "base.yaml"
@@ -403,6 +403,136 @@ def test_meta_without_budget_or_outside_the_space_runs_no_trial(tmp_path):
     assert "no budget" in json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())["reason"]
 
 
+def test_the_proposal_prompt_shows_the_trials_of_earlier_generations(tmp_path):
+    """Review 4810501639: the planning pass used no registry, so the model never saw what its
+    earlier proposals achieved."""
+    env = Env(tmp_path, META_ON)
+
+    def proposals():
+        return [c for c in env.pool.calls if c["task_id"].startswith("meta-propose-")]
+
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta(env.ctx(gen=0, input_hash="m0"))
+    plan = pm.load_plan(env.root, 0)
+    best = next(t for t in plan["trials"] if t["source"] == "model")
+    finish_meta_trials(env.root, 0, lambda t: 0.85 if t["trial_id"] == best["trial_id"] else 0.5)
+    assert env.meta(env.ctx(gen=0, input_hash="m0")).next_strategy_id != env.sid  # generation 0 adopted `best`
+    (first,) = proposals()
+    assert "(none yet)" in first["prompt"]
+    n_decisions = len(list(env.rt.registry.iter_records(MetaDecision)))
+
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta(env.ctx(gen=1, input_hash="m1"))
+    second = proposals()[-1]
+    assert second is not first and "(none yet)" not in second["prompt"]
+    rows = [ln for ln in second["prompt"].splitlines() if ln.startswith("0 | ")]
+    # generation 0's challengers - two valid model candidates and the random-search strategy - with
+    # their measured effect and whether they were adopted
+    assert len(rows) == 3 and sum(r.endswith("| adopted") for r in rows) == 1
+    assert sum(r.endswith("| not adopted") for r in rows) == 2 and sum(r.startswith("0 | random | ") for r in rows) == 1
+    adopted = next(r for r in rows if r.endswith("| adopted"))
+    decided = json.loads((pm.meta_dir(env.root, 0) / "decision.json").read_text())
+    gain = decided["best_score_pp"] - decided["incumbent_score_pp"]
+    assert gain > 0 and adopted.startswith("0 | model | ") and f"| {gain:+.1f} |" in adopted
+    assert decided["adopted"] and json.loads(adopted.split(" | ")[2]) == decided["changes"]
+    # the planning pass read the registry and wrote nothing to it
+    assert len(list(env.rt.registry.iter_records(MetaDecision))) == n_decisions
+    assert all(r.gen == 0 for r in env.rt.registry.iter_records(MetaTrialResult))
+
+
+def _subrun_with_candidate(env: "Env", plan: dict, t: dict, trained: Usage) -> str:
+    """The sub-run of trial `t` as it is after BUILD: a candidate (the base weights, so that the fake
+    replicas serve it) and `trained` in its ledger. Returns the candidate's id."""
+    name, _ = pm.prepare_trial(env.rt, plan["gen"], t["trial_id"])
+    sub = env.tmp / "pipeline" / name
+    reg = Registry(sub)
+    try:
+        ck = Checkpoint(ckpt_id=f"g0000-{t['trial_id'][:12]}", parent_id=env.base, track=Track.a, adapter_hash=None,
+                        master_hash="m", served_hash="s", strategy_id=t["spec_id"], train_budget_gpu_s=trained.gpu_s,
+                        distill_kind="self")
+        Lineage(reg).register_candidate(ck, 0, reason="built in generation 0 (test)")
+    finally:
+        reg.close()
+    (gen_dir(sub, 0) / "run_log.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (gen_dir(sub, 0) / "run_log.jsonl").write_text(json.dumps({"event": "generation_end", "status": "paused"}) + "\n")
+    BudgetLedger(gen_dir(sub, 0) / "budget.jsonl").append("TRAIN", "t", trained)
+    return ck.ckpt_id
+
+
+def test_the_meta_dev_evaluation_is_paid_from_the_trial_budget(tmp_path):
+    """Review 4810501643: the evaluation of a trial ran outside its budget and its cost never reached
+    the generation."""
+    env = Env(tmp_path, [*META_ON, "strategy.meta.dev_items_per_template=1"])
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    per = plan["per_trial"]["gpu_s"]
+    tasks = generate("meta_dev", plan["dev"]["seed"], 1)
+    env.dev = {task.task_id: task.verifier_spec["answer"] for task in tasks}
+    n = pm.dev_requests(plan["dev"])
+    assert n == len(tasks) >= 4
+    finish_meta_trials(env.root, 1, lambda t: 0.5)  # stand-ins; three trials are collected for real below
+    a, b, c = plan["trials"][:3]
+    for t in (a, b, c):
+        for f in ("status.json", "results.jsonl"):
+            (pm.trial_dir(env.root, 1, t["trial_id"]) / f).unlink()
+
+    # a: training left room; the evaluation is paid from the rest and is part of what the trial spent
+    _subrun_with_candidate(env, plan, a, Usage(10.0, 100))
+    calls = len(env.pool.calls)
+    st = pm.collect_trial(env.rt, 1, a["trial_id"])
+    assert st["ok"] and len(env.pool.calls) == calls + n
+    # the fake replicas: 0.25 GPU-seconds and 40 tokens a request
+    assert st["eval_spent"]["gpu_s"] == pytest.approx(0.25 * n) and st["eval_spent"]["tokens"] == 40 * n
+    assert st["spent"]["gpu_s"] == pytest.approx(10.0 + 0.25 * n) and st["spent"]["tokens"] == 100 + 40 * n
+    assert pm.collect_trial(env.rt, 1, a["trial_id"]) == st and len(env.pool.calls) == calls + n  # kept, not paid twice
+
+    # b: training used the whole trial budget; no evaluation is started
+    _subrun_with_candidate(env, plan, b, Usage(per, 0))
+    calls = len(env.pool.calls)
+    st = pm.collect_trial(env.rt, 1, b["trial_id"])
+    assert not st["ok"] and st["error"] == "budget_exceeded" and "left nothing" in st["detail"]
+    assert len(env.pool.calls) == calls and st["eval_spent"] == {"gpu_s": 0.0, "tokens": 0}
+    assert not (pm.trial_dir(env.root, 1, b["trial_id"]) / "results.jsonl").exists()
+
+    # c: the evaluation runs out on the way; what it used is spent all the same, nothing is kept
+    left = 0.25 * (n // 2) + 0.1
+    _subrun_with_candidate(env, plan, c, Usage(per - left, 0))
+    st = pm.collect_trial(env.rt, 1, c["trial_id"])
+    assert not st["ok"] and st["error"] == "budget_exceeded" and "ran out" in st["detail"]
+    assert st["eval_spent"]["gpu_s"] == pytest.approx(0.25 * (n // 2 + 1))  # the request that passed the limit counts
+    assert st["spent"]["gpu_s"] == pytest.approx(per - left + 0.25 * (n // 2 + 1)) and st["spent"]["gpu_s"] > per
+    assert not (pm.trial_dir(env.root, 1, c["trial_id"]) / "results.jsonl").exists()
+    assert pm.meta_state(env.root, 1)["state"] == "ready"
+
+    # META charges the generation what the trials spent, their evaluations included
+    ctx = env.ctx()
+    env.meta(ctx)
+    spent = [pm.trial_status(env.root, 1, t["trial_id"])["spent"]["gpu_s"] for t in plan["trials"]]
+    assert ctx.budget.spent.gpu_s == pytest.approx(sum(spent))
+    dec = json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())
+    assert dec["n_trials_ok"] == len(plan["trials"]) - 2  # b and c failed: their candidates were dropped
+
+
+def test_a_trial_keeps_back_what_its_meta_dev_evaluation_may_cost(tmp_path):
+    env = Env(tmp_path, [*META_ON, "strategy.meta.dev_items_per_template=1", "budgets.generation.tokens=100000000"])
+    # STUDENT of this generation measured 0.0005 GPU-seconds per output token
+    BudgetLedger(gen_dir(env.root, 1) / "budget.jsonl").append("STUDENT", "s", Usage(50.0, 100_000))
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    n = pm.dev_requests(plan["dev"])
+    # the worst case: every request at the output cap (inference.standard.max_tokens=1000)
+    assert plan["dev_reserve"] == {"gpu_s": pytest.approx(n * 1000 * 0.0005), "tokens": n * 1000}
+    for t in plan["trials"]:
+        cfg, _ = load_config(pm.trial_dir(env.root, 1, t["trial_id"]) / "config" / "base.yaml")
+        assert cfg.budgets.generation.gpu_s == pytest.approx(plan["per_trial"]["gpu_s"] - plan["dev_reserve"]["gpu_s"])
+        assert cfg.budgets.generation.tokens == plan["per_trial"]["tokens"] - plan["dev_reserve"]["tokens"]
+    # never more than half of a trial: it must still be able to train
+    assert pm.dev_reserve(env.rt, 1, plan["dev"], pm.Budget(1.0, 10)) == pm.Budget(0.5, 5)
+    assert pm.dev_reserve(env.rt, 1, plan["dev"], pm.Budget(None, None)).tokens is None
+
+
 # ---------------------------------------------------------------------------- sub-runs
 
 def test_a_trial_runs_as_a_sub_run_and_is_collected_on_meta_dev(tmp_path):
@@ -441,6 +571,10 @@ def test_a_trial_runs_as_a_sub_run_and_is_collected_on_meta_dev(tmp_path):
     assert status["spent"]["tokens"] > 0 and status["run_status"] == "paused"
     results = load_results((pm.trial_dir(env.root, 1, t["trial_id"]) / "results.jsonl").read_bytes())
     assert {r.task_id for r in results} == set(env.dev) and 0 < sum(r.correct for r in results) < len(results)
+    # the evaluation is part of what the trial spent, in the sub-run's ledger
+    ledger = BudgetLedger(gen_dir(tmp_path / "pipeline" / name, 0) / "budget.jsonl").by_state()
+    assert status["eval_spent"] == {"gpu_s": ledger[pm.DEV_STATE].gpu_s, "tokens": sum(r.out_tokens for r in results)}
+    assert status["spent"]["tokens"] == sum(u.tokens for u in ledger.values()) > status["eval_spent"]["tokens"] > 0
     assert pm.meta_state(env.root, 1)["trials"][0]["status"] == "ok"
     n = len(env.pool.calls)
     assert pm.collect_trial(env.rt, 1, t["trial_id"]) == status and len(env.pool.calls) == n  # results are kept

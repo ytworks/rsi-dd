@@ -133,7 +133,7 @@ def test_track_b_arms_carry_their_settings():
                     "configs/track_b.yaml", "--set", "strategy.train.params.loss=loop_sd", "--set",
                     "strategy.select.min_experiences=1", "--set", "track_b.teacher_passes=3", "--set",
                     "strategy.train.params.rounds=3"]]
-    assert len(cli.experiment_commands(e5)) == 9
+    assert len(cli.experiment_commands(e5)) == 3 * len(e5.all_arms())  # one run per arm and seed; no common evaluation
     e1 = load_experiment("E1")
     for name in ("passes", "passes-k4", "passes5", "loopcd", "loopcd-w0.5", "loopcd-w2.0"):
         (cmd,) = cli.experiment_commands(e1, name, seeds=1)
@@ -149,7 +149,8 @@ def test_budgets_follow_the_plan():
     assert [load_experiment(e).phase for e in IDS[:-1]] == [1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 7]
 
 
-def test_ablation_matrix_is_generated():
+def test_ablation_matrix_is_generated(monkeypatch):
+    monkeypatch.setenv("RSI_EVAL_REPLICA_URLS", "http://e:9/v1")  # the ablation is formal (its arms evaluate in the box)
     spec = load_experiment("ablation")
     arms = spec.all_arms()
     assert spec.arms == {} and list(arms)[:6] == ["full", "minus-curriculum", "minus-selection", "minus-reviser",
@@ -163,7 +164,9 @@ def test_ablation_matrix_is_generated():
     assert arms["minus-curriculum"].overrides == ("strategy.curriculum.params.adaptive_difficulty=false",)
     # the final configuration is the experiment's own overrides; an arm's come after them and win
     assert spec.arm_overrides("full") == spec.overrides and spec.arm_overrides("minus-reviser")[-1] == "strategy.train.params.loss=sft"
-    assert not any(a.needs for a in arms.values()) and len(cli.experiment_commands(spec, seeds=1)) == 13
+    assert "eval.isolation.enabled=true" in spec.overrides
+    # the eval box's lock check, 13 arms, then the common evaluation of their candidates (rsi.eval.compare)
+    assert not any(a.needs for a in arms.values()) and len(cli.experiment_commands(spec, seeds=1)) == 15
     # needs are inherited: by the component arms from the matrix, by a cell from the factors that are on
     data = spec.model_dump(mode="json")
     data["ablation"]["needs"] = ["the final configuration"]
@@ -176,29 +179,35 @@ def test_ablation_matrix_is_generated():
 
 def test_commands_of_an_experiment(monkeypatch):
     monkeypatch.setenv("RSI_REPLICA_URLS", "http://h:1/v1")
+    # E2-E4, E6, E7 and the ablation are formal like E8 and E9: their arms evaluate in the eval box
+    monkeypatch.setenv("RSI_EVAL_REPLICA_URLS", "http://e:9/v1")
+    box = ["--set", "eval.isolation.enabled=true"]
+    pin = ["--set", 'eval.isolation.replica_urls=["http://e:9/v1"]']
     e2 = load_experiment("E2")
     cmds = cli.experiment_commands(e2, "n8000")
-    assert cmds == [["host", "scripts/run_generation.sh", "--gen", str(s), "--run", f"E2-n8000-s{s}", "--set",
-                     "strategy.curriculum.n_tasks=8000"] for s in range(3)]
-    assert len(cli.experiment_commands(e2)) == 12 and len(cli.experiment_commands(e2, seeds=1)) == 4  # every arm
-    (anyone,) = cli.experiment_commands(e2, "any-solution", seeds=1)
-    assert anyone[-2:] == ["--set", "strategy.select.params.target=any"]
+    assert cmds == [cli.FORMAL_PREFLIGHT] + [
+        ["host", "scripts/run_generation.sh", "--gen", str(s), "--run", f"E2-n8000-s{s}", *box, "--set",
+         "strategy.curriculum.n_tasks=8000", *pin] for s in range(3)]
+    # the lock check, every arm, then the common evaluation
+    assert len(cli.experiment_commands(e2)) == 14 and len(cli.experiment_commands(e2, seeds=1)) == 6
+    (_, anyone) = cli.experiment_commands(e2, "any-solution", seeds=1)
+    assert anyone[-4:-2] == ["--set", "strategy.select.params.target=any"]
     blocked = e2.model_copy(update={"arms": {"only": e2.arms["any-solution"].model_copy(
         update={"control": True, "needs": ("something SELECT lacks",)})}})
     with pytest.raises(NotImplementedError, match="something SELECT lacks"):
         cli.experiment_commands(blocked, "only")
     with pytest.raises(NotImplementedError, match="no arm"):
         cli.experiment_commands(blocked)
-    e4 = cli.experiment_commands(load_experiment("E4"), "two-phase", seeds=1)[0]
+    e4 = cli.experiment_commands(load_experiment("E4"), "two-phase", seeds=1)[-1]
     assert "strategy.train.params.loss=srt_then_opsd" in e4
-    e7 = cli.experiment_commands(load_experiment("E7"), "random-0.5", seeds=1)[0]
+    e7 = cli.experiment_commands(load_experiment("E7"), "random-0.5", seeds=1)[-1]
     assert "strategy.select.params.gradient_mode=random" in e7 and "strategy.select.params.fraction=0.5" in e7
     e10 = cli.experiment_commands(load_experiment("E10"), "edit-k8-r4", seeds=2)
     assert e10 == [["host", "scripts/run_selfwrite.sh", "--run", f"E10-edit-k8-r4-s{s}", "--urls", "http://h:1/v1",
                     "--candidates", "8", "--max-rank", "4"] for s in (0, 1)]
     e3 = cli.experiment_commands(load_experiment("E3"), seeds=1)
-    assert len(e3) == 7  # every arm, the JSD one included
-    (jsd,) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
+    assert len(e3) == 9  # the lock check, every arm (the JSD one included), the common evaluation
+    (_, jsd) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
     assert jsd in e3 and "strategy.train.params.opsd.divergence=jsd" in jsd
     with pytest.raises(ConfigError, match="no arm"):
         cli.experiment_commands(e2, "nope")
@@ -207,9 +216,11 @@ def test_commands_of_an_experiment(monkeypatch):
     assert e1[7] == "VERIFY" and "strategy.teacher.params.l2_samples=8" in e1
     e0 = cli.experiment_commands(load_experiment("E0"), "public")
     assert e0 == [["dev", "python", "scripts/run_public_bench.py", "--base", "http://h:1/v1", "--half", "gate",
-                   "--effort", "0.7", "--out", "/data/runs/E0-public-s0"]]
+                   "--out", "/data/runs/E0-public-s0"]]  # C_std: inference.standard of configs/base.yaml
+    monkeypatch.setenv("RSI_EVAL_REPLICA_URLS", "http://e:9/v1")  # E8 is formal (tests/unit/test_formal_experiments.py)
     e8 = cli.experiment_commands(load_experiment("E8"))
-    assert e8[0][:6] == ["host", "scripts/run_lineage.sh", "--run", "E8-lineage", "--gens", "6"]
+    assert e8[0] == cli.FORMAL_PREFLIGHT
+    assert e8[1][:6] == ["host", "scripts/run_lineage.sh", "--run", "E8-lineage", "--gens", "6"]
     assert ["host", "scripts/experiments/l2_improver.sh", "--run", "E8-lineage", "--gens", "0 3 6", "--seeds", "3"] in e8
 
 

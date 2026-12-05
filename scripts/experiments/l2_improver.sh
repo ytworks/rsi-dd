@@ -2,7 +2,10 @@
 # L2b, improver ability I(g) with the matched-data control (docs/PLAN.md §4.9).
 #
 # For every generation g in --gens (PLAN: 0 3 6) and every training seed s (PLAN: 3), with the
-# strategy fixed at the generation-0 strategy and a fresh M_0 as the student that is trained:
+# strategy fixed at the generation-0 strategy and a fresh M_0 as the student that is trained.
+# M_g is the checkpoint generation g starts from (`gen:g`); after `run_lineage.sh --gens 6`
+# (generations 0 .. 5) M_6 is what generation 5 left in force - its candidate if promoted, else
+# its parent - resolved from the lineage although generation 6 never started.
 #
 #   improver  <run>.l2b-g<G>-s<S>-imp   M_g proposes the tasks and teaches (role overrides
 #             `roles.proposer` / `roles.teacher`); PROPOSE .. BUILD inside --budget-gpu-s
@@ -33,6 +36,7 @@ while [[ $# -gt 0 ]]; do
 done
 l2_parse ${args[@]+"${args[@]}"}
 [[ "$MAX_MULT" =~ ^[1-9][0-9]*$ ]] || l2_die "bad --max-mult"
+l2_plan l2b
 
 # train_fixed SUB SEED EXAMPLES: TRAIN on a fixed example file; the stage may hand over between containers (status 75)
 train_fixed() {

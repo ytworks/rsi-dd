@@ -96,6 +96,21 @@ class Lineage:
         stack = self.promoted_history(track)
         return stack[-1] if stack else None
 
+    def current_after(self, track: Track, gen: int) -> str | None:
+        """The current checkpoint once the events of generations <= `gen` are applied: what
+        generation `gen` left in force (its promotion, or its parent when it was rejected or
+        produced no candidate; a later rollback of one of those generations included). Events of
+        later generations are ignored, so the answer does not move when the lineage goes on."""
+        stack: list[str] = []
+        for e in self.events(track):
+            if e.gen > gen:
+                continue
+            if e.kind == LineageEventKind.promoted:
+                stack.append(e.ckpt_id)
+            elif e.kind == LineageEventKind.rolled_back and e.ckpt_id in stack:
+                stack.remove(e.ckpt_id)
+        return stack[-1] if stack else None
+
     def parent(self, ckpt_id: str) -> str | None:
         return self.checkpoint(ckpt_id).parent_id
 

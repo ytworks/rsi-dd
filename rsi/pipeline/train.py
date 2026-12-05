@@ -14,6 +14,7 @@ the unchanged base. What is trained is chosen by the strategy:
                        it, by its final reply
         opsd           on-policy rounds of `rsi.train.opsd.train_opsd`; the teacher is the
                        adapter the generation started from, shown the verified solution
+                       (or, with `teacher_sync_steps`, a copy of the student refreshed at that interval)
         sft_then_opsd  sft, then the opsd rounds from its result
         srt_then_opsd  SD-Zero in two phases: srt, then the opsd rounds from its result (the teacher
                        of the rounds is still the adapter the generation started from). A strategy
@@ -23,6 +24,12 @@ the unchanged base. What is trained is chosen by the strategy:
     train.params.rank | lora_rank  LoRA rank of a new adapter (an adapter that is continued keeps its rank)
     train.params.<train_sft args>  `PASS_THROUGH`, for the sft / srt phase
     train.params.rounds (3), steps_per_round (200), top_k (256)     the on-policy rounds
+    train.params.teacher_sync_steps (none)  OPSD rounds only: every this many optimiser updates the
+                                   teacher becomes the student as it is then (SD-Zero's teacher sync;
+                                   PLAN §8 E4). The teacher of the first round is the adapter the
+                                   rounds start from (after an sft / srt phase: that phase's result).
+                                   A multiple of steps_per_round, so a sync falls between two rounds.
+                                   Unset: the teacher stays the adapter the generation started from
     train.params.rollouts_per_task (opsd 1, grpo 4), lambda_len (0.1), privileged_reasoning (false),
                  teacher_cache (false)
     train.params.opsd / grpo       further keyword arguments of that trainer, e.g. {max_output_tokens: 4096};
@@ -68,7 +75,8 @@ container that can do it; a completed one is never repeated:
                            the STUDENT stage sampled with, that stage's samples are used and
                            nothing is requested. Samples that cannot become records are counted
                            by reason (`left_out`) and named in the notes.
-    rN.train      [train]  `steps_per_round` updates from the current adapter. A GRPO round in
+    rN.train      [train]  `steps_per_round` updates from the current adapter (OPSD: against the
+                           round's teacher, recorded per round in train_record.json). A GRPO round in
                            which every task's samples have the same reward has nothing to learn
                            from and is skipped; the next round samples again.
     rN.probe      [dev]    accuracy of the round's adapter on procedural dev-split tasks (never
@@ -179,6 +187,7 @@ class TrainSettings:
     rank: int | None  # of a new adapter; None: the trainer's default
     rounds: int
     steps_per_round: int
+    teacher_sync_steps: int | None  # None: the OPSD teacher is the generation's starting adapter throughout
     top_k: int | None
     patience: int
     rollouts_per_task: int
@@ -214,10 +223,19 @@ class TrainSettings:
         top_k = t.get("top_k", WHITELIST["train.top_k"].default)
         if top_k is not None:
             top_k = _param("train", t, "top_k", int, top_k, 1)
+        steps = _param("train", t, "steps_per_round", int, WHITELIST["train.steps_per_round"].default, 1)
+        sync = None if t.get("teacher_sync_steps") is None else _param("train", t, "teacher_sync_steps", int, None, 1)
+        if sync is not None:
+            if ROUND_TRAINER.get(loss) != "opsd":
+                raise StageFailure(f"strategy train.params.teacher_sync_steps: only OPSD rounds have a teacher to "
+                                   f"sync, and loss {loss!r} has none")
+            if sync % steps:
+                raise StageFailure(f"strategy train.params.teacher_sync_steps ({sync}) must be a multiple of "
+                                   f"steps_per_round ({steps}): the teacher is refreshed between rounds")
         return cls(
             loss=loss, rank=next(iter(ranks), None),
             rounds=_param("train", t, "rounds", int, WHITELIST["train.rounds"].default, 1),
-            steps_per_round=_param("train", t, "steps_per_round", int, WHITELIST["train.steps_per_round"].default, 1),
+            steps_per_round=steps, teacher_sync_steps=sync,
             top_k=top_k, patience=_param("stop", stop, "patience", int, WHITELIST["stop.patience"].default, 1),
             rollouts_per_task=_param("train", t, "rollouts_per_task", int, 4 if loss == "grpo" else 1, 1),
             lambda_len=_param("train", t, "lambda_len", float, 0.1, 0.0),
@@ -899,7 +917,8 @@ class _Execution:
         return res
 
     def _round_train(self, r: int, kind: str, roll: Mapping[str, Any], current: _Adapter | None,
-                     start: _Adapter | None) -> dict:
+                     teacher: _Adapter | None) -> dict:
+        """`teacher`: the OPSD teacher's weights for this round (None: the base model)."""
         cfg, ctx = self.cfg, self.ctx
 
         def fn() -> dict:
@@ -907,7 +926,7 @@ class _Execution:
             lr = float(kw.pop("lr")) * self.inp.lr_scale if "lr" in kw else self.inp.learning_rate
             if kind == "opsd":
                 kw.setdefault("top_k", cfg.top_k)
-                kw["teacher_adapter"] = None if start is None else start.peft  # the frozen weights of generation g
+                kw["teacher_adapter"] = None if teacher is None else teacher.peft
                 if cfg.teacher_cache:
                     kw["teacher_cache_dir"] = ctx.work_dir / "teacher_cache"
             try:
@@ -944,6 +963,13 @@ class _Execution:
         candidates: list[_Adapter] = []  # what the stage may return, with one probe score each when probing
         scores: list[float] = []
         info: dict[str, Any] = {"trainer": kind, "rounds": [], "stopped": "all rounds done"}
+        # OPSD's teacher: the frozen weights of generation g, or (teacher_sync_steps) the student as it
+        # was at the last sync point; the count of updates is a function of the recorded rounds, so a
+        # resumed stage reconstructs the same teacher for every round.
+        sync = cfg.teacher_sync_steps if kind == "opsd" else None
+        teacher, updates = (start if sync is None else current), 0
+        if sync is not None:
+            info["teacher_sync_steps"] = sync
         if phases:  # the sft phase's adapter is a result too
             candidates.append(current)
             if probing:
@@ -958,7 +984,7 @@ class _Execution:
             elif roll["mixed_groups"] == 0:
                 why = "every task's samples have the same reward"
             else:
-                m = self._round_train(r, kind, roll, current, start)
+                m = self._round_train(r, kind, roll, current, teacher)
                 why = m.get("no_signal")
             if why is not None:  # not a failure: the round is skipped and the next one samples again
                 skipped = True
@@ -966,7 +992,12 @@ class _Execution:
                 continue
             current = self._trained(f"r{r}", m, self.ctx.work_dir / "rounds" / f"r{r}" / "train", phases)
             candidates.append(current)
-            info["rounds"].append({"round": r, "rollouts": dict(roll), "adapter_hash": current.sha})
+            info["rounds"].append({"round": r, "rollouts": dict(roll), "adapter_hash": current.sha,
+                                   **({"teacher_adapter": None if teacher is None else teacher.sha}
+                                      if kind == "opsd" else {})})
+            updates += cfg.steps_per_round
+            if sync is not None and updates % sync == 0:
+                teacher = current
             if probing:
                 scores.append(self._probe(r, current, start))
                 if ro.stop_after(scores, cfg.patience):

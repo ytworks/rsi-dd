@@ -10,16 +10,21 @@
 #                                                   starting from the model the next generation trains
 #   2. run_generation.sh --gen 0 --run <sub-run> --config <trial config> --until BUILD
 #                                                   PROPOSE .. TRAIN .. BUILD with the candidate
-#                                                   strategy inside the trial's budget; no gate
-#   3. dev container    rsi.pipeline.meta collect   the trained adapter on the meta_dev split;
-#                                                   per-item results and a status file under
+#                                                   strategy inside the trial's budget less a
+#                                                   reserve for step 3; no gate
+#   3. dev container    rsi.pipeline.meta collect   the trained adapter on the meta_dev split,
+#                                                   paid from what the trial's budget has left
+#                                                   (written to the sub-run's ledger, so META
+#                                                   charges it to the generation); per-item
+#                                                   results and a status file under
 #                                                   <data root>/pipeline/<run>/meta/gen_NNNN/trials/<trial>/
 #
 # and afterwards the generation is run again, so that META reads the results and decides
 # (scripts/run_lineage.sh does that; by hand: scripts/run_generation.sh --gen N --run NAME ...).
 #
 # A trial whose sub-run ends without an adapter because it ran out of budget, selected too few
-# experiences or diverged is recorded as failed: its candidate is dropped (PLAN §5). A sub-run
+# experiences or diverged, or whose evaluation finds no budget left or runs out of it, is recorded
+# as failed: its candidate is dropped (PLAN §5). A sub-run
 # that ends as `failed` (a server was down, a build broke) stops this script instead: fix the
 # cause and run it again, or pass --accept-failed to drop that trial too. Trials run one after
 # the other on the same replicas as the generation (two runs would unload each other's adapters).

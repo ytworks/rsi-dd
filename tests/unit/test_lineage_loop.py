@@ -141,6 +141,76 @@ def test_generation_with_meta_trials_through_the_cli(rsi, monkeypatch, tmp_path)
     assert "META decided: adopted a model proposal" in out
 
 
+def _meta_runtime(rsi):
+    """rsi.pipeline.meta's view of the run the `rsi` fixture drives (its first configuration)."""
+    conf = derive(BASE, rsi.root.parent / "conf0", ["budgets.generation.gpu_s=null", "budgets.stages={}"])
+    return pm._open(str(conf), str(rsi.root))
+
+
+def test_the_generation_after_the_last_resolves_from_the_lineage_when_it_was_rejected(rsi, monkeypatch):
+    """Review 4810501648: after `run_lineage.sh --gens 6` (generations 0 .. 5) the L2 drivers ask for
+    `gen:6` - M_6 for I(6) and the sixth branch point of L2c - and generation 6 was never started."""
+    # 0 .. 2 promoted, 3 .. 5 rejected: the third rejection forces META of generation 5 to change the strategy
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"promote": {"3": False, "4": False, "5": False, "default": True}}))
+    for g in range(5):
+        assert rsi("run", "--gen", str(g))[0] == 0
+    assert rsi("run", "--gen", "5", "--until", "VERIFY")[0] == 0
+    rt, strategy = _meta_runtime(rsi)
+    try:
+        with pytest.raises(LookupError, match="generation 5 is not over"):
+            pm.resolve_ckpt(rt, "gen:6")
+        with pytest.raises(LookupError, match="not over"):
+            pm.resolve_strategy(rt, "gen:6", strategy)
+    finally:
+        rt.registry.close()
+    assert rsi("run", "--gen", "5")[0] == 0 and nxt(rsi) == "run 6 6"
+    rt, strategy = _meta_runtime(rsi)
+    try:
+        m5 = read_manifest(rsi.root, 5)
+        assert rt.lineage.status(pm.resolve_ckpt(rt, "cand:5")).value == "rejected"
+        m6 = pm.resolve_ckpt(rt, "gen:6")  # the rejected candidate's parent stays in force
+        assert m6 == m5.parent_ckpt == pm.resolve_ckpt(rt, "after:5") == pm.resolve_ckpt(rt, "after:4")
+        s6 = pm.resolve_strategy(rt, "gen:6", strategy)
+        assert s6.strategy_id != m5.strategy_id and s6.parent_id == m5.strategy_id  # the forced META's choice
+        for bad in ("gen:7", "after:6"):
+            with pytest.raises(LookupError, match="never started"):
+                pm.resolve_ckpt(rt, bad)
+    finally:
+        rt.registry.close()
+    # what generation 6 really starts from is what was resolved before it existed
+    assert rsi("run", "--gen", "6", "--until", "ANALYZE")[0] == 0
+    m = read_manifest(rsi.root, 6)
+    assert (m.parent_ckpt, m.strategy_id) == (m6, s6.strategy_id)
+    rt, strategy = _meta_runtime(rsi)
+    try:
+        assert pm.resolve_ckpt(rt, "gen:6") == pm.resolve_ckpt(rt, "after:5") == m6
+    finally:
+        rt.registry.close()
+
+
+def test_the_generation_after_the_last_resolves_from_the_lineage_when_it_was_promoted(rsi):
+    for g in range(6):
+        assert rsi("run", "--gen", str(g))[0] == 0
+    rt, strategy = _meta_runtime(rsi)
+    try:
+        cand5 = pm.resolve_ckpt(rt, "cand:5")
+        assert rt.lineage.status(cand5).value == "promoted"
+        assert pm.resolve_ckpt(rt, "gen:6") == pm.resolve_ckpt(rt, "after:5") == cand5 == rt.lineage.current(Track.a)
+        assert pm.resolve_ckpt(rt, "after:4") == read_manifest(rsi.root, 5).parent_ckpt != cand5
+        assert pm.resolve_strategy(rt, "gen:6", strategy).strategy_id == read_manifest(rsi.root, 5).strategy_id
+    finally:
+        rt.registry.close()
+    # a rollback of generation 5's promotion: generation 6 would start from M_5 again
+    assert rsi("rollback", "--reason", "drill")[0] == 0
+    rt, _ = _meta_runtime(rsi)
+    try:
+        assert pm.resolve_ckpt(rt, "gen:6") == read_manifest(rsi.root, 5).parent_ckpt
+    finally:
+        rt.registry.close()
+    assert rsi("run", "--gen", "6", "--until", "ANALYZE")[0] == 0
+    assert read_manifest(rsi.root, 6).parent_ckpt == read_manifest(rsi.root, 5).parent_ckpt
+
+
 def test_import_chain_copies_a_checkpoint_and_its_ancestors(tmp_path):
     def ck(i, parent):
         return Checkpoint(ckpt_id=f"c{i}", parent_id=parent, track=Track.a, adapter_hash=None if i == 0 else f"{i:064x}",
@@ -228,11 +298,13 @@ def test_run_meta_trials_dry_run():
 def test_l2_drivers_dry_run():
     code, _, err = sh("scripts/experiments/l2_self_gain.sh", "--run", "t1", "--gens", "0 2", "--budget-gpu-s", "100", "--dry-run")
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 2 * 3 + 1
-    assert "branch --to-run t1.l2a-g2-s0 --current gen:2 --strategy gen:2 --budget-gpu-s 100" in lines[3]
-    assert "scripts/run_generation.sh --gen 0 --run t1.l2a-g2-s0 --config /data/pipeline/t1.l2a-g2-s0/branch/base.yaml --until BUILD" in lines[4]
-    assert "eval --model before=current --model after=candidate --split gate --seed 20261207" in lines[5]
-    assert "--out-dir /data/pipeline/t1/l2/l2a/g2/s0" in lines[5] and "rsi.eval.l2 report --run-root /data/pipeline/t1" in lines[6]
+    assert code == 0 and len(lines) == 1 + 2 * 3 + 1
+    # the plan is recorded before any sub-run starts
+    assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2a --gens 0\\ 2 --seeds 1 --controls ''" in lines[0]
+    assert "branch --to-run t1.l2a-g2-s0 --current gen:2 --strategy gen:2 --budget-gpu-s 100" in lines[4]
+    assert "scripts/run_generation.sh --gen 0 --run t1.l2a-g2-s0 --config /data/pipeline/t1.l2a-g2-s0/branch/base.yaml --until BUILD" in lines[5]
+    assert "eval --model before=current --model after=candidate --split gate --seed 20261207" in lines[6]
+    assert "--out-dir /data/pipeline/t1/l2/l2a/g2/s0" in lines[6] and "rsi.eval.l2 report --run-root /data/pipeline/t1" in lines[7]
 
     code, _, err = sh("scripts/experiments/l2_improver.sh", "--run", "t1", "--gens", "3", "--seeds", "2", "--max-mult", "1", "--dry-run")
     text = "\n".join(ln for ln in err.splitlines() if ln.startswith("DRY:"))
@@ -244,32 +316,65 @@ def test_l2_drivers_dry_run():
     assert "match --target-root /data/pipeline/t1.l2b-g3-s1-imp --pool-root /data/pipeline/t1.l2b-g3-s1-ctl1 --gen 1" in text
     assert "train python -m rsi.pipeline.meta" in text and "train-fixed --examples /data/pipeline/t1.l2b-g3-s1-ctl1/fixed/matched.jsonl --gen 1" in text
     assert "build-fixed --gen 1" in text and "eval --model control=cand:1" in text and "--model base=current --model improver=candidate" in text
+    assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2b --gens 3 --seeds 2" in text
+    # I(6): generation 6 of a six-generation lineage is resolved from the lineage (rsi.pipeline.meta.resolve_ckpt)
+    code, _, err = sh("scripts/experiments/l2_improver.sh", "--run", "t1", "--seeds", "1", "--max-mult", "1", "--dry-run")
+    assert code == 0 and "--role proposer=gen:6 --role teacher=gen:6" in err
 
     code, _, err = sh("scripts/experiments/l2_branch.sh", "--run", "t1", "--gens", "0 4", "--seeds", "1", "--dry-run")
     text = "\n".join(ln for ln in err.splitlines() if ln.startswith("DRY:"))
     assert code == 0 and text.count("scripts/run_generation.sh") == 6
+    # branch point 0 is recorded as a same-condition control, 4 as a judged branch point
+    assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2c --gens 4 --seeds 1 --controls 0" in text
     assert "branch --to-run t1.l2c-g4-s0-evolved --current gen:4 --strategy gen:4 --charge-meta-of 3 --budget-gpu-s 90000" in text
     assert "branch --to-run t1.l2c-g0-s0-evolved --current gen:0 --strategy gen:0 --budget-gpu-s 90000" in text
     assert "branch --to-run t1.l2c-g4-s0-random --current gen:4 --strategy random:4" in text
     assert "eval --model gen0=candidate" in text and "--out-dir /data/pipeline/t1/l2/l2c/g4/s0" in text
+    assert "same-condition control" in err
     assert sh("scripts/experiments/l2_branch.sh", "--run", "t1", "--gens", "x", "--dry-run")[0] == 64
+    # by default the six branch points after a strategy update, g = 1 .. 6, two seeds; the evolved arm of
+    # g is the strategy META of g-1 chose, and META of g-1 is charged to it
+    code, _, err = sh("scripts/experiments/l2_branch.sh", "--run", "t1", "--dry-run")
+    text = "\n".join(ln for ln in err.splitlines() if ln.startswith("DRY:"))
+    assert code == 0 and text.count("scripts/run_generation.sh") == 6 * 2 * 3
+    assert "--measure l2c --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6 --seeds 2 --controls ''" in text and "l2c-g0-" not in text
+    assert "branch --to-run t1.l2c-g6-s1-evolved --current gen:6 --strategy gen:6 --charge-meta-of 5" in text
+    assert "branch --to-run t1.l2c-g1-s0-evolved --current gen:1 --strategy gen:1 --charge-meta-of 0" in text
 
 
 def test_run_experiment_dry_run():
-    code, out, err = sh("scripts/run_experiment.sh", "E9", "--dry-run", env={"RSI_REPLICA_URLS": ""})
+    # E9 is formal: without evaluation replicas of its own it is refused before anything is printed or run
+    code, out, err = sh("scripts/run_experiment.sh", "E9", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": ""})
+    assert code != 0 and "is formal" in err and "no evaluation replicas" in err and "DRY" not in err
+    code, out, err = sh("scripts/run_experiment.sh", "E9", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 3
-    assert lines[0].startswith("DRY: scripts/run_lineage.sh --run E9-evolving --gens 6 --set strategy.meta.enabled=true")
-    assert lines[2].startswith("DRY: scripts/experiments/l2_branch.sh --run E9-evolving")
-    code, out, err = sh("scripts/run_experiment.sh", "E2", "--arm", "n1000", "--seeds", "2", "--dry-run")
+    assert code == 0 and len(lines) == 4
+    assert lines[0] == "DRY: scripts/eval_isolation.sh probe"  # the eval box is locked, or nothing starts
+    assert lines[1].startswith("DRY: scripts/run_lineage.sh --run E9-evolving --gens 6 --set eval.isolation.enabled=true "
+                               "--set strategy.meta.enabled=true")
+    assert "eval.isolation.replica_urls=" in lines[1] and "http://e:9/v1" in lines[1] and "http://e:9/v1" in lines[2]
+    assert lines[3].startswith("DRY: scripts/experiments/l2_branch.sh --run E9-evolving --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6")
+    assert "replica_urls" not in lines[3]  # the host arm runs no gate
+    # E2 is formal as well (its conclusion is the common evaluation of its arms): lock check, arms in the box
+    code, out, err = sh("scripts/run_experiment.sh", "E2", "--arm", "n1000", "--seeds", "2", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and lines == [
-        f"DRY: scripts/run_generation.sh --gen {s} --run E2-n1000-s{s} --set strategy.curriculum.n_tasks=1000 "
-        "--set strategy.select.min_experiences=125" for s in (0, 1)]
+    assert code == 0 and len(lines) == 3 and lines[0] == "DRY: scripts/eval_isolation.sh probe"
+    for s, line in zip((0, 1), lines[1:]):
+        assert line.startswith(f"DRY: scripts/run_generation.sh --gen {s} --run E2-n1000-s{s} --set "
+                               "eval.isolation.enabled=true --set strategy.curriculum.n_tasks=1000 "
+                               "--set strategy.select.min_experiences=125 --set eval.isolation.replica_urls=")
+    code, out, err = sh("scripts/run_experiment.sh", "E2", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
+    lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
+    assert code == 0 and lines[-1] == "DRY: scripts/experiments/common_eval.sh E2"  # last: the common evaluation
     code, out, err = sh("scripts/run_experiment.sh", "E0", "--arm", "effort-0.7", "--seeds", "1", "--dry-run",
                         env={"RSI_REPLICA_URLS": "http://h:1/v1"})
     assert code == 0 and "run --rm -T -e RSI_REPLICA_URLS=http://h:1/v1 dev python scripts/run_eval.py --base http://h:1/v1" in err
-    code, out, err = sh("scripts/run_experiment.sh", "E3", "--arm", "opsd-jsd", "--dry-run")
+    code, out, err = sh("scripts/run_experiment.sh", "E3", "--arm", "opsd-jsd", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     assert code == 0 and "strategy.train.params.opsd" in err
     code, out, err = sh("scripts/run_experiment.sh", "E3", "--list")
     assert code == 0 and "hypothesis:" in out and "NOT RUNNABLE YET" not in out

@@ -11,9 +11,15 @@
 #   l2_eval    SUB DIR LABEL=CKPT...   dev container: the checkpoints on the same gate-like items;
 #                              per-item results in DIR/<LABEL>.jsonl
 #
+#   l2_plan    MEASURE [CONTROLS]   dev container: record what the measure needs (--gens, --seeds; CONTROLS:
+#                              same-condition branch points) in /data/pipeline/<run>/l2/<measure>/plan.json,
+#                              before any sub-run starts. Merged with what was recorded: a later call for
+#                              a subset of the generations never lowers the requirement.
+#
 # Results go to /data/pipeline/<run>/l2/<measure>/g<G>/s<S>/; `python -m rsi.eval.l2 report
 # --run-root /data/pipeline/<run>` turns them into the measures that `rsi status` shows.
-# A sub-run that ends without a candidate leaves its seed incomplete; the report uses complete seeds.
+# A sub-run that ends without a candidate leaves its seed incomplete; the report uses complete seeds
+# and lists what the plan needs and is missing (E9's L2c judgement is `incomplete` until nothing is).
 
 RUN="${RSI_RUN:-main}"
 URLS="${RSI_REPLICA_URLS:-}"
@@ -118,6 +124,16 @@ l2_eval() {
   mapfile -t meta < <(l2_meta "$sub" "/data/pipeline/$sub/config/base.yaml")
   l2_in dev "$sub" "${meta[@]}" eval "${models[@]}" --split "$SPLIT" --seed "$((EVAL_SEED + g))" \
     --n-per-template "$N_PER_TEMPLATE" --inference-seeds "$INFERENCE_SEEDS" --out-dir "$dir" > /dev/null
+}
+
+# l2_plan MEASURE [CONTROLS]: record the plan; GENS without CONTROLS are the generations that are judged
+l2_plan() {
+  local measure="$1" controls="${2:-}" judged=() g
+  for g in $GENS; do
+    if [[ " $controls " != *" $g "* ]]; then judged+=("$g"); fi
+  done
+  l2_in dev "$RUN" python -m rsi.eval.l2 plan --dir "$L2_DIR" --measure "$measure" --gens "${judged[*]-}" \
+    --seeds "$SEEDS" --controls "$controls" > /dev/null
 }
 
 l2_report() {

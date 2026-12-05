@@ -2,28 +2,47 @@
 # L2c, branch-point trials (docs/PLAN.md §4.9): does the evolved strategy train better than the
 # generation-0 strategy, and better than a random-search strategy?
 #
-# For every branch point g in --gens (PLAN: the six generations 0 .. 5) and every training seed
-# s (PLAN: 2), three sub-runs start from M_g and train once inside the same budget
-# (PROPOSE .. BUILD, no gate):
+# Branch point g is M_g, the checkpoint generation g of the lineage starts from (`gen:g`; for the
+# generation after the last one, what that one left in force). The evolved strategy of branch
+# point g is S_g, the strategy generation g runs with: the one META of generation g-1 chose, from
+# trials it ran from this very M_g. So each branch point compares, on the model it was chosen for,
+# the strategy the immediately preceding META chose. A lineage of six generations (0 .. 5, each
+# with its META) gives the six branch points g = 1 .. 6, the default here; branch point 6 is the
+# model generation 5 left in force with the strategy META of generation 5 chose.
 #
-#   evolved  <run>.l2c-g<G>-s<S>-evolved   the strategy generation g ran with (what META made
-#            of it so far). What META of generation g-1 spent on its trials is taken off this
-#            arm's budget: the cost of evolving the strategy is part of its price.
+# Branch point 0 has no evolved strategy (S_0 is the generation-0 strategy): evolved and gen0 are
+# the same run there, and their difference is 0 by construction. Asked for (--gens "0 ..."), it is
+# run as a same-condition control - a check of how far two identical runs differ - which the report
+# shows under `same_condition` and never counts in the judgement.
+#
+# For every branch point g in --gens and every training seed s (PLAN: 2), three sub-runs start
+# from M_g and train once inside the same budget (PROPOSE .. BUILD, no gate):
+#
+#   evolved  <run>.l2c-g<G>-s<S>-evolved   S_g. What META of generation g-1 spent on its trials is
+#            taken off this arm's budget: the cost of evolving the strategy is part of its price.
 #   gen0     <run>.l2c-g<G>-s<S>-gen0      the strategy of generation 0
 #   random   <run>.l2c-g<G>-s<S>-random    a random-search strategy (uniform over the whitelist,
 #            seeded by g) on top of the generation-0 strategy
 #
-# The three trained models answer the same items. E9 succeeds when evolved - gen0 has a positive
-# lower bound at every branch point and evolved beats random over the branch points together
-# (rsi.eval.l2.branch_points).
+# The three trained models answer the same items. Before anything starts, the planned branch
+# points and seeds are recorded (<run>/l2/l2c/plan.json). E9 succeeds when evolved - gen0 has a
+# positive lower bound at every planned branch point and evolved beats random over them together
+# (rsi.eval.l2.branch_points); while any planned branch point lacks a seed of any arm the judgement
+# is `incomplete`.
 #
-# Usage: scripts/experiments/l2_branch.sh --run NAME [--gens "0 1 2 3 4 5"] [--seeds 2] [options]
+# Usage: scripts/experiments/l2_branch.sh --run NAME [--gens "1 2 3 4 5 6"] [--seeds 2] [options]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 L2_NAME=l2_branch
 source scripts/experiments/l2_common.sh
-GENS="0 1 2 3 4 5"; SEEDS=2
+GENS="1 2 3 4 5 6"; SEEDS=2
 l2_parse "$@"
+
+controls=""
+for g in $GENS; do
+  if [[ $g -eq 0 ]]; then controls=0; fi
+done
+l2_plan l2c "$controls"
 
 for g in $GENS; do
   for ((s = 0; s < SEEDS; s++)); do
@@ -34,7 +53,11 @@ for g in $GENS; do
         gen0) strategy=(--strategy gen:0) ;;
         random) strategy=(--strategy "random:$g") ;;
       esac
-      l2_log "branch point $g, seed $s, $arm: $sub"
+      if [[ $g -eq 0 ]]; then
+        l2_log "branch point 0 (same-condition control: S_0 is the generation-0 strategy), seed $s, $arm: $sub"
+      else
+        l2_log "branch point $g, seed $s, $arm: $sub"
+      fi
       l2_branch "$sub" --current "gen:$g" "${strategy[@]}" --budget-gpu-s "$BUDGET"
       if l2_drive "$sub" "$s"; then
         l2_eval "$sub" "$g" "$out" "$arm=candidate"

@@ -4,15 +4,19 @@ Level 2 measurements (§4.9) share with it.
 A strategy trial needs training, which cannot run in the container that runs META. META is
 therefore a procedure in three steps, and the stage is called twice:
 
-1. plan     `Meta.__call__` asks the proposer checkpoint for candidates, lets `rsi.meta` plan the
+1. plan     `Meta.__call__` asks the proposer checkpoint for candidates (its prompt shows the
+            earlier generations' trials: what they changed, their measured effect, whether
+            they were adopted; read from the registry, nothing written), lets `rsi.meta` plan the
             trials (incumbent, accepted candidates, one seeded random-search strategy; equal
             budgets, together `strategy.meta.budget_fraction` <= 10% of the generation budget) and
             writes <root>/meta/gen_NNNN/plan.json plus one run configuration per trial. It then
             raises `MetaTrialsPending`: the generation stops at META (`rsi run` exits with 3).
 2. trials   scripts/run_meta_trials.sh on the host, per trial: `prepare` (a sub-run whose current
             checkpoint is the model the next generation starts from), the generation driver
-            until BUILD under the trial's budget (no gate), `collect` (the trained adapter on
-            the meta_dev split; per-item results and a status file in the trial's directory).
+            until BUILD under the trial's budget less a reserve for its evaluation (no gate),
+            `collect` (the trained adapter on the meta_dev split, paid from what the trial's
+            budget has left; per-item results and a status file in the trial's directory).
+            What a trial spent - training and evaluation - is charged to the generation.
 3. decide   the generation is run again. The stage finds every trial finished and hands the
             results to `rsi.meta.controller.MetaController`: they pass through the meta_dev
             guard (rounded aggregates, capped number of queries) and the strategy to inherit
@@ -62,7 +66,7 @@ from rsi.meta.bandit import ChoiceBandit
 from rsi.meta.controller import MODEL, Budget, Candidate, MetaConfig, MetaController
 from rsi.meta.stage import MetaInheritance, spec_for_strategy, strategy_from_spec
 from rsi.meta.strategy_schema import SPACE, TASK_KINDS, SchemaError, Strategy, StrategySpace
-from rsi.orchestrator.budget import Allotment, BudgetLedger, GenerationBudget
+from rsi.orchestrator.budget import Allotment, BudgetExceeded, BudgetLedger, GenerationBudget, StageBudget, Usage
 from rsi.orchestrator.config import (
     LineageConfig, RunConfig, StrategySpec, StrategyStore, dump_strategy, load_config, load_strategy,
 )
@@ -73,7 +77,7 @@ from rsi.orchestrator.stages import (
     MetaInput, MetaOutput, NeedsContainer, StageContext, StageFailure, State, TrainInput,
 )
 from rsi.orchestrator.state_machine import (
-    EXIT_NEEDS_CONTAINER, code_version, gen_dir, read_envelope, read_manifest,
+    EXIT_NEEDS_CONTAINER, GenStatus, code_version, gen_dir, read_envelope, read_manifest,
 )
 from rsi.pipeline.runconfig import derive
 from rsi.pipeline.runtime import RecordingClient, Runtime, adapter_rel, write_json_atomic
@@ -85,6 +89,7 @@ PENDING_MARK = "META trials pending"
 MAX_FAILED_FRACTION = 0.02  # of the requests of one evaluated model; above it nothing is kept
 FINAL_FAILURES = ("insufficient_experiences", "train_diverged", "budget_exceeded")  # a trial that ends so is dropped
 EXIT_POOL_SHORT = 5  # `match`: the control's verified data does not cover the target yet
+DEV_STATE = "META_DEV"  # ledger entries of a trial's meta_dev evaluation, in the trial's sub-run
 
 
 class MetaTrialsPending(StageFailure):
@@ -288,10 +293,12 @@ class Meta:
                 next_spec_id=next_id, adopted=adopted, forced=inp.forced, reason=reason, **kw))
 
     def _controller(self, base: StrategySpec, *, dry: bool, replay: bool) -> tuple[MetaController, Any, Path]:
+        """`dry`: a planning pass - read-only (writes no record, asks the guard nothing new), but
+        with the registry, so that the proposal prompt shows the earlier generations' trials."""
         root = self.rt.root / "meta"
         bandit_path = root / "bandit.json"
         bandit = ChoiceBandit.load(bandit_path, self.space.discrete_fields()) if base.meta.use_bandit else None
-        return MetaController(None if dry else self.rt.registry, root / "meta_dev_queries", space=self.space,
+        return MetaController(self.rt.registry, root / "meta_dev_queries", space=self.space,
                               config=_meta_config(self.rt, base), bandit=bandit,
                               read_only=dry or replay), bandit, bandit_path
 
@@ -347,10 +354,17 @@ class Meta:
         funded = tp.per_trial.gpu_s != 0 and tp.per_trial.tokens != 0
         scale = base.meta.trial_scale or base.meta.budget_fraction / len(tp.trials)
         run = rt.root.name
+        dev = {"split": "meta_dev", "seed": derive_seed(ctx.seed, "meta-dev"),
+               "n_per_template": base.meta.dev_items_per_template, "n_seeds": base.meta.dev_seeds}
+        # A trial's budget pays for its training and for its meta_dev evaluation (`collect_trial`):
+        # the sub-run trains inside the trial budget less a reserve for the evaluation.
+        reserve = dev_reserve(rt, ctx.gen, dev, tp.per_trial)
+        train_budget = Budget(None if tp.per_trial.gpu_s is None else tp.per_trial.gpu_s - reserve.gpu_s,
+                              None if tp.per_trial.tokens is None else tp.per_trial.tokens - (reserve.tokens or 0))
         trials = []
         for t in tp.trials if funded else ():
             spec = trial_spec(spec_with(base, t.strategy, self.space), scale)
-            write_run_config(rt.config, spec, trial_dir(rt.root, ctx.gen, t.trial_id) / "config", budget=t.budget)
+            write_run_config(rt.config, spec, trial_dir(rt.root, ctx.gen, t.trial_id) / "config", budget=train_budget)
             trials.append({"trial_id": t.trial_id, "source": t.source, "strategy_id": t.strategy.strategy_id,
                            "spec_id": spec.strategy_id, "subrun": subrun_name(run, ctx.gen, t.trial_id)})
         plan = {
@@ -360,9 +374,9 @@ class Meta:
             "generation": {"gpu_s": generation.gpu_s, "tokens": generation.tokens},
             "available": {"gpu_s": available.gpu_s, "tokens": available.tokens},
             "per_trial": {"gpu_s": tp.per_trial.gpu_s, "tokens": tp.per_trial.tokens},
+            "dev_reserve": {"gpu_s": reserve.gpu_s, "tokens": reserve.tokens},
             "fraction": tp.fraction, "scale": scale,
-            "dev": {"split": "meta_dev", "seed": derive_seed(ctx.seed, "meta-dev"),
-                    "n_per_template": base.meta.dev_items_per_template, "n_seeds": base.meta.dev_seeds},
+            "dev": dev,
             "candidates": [{"index": c.index, "values": c.strategy.values if c.accepted else None,
                             "reason": c.reason, "raw": c.raw, "raw_hash": c.raw_hash} for c in candidates],
             "trials": trials,
@@ -496,9 +510,49 @@ def built_ckpt(rt: Runtime, gen: int | None = None) -> str | None:
     return found
 
 
+# A generation that ended so has no META, and is over all the same (cli.lineage_next agrees).
+_OVER_WITHOUT_META = (GenStatus.insufficient_experiences.value, GenStatus.train_diverged.value,
+                      GenStatus.stopped.value)
+
+
+def generation_over(rt: Runtime, gen: int) -> bool:
+    """Generation `gen` is over: its META is done, or it ended without a candidate, or the lineage
+    stopped there. What the next generation starts from (checkpoint and strategy) is then fixed."""
+    if any(state == State.META.value for state, _, _ in rt.registry.done_states(gen)):
+        return True
+    end = last_run_end(rt.root, gen)
+    return end is not None and end["status"] in _OVER_WITHOUT_META
+
+
+def _unstarted(rt: Runtime, gen: int) -> None:
+    """Raise unless generation `gen` was never started and generation gen-1 is over: then `gen`
+    is the next generation of the lineage, M_gen exists (what gen-1 left in force) though no
+    manifest names it yet. After `run_lineage.sh --gens 6` that is generation 6."""
+    if gen == 0 or read_manifest(rt.root, gen - 1) is None:
+        raise LookupError(f"generation {gen} was never started")
+    if not generation_over(rt, gen - 1):
+        raise LookupError(f"generation {gen} was never started and generation {gen - 1} is not over yet, so "
+                          f"what generation {gen} starts from is not decided")
+
+
+def adopted_after(rt: Runtime, gen: int) -> str:
+    """The checkpoint in force at the end of generation `gen` (its promoted candidate; its parent
+    when the candidate was rejected or none was built), from the lineage."""
+    if read_manifest(rt.root, gen) is None:
+        raise LookupError(f"generation {gen} was never started")
+    if not generation_over(rt, gen):
+        raise LookupError(f"generation {gen} is not over yet")
+    ckpt = rt.lineage.current_after(rt.config.track, gen)
+    if ckpt is None:
+        raise LookupError("the lineage is empty")
+    return ckpt
+
+
 def resolve_ckpt(rt: Runtime, spec: str) -> str:
-    """`current`, `base`, `gen:G` (the checkpoint generation G started from, M_G), `cand:G` or
-    `candidate` (the candidate built in generation G / last), or a checkpoint id."""
+    """`current`, `base`, `gen:G` (the checkpoint generation G started from, M_G; for the next
+    generation of the lineage, not started yet, the checkpoint the last one left in force),
+    `after:G` (the checkpoint in force at the end of generation G), `cand:G` or `candidate` (the
+    candidate built in generation G / last), or a checkpoint id."""
     track = rt.config.track
     cur = rt.lineage.current(track)
     if spec in ("current", "base"):
@@ -509,8 +563,11 @@ def resolve_ckpt(rt: Runtime, spec: str) -> str:
     if kind == "gen" and arg.isdigit():
         m = read_manifest(rt.root, int(arg))
         if m is None:
-            raise LookupError(f"generation {arg} was never started")
+            _unstarted(rt, int(arg))
+            return adopted_after(rt, int(arg) - 1)
         return m.parent_ckpt
+    if kind == "after" and arg.isdigit():
+        return adopted_after(rt, int(arg))
     if spec == "candidate" or (kind == "cand" and arg.isdigit()):
         found = built_ckpt(rt, int(arg) if arg else None)
         if found is None:
@@ -520,17 +577,29 @@ def resolve_ckpt(rt: Runtime, spec: str) -> str:
     return spec
 
 
+def next_strategy_id(rt: Runtime, gen: int) -> str:
+    """The strategy generation `gen` runs with: its manifest's, or for the next generation of the
+    lineage (not started yet) what it will be given - the choice of the last META, else the
+    strategy of the generation before (as `GenerationRunner` chooses it)."""
+    m = read_manifest(rt.root, gen)
+    if m is not None:
+        return m.strategy_id
+    _unstarted(rt, gen)
+    metas = [ref for state, _, ref in rt.registry.done_states(gen - 1) if state == State.META.value]
+    if metas:
+        return read_envelope(rt.artifacts, metas[-1])["output"]["next_strategy_id"]
+    return read_manifest(rt.root, gen - 1).strategy_id
+
+
 def resolve_strategy(rt: Runtime, spec: str, default: StrategySpec) -> StrategySpec:
-    """`config` (the run's initial strategy), `gen:G` (the strategy generation G ran with),
+    """`config` (the run's initial strategy), `gen:G` (the strategy generation G ran with; for the
+    next generation of the lineage, not started yet, the one the last META chose for it),
     `random:SEED` (a random-search strategy on top of the initial one) or `file:PATH`."""
     kind, _, arg = spec.partition(":")
     if spec == "config":
         return default
     if kind == "gen" and arg.isdigit():
-        m = read_manifest(rt.root, int(arg))
-        if m is None:
-            raise LookupError(f"generation {arg} was never started")
-        return rt.strategies.get(m.strategy_id)
+        return rt.strategies.get(next_strategy_id(rt, int(arg)))
     if kind == "random" and arg.lstrip("-").isdigit():
         return spec_with(default, SPACE.sample(random.Random(derive_seed("random-strategy", int(arg)))))
     if kind == "file" and arg:
@@ -538,11 +607,43 @@ def resolve_strategy(rt: Runtime, spec: str, default: StrategySpec) -> StrategyS
     raise ValueError(f"unknown strategy {spec!r}; use config, gen:G, random:SEED or file:PATH")
 
 
+class _Metered:
+    """A completion client whose requests are paid from `budget` (a `StageBudget` on `ledger`):
+    each request is checked against its worst case (the output cap) before it is sent, and what
+    it used is written to the ledger afterwards - also the request that passes the limit, whose
+    cost is spent all the same. After the first refusal nothing more is sent. Requests in flight
+    are not counted by the check, so the limit can be passed by at most those."""
+
+    def __init__(self, inner: Any, budget: StageBudget, ledger: BudgetLedger):
+        self.inner, self.budget, self.ledger = inner, budget, ledger
+        self.exceeded: BudgetExceeded | None = None
+
+    async def complete(self, *, config, **kw):
+        if self.exceeded is not None:
+            raise self.exceeded
+        try:
+            self.budget.check(tokens=config.max_tokens)
+        except BudgetExceeded as e:
+            self.exceeded = e
+            raise
+        att = await self.inner.complete(config=config, **kw)
+        try:
+            self.budget.charge(gpu_s=att.gpu_s, tokens=att.out_tokens)
+        except BudgetExceeded as e:
+            self.ledger.append(self.budget.state, self.budget.input_hash, Usage(att.gpu_s, att.out_tokens))
+            self.exceeded = e
+            raise
+        return att
+
+
 def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str, seed: int, n_per_template: int,
-                   n_seeds: int, out_dir: Path) -> dict[str, dict]:
+                   n_seeds: int, out_dir: Path, budget: tuple[StageBudget, BudgetLedger] | None = None
+                   ) -> dict[str, dict]:
     """Every `(label, ckpt id)` on the same tasks of a procedural split with the same inference
     seeds at the standard config; per-item results go to out_dir/<label>.jsonl (a file that
-    exists is kept, so an interrupted call continues). Returns label -> counts."""
+    exists is kept, so an interrupted call continues). Returns label -> counts.
+    `budget`: (stage budget, its ledger) that pays for the requests (`_Metered`); a request it
+    refuses raises `BudgetExceeded` once the evaluation is over, and nothing is kept."""
     tasks = generate(split, seed, n_per_template)
     seeds = [derive_seed("eval", split, seed, i) for i in range(n_seeds)]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -554,11 +655,15 @@ def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str
 
             async def run(ckpt: str = ckpt) -> list[ItemResult]:
                 client = rt.client_factory(rt.model_name(ckpt))
+                solver = client if budget is None else _Metered(client, *budget)
                 try:
-                    return await evaluate(client, tasks, rt.standard, seeds, ckpt, concurrency=rt.max_concurrency)
+                    res = await evaluate(solver, tasks, rt.standard, seeds, ckpt, concurrency=rt.max_concurrency)
                 finally:
                     if (close := getattr(client, "aclose", None)) is not None:
                         await close()
+                if budget is not None and solver.exceeded is not None:
+                    raise solver.exceeded
+                return res
 
             res = asyncio.run(run())
             n_failed = sum(r.failed for r in res)
@@ -593,20 +698,45 @@ def prepare_trial(rt: Runtime, gen: int, trial_id: str) -> tuple[str, Path]:
     return t["subrun"], trial_dir(rt.root, gen, trial_id) / "config" / "base.yaml"
 
 
+def dev_requests(dev: dict) -> int:
+    """Requests of a trial's meta_dev evaluation (plan["dev"])."""
+    return len(generate(dev["split"], dev["seed"], dev["n_per_template"])) * dev["n_seeds"]
+
+
+def dev_reserve(rt: Runtime, gen: int, dev: dict, per_trial: Budget) -> Budget:
+    """What a trial keeps back from its training for its meta_dev evaluation. Tokens: the
+    evaluation's worst case, every request at the output cap. GPU-seconds: those tokens at the
+    GPU-seconds per output token that STUDENT (the same model family, the standard inference
+    config) measured in this generation; 0 while nothing was measured. Never more than half of
+    the trial's budget: the trial must still be able to train. Whatever the reserve, the
+    evaluation is paid from what the trial has left (`collect_trial`)."""
+    tokens = dev_requests(dev) * rt.standard.max_tokens
+    st = BudgetLedger(gen_dir(rt.root, gen) / "budget.jsonl").by_state().get(State.STUDENT.value)
+    gpu_s = tokens * st.gpu_s / st.tokens if st is not None and st.tokens > 0 else 0.0
+    return Budget(gpu_s if per_trial.gpu_s is None else min(gpu_s, per_trial.gpu_s / 2),
+                  None if per_trial.tokens is None else min(tokens, per_trial.tokens // 2))
+
+
 def collect_trial(rt: Runtime, gen: int, trial_id: str, accept_failed: bool = False) -> dict:
     """Evaluate the trial's adapter on meta_dev and write its status. A sub-run that ended
-    without a candidate for a reason that a rerun cannot change is recorded as a failed trial."""
+    without a candidate for a reason that a rerun cannot change is recorded as a failed trial.
+
+    The evaluation is part of the trial's cost: it is paid from what the trial's budget
+    (plan["per_trial"]) has left after training, and written to the sub-run's ledger as
+    `DEV_STATE`, so the `spent` that META charges to the generation includes it. A trial whose
+    training left nothing, or whose evaluation runs out of budget, fails as `budget_exceeded`
+    (its candidate is dropped); nothing of an evaluation that ran out is kept. An evaluation
+    that was interrupted is paid again when it is redone."""
     plan, t = _trial(rt, gen, trial_id)
     tdir = trial_dir(rt.root, gen, trial_id)
     sub_root = sub_paths(rt, t["subrun"])[0]
     end = last_run_end(sub_root, 0)
     if end is None:
         raise LookupError(f"trial {trial_id}: the sub-run {t['subrun']} has no finished run of generation 0")
+    ledger = BudgetLedger(gen_dir(sub_root, 0) / "budget.jsonl")
     srt = sub_runtime(rt, t["subrun"], tdir / "config" / "base.yaml")
     try:
-        spent = BudgetLedger(gen_dir(sub_root, 0) / "budget.jsonl").total()
-        status: dict[str, Any] = {"trial_id": trial_id, "subrun": t["subrun"], "run_status": end["status"],
-                                  "spent": {"gpu_s": spent.gpu_s, "tokens": spent.tokens}}
+        status: dict[str, Any] = {"trial_id": trial_id, "subrun": t["subrun"], "run_status": end["status"]}
         cand = built_ckpt(srt, 0)
         if cand is None:
             if end["status"] not in FINAL_FAILURES and not (accept_failed and end["status"] == "failed"):
@@ -616,12 +746,32 @@ def collect_trial(rt: Runtime, gen: int, trial_id: str, accept_failed: bool = Fa
             status |= {"ok": False, "error": end["status"], "detail": str(end.get("detail", ""))[:300]}
         else:
             dev = plan["dev"]
-            got = evaluate_ckpts(srt, [("results", cand)], split=dev["split"], seed=dev["seed"],
-                                 n_per_template=dev["n_per_template"], n_seeds=dev["n_seeds"], out_dir=tdir)
-            status |= {"ok": True, "ckpt": cand, "n_items": got["results"]["n"],
-                       "eval_tokens": got["results"]["tokens"]}
+            pay = None
+            if not (tdir / "results.jsonl").is_file():
+                trial_budget = GenerationBudget(Allotment(**plan["per_trial"]), {}, ledger)
+                try:
+                    pay = (trial_budget.open(DEV_STATE, content_hash(["meta-dev", trial_id, cand])), ledger)
+                except BudgetExceeded as e:
+                    status |= {"ok": False, "error": GenStatus.budget_exceeded.value, "ckpt": cand,
+                               "detail": f"training left nothing of the trial's budget for its meta_dev evaluation "
+                                         f"({e})"[:300]}
+            if "ok" not in status:
+                try:
+                    got = evaluate_ckpts(srt, [("results", cand)], split=dev["split"], seed=dev["seed"],
+                                         n_per_template=dev["n_per_template"], n_seeds=dev["n_seeds"], out_dir=tdir,
+                                         budget=pay)
+                except BudgetExceeded as e:
+                    status |= {"ok": False, "error": GenStatus.budget_exceeded.value, "ckpt": cand,
+                               "detail": f"the meta_dev evaluation ran out of the trial's budget ({e})"[:300]}
+                else:
+                    status |= {"ok": True, "ckpt": cand, "n_items": got["results"]["n"],
+                               "eval_tokens": got["results"]["tokens"]}
     finally:
         srt.registry.close()
+    spent = ledger.total()  # training and the evaluation
+    dev_spent = ledger.by_state().get(DEV_STATE, Usage())
+    status |= {"spent": {"gpu_s": spent.gpu_s, "tokens": spent.tokens},
+               "eval_spent": {"gpu_s": dev_spent.gpu_s, "tokens": dev_spent.tokens}}
     write_json_atomic(tdir / "status.json", status)
     return status
 

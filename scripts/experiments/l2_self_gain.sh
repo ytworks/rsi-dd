@@ -4,7 +4,8 @@
 # For every generation g in --gens and every training seed s, a sub-run <run>.l2a-g<G>-s<S>
 # starts from M_g (the checkpoint generation g of the lineage started from) with the strategy
 # generation g ran with, trains once inside --budget-gpu-s (PROPOSE .. BUILD, no gate), and
-# M_g ("before") and the trained model ("after") answer the same items.
+# M_g ("before") and the trained model ("after") answer the same items. With several training
+# seeds, before and after are paired within each seed and the seeds enter the gain and its bound.
 # The claim "self-improvement does not slow down" is a slope of the gain over g whose lower
 # bound is not below 0 (rsi.eval.l2.self_gain_trend). Without this script the report still
 # has the gain each generation measured on its own gate, at the generation's own budget.
@@ -16,6 +17,7 @@ L2_NAME=l2_self_gain
 source scripts/experiments/l2_common.sh
 SEEDS=1
 l2_parse "$@"
+l2_plan l2a
 
 for g in $GENS; do
   for ((s = 0; s < SEEDS; s++)); do

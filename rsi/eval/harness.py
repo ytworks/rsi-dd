@@ -3,6 +3,12 @@
 Scoring is exact match on the final answer extracted from the last line of the
 model's text. A failed or truncated request scores 0 and never aborts the run.
 One `ItemResult` is produced per (task, inference seed).
+
+Cost of an item. `out_tokens`, `wall_s` and `n_api_calls` are totals over every model
+call the item took: one call here (the single-turn gate), every turn of an episode in the
+multi-turn suites of `rsi.eval.multiturn` (tool use, self-revision). `cost_pairs` puts any
+of them side by side on the cells both models solved; `rsi.eval.compare` reports the four
+measures (accuracy, API calls, generated tokens, time) on the same items.
 """
 from __future__ import annotations
 
@@ -39,6 +45,10 @@ class ItemResult:
     failed: bool = False  # the request raised; nothing was generated
     format_violation: bool = False  # completed, but no answer could be extracted
     error: str = ""
+    # Totals over every model call of the item (fields added later: a result file written before
+    # them reads as one call without tools, which is what the single-turn gate made).
+    n_api_calls: int = 1  # model requests, including a request that failed
+    n_tool_calls: int = 0  # tool calls the episode executed (rsi.eval.multiturn tool-use suite)
 
 
 _BOXED = re.compile(r"\\boxed\s*\{")
@@ -157,7 +167,8 @@ async def evaluate(
             truncated = att.out_tokens >= config.max_tokens
             correct, violation = score(att.text, spec)
             return ItemResult(**base, correct=correct and not truncated, out_tokens=att.out_tokens,
-                              wall_s=att.wall_s, truncated=truncated, format_violation=violation and not truncated)
+                              wall_s=att.wall_s, truncated=truncated, format_violation=violation and not truncated,
+                              n_api_calls=max(att.n_api_calls, 1))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - one bad request must not sink the run
@@ -204,13 +215,26 @@ def pair(cand_results: list[ItemResult], parent_results: list[ItemResult], metri
     ]
 
 
-def token_pairs(cand_results: list[ItemResult], parent_results: list[ItemResult]) -> list[TokenPair]:
-    """Output tokens on the (task, seed) cells that both models solved, summed per task."""
+COST_METRICS = ("out_tokens", "n_api_calls", "wall_s")  # what an item cost, over all of its model calls
+
+
+def cost_pairs(cand_results: list[ItemResult], parent_results: list[ItemResult],
+               metric: str = "out_tokens") -> list[TokenPair]:
+    """`metric` (one of `COST_METRICS`) on the (task, seed) cells that both models solved, summed
+    per task: the cost "until solved" of both, on the same solved cells. For
+    `rsi.eval.stats.token_reduction_bound`, which reads any non-negative cost."""
+    if metric not in COST_METRICS:
+        raise ValueError(f"unknown cost metric {metric!r}; one of {COST_METRICS}")
     out = []
     for c, p in _aligned(cand_results, parent_results):
         both = [(rc, rp) for rc, rp in zip(c, p) if rc.correct and rp.correct]
         if both:
             out.append(TokenPair(c[0].domain, c[0].cluster,
-                                 float(sum(rc.out_tokens for rc, _ in both)),
-                                 float(sum(rp.out_tokens for _, rp in both))))
+                                 float(sum(getattr(rc, metric) for rc, _ in both)),
+                                 float(sum(getattr(rp, metric) for _, rp in both))))
     return out
+
+
+def token_pairs(cand_results: list[ItemResult], parent_results: list[ItemResult]) -> list[TokenPair]:
+    """Output tokens on the (task, seed) cells that both models solved, summed per task."""
+    return cost_pairs(cand_results, parent_results, "out_tokens")

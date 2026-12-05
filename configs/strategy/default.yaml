@@ -48,6 +48,8 @@ train:
   #   epochs, max_steps, batch_size, grad_accum, max_batch_tokens, max_seq_len, warmup_steps, schedule,
   #   weight_decay, max_grad_norm, gc_keep_layers, base, alpha     arguments of train_sft (sft / srt phase)
   #   rounds (3), steps_per_round (200), top_k (256)               the on-policy rounds of opsd / grpo
+  #   teacher_sync_steps (none)      opsd rounds: the teacher becomes the current student every this many
+  #                                  updates (a multiple of steps_per_round); none: the generation's start adapter
   #   rollouts_per_task (opsd 1, grpo 4), lambda_len (0.1), privileged_reasoning (false), teacher_cache (false)
   #   opsd: {...}, grpo: {...}       further arguments of train_opsd / train_grpo for the rounds
   #   probe_items_per_template (2), probe_seeds (1)                the dev-split probe between rounds

@@ -644,6 +644,24 @@ class AblationSpec(_Strict):
         return out
 
 
+class CommonEvalSpec(_Strict):
+    """The step after the arms of an experiment (`python -m rsi.eval.compare experiment ID`): every
+    arm's candidate and the base model on one common problem set, drawn once every candidate is
+    fixed, with the same inference seeds and the experiment's `inference.standard`. Sizes left null
+    are those of the run configuration's `gate`. Cost: every evaluated model (each arm x training
+    seed, and the base model) answers domains x items_per_domain x inference seeds standard items,
+    plus the multi-turn suites - at n = 1000 per domain a difference has a standard error of about
+    1.2 pp (PLAN §7); the gate's own size (6000) is `items_per_domain: null`."""
+
+    arms: tuple[str, ...] = ()  # empty: every runnable generation arm
+    suites: tuple[Literal["standard", "revision", "tool_use"], ...] = ("standard", "revision", "tool_use")
+    items_per_domain: int | None = Field(default=1000, ge=1)  # standard suite; null: gate.items_per_domain
+    inference_seeds: int | None = Field(default=None, ge=1)  # null: gate.seeds_per_item
+    revision_items_per_domain: int = Field(default=200, ge=1)  # self-revision suite, a subset of the standard items
+    revision_turns: int = Field(default=3, ge=1)  # API calls at most per self-revision episode
+    tool_per_template: int = Field(default=30, ge=1)  # tool-use suite (rsi.eval.multiturn.TOOL_TEMPLATES)
+
+
 class ExperimentSpec(_Strict):
     """One experiment of PLAN §8 as data: what is claimed, against what, what varies, what it may
     cost, when it counts as a success and when it stops - plus the overrides that realise each arm."""
@@ -660,10 +678,15 @@ class ExperimentSpec(_Strict):
     success: str = Field(min_length=1)
     stop: tuple[str, ...] = Field(min_length=1)
     driver: Literal["generation", "lineage", "host", "dev"]
+    # A formal experiment: its conclusion rests on the independent evaluation (PLAN §4.9), so every
+    # arm that runs generations must evaluate in the eval box. `rsi experiment` checks that before
+    # anything starts (rsi.cli.formal_problems); smoke runs of the same arms leave it false.
+    formal: bool = False
     overrides: tuple[str, ...] = ()  # of every arm
     args: tuple[str, ...] = ()  # driver arguments of every arm
     arms: dict[str, ExperimentArm] = {}
     ablation: AblationSpec | None = None
+    common_eval: CommonEvalSpec | None = None  # arm-vs-arm experiments: the common evaluation after the arms
     analysis: tuple[str, ...] = ()  # how the result is read off, for the operator
     notes: str = ""
 
@@ -681,6 +704,8 @@ class ExperimentSpec(_Strict):
                 raise ValueError(f"bad arm name {name!r}")
         if not any(a.control for a in arms.values()):
             raise ValueError("an experiment needs a control arm")
+        if self.common_eval is not None and (unknown := sorted(set(self.common_eval.arms) - set(arms))):
+            raise ValueError(f"common_eval names arms the experiment does not have: {unknown}")
         return self
 
     def all_arms(self) -> dict[str, ExperimentArm]:

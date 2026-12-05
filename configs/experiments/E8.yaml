@@ -15,19 +15,25 @@ seeds: 1
 success: On the sealed set G3 is above G0 and G6 above G3; I(g) is recorded.
 stop: [budget spent, four consecutive rejected generations (the forced META after three did not help)]
 driver: lineage
+# formal: the conclusion rests on the independent evaluation, so `rsi experiment E8` refuses to start
+# unless the generation and lineage arms evaluate in the eval box on replicas of their own
+# (RSI_EVAL_REPLICA_URLS); a smoke run of an arm goes through scripts/run_lineage.sh /
+# run_generation.sh directly.
+formal: true
 arms:
   lineage:
     description: Six generations at 250 GPU-hours each, with the sealed evaluation at G0, G3 and G6.
     args: [--gens, "6"]
-    overrides: ["lineage.sealed_generations=[0, 3, 6]", budgets.generation.gpu_s=900000]
+    overrides: [eval.isolation.enabled=true, "lineage.sealed_generations=[0, 3, 6]", budgets.generation.gpu_s=900000]
   single-generation:
     control: true
     driver: generation
     description: One generation with the whole budget - six times the proposal calls and GPU time.
-    overrides: [budgets.generation.gpu_s=5400000, "budgets.stages={}", strategy.curriculum.n_tasks=24000]
+    overrides: [eval.isolation.enabled=true, budgets.generation.gpu_s=5400000, "budgets.stages={}",
+                strategy.curriculum.n_tasks=24000]
   improver-ability:
     driver: host
-    description: L2b on the lineage's checkpoints - I(g) with the matched-data control at g = 0, 3, 6.
+    description: L2b on the lineage's checkpoints - I(g) with the matched-data control at g = 0, 3, 6. M_6 is the checkpoint generation 5 left in force (its candidate if promoted, else its parent), resolved from the lineage.
     args: [scripts/experiments/l2_improver.sh, --run, "{id}-lineage", --gens, "0 3 6", --seeds, "3"]
   self-gain:
     driver: host

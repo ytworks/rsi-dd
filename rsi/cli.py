@@ -25,6 +25,7 @@ import os
 import shlex
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from rsi.orchestrator.budget import BudgetLedger
@@ -74,6 +75,8 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--arm", default=None, help="one arm (default: every arm today's pipeline can run)")
     sp.add_argument("--seeds", type=int, default=None, help="training seeds per arm (default: the experiment's)")
     sp.add_argument("--list", action="store_true", help="describe the experiment and its arms instead")
+    sp.add_argument("--common-eval", action="store_true",
+                    help="only the command of the common evaluation of the arms (rsi.eval.compare)")
     return p
 
 
@@ -260,9 +263,14 @@ def _l2_lines(l2: dict) -> list[str]:
                      + (f"; beyond matched data {est(row['residual'])}" if row.get("residual") else ""))
     if "l2c" in l2:
         c = l2["l2c"]
-        lines.append(f"  L2c evolved strategy vs generation-0 strategy: {est(c['pooled_vs_gen0'])}, positive at "
-                     f"{c['n_positive_vs_gen0']} of {len(c['vs_gen0'])} branch points; vs random search: "
-                     f"{est(c['pooled_vs_random'])}")
+        planned = len((c.get("plan") or {}).get("gens") or c["vs_gen0"])
+        if c.get("pooled_vs_gen0"):
+            lines.append(f"  L2c evolved strategy vs generation-0 strategy: {est(c['pooled_vs_gen0'])}, positive at "
+                         f"{c['n_positive_vs_gen0']} of {planned} branch points; vs random search: "
+                         f"{est(c['pooled_vs_random'])}")
+        if "status" in c:
+            lines.append(f"  L2c (E9) judgement: {c['status']}"
+                         + (f"; missing: {', '.join(c['missing'])}" if c.get("missing") else ""))
     return lines
 
 
@@ -337,10 +345,71 @@ def _rollback(app: _App, args) -> int:
 
 DEV_SCRIPTS = "scripts/"  # a `host` arm may only run a script of the repository
 
+# Formal experiments (ExperimentSpec.formal). The evaluation replicas are servers of the host, so they
+# come from the operator's environment (or the base config), not from the experiment file.
+EVAL_REPLICAS_ENV = "RSI_EVAL_REPLICA_URLS"
+FORMAL_PREFLIGHT = ["preflight", "scripts/eval_isolation.sh", "probe"]  # the store is locked to the eval uid
+
+
+def _urls(text: str | None) -> list[str]:
+    return [u.strip() for u in (text or "").split(",") if u.strip()]
+
+
+def formal_overrides(env: Mapping[str, str] | None = None) -> list[str]:
+    """What a formal experiment adds to every arm that runs generations: the evaluation replicas
+    of $RSI_EVAL_REPLICA_URLS (comma-separated), when given, as eval.isolation.replica_urls."""
+    urls = _urls((os.environ if env is None else env).get(EVAL_REPLICAS_ENV))
+    return [f"eval.isolation.replica_urls={json.dumps(urls)}"] if urls else []
+
+
+def formal_problems(spec: ExperimentSpec, chosen: Sequence[str], env: Mapping[str, str] | None = None) -> list[str]:
+    """Why the arms `chosen` of a formal experiment may not start ([]: they may). Every arm that
+    runs generations (driver generation or lineage) must, in the configuration it will run with
+    (its --config or configs/base.yaml, the experiment's and the arm's overrides, then
+    `formal_overrides`), evaluate in the eval box: eval.isolation.enabled true, and evaluation
+    replicas of their own - eval.isolation.replica_urls set and sharing no server with the replicas
+    that generate and train ($RSI_REPLICA_URLS, else replicas.urls). PLAN §4.9: the evaluation runs
+    on inference processes that share no server, log or cache with the training side."""
+    from rsi.pipeline.runconfig import derive
+
+    env = os.environ if env is None else env
+    repo = Path(__file__).resolve().parents[1]
+    arms = spec.all_arms()
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in chosen:
+            a = arms[name]
+            if (a.driver or spec.driver) not in ("generation", "lineage"):
+                continue
+            args = [*spec.args, *a.args]
+            base = repo / args[args.index("--config") + 1] if "--config" in args else repo / "configs" / "base.yaml"
+            try:
+                cfg, _ = load_config(derive(base, Path(tmp) / name, [*spec.arm_overrides(name), *formal_overrides(env)]))
+            except (ConfigError, SystemExit, OSError) as e:
+                problems.append(f"arm {name}: its configuration does not load ({e})")
+                continue
+            iso = cfg.eval.isolation
+            if not iso.enabled:
+                problems.append(f"arm {name}: eval.isolation.enabled is false")
+            if not iso.replica_urls:
+                problems.append(f"arm {name}: no evaluation replicas (eval.isolation.replica_urls is not set)")
+            elif shared := sorted(set(iso.replica_urls) & set(_urls(env.get("RSI_REPLICA_URLS")) or cfg.replicas.urls)):
+                problems.append(f"arm {name}: the evaluation replicas {', '.join(shared)} also generate and train")
+    return problems
+
+
+def common_eval_command(spec: ExperimentSpec, seeds: int | None = None, ref: str | None = None) -> list[str]:
+    """The step after the arms of an experiment with `common_eval`: every arm's candidate and the base
+    model on one common problem set at the experiment's standard inference config (rsi/eval/compare.py;
+    in the eval box when the experiment's evaluation is isolated, e.g. a formal one). `ref` names the
+    experiment file when it is not under configs/experiments."""
+    return ["host", "scripts/experiments/common_eval.sh", ref or spec.id, *(["--seeds", str(seeds)] if seeds else [])]
+
 
 def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int | None = None) -> list[list[str]]:
     """The commands that launch an experiment: one list of words per command, the first word
-    `host` (run on the host, in the repository) or `dev` (run in the dev container).
+    `host` (run on the host, in the repository), `dev` (run in the dev container) or `preflight`
+    (a host script that must succeed before any other command is run; formal experiments).
 
     generation  scripts/run_generation.sh, one fresh run per seed. A run has no seed of its own:
                 seeds derive from the generation number, so seed s is generation s of run <id>-<arm>-s<s>.
@@ -349,7 +418,10 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
                 $RSI_REPLICA_URLS, else those of configs/base.yaml) filled in, once per seed;
                 overrides are appended as --set. A host command must be a script of the repository.
     An arm with `needs` cannot be realised by today's pipeline: asking for it raises
-    NotImplementedError; without `arm` such arms are left out (and it is an error if none is left)."""
+    NotImplementedError; without `arm` such arms are left out (and it is an error if none is left).
+    A formal experiment (`ExperimentSpec.formal`) raises ConfigError, launching nothing, unless
+    `formal_problems` finds none; its plan starts with the eval box's lock check (`FORMAL_PREFLIGHT`)
+    and its generation and lineage arms carry `formal_overrides`."""
     arms = spec.all_arms()
     if arm is not None:
         if arm not in arms:
@@ -362,12 +434,21 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
         raise NotImplementedError(f"no arm of experiment {spec.id} can be run yet; "
                                   f"see `rsi experiment {spec.id} --list`")
     out: list[list[str]] = []
+    if spec.formal:
+        if problems := formal_problems(spec, chosen):
+            raise ConfigError(
+                f"experiment {spec.id} is formal (its conclusion rests on the independent evaluation, PLAN §4.9) "
+                f"and cannot start: {'; '.join(problems)}. Set up the eval box once (scripts/eval_isolation.sh init), "
+                f"start evaluation replicas of their own and name them in {EVAL_REPLICAS_ENV}=URL,... (or "
+                "eval.isolation.replica_urls of the config); the arms set eval.isolation.enabled=true themselves")
+        out.append(list(FORMAL_PREFLIGHT))
     urls = os.environ.get("RSI_REPLICA_URLS") or ",".join(
         load_config(Path(__file__).resolve().parents[1] / "configs" / "base.yaml")[0].replicas.urls)
     for name in chosen:
         a = arms[name]
         driver = a.driver or spec.driver
-        sets = [w for kv in spec.arm_overrides(name) for w in ("--set", kv)]
+        formal = formal_overrides() if spec.formal and driver in ("generation", "lineage") else []
+        sets = [w for kv in (*spec.arm_overrides(name), *formal) for w in ("--set", kv)]
         args = [*spec.args, *a.args]
         if driver == "lineage":
             out.append(["host", "scripts/run_lineage.sh", "--run", f"{spec.id}-{name}", *args, *sets])
@@ -382,6 +463,8 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
                     raise ConfigError(f"experiment {spec.id}, arm {name}: a {driver} arm needs `args`, a command"
                                       + (" that starts with a script under scripts/" if driver == "host" else ""))
                 out.append([driver, *words, *sets])
+    if arm is None and spec.common_eval is not None:  # last: it needs every arm's candidate
+        out.append(common_eval_command(spec, seeds))
     return out
 
 
@@ -392,6 +475,9 @@ def _experiment(args) -> int:
         print(f"{spec.id}: {spec.title} (phase {spec.phase}, {spec.budget_gpu_hours:g} GPU-hours, {spec.seeds} seeds)")
         print(f"  hypothesis: {spec.hypothesis}\n  control: {spec.control}\n  success: {spec.success}")
         print("  stop: " + "; ".join(spec.stop))
+        if spec.formal:
+            print(f"  formal: the arms that run generations evaluate in the eval box (checked before anything starts; "
+                  f"evaluation replicas from {EVAL_REPLICAS_ENV} or eval.isolation.replica_urls)")
         for v in spec.independent_variables:
             print(f"  variable {v.name}: {', '.join(str(x) for x in v.values)}" + (f"  [{v.key}]" if v.key else ""))
         for name, a in arms.items():
@@ -400,6 +486,12 @@ def _experiment(args) -> int:
                 print(f"      --set {kv}")
             for need in a.needs:
                 print(f"      NOT RUNNABLE YET, needs: {need}")
+        if spec.common_eval is not None:
+            print("  then: every arm's candidate and the base model on one common problem set "
+                  f"({', '.join(spec.common_eval.suites)}): {shlex.join(common_eval_command(spec)[1:])}")
+        return EXIT_OK
+    if args.common_eval:
+        print(shlex.join(common_eval_command(spec, args.seeds, args.id)))
         return EXIT_OK
     for cmd in experiment_commands(spec, args.arm, args.seeds):
         print(shlex.join(cmd))

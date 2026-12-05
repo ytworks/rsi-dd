@@ -3,8 +3,12 @@
     python scripts/run_public_bench.py --base http://localhost:8021/v1 \
         --model thinkingmachines/Inkling-2-Mini --ckpt base \
         --benchmarks humaneval_plus,mbpp_plus,aime_2024,aime_2025,arc_agi_2 \
-        --half gate --limit 20 --effort 0.7 --max-tokens 8000 --seeds 0 \
+        --half gate --limit 20 --seeds 0 \
         --concurrency 16 --out /data/runs/public/base_gate
+
+Inference settings: `inference.standard` of the run configuration (--config, default $RSI_CONFIG, else
+configs/base.yaml), as for every evaluation entry point (rsi.eval.compare.standard_inference); --effort
+and --max-tokens replace one setting each.
 
 Run it in the dev container: code benchmarks execute model output in the
 bubblewrap sandbox. Results go to ``<out>/<benchmark>.jsonl`` (one line per
@@ -27,12 +31,12 @@ import sys
 import time
 
 from rsi.eval.benchmarks import BENCHMARKS, gpqa, livecodebench
+from rsi.eval.compare import standard_inference
 from rsi.eval.benchmarks.base import BenchItem, Score, bench_root, select_half, stable_sample
 from rsi.eval.benchmarks.fetch import read_manifest
 from rsi.eval.benchmarks.runner import Scored, run_bench, summarize
 from rsi.eval.harness import ItemResult
 from rsi.serve.client import Client
-from rsi.store.schemas import InferenceConfig
 from rsi.verify.sandbox import sandbox_available
 
 NO_OUTPUT_LOG = frozenset({gpqa.NAME})  # gated: question text must not reach disk through model outputs
@@ -78,8 +82,9 @@ async def main() -> int:
     ap.add_argument("--half", default="gate", choices=["gate", "sealed", "all"])
     ap.add_argument("--allow-sealed", action="store_true", help="required to touch the sealed half")
     ap.add_argument("--limit", type=int, default=None, help="at most this many items per benchmark (stable subset)")
-    ap.add_argument("--effort", type=float, default=0.7)
-    ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--config", default=None, help="run configuration whose inference.standard is used")
+    ap.add_argument("--effort", type=float, default=None, help="replaces inference.standard.reasoning_effort")
+    ap.add_argument("--max-tokens", type=int, default=None, help="replaces inference.standard.max_tokens")
     ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--concurrency", type=int, default=32, help="requests in flight")
     ap.add_argument("--sandbox-workers", type=int, default=8, help="solutions executing at once")
@@ -126,7 +131,7 @@ async def main() -> int:
             f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ckpt": a.ckpt,
                                 "half": a.half, "benchmarks": sorted(selected), "out": a.out}) + "\n")
 
-    cfg = InferenceConfig(reasoning_effort=a.effort, max_tokens=a.max_tokens)
+    cfg, _ = standard_inference(a.config, effort=a.effort, max_tokens=a.max_tokens)
     client = Client(a.base.split(","), max_concurrency=a.concurrency, model=a.model)
     all_scored: list[Scored] = []
     all_items: list[BenchItem] = []
@@ -170,8 +175,8 @@ async def main() -> int:
 
     manifests = {n: read_manifest(root, n) or {} for n in selected}
     summary = {
-        "ckpt": a.ckpt, "model": a.model, "half": a.half, "limit": a.limit, "seeds": seeds, "effort": a.effort,
-        "max_tokens": a.max_tokens, "lcb_window": [a.lcb_start, a.lcb_end, a.lcb_versions],
+        "ckpt": a.ckpt, "model": a.model, "half": a.half, "limit": a.limit, "seeds": seeds, "effort": cfg.reasoning_effort,
+        "max_tokens": cfg.max_tokens, "lcb_window": [a.lcb_start, a.lcb_end, a.lcb_versions],
         "gpqa_seed": a.gpqa_seed,
         "data": {n: {"revision": m.get("source", {}).get("revision"),
                      "files_sha256": {f["path"]: f["sha256"] for f in m.get("files", [])[:8]},

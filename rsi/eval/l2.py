@@ -7,13 +7,25 @@ all models of one comparison answered the same tasks with the same inference see
 
 * L2a `self_gain`: score(train(M_g)) - score(M_g) at a fixed budget, per generation, and
   `self_gain_trend`: the slope of that gain over g. A slope whose lower bound is not below 0
-  is the claim "self-improvement does not slow down".
+  is the claim "self-improvement does not slow down". With several training seeds, before and
+  after are paired within each seed and the seeds are resampled in every bootstrap draw.
 * L2b `improver_ability`: I(g) = score(M_0 trained on what M_g proposed and taught) - score(M_0),
   the same for the matched-data control (M_0 as its own teacher, verified data matched in
   tokens and difficulty by `match_control`), and the residual improver - control: the part of
   I(g) that the amount of data does not explain.
-* L2c `branch_points`: from each M_g, training with the evolved strategy against the
-  generation-0 strategy and against a random-search strategy, at equal budget.
+* L2c `branch_points`: at each branch point g, M_g trained with the evolved strategy against
+  the generation-0 strategy and against a random-search strategy, at equal budget. The evolved
+  strategy of branch point g is S_g, the one META of generation g-1 chose for the model M_g it
+  ran its trials from (scripts/experiments/l2_branch.sh), so the branch points of a lineage of
+  six generations are g = 1 .. 6 (M_6: what generation 5 left in force). At g = 0 there is no
+  evolved strategy yet - S_0 is the generation-0 strategy - so branch point 0, when it is run,
+  is a same-condition control (`same_condition`), never part of the judgement.
+
+Completeness. A measure's plan - the generations (branch points) and training seeds it needs -
+is recorded before its sub-runs start (`record_plan`, <dir>/<measure>/plan.json). A sub-run that
+ends without a candidate leaves its seed incomplete; the estimates use the complete seeds, and
+the report lists what is missing. E9's judgement (`BranchPoints.status`) is `incomplete` unless
+every planned branch point has every planned seed of all three arms.
 
 Scale. A gain is the paired difference of accuracy, macro-averaged over domains (`rsi.eval.stats`).
 With an ability estimator (`scale`: results -> ability) it is the difference of abilities
@@ -28,9 +40,11 @@ Bounds. One-sided, by bootstrap. Items: the hierarchical bootstrap of `rsi.eval.
 list per seed; the seeds are resampled as well. With two or three training seeds that level
 is coarse: it widens the bound but cannot estimate the seed variance well.
 
+    python -m rsi.eval.l2 plan --dir DIR --measure l2a|l2b|l2c --gens "G ..." --seeds N [--controls "G ..."]
     python -m rsi.eval.l2 report --run-root <data root of the run> [--dir DIR] [--out FILE]
 
-reads <dir>/{l2a,l2b,l2c}/g<G>/s<S>/<arm>.jsonl (default dir: <run root>/l2), adds the
+`plan` records (merges into) a measure's plan; the drivers call it first. `report` reads
+<dir>/{l2a,l2b,l2c}/g<G>/s<S>/<arm>.jsonl (default dir: <run root>/l2), adds the
 per-generation gain measured by each generation's own gate, and writes <dir>/summary.json,
 which `rsi status` shows. The ability scale is used in addition when the base model's gate
 results of generation 0 are there (the difficulty table is kept in <dir>/difficulty_table.json).
@@ -172,9 +186,30 @@ class Trend:
         return self.lower >= 0
 
 
-def self_gain(before: Results, after: Results, **kw) -> Estimate:
-    """L2a for one generation: score(train(M_g)) - score(M_g) on the same items."""
-    return difference([after], before, **kw)
+Seeded = Results | Sequence[Results]  # one result list, or one per training seed
+
+
+def _per_seed(results: Seeded) -> list[Results]:
+    if not results:
+        raise ValueError("no results")
+    return [results] if isinstance(results[0], ItemResult) else list(results)
+
+
+def _before_after(before: Seeded, after: Seeded) -> tuple[list[Results], list[Results]]:
+    """(after, before) per training seed, paired by position: seed s's trained model against the
+    model it was trained from as seed s evaluated it. A single `before` list is every seed's."""
+    afters, befores = _per_seed(after), _per_seed(before)
+    if len(befores) == 1:
+        befores = befores * len(afters)
+    if len(befores) != len(afters):
+        raise ValueError("before and after need the same number of training seeds")
+    return afters, befores
+
+
+def self_gain(before: Seeded, after: Seeded, **kw) -> Estimate:
+    """L2a for one generation: score(train(M_g)) - score(M_g) on the same items. `before` /
+    `after`: one result list, or one per training seed (paired by position)."""
+    return difference(*_before_after(before, after), **kw)
 
 
 def _slope(xs: Sequence[float], ys: Sequence[float]) -> float:
@@ -182,16 +217,20 @@ def _slope(xs: Sequence[float], ys: Sequence[float]) -> float:
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
 
 
-def self_gain_trend(by_gen: Mapping[int, tuple[Results, Results]], *, alpha: float = 0.05, n_boot: int = 2000,
+def self_gain_trend(by_gen: Mapping[int, tuple[Seeded, Seeded]], *, alpha: float = 0.05, n_boot: int = 2000,
                     seed: int = 0, scale: Scale | None = None) -> Trend:
-    """Self-gain per generation (`{g: (before, after)}`) and its slope over g. Needs two generations."""
+    """Self-gain per generation (`{g: (before, after)}`, each one result list or one per training
+    seed) and its slope over g. Every seed of a generation enters the gain - before and after
+    paired within the seed - and the seeds are resampled in each draw, so the bound of the slope
+    carries the between-seed variation. Needs two generations."""
     gens = sorted(by_gen)
     if len(gens) < 2:
         raise ValueError("a trend needs at least two generations")
-    per = {g: _draws(by_gen[g][1], by_gen[g][0], scale, n_boot, seed + g) for g in gens}
+    pairs = {g: _before_after(*by_gen[g]) for g in gens}
+    per = {g: _seeded(*pairs[g], scale, n_boot, seed + g) for g in gens}
     slopes = [_slope(gens, [per[g][1][b] for g in gens]) for b in range(n_boot)]
     return Trend(_slope(gens, [per[g][0] for g in gens]), _quantiles(slopes, alpha)[0], alpha,
-                 {g: _estimate(per[g][0], per[g][1], per[g][2], alpha, 1, scale) for g in gens})
+                 {g: _estimate(per[g][0], per[g][1], per[g][2], alpha, len(pairs[g][0]), scale) for g in gens})
 
 
 # ------------------------------------------------------------------------------ L2b
@@ -270,41 +309,142 @@ def match_control(target: Sequence[ExampleStat], pool: Sequence[ExampleStat], *,
 
 # ------------------------------------------------------------------------------ L2c
 
+L2C_ARMS = ("evolved", "gen0", "random")
+SUPPORTED, NOT_SUPPORTED, INCOMPLETE = "supported", "not_supported", "incomplete"
+
+
 @dataclass(frozen=True)
 class BranchPoints:
-    vs_gen0: dict[int, Estimate]  # per branch point g: evolved strategy - generation-0 strategy
+    vs_gen0: dict[int, Estimate]  # per judged branch point g: evolved strategy - generation-0 strategy
     vs_random: dict[int, Estimate]  # evolved strategy - random-search strategy
-    pooled_vs_gen0: Estimate  # mean over the branch points
-    pooled_vs_random: Estimate
-    n_positive_vs_gen0: int  # branch points whose lower bound is above 0
+    pooled_vs_gen0: Estimate | None  # mean over the judged branch points that have results
+    pooled_vs_random: Estimate | None
+    n_positive_vs_gen0: int  # judged branch points whose lower bound is above 0
     n_positive_vs_random: int
+    branches: tuple[int, ...] = ()  # the planned branch points that are judged
+    seeds: int = 0  # the planned training seeds of every arm
+    missing: tuple[str, ...] = ()  # what the plan needs and the results lack, e.g. "g3: 1 of 2 seeds"
+    same_condition: dict[int, dict[str, Estimate]] = dataclasses.field(default_factory=dict)  # g -> "gen0"/"random"
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.branches) and self.seeds > 0 and not self.missing
+
+    @property
+    def status(self) -> str:
+        """E9's success condition: positive against the generation-0 strategy at every planned
+        branch point, and better than random search over the branch points together - judged only
+        when every planned branch point has every planned seed (else `incomplete`)."""
+        if not self.complete:
+            return INCOMPLETE
+        ok = (self.n_positive_vs_gen0 == len(self.branches) and self.pooled_vs_random is not None
+              and self.pooled_vs_random.lower > 0)
+        return SUPPORTED if ok else NOT_SUPPORTED
 
     @property
     def supported(self) -> bool:
-        """E9's success condition: positive against the generation-0 strategy at every branch
-        point, and better than random search over the branch points together."""
-        return self.n_positive_vs_gen0 == len(self.vs_gen0) and self.pooled_vs_random.lower > 0
+        return self.status == SUPPORTED
 
 
-def branch_points(by_gen: Mapping[int, Mapping[str, Sequence[Results]]], *, alpha: float = 0.05, n_boot: int = 2000,
-                  seed: int = 0, scale: Scale | None = None) -> BranchPoints:
+def branch_points(by_gen: Mapping[int, Mapping[str, Sequence[Results]]], *, branches: Sequence[int], seeds: int,
+                  controls: Sequence[int] = (), alpha: float = 0.05, n_boot: int = 2000, seed: int = 0,
+                  scale: Scale | None = None) -> BranchPoints:
     """L2c. `by_gen[g]` holds the arms "evolved", "gen0" and "random", each one result list per
-    training seed (paired by position), all on the same items of that branch point."""
-    if not by_gen:
-        raise ValueError("no branch points")
+    complete training seed (paired by position), all on the same items of that branch point.
+
+    `branches` / `seeds`: the plan - the branch points that are judged and the training seeds
+    each of them needs. `controls`: branch points run as same-condition controls (branch point 0,
+    where the evolved strategy is the generation-0 strategy); they are reported, not judged.
+    Results of a branch point that is neither are ignored (with no plan at all, every branch point
+    that is not a control is estimated). The estimates use what is there; the status is
+    `incomplete` while anything planned is missing."""
+    branches, controls = tuple(sorted(set(branches))), tuple(sorted(set(controls)))
+    if set(branches) & set(controls):
+        raise ValueError("a branch point is either judged or a same-condition control")
+    if seeds < 0:
+        raise ValueError("seeds must be >= 0")
+
+    def n_seeds(g: int) -> int:
+        arms = by_gen.get(g)
+        return min(len(arms[a]) for a in L2C_ARMS) if arms else 0
+
+    missing = tuple(f"g{g}: {n_seeds(g)} of {seeds} seeds" for g in branches if n_seeds(g) < seeds)
+    if not branches:
+        missing = ("no branch point was planned",)
+
+    def compare(gens: Sequence[int], other: str) -> dict[int, tuple[float, list[float], int]]:
+        return {g: _seeded(by_gen[g]["evolved"], by_gen[g][other], scale, n_boot, seed + g) for g in gens}
+
+    # without a plan the estimates cover what is there (never judged: the status stays incomplete)
+    judged = [g for g in (branches or sorted(set(by_gen) - set(controls))) if n_seeds(g) > 0]
     out: dict[str, dict[int, Estimate]] = {"gen0": {}, "random": {}}
-    pooled = {}
+    pooled: dict[str, Estimate | None] = {"gen0": None, "random": None}
     for other in out:
-        per = {g: _seeded(arms["evolved"], arms[other], scale, n_boot, seed + g) for g, arms in sorted(by_gen.items())}
+        per = compare(judged, other)
         for g, (point, draws, n) in per.items():
             out[other][g] = _estimate(point, draws, n, alpha, len(by_gen[g]["evolved"]), scale)
-        k = len(per)
-        draws = [sum(p[1][b] for p in per.values()) / k for b in range(n_boot)]
-        pooled[other] = _estimate(sum(p[0] for p in per.values()) / k, draws, sum(p[2] for p in per.values()),
-                                  alpha, min(len(a["evolved"]) for a in by_gen.values()), scale)
+        if per:
+            k = len(per)
+            draws = [sum(p[1][b] for p in per.values()) / k for b in range(n_boot)]
+            pooled[other] = _estimate(sum(p[0] for p in per.values()) / k, draws, sum(p[2] for p in per.values()),
+                                      alpha, min(len(by_gen[g]["evolved"]) for g in judged), scale)
+    same: dict[int, dict[str, Estimate]] = {}
+    for g in (g for g in controls if n_seeds(g) > 0):
+        same[g] = {other: _estimate(*compare([g], other)[g], alpha, len(by_gen[g]["evolved"]), scale)
+                   for other in ("gen0", "random")}
     return BranchPoints(out["gen0"], out["random"], pooled["gen0"], pooled["random"],
                         sum(e.lower > 0 for e in out["gen0"].values()),
-                        sum(e.lower > 0 for e in out["random"].values()))
+                        sum(e.lower > 0 for e in out["random"].values()),
+                        branches, seeds, missing, same)
+
+
+# --------------------------------------------------------------------------- plans
+
+MEASURES = {"l2a": ("before", "after"), "l2b": ("base", "improver"), "l2c": L2C_ARMS}  # the arms a seed needs
+
+
+def plan_path(l2_dir: Path, measure: str) -> Path:
+    return Path(l2_dir) / measure / "plan.json"
+
+
+def load_plan(l2_dir: Path, measure: str) -> dict[str, Any] | None:
+    p = plan_path(l2_dir, measure)
+    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+
+def record_plan(l2_dir: Path, measure: str, gens: Sequence[int], seeds: int, controls: Sequence[int] = ()) -> dict:
+    """Record what a measure needs before its sub-runs start, merged into what was recorded
+    before: generations (branch points) and controls are joined, seeds is the larger number. A
+    later call for a subset (resuming one branch point) therefore never lowers the requirement;
+    deleting the file does."""
+    if measure not in MEASURES:
+        raise ValueError(f"unknown measure {measure!r}; one of {', '.join(MEASURES)}")
+    if seeds < 1 or any(g < 0 for g in (*gens, *controls)):
+        raise ValueError("seeds must be >= 1 and generations >= 0")
+    old = load_plan(l2_dir, measure) or {"gens": [], "seeds": 0, "controls": []}
+    plan = {"measure": measure, "gens": sorted(set(old["gens"]) | set(gens)), "seeds": max(old["seeds"], seeds),
+            "controls": sorted(set(old["controls"]) | set(controls))}
+    if set(plan["gens"]) & set(plan["controls"]):
+        raise ValueError(f"generations {sorted(set(plan['gens']) & set(plan['controls']))} would be both judged and "
+                         "same-condition controls")
+    p = plan_path(l2_dir, measure)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(plan, indent=1, sort_keys=True), encoding="utf-8")
+    tmp.replace(p)
+    return plan
+
+
+def missing_seeds(tree: Mapping[int, Mapping[str, Sequence[Results]]], plan: Mapping[str, Any] | None) -> list[str]:
+    """What `plan` needs and `tree` (complete seeds per generation) lacks; one entry if no plan."""
+    if plan is None:
+        return ["no plan was recorded (the driver writes it before it starts)"]
+    out = []
+    for g in sorted({*plan["gens"], *plan.get("controls", ())}):
+        have = min((len(v) for v in tree[g].values()), default=0) if g in tree else 0
+        if have < plan["seeds"]:
+            out.append(f"g{g}: {have} of {plan['seeds']} seeds")
+    return out
 
 
 # ---------------------------------------------------------------------------- report
@@ -313,12 +453,14 @@ def load_results(path: Path) -> list[ItemResult]:
     return [ItemResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _tree(root: Path, arms: Sequence[str]) -> dict[int, dict[str, list[list[ItemResult]]]]:
-    """<root>/g<G>/s<S>/<arm>.jsonl -> {G: {arm: [results of seed 0, 1, ...]}}; only seeds with every arm."""
+def _tree(root: Path, arms: Sequence[str], n_seeds: int | None = None) -> dict[int, dict[str, list[list[ItemResult]]]]:
+    """<root>/g<G>/s<S>/<arm>.jsonl -> {G: {arm: [results of seed 0, 1, ...]}}; only seeds with
+    every arm, and with `n_seeds` only seeds 0 .. n_seeds-1 (the planned ones)."""
     out: dict[int, dict[str, list[list[ItemResult]]]] = {}
     for gdir in sorted(root.glob("g[0-9]*"), key=lambda p: int(p.name[1:])):
         seeds = [s for s in sorted(gdir.glob("s[0-9]*"), key=lambda p: int(p.name[1:]))
-                 if all((s / f"{a}.jsonl").is_file() for a in arms)]
+                 if all((s / f"{a}.jsonl").is_file() for a in arms)
+                 and (n_seeds is None or int(s.name[1:]) < n_seeds)]
         if seeds:
             out[int(gdir.name[1:])] = {a: [load_results(s / f"{a}.jsonl") for s in seeds] for a in arms}
     return out
@@ -367,15 +509,21 @@ def report(l2_dir: Path, run_root: Path | None = None, *, alpha: float = 0.05, n
                     "slope_lower": t.lower, "not_slowing": t.not_slowing}
         return {"gains": {str(g): asd(self_gain(b, a, **kw)) for g, (b, a) in pairs.items()}}
 
+    def coverage(measure: str, tree: Mapping[int, Any]) -> dict[str, Any]:
+        plan = load_plan(l2_dir, measure)
+        missing = missing_seeds(tree, plan)
+        return {"plan": plan, "missing": missing, "complete": not missing}
+
     if gates:
         out["l2a_gate"] = l2a(gates)  # at each generation's own budget, on its own gate
-    if a := _tree(l2_dir / "l2a", ("before", "after")):
-        # fixed budget B; one training seed per directory, the first is used for the trend
-        out["l2a"] = l2a({g: (arms["before"][0], arms["after"][0]) for g, arms in a.items()})
-    b = _tree(l2_dir / "l2b", ("base", "improver"))
+    plans = {m: load_plan(l2_dir, m) for m in MEASURES}
+    if a := _tree(l2_dir / "l2a", MEASURES["l2a"], plans["l2a"] and plans["l2a"]["seeds"]):
+        # fixed budget B; every training seed, before and after paired within the seed
+        out["l2a"] = l2a({g: (arms["before"], arms["after"]) for g, arms in a.items()}) | coverage("l2a", a)
+    b = _tree(l2_dir / "l2b", MEASURES["l2b"], plans["l2b"] and plans["l2b"]["seeds"])
     if b:
         out["l2b"] = {}
-        with_control = _tree(l2_dir / "l2b", ("base", "improver", "control"))
+        with_control = _tree(l2_dir / "l2b", ("base", "improver", "control"), plans["l2b"] and plans["l2b"]["seeds"])
         for g, arms in b.items():
             ctl = with_control.get(g)
             n = len(ctl["control"]) if ctl else 0
@@ -385,13 +533,21 @@ def report(l2_dir: Path, run_root: Path | None = None, *, alpha: float = 0.05, n
                 paired = improver_ability(ctl["base"][0], ctl["improver"][:n], ctl["control"], **kw)
                 row |= {"control": asd(paired.control), "residual": asd(paired.residual)}
             out["l2b"][str(g)] = row
-    if c := _tree(l2_dir / "l2c", ("evolved", "gen0", "random")):
-        bp = branch_points(c, **kw)
+        out["l2b_coverage"] = coverage("l2b", b)
+    pc = plans["l2c"]
+    c = _tree(l2_dir / "l2c", L2C_ARMS, pc and pc["seeds"])
+    if c or pc is not None:
+        bp = branch_points(c, branches=pc["gens"] if pc else (), seeds=pc["seeds"] if pc else 0,
+                           controls=pc.get("controls", ()) if pc else (), **kw)
+        missing = list(bp.missing) if pc else ["no plan was recorded (the driver writes it before it starts)"]
         out["l2c"] = {"vs_gen0": {str(g): asd(e) for g, e in bp.vs_gen0.items()},
                       "vs_random": {str(g): asd(e) for g, e in bp.vs_random.items()},
-                      "pooled_vs_gen0": asd(bp.pooled_vs_gen0), "pooled_vs_random": asd(bp.pooled_vs_random),
+                      "pooled_vs_gen0": bp.pooled_vs_gen0 and asd(bp.pooled_vs_gen0),
+                      "pooled_vs_random": bp.pooled_vs_random and asd(bp.pooled_vs_random),
                       "n_positive_vs_gen0": bp.n_positive_vs_gen0, "n_positive_vs_random": bp.n_positive_vs_random,
-                      "supported": bp.supported}
+                      "same_condition": {str(g): {k: asd(e) for k, e in d.items()} for g, d in bp.same_condition.items()},
+                      "plan": pc, "missing": missing, "complete": bp.complete,
+                      "status": bp.status, "supported": bp.supported}
     return out
 
 
@@ -417,6 +573,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m rsi.eval.l2", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("plan", help="record (merge into) what a measure needs, before its sub-runs start")
+    sp.add_argument("--dir", required=True, help="directory of the L2 results (<run root>/l2)")
+    sp.add_argument("--measure", required=True, choices=sorted(MEASURES))
+    sp.add_argument("--gens", required=True, help='generations (branch points) that are judged, e.g. "1 2 3"')
+    sp.add_argument("--seeds", type=int, required=True, help="training seeds of every arm")
+    sp.add_argument("--controls", default="", help="branch points run as same-condition controls (L2c: 0)")
     sp = sub.add_parser("report")
     sp.add_argument("--run-root", default=None, help="data root of the run (adds the gain measured by its gates)")
     sp.add_argument("--dir", default=None, help="directory of the L2 results (default: <run root>/l2)")
@@ -425,6 +587,15 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--n-boot", type=int, default=2000)
     sp.add_argument("--raw", action="store_true", help="accuracy differences only, no ability scale")
     a = ap.parse_args(argv)
+    if a.cmd == "plan":
+        try:
+            plan = record_plan(Path(a.dir), a.measure, [int(g) for g in a.gens.split()], a.seeds,
+                               [int(g) for g in a.controls.split()])
+        except ValueError as e:
+            print(f"rsi.eval.l2: {e}", file=sys.stderr)
+            return 64
+        print(json.dumps(plan, sort_keys=True))
+        return 0
     if a.dir is None and a.run_root is None:
         ap.error("give --run-root or --dir")
     l2_dir = Path(a.dir) if a.dir else Path(a.run_root) / "l2"
