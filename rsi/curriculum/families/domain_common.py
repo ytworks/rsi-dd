@@ -252,7 +252,8 @@ def train_materials(pv: ProfileView, profile: Any, manifest: Any = None,
 
 # --- skills per call ----------------------------------------------------------------
 
-def _largest_remainder(total: int, weights: Mapping[str, float], order: Sequence[str]) -> dict[str, int]:
+def largest_remainder(total: int, weights: Mapping[str, float], order: Sequence[str]) -> dict[str, int]:
+    """``total`` split in proportion to ``weights`` (integers summing to ``total``; ties in ``order``)."""
     if total <= 0 or not weights or sum(weights.values()) <= 0:
         return {k: 0 for k in order}
     s = sum(weights.values())
@@ -280,13 +281,13 @@ def plan_skills(skills: Sequence[Skill], n_calls: int, quotas: Mapping[str, Any]
         raise ValueError(f"skill quotas name skills the profile does not have: {unknown}")
     q = {k: max(0, int(v)) for k, v in quotas.items()}
     if sum(q.values()) > n_calls:
-        q = _largest_remainder(n_calls, {k: float(v) for k, v in q.items()}, [k for k in order if k in q])
+        q = largest_remainder(n_calls, {k: float(v) for k, v in q.items()}, [k for k in order if k in q])
     counts = Counter({k: v for k, v in q.items() if v})
     rest = n_calls - sum(counts.values())
     weights = {s.id: s.weight for s in skills if s.id in usable}
-    counts.update(_largest_remainder(rest, weights, [k for k in order if k in weights]))
+    counts.update(largest_remainder(rest, weights, [k for k in order if k in weights]))
     if rest > 0 and not weights:                         # nothing usable: the calls still count, per skill
-        counts.update(_largest_remainder(rest, {s.id: s.weight for s in skills}, order))
+        counts.update(largest_remainder(rest, {s.id: s.weight for s in skills}, order))
     plan = [k for k in order for _ in range(counts.get(k, 0))]
     random.Random(derive_seed(seed, "skills")).shuffle(plan)
     plan.sort(key=lambda k: k not in usable)            # stable: unusable skills last

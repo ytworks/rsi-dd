@@ -1,0 +1,218 @@
+"""The target domain in the generation stages (docs/DOMAINS.md, review 2 instruction 1 step 3).
+
+ANALYZE: per-skill table of the previous generation and the skill quotas it derives (unlearned,
+rare and new skills first, capped, shared by family weight). PROPOSE: a domain family receives the
+profile, the imported manifest, the `train` role's materials and its quotas, and the task set
+records the per-skill statistics and the pinned domain.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from rsi.curriculum import registry
+from rsi.curriculum.families.domain_common import DomainBatch, skill_stats
+from rsi.domain import data
+from rsi.orchestrator.config import StrategyStore, load_config
+from rsi.orchestrator.factories import Services
+from rsi.orchestrator.generation import Lineage
+from rsi.orchestrator.stages import AnalyzeInput, ProposeInput, StageFailure, State
+from rsi.orchestrator.state_machine import GenerationRunner
+from rsi.pipeline import analyze as an
+from rsi.pipeline import build_stages
+from rsi.pipeline.runconfig import derive
+from rsi.pipeline.runtime import Runtime
+from rsi.pipeline.testing import FakeTrainer, ModelPool, make_ctx
+from rsi.store.artifacts import ArtifactStore
+from rsi.store.registry import Registry
+from rsi.store.schemas import Experience, Role, Task, content_hash
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def strategy_with(**params):
+    from rsi.orchestrator.config import StrategySpec
+
+    base = load_config(REPO / "configs" / "base.yaml")[1]
+    cur = base.curriculum.model_copy(update={"params": {**base.curriculum.params, **params}, "n_tasks": 100})
+    return StrategySpec.model_validate({**base.model_dump(mode="json"), "curriculum": cur.model_dump(mode="json")})
+
+
+def profile_of(name: str):
+    from rsi.domain.profile import load_profile
+
+    return load_profile(REPO / "configs" / "domains" / f"{name}.yaml")
+
+
+# ---------------------------------------------------------------- skill quotas (pure)
+
+def table(profile, **rows):
+    t = {sk.id: {"requested": 0, "accepted": 0, "tasks": 0, "p_s": None, "selected": 0} for sk in profile.skills}
+    for k, v in rows.items():
+        t[k].update(v)
+    return t
+
+
+def test_learned_skills_get_no_quota_and_unlearned_rare_new_ones_do():
+    prof = profile_of("struct_convert")  # field_mapping 20, value_normalization 20, aggregation 10, tool_procedure 10
+    st = strategy_with(n_proposals=100, pass_rate_low=0.2)
+    t = table(prof,
+              field_mapping={"tasks": 30, "p_s": 0.7, "selected": 25, "requested": 10, "accepted": 10},  # learned
+              value_normalization={"tasks": 30, "p_s": 0.1, "selected": 25, "requested": 10, "accepted": 5},  # unlearned
+              aggregation={"tasks": 12, "p_s": 0.6, "selected": 4, "requested": 10, "accepted": 4})  # rare
+    q = an.skill_quotas(prof, t, st)
+    assert set(q) == {"struct_transform"}
+    got = q["struct_transform"]
+    assert "field_mapping" not in got
+    assert got["value_normalization"] == 2      # nothing missing but unlearned: one example's worth at rate 0.5
+    assert got["aggregation"] == 15             # 6 more examples at an accept rate of 0.4
+    assert got["tool_procedure"] == 20          # new: 10 examples at the default rate 0.5
+
+
+def test_quotas_are_capped_and_shared_by_family_weight():
+    prof = profile_of("struct_convert").model_copy(update={"families": {"struct_transform": 0.75, "doc_qa": 0.25}})
+    st = strategy_with(n_proposals=40, skill_quota_fraction=0.5)
+    q = an.skill_quotas(prof, table(prof), st)  # every skill new: 40 + 40 + 20 + 20 = 120 wanted, cap 20
+    assert sum(q["struct_transform"].values()) + sum(q["doc_qa"].values()) == 6 + 6 + 3 + 3
+    assert (q["struct_transform"]["field_mapping"], q["doc_qa"]["field_mapping"]) == (5, 1)  # 6 calls, 3:1
+    assert (q["struct_transform"]["aggregation"], q["doc_qa"]["aggregation"]) == (2, 1)
+    assert an.skill_quotas(prof, table(prof), strategy_with(n_proposals=40, skill_quota_fraction=0.0)) == {}
+    with pytest.raises(StageFailure, match="skill_quota_fraction"):
+        an.skill_quotas(prof, table(prof), strategy_with(skill_quota_fraction=1.5))
+
+
+def test_a_skill_that_yielded_nothing_still_gets_bounded_calls():
+    prof = profile_of("struct_convert")
+    t = table(prof, tool_procedure={"tasks": 1, "requested": 50, "accepted": 0, "selected": 0, "p_s": 0.5})
+    q = an.skill_quotas(prof, t, strategy_with(n_proposals=1000))
+    assert q["struct_transform"]["tool_procedure"] == 200  # 10 examples at the floor rate 0.05
+
+
+# ---------------------------------------------------------------- the stages on a fake model
+
+class RecordingDomainFamily:
+    """Stands in for struct_transform: records what PROPOSE passes and makes one task per call."""
+    name, domain, kinds = "struct_transform", "struct_convert", ("struct_transform",)
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def propose(self, client, n_calls, *, gen, ckpt, seed, difficulty, state_dir, inference,
+                      capability_hint="", profile=None, manifest=None, materials=None, skill_quotas=None):
+        self.calls.append(dict(n_calls=n_calls, profile=profile, manifest=manifest, materials=materials,
+                               skill_quotas=skill_quotas))
+        skills = list(skill_quotas or {}) or [profile.skills[0].id]
+        tasks, records = [], []
+        for i in range(n_calls):
+            skill = skills[i % len(skills)]
+            att = await client.complete(task_id=f"propose-dom-g{gen}-{i}", prompt="propose", config=inference,
+                                        seed=seed + i, role=Role.teacher, level=0, ckpt=ckpt)
+            task = Task(task_id="dom-" + content_hash([gen, i]), gen=gen, domain=profile.id, kind="struct_transform",
+                        prompt=f"convert {i}", verifier_spec={"skill": skill, "answer": i}, proposer_ckpt=ckpt,
+                        seed=seed + i, novelty=1.0, est_difficulty=difficulty)
+            tasks.append(task)
+            records.append({"family": self.name, "index": i, "status": "accepted", "attempt_id": att.attempt_id,
+                            "out_tokens": att.out_tokens, "program_hash": None, "redundancy": 0.0,
+                            "task_ids": [task.task_id], "flags": ["validated"], "skill": skill,
+                            "material_ids": [], "variant": "standard", "verifiable": True})
+        return DomainBatch(tasks, records, {}, n_calls, skill_stats(records), {"ambiguous:float_precision": 1})
+
+
+class Env:
+    def __init__(self, tmp_path, monkeypatch):
+        src = tmp_path / "prof"
+        shutil.copytree(REPO / "configs" / "domains" / "struct_convert", src / "struct_convert")
+        shutil.copy(REPO / "configs" / "domains" / "struct_convert.yaml", src / "struct_convert.yaml")
+        self.root = tmp_path / "data"
+        conf = derive(REPO / "configs" / "base.yaml", tmp_path / "conf", [
+            "inference.standard.max_tokens=1000", "gate.items_per_domain=4", "gate.seeds_per_item=2",
+            "strategy.curriculum.n_tasks=6", "strategy.curriculum.params={n_proposals: 6}",
+            f"domain={src / 'struct_convert.yaml'}"])
+        self.config, self.strategy = load_config(conf, str(self.root))
+        self.profile = self.config.domain_profile()
+        self.manifest = data.import_domain(self.profile, self.root)
+        self.family = RecordingDomainFamily()
+        monkeypatch.setitem(registry.FAMILIES, self.family.name, self.family)
+        reg, art = Registry(self.root), ArtifactStore(self.root)
+        self.sv = Services(self.config, reg, art, StrategyStore(self.root), Lineage(reg))
+        self.pool = ModelPool(lambda call: "ok")
+        served = {self.config.base_model}
+        self.rt = Runtime.from_services(self.sv, urls=("http://fake/v1",), client_factory=self.pool,
+                                        list_models=lambda url: sorted(served),
+                                        load_adapter=lambda url, name, path: served.add(name),
+                                        unload_adapter=lambda url, name: served.discard(name),
+                                        train_fn=FakeTrainer())
+        self.stages = build_stages(self.rt)
+        self.runner = GenerationRunner(config=self.config, strategy=self.strategy, stages=self.stages,
+                                       registry=reg, artifacts=art, version="test")
+        self.base = self.runner.bootstrap_base()
+        self.sid = self.sv.strategies.put(self.strategy)
+        self.n = 0
+
+    def ctx(self, state, **kw):
+        self.n += 1
+        kw.setdefault("input_hash", f"h{self.n}")
+        kw.setdefault("parent", self.base)
+        return make_ctx(self.root, state, strategy_id=self.sid, **kw)
+
+    def analyze(self, gen=0, prev=None):
+        return self.stages.analyze(self.ctx(State.ANALYZE, gen=gen), AnalyzeInput(prev_gen=prev))
+
+    def propose(self, gen=0):
+        ref = self.analyze(gen, prev=gen - 1 if gen else None).profile_ref
+        inp = ProposeInput(profile_ref=ref, n_tasks=6, difficulty=0.5, relaxed=False, round=0)
+        out = self.stages.propose(self.ctx(State.PROPOSE, gen=gen, key="round=0"), inp)
+        self.record(gen, State.PROPOSE, inp, out)
+        return ref, out
+
+    def record(self, gen, state, inp, out):
+        """What the runner leaves behind for a completed stage (read by the next generation's ANALYZE)."""
+        env = {"v": 1, "gen": gen, "state": state.value, "status": "ok", "input": inp.model_dump(mode="json"),
+               "output": out.model_dump(mode="json")}
+        ref = self.rt.artifacts.put_bytes(json.dumps(env, sort_keys=True).encode())
+        self.rt.registry.mark_done(gen, state.value, f"rec{self.n}", ref)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    return Env(tmp_path, monkeypatch)
+
+
+def test_propose_hands_the_domain_family_its_profile_manifest_train_materials_and_quotas(env):
+    profile_ref, out = env.propose()
+    prof = env.rt.get_json(profile_ref)
+    assert set(prof["domain_skills"]) == {s.id for s in env.profile.skills}
+    assert all(row["tasks"] == 0 for row in prof["domain_skills"].values())  # generation 0: every skill is new
+    quotas = prof["skill_quotas"]["struct_transform"]
+    assert set(quotas) == {s.id for s in env.profile.skills}
+
+    call = env.family.calls[-1]
+    assert call["profile"].id == "struct_convert" and call["manifest"].data_version == env.manifest.data_version
+    assert call["skill_quotas"] == quotas
+    roles = {m.meta.get("role") for m in call["materials"]}
+    assert roles == {"train"}  # never gate, sealed or a protected role
+    task_set = env.rt.get_json(out.task_set_ref)
+    fam = task_set["families"]["struct_transform"]
+    assert sum(st["accepted"] for st in fam["skill_stats"].values()) == call["n_calls"]
+    assert fam["excluded"] == {"ambiguous:float_precision": 1}
+    assert task_set["domain"]["data_version"] == env.manifest.data_version
+    assert task_set["domain"]["id"] == "struct_convert"
+
+
+def test_analyze_reads_the_previous_generation_per_skill(env):
+    env.propose(gen=0)
+    tasks = [t for t in env.rt.registry.iter_records(Task, 0)]
+    assert tasks and all(t.domain == "struct_convert" for t in tasks)
+    first = tasks[0]
+    env.rt.registry.put(Experience(exp_id="e0", task_id=first.task_id, student_attempt_ids=(), teacher_attempt_id="t",
+                                   teacher_cost_tokens=1, selected=True), gen=0)
+    prof = env.rt.get_json(env.analyze(gen=1, prev=0).profile_ref)
+    rows = prof["domain_skills"]
+    skill = first.verifier_spec["skill"]
+    assert rows[skill]["selected"] == 1
+    assert sum(r["tasks"] for r in rows.values()) == len(tasks)
+    assert sum(r["requested"] for r in rows.values()) == 6
+    assert sum(r["accepted"] for r in rows.values()) == 6

@@ -237,12 +237,42 @@ class Runtime:
     train_fn: Callable[..., dict] | None = None  # None: rsi.train.sft.train_sft (imported lazily)
     extras: ExtraStore = field(init=False)
     benchmark_names: tuple[str, ...] = field(init=False, default=())  # configured benchmarks, in order
+    _domain: Any = field(init=False, default=None, repr=False)  # (profile, manifest), loaded on first use
 
     def __post_init__(self) -> None:
         self.extras = ExtraStore(self.root)
         if self.client_factory is None:
             self.client_factory = _default_client(self.urls, self.max_concurrency)
         self.benchmark_names = load_benchmarks(self.config)
+
+    def domain(self) -> tuple[Any, Any] | None:
+        """(profile, manifest) of the run's target domain (`domain:` of the run config,
+        docs/DOMAINS.md), or None without one. The manifest is the imported data version, checked to
+        belong to the profile and to be unchanged on disk (`rsi.domain.data.require_data`); the
+        generation pinned the same version when it started (its result hash holds the domain pin), so a
+        re-import between stages shows up as drift. `StageFailure` when the data cannot be used."""
+        if self.config.domain is None:
+            return None
+        if self._domain is None:
+            from rsi.domain.data import DomainError, require_data  # imported here: the domain layer is optional
+
+            profile = self.config.domain_profile()
+            try:
+                self._domain = (profile, require_data(profile, self.root))
+            except DomainError as e:
+                raise StageFailure(f"domain {profile.id}: {e}") from e
+        return self._domain
+
+    def domain_materials(self, role: str) -> list[Any]:
+        """Training-side material of one role of the run's domain (`rsi.domain.data.materials`): `train`
+        for proposers and trainers, `steer` / `train_dev` / `meta_dev` for the training side's own
+        measurements. [] without a domain; gate and sealed are never available here."""
+        dom = self.domain()
+        if dom is None:
+            return []
+        from rsi.domain.data import materials
+
+        return materials(dom[0], dom[1], role=role)
 
     @classmethod
     def from_services(cls, sv, **overrides) -> Runtime:

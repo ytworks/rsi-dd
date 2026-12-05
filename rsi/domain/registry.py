@@ -23,7 +23,9 @@ import threading
 __all__ = ["BUILTIN_MODULES", "ENV_VAR", "RegistryError", "ensure_loaded", "families", "scorers", "tools"]
 
 ENV_VAR = "RSI_DOMAIN_PLUGINS"
-BUILTIN_MODULES: tuple[str, ...] = ()  # e.g. "rsi.domain.scoring" once the domain scorers exist
+# the bundled scorers (doc_grounded, struct_schema) and families (doc_qa, struct_transform; the latter
+# also registers the struct_convert tools)
+BUILTIN_MODULES: tuple[str, ...] = ("rsi.domain.scorers", "rsi.curriculum.registry")
 
 _LOCK = threading.RLock()
 _LOADED: set[str] = set()

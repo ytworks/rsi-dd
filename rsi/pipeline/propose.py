@@ -36,6 +36,16 @@ accepted proposal (`prompts_ref`, so that SELECT can build proposer training exa
 the profile the round works with (`profile_ref`: TEACH finds the cost policy and the
 unsolved pool there).
 
+Target domain (`domain:` of the run configuration, docs/DOMAINS.md). The families are the
+profile's (`families` of configs/domains/<id>.yaml) unless the strategy names its own
+(`curriculum.params.families`, e.g. to mix general families in for retention). A domain family
+gets the profile, the imported data manifest, the `train` role's materials (never gate, sealed or a
+protected steer role) and the per-skill quotas ANALYZE left in the profile (`skill_quotas`: family
+-> skill -> minimum calls; unlearned, rare and hard skills first). Its per-skill statistics
+(generated, duplicate rate, verifiable rate, accepted) and the counted exclusions (tasks whose
+correctness cannot be determined) go into the task set (`families.<name>.skill_stats`, `excluded`).
+Without a domain nothing of this happens.
+
 The owner's benchmarks (docs/BENCHMARKS.md, `benchmarks` of the run configuration) reach this
 stage through two channels only. (1) The capability hint: ANALYZE merged the weak areas measured
 on their steer role into the profile's `hint` and every per-family `hints` entry, so every family
@@ -159,9 +169,10 @@ def load_buffer(rt: Runtime, gen: int, prior_task_set_refs: tuple[str, ...]) -> 
     return TripleBuffer.from_json(rt.artifacts.get_bytes(ref).decode())
 
 
-def family_weights(params: dict) -> dict[str, float]:
-    """`curriculum.params.families` (name -> weight) without the families of weight 0. Default: only AZR."""
-    raw = params.get("families", DEFAULT_FAMILIES)
+def family_weights(params: dict, default: dict[str, float] | None = None) -> dict[str, float]:
+    """`curriculum.params.families` (name -> weight) without the families of weight 0. Default: the
+    target domain's families when the run has one (`default`), else only AZR."""
+    raw = params.get("families", default or DEFAULT_FAMILIES)
     if not isinstance(raw, dict) or not raw:
         raise StageFailure("curriculum.params.families must be a non-empty mapping of family name to weight")
     out = {}
@@ -303,7 +314,8 @@ class Propose:
         std = rt.standard
         profile = rt.get_json(inp.profile_ref)
         proposer = rt.role_ckpt(ctx, "proposer")
-        weights = family_weights(p)
+        dom = rt.domain()  # (profile, manifest) of the target domain, or None
+        weights = family_weights(p, dict(dom[0].families) if dom is not None else None)
         n = int(p.get("n_proposals", inp.n_tasks))  # one model call per proposal; each gives one or more tasks
         calls = {name: k for name, k in split_calls(n, weights).items() if k > 0}
         others = {name: get_family(name) for name in calls if name != AZR}  # unknown names fail before any request
@@ -324,6 +336,14 @@ class Propose:
         block, style_counts = style_references(rt, ctx.seed)
         cfg = azr_config(rt, p, inference, hint(AZR), block)
         state_dir = family_state_dir(rt, ctx)
+        domain_kw: dict[str, dict] = {}
+        if dom is not None:
+            train_materials = rt.domain_materials("train")
+            quotas = profile.get("skill_quotas") or {}
+            for name, fam in others.items():
+                if name in dom[0].families:  # a domain family of this profile
+                    domain_kw[name] = {"profile": dom[0], "manifest": dom[1], "materials": train_materials,
+                                       "skill_quotas": dict(quotas.get(name) or {}) or None}
         rt.ensure_served([proposer])
 
         async def main():
@@ -338,7 +358,7 @@ class Propose:
                 return await others[name].propose(
                     styled, calls[name], gen=ctx.gen, ckpt=proposer, seed=derive_seed(ctx.seed, "family", name),
                     difficulty=difficulty(name), state_dir=state_dir, inference=inference,
-                    capability_hint=hint(name))
+                    capability_hint=hint(name), **domain_kw.get(name, {}))
 
             try:
                 batches = await asyncio.gather(*[one(name) for name in calls])
@@ -367,6 +387,9 @@ class Propose:
             families[name] = {"weight": weights[name], "n_calls": calls[name], "difficulty": difficulty(name),
                               "n_tasks": len(batch.tasks), "n_accepted": sum(r["status"] == ACCEPTED for r in recs),
                               "rejections": dict(batch.rejections)}
+            if getattr(batch, "skill_stats", None) is not None:  # a domain family: per skill, and what it left out
+                families[name]["skill_stats"] = batch.skill_stats
+                families[name]["excluded"] = dict(getattr(batch, "excluded", {}) or {})
         failed = rejections.get("request_failed", 0)
         if n and failed > n / 2:
             raise StageFailure(f"{failed} of {n} proposal requests failed; is the server at {rt.urls} up? "
@@ -391,5 +414,7 @@ class Propose:
         }
         if style_counts:  # counts only: which benchmarks showed how many style references (never their text)
             task_set["style_references"] = dict(sorted(style_counts.items()))
+        if dom is not None:
+            task_set["domain"] = dom[1].pin()
         return ProposeOutput(task_set_ref=rt.put_json(ctx, "task_set.json", task_set),
                              n_proposed=len(records), n_valid=n_accepted)

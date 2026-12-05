@@ -23,6 +23,17 @@ adaptive_difficulty (true), difficulty_gain (0.5), difficulty_min_step (0.02),
 difficulty_min_tasks (4), pool_max (256), pool_max_tries (3); `teacher.params` start_level and
 max_level (the levels of the cost policy); `curriculum.difficulty` (where a knob starts).
 
+Target domain (`domain:` of the run configuration, docs/DOMAINS.md): `profile["domain_skills"]`
+holds, per skill of the profile, what the previous generation did with it (tasks proposed and
+accepted, the student's mean pass rate, examples selected), and `profile["skill_quotas"]` (family
+-> skill -> minimum proposal calls) tells PROPOSE which skills to serve first: a skill is
+*unlearned* when the student's mean pass rate is below `curriculum.params.pass_rate_low`, *rare*
+when fewer examples than its `min_train_items` were selected, *new* when it has no record yet;
+such a skill gets enough calls to reach its `min_train_items` at the accept rate it showed (0.5
+when unknown), the whole quota is capped at `curriculum.params.skill_quota_fraction` (0.6) of the
+round's calls and shared among the domain families by weight. All of it from recorded artifacts:
+no model is asked.
+
 Two measurements of the CURRENT checkpoint (the student role's) join the profile when the run
 configuration asks for them; without either, ANALYZE asks no model anything, as before.
 
@@ -61,6 +72,7 @@ from rsi.analyze.capability import (  # noqa: F401 - names this module has alway
     difficulty_band,
 )
 from rsi.analyze.failure_taxonomy import RepetitionConfig, repetition
+from rsi.curriculum.families.domain_common import largest_remainder
 from rsi.curriculum.frontier import DifficultyController
 from rsi.orchestrator.config import StrategySpec
 from rsi.orchestrator.stages import (
@@ -79,7 +91,7 @@ from rsi.pipeline.runtime import (
     stage_runs,
 )
 from rsi.pipeline.teach import ladder_policy
-from rsi.store.schemas import Attempt, Task, Verdict, derive_seed
+from rsi.store.schemas import Attempt, Experience, Task, Verdict, derive_seed
 from rsi.teacher.cost_policy import CostPolicy
 from rsi.teacher.ladder import infer_revision_of
 
@@ -275,7 +287,85 @@ def build_profile(rt: Runtime, gen: int, prev_gen: int | None, strategy: Strateg
                else default_profile(gen))
     if strategy is not None:
         profile["state"] = next_state(rt, gen, strategy, rec, prev_gen)
+        dom = rt.domain()
+        if dom is not None:
+            skills = domain_skill_table(rt, dom[0], rec, prev_gen)
+            profile["domain_skills"] = skills
+            profile["skill_quotas"] = skill_quotas(dom[0], skills, strategy)
     return profile
+
+
+# ------------------------------------------------- the target domain's skills
+
+DEFAULT_ACCEPT_RATE = 0.5  # accepted tasks per proposal call of a skill never proposed before
+
+
+def domain_skill_table(rt: Runtime, profile: Any, rec: GenRecords | None, prev_gen: int | None) -> dict[str, dict]:
+    """Per skill of the domain profile, from the previous generation: proposal calls and accepted tasks
+    (its PROPOSE's `skill_stats`), tasks and the student's mean pass rate (the tasks' `verifier_spec.skill`),
+    examples SELECT kept. Skills without any record have zeros and `p_s` None."""
+    table = {sk.id: {"requested": 0, "accepted": 0, "tasks": 0, "p_s": None, "selected": 0}
+             for sk in profile.skills}
+    if rec is None or prev_gen is None:
+        return table
+    for _, out in stage_runs(rt, prev_gen, State.PROPOSE):
+        fams = rt.get_json(out["task_set_ref"]).get("families") or {}
+        for stats in fams.values():
+            for skill, st in (stats.get("skill_stats") or {}).items():
+                if skill in table:
+                    table[skill]["requested"] += int(st.get("requested") or 0)
+                    table[skill]["accepted"] += int(st.get("accepted") or 0)
+    p_s: dict[str, list[float]] = {}
+    task_skill: dict[str, str] = {}
+    for tid, task in rec.tasks.items():
+        skill = (task.verifier_spec or {}).get("skill") if task.domain == profile.id else None
+        if skill in table:
+            task_skill[tid] = skill
+            table[skill]["tasks"] += 1
+            if tid in rec.p_s:
+                p_s.setdefault(skill, []).append(rec.p_s[tid])
+    for skill, values in p_s.items():
+        table[skill]["p_s"] = round(sum(values) / len(values), 6)
+    for exp in rt.registry.iter_records(Experience, prev_gen):  # what SELECT kept for training
+        if exp.selected and exp.task_id in task_skill:
+            table[task_skill[exp.task_id]]["selected"] += 1
+    return table
+
+
+def skill_quotas(profile: Any, table: dict[str, dict], strategy: StrategySpec) -> dict[str, dict[str, int]]:
+    """family -> skill -> minimum proposal calls for the next PROPOSE (see the module docstring)."""
+    p = strategy.curriculum.params
+    low = float(p.get("pass_rate_low", 0.2))
+    fraction = float(p.get("skill_quota_fraction", 0.6))
+    if not 0.0 <= fraction <= 1.0:
+        raise StageFailure(f"curriculum.params.skill_quota_fraction must be in [0, 1], got {fraction!r}")
+    n_calls = int(p.get("n_proposals", strategy.curriculum.n_tasks))
+    need: dict[str, int] = {}
+    for sk in profile.skills:
+        row = table.get(sk.id) or {}
+        unlearned = row.get("p_s") is not None and row["p_s"] < low
+        rare = int(row.get("selected") or 0) < sk.min_train_items
+        new = not row.get("tasks")
+        if not (unlearned or rare or new):
+            continue
+        rate = (row["accepted"] / row["requested"]) if row.get("requested") else DEFAULT_ACCEPT_RATE
+        rate = max(rate, 0.05)  # a skill that yielded nothing still gets a bounded number of calls
+        want = max(sk.min_train_items - int(row.get("selected") or 0), 1)
+        need[sk.id] = int(-(-want // rate))  # ceil
+    cap = int(n_calls * fraction)
+    total = sum(need.values())
+    if total > cap > 0:
+        need = {k: max(1, v * cap // total) for k, v in need.items()}
+    elif cap == 0:
+        need = {}
+    weights = {name: w for name, w in profile.families.items() if w > 0}
+    order = sorted(weights, key=lambda name: (-weights[name], name))
+    out: dict[str, dict[str, int]] = {}
+    for skill, v in need.items():  # each skill's calls split among the domain families by weight
+        for name, k in largest_remainder(v, weights, order).items():
+            if k:
+                out.setdefault(name, {})[skill] = k
+    return dict(sorted(out.items()))
 
 
 # ------------------------------------------------- the current checkpoint on held-out problems
