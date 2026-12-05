@@ -2,9 +2,21 @@
 
 The student is `roles.student` of the run config, else the generation's parent checkpoint.
 Samples and verdicts go through the task's family (`rsi.pipeline.runtime`). A task of the
-`tool_use` family is sampled with the tool-call cap of the run configuration
-(`rsi.pipeline.runtime.with_tool_calls`: `tool_use.max_tool_calls`) when the standard config
-allows no tool call; every other task gets the standard config unchanged.
+`tool_use` family is sampled with a tool-call cap (`rsi.pipeline.runtime.with_tool_calls`):
+`tool_use.max_tool_calls` of the run configuration when it is set, whatever the standard config
+allows; else the standard config's own `max_tool_calls` when it is above 0; else
+`DEFAULT_TOOL_CALLS`. Every other task gets the standard config unchanged.
+
+A sample of a `tool_use` task is one episode of the family's function-calling loop
+(`rsi.curriculum.families.tool_use.ToolUseFamily.attempt`). Every model turn is a request of its
+own (task id "<task id>/turn<k>"), which `RecordingClient` stores with its reasoning; every later
+request declares the tools and sends the earlier turns back with their reasoning, text and calls
+as the server returned them, and each trace record carries the digest of its turn as it was sent
+back (`turn_sha256`), so training can rebuild exactly what the model saw and leave out an episode
+it cannot. The episode itself is stored as one `Attempt` under the sample's own id
+(`family_attempt`). The stage's output lists, per task, only those sample ids (`attempts`), never
+the requests of the turns: Track B's TRAIN chooses its tasks from them
+(`rsi.pipeline.trackb.student_stage_attempts`).
 """
 from __future__ import annotations
 

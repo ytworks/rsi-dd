@@ -1,6 +1,6 @@
 # 検証状況
 
-何が実モデルで動くと確認済みで、何がテストだけかの一覧。基準はコミット `9030c1c`（2026-12-05）のコード。
+何が実モデルで動くと確認済みで、何がテストだけかの一覧。基準はコミット `d8e66da`（2026-12-05。レビュー #1 への対応 `055dbd0`・`3f6f80d`・`45cec26`・`d8e66da` を含む）のコード。レビュー #1 の対応で入った機能は、どれも実モデルでは一度も動かしていない。
 根拠は [compat.md](compat.md)（実機の計測記録）、コミットメッセージ、データ置き場に残る実行記録（`/mnt/nvme/rsi-dd/runs/`、`/mnt/nvme/rsi-dd/pipeline/`）。ベンチマークの得点はここには載せない。
 
 ## 凡例
@@ -20,15 +20,17 @@
 | Phase | 完了条件（PLAN §9） | 状況 | 根拠 |
 |---|---|---|---|
 | 0 互換性の実測 | compat.md に全項目の可否と実測値。推論・学習の各1経路が確定。不可の項目は代替を決定 | 一部達成 | 推論経路（digest 固定の vLLM nightly、TP1、アダプタの動的ロード）と学習経路（Unsloth の 16-bit LoRA、attention のみ）は確定。不可だった項目（マージ後の配信、NVFP4 の書き出し、expert を含む LoRA の配信）は「アダプタのまま配信」で代替。τ は実測（短い出力で約4,000 tok/s、長い出力で1,500〜1,900）、パス別ロジットも取得済み。未実施：SGLang、AUP 本文、Terminal-Bench の採点方式、DSpark の有無、同時512本で崩れる原因、並行バッチ下の seed 再現性、長い系列での学習 VRAM と `t_step`、expert LoRA の変換（compat.md「未実施」） |
-| 1 基盤 | E0 完了。red-team テスト全通過。同一 seed 再実行の分散が記録済み | 一部達成 | red-team（`tests/redteam/`）は Linux の dev コンテナの `make test` で通る（レビューの macOS 実行では bubblewrap が無く2件停止）。E0 は初回ベースライン1回だけ（198問 × seed 3、信頼区間なし。compat.md「ベースライン」）。同一 seed の一致は逐次実行でだけ確認し、再実行のばらつき（昇格判定の雑音幅）は未測定 |
+| 1 基盤 | E0 完了。red-team テスト全通過。同一 seed 再実行の分散が記録済み | 一部達成 | red-team（`tests/redteam/`）は Linux の dev コンテナの `make test` で通る（レビューの macOS 実行では bubblewrap が無く2件停止）。E0 は初回ベースライン1回だけ（198問 × seed 3、信頼区間なし。compat.md「ベースライン」。出力上限 16,000 で、いまの E0 の定義（gate と同じ `inference.standard` の上限、自己修正とツール使用の群）では未実行）。同一 seed の一致は逐次実行でだけ確認し、再実行のばらつき（昇格判定の雑音幅）は未測定 |
 | 2 MVP（1世代） | 無人で1世代が完走し、昇格／棄却が自動で決まる。E1・E2 完了。中断からの再開テスト通過 | 一部達成 | 極小の SFT 世代（`shake1`：提案16回、学習例5件、3ステップ）がホストのドライバ経由で無人で完走し、自動で棄却（compat.md「通し動作確認」）。再開は代役での結合テスト（`tests/integration/test_crash_resume.py`）と、`shake1` での完了済みステージのスキップ。E1・E2 は未実行（E2 の試行 `runs/pilot_e2a` は収集の途中で止まっている） |
-| 3 蒸留 | E3・E4・E5 完了。採用する損失を決定 | 未達成 | OPSD、SD-Zero の2相（`srt`）、ループ自己蒸留、GRPO は実装済み。OPSD とループ自己蒸留の学習コード単体は実モデルで動作（compat.md、`runs/loop_sd_smoke`）。ラウンド制をドライバ経由で通したことはなく、E3〜E5 は未実行。損失の既定 `sft` は比較で選んだものではない。計画の `merge_quantize`（マージ → 再量子化）は配信できないため実装せず、アダプタのまま配信する |
+| 3 蒸留 | E3・E4・E5 完了。採用する損失を決定 | 未達成 | OPSD、SD-Zero の2相（`srt`）、ループ自己蒸留、GRPO は実装済み。OPSD とループ自己蒸留の学習コード単体は実モデルで動作（compat.md、`runs/loop_sd_smoke`）。ラウンド制をドライバ経由で通したことはなく、E3〜E5 は未実行。損失の既定 `sft` は比較で選んだものではない。E3・E4 の群を同じ問題で比べる共通評価、OPSD の教師の同期（E4）、1回の更新ごとの損失の正規化は、単体テストだけ。計画の `merge_quantize`（マージ → 再量子化）は配信できないため実装せず、アダプタのまま配信する |
 | 4 カリキュラムと選別 | E6・E7 完了。選別コスト ≤ 20% を実測で確認 | 未達成 | 問題の型（`bugfix`、`logic_z3`、`math_sympy`、`tool_use`、`lean`）、提案者の学習、勾配アライメント選別は実装済みで、代役でのテストのみ（`lean` は Lean が無く問題を出さない）。勾配選別のライブラリは実重みと合成データで計測した（`runs/select_bench`）が、TRAIN の中では未実行。20% の上限はコードで強制するが実測はない。E6・E7 は未実行 |
 | 5 多世代 | E8 完了。ロールバックの演習に成功 | 未達成 | 系譜ループ、ロールバック、sealed 評価は実装済みで、代役と `--dry-run` でのみ動作。実モデルで回したのは世代0だけで、世代1以降も昇格した世代もない。**複数世代の能力向上は示されていない**。`I(g)` は未測定。ロールバックの演習は未実施 |
 | 6 Meta | E9 完了。Controller が評価領域に書けないことを red-team で確認 | 一部達成（red-team のみ） | red-team（`tests/redteam/test_redteam_meta.py`、`test_redteam_eval.py`）は、許可外の戦略の提案と、評価の保護領域の読み書きが拒否されることを GPU なしで確認。メタ試行は `--dry-run` と代役のみ。E9 は未実行で、**戦略の進化の効果は示されていない** |
 | 7 編集 | E10 完了 | 未達成 | 自己編集は小さな CPU モデルと台本どおりの返答でのみ試験。E10 は未実行 |
 
 E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の第0分岐の比較、欠けた分岐や seed のある成功判定、E8 の最終チェックポイント M_6 の参照）に対するコードの変更が入った：分岐点は既定で g = 1〜6（g = 0 は同条件の対照で判定に入らない）、計画した分岐点と seed を `l2/<測定>/plan.json` に先に記録し、揃うまで判定は `incomplete`、`gen:G` は未開始の世代でも直前の世代の結果から解決される。E8・E9 は正式な実験になり、評価ボックスと評価専用のレプリカが無いと始まらない。いずれも代役でのテストだけで、実モデルでは一度も動かしていない。
+
+レビュー #1 の2つ目の優先事項（独立評価と同一推論予算）に対しても、コードとテストだけが入った：E2・E3・E4・E6・E7・ablation も正式な実験になり、群どうしは全群の後の共通評価（全候補が決まった後に引く共通の問題、同じ推論 seed、実験の標準推論、ベースモデルを含む）で比べる。正解率・API 呼び出し数・総生成トークン・所要時間の4指標を同じ問題と推論条件で報告する経路（共通評価、多ターンのスイート、`rsi.eval.compare generation`）はあるが、実モデルで報告したことはない。SELECT は提案者の例も含めて学習が読むものすべてをベンチマークと照合するようになり、E0 は gate と同じ出力上限を使う。
 
 ## 1. 機能ごとの状況
 
@@ -46,6 +48,7 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 | サンドボックス（bubblewrap）と red-team テスト | 実モデルで確認済み（GPU 不要の実機確認） | compat.md、`tests/redteam/` |
 | 評価ボックスのファイル隔離（別 uid、mode 700） | 実モデルで確認済み（GPU 不要の実機確認） | `/mnt/nvme/rsi-dd/evalbox/private` が uid 64020・mode 700 |
 | 記録ストア、状態機械、再開、予算、系譜 | 実サーバーで一部確認 | 下の通し動作確認で使われた（コンテナ切り替えと完了済みステージのスキップを含む）。ドリフト・中断位置ごとの再開・ロールバックは単体・結合テスト |
+| 予算の精算（応答ごとに attempt ID で1回だけ、上限を超えても台帳に書いてから停止。台帳に無い保存済みの応答は再利用時に計上。ステージの予算は同じ実行の再実行・往復を含む。評価ボックスの消費は gate ごとに1回） | 単体テストのみ（実モデル未実行） | `tests/unit/test_pipeline_budget_settle.py`、`test_pipeline_evaluate_isolated.py`（コミット `3f6f80d`）。通し動作確認より後に入った |
 
 ### 1世代（Track A）
 
@@ -64,6 +67,11 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 | 問題の型 `lean` | 単体テストのみ（実モデル未実行） | 偽の `lean` 実行ファイルでだけ試験。Lean はこのマシンに無い |
 | 検証器の偽陽性検査と再検証（VERIFY） | 実サーバーで一部確認 | 通し動作確認で実行 |
 | SELECT のベンチマーク近似重複フィルタ、学習例の目標 `any` | 単体テストのみ（実モデル未実行） | 通し動作確認の後に入った |
+| SELECT のベンチマーク照合を、学習が読むものすべて（解答者の例・retain 集合・提案者の例、推論過程とツールのターンを含む）に1回で | 単体テストのみ（実モデル未実行） | `tests/unit/test_pipeline_select.py`（コミット `3f6f80d`）。レビューで再現された「解答者側で落とした文字列が `proposer_examples.jsonl` に残る」ケースを含む |
+| ツール使用のエピソードで、前のターンを推論過程つきで送り返し、各ターンのダイジェストを記録する。SELECT（`sft`・`srt` の例）とオンポリシーのラウンドは、組み立て直したエピソードをダイジェストと照合し、合わないものを除く | 単体テストのみ（実モデル未実行） | `tests/unit/test_family_tool_use.py`、`test_pipeline_train_tools.py`、`test_train_data.py`（コミット `055dbd0`）。送り返した推論過程を vLLM の Inkling の描画が保つことは、実サーバーへの要求では確かめていない |
+| `tool_use.max_tool_calls` を標準推論の上限より優先 | 単体テストのみ（実モデル未実行） | コミット `055dbd0` |
+| 1回の更新ごとの損失の正規化（SFT・`srt`・OPSD・ループ自己蒸留・GRPO） | 単体テストのみ（実モデル未実行） | `tests/unit/test_train_accum.py`。torch が要る train イメージ用の CPU テストで、dev コンテナの `make test` では飛ばされる |
+| OPSD の教師の同期（`teacher_sync_steps`） | 単体テストのみ（実モデル未実行） | `tests/unit/test_teacher_sync.py`（コミット `45cec26`） |
 | 診断用セット（ANALYZE、`diagnostic`） | 単体テストのみ（実モデル未実行） | |
 | 勾配アライメント選別 | 実サーバーで一部確認 | ライブラリ単体を実重み・GPU・合成データで計測した記録がある（`runs/select_bench`、同じ seed で再現）。TRAIN の中での実行は単体テストのみ |
 | オンポリシーのラウンド（`opsd`・`sft_then_opsd`・`srt_then_opsd`）をドライバ経由で（dev と train の往復、途中評価、最良ラウンドの選択） | 単体テストのみ（実モデル未実行） | OPSD の学習コード単体は上のとおり実モデルで確認済み |
@@ -88,6 +96,12 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 | 自分のベンチマークによる能力分析・出題ヒント（ANALYZE / PROPOSE） | 単体テストのみ（実モデル未実行） | 代役のみ（コミット `22a1dff`） |
 | 自分のベンチマークの gate 役割での判定（main / veto / report）と sealed 役割 | 単体テストのみ（実モデル未実行） | 同上。評価ボックス内での実行も代役のみ |
 | 能力尺度（Rasch）、Level 2 の解析 | 単体テストのみ（実モデル未実行） | |
+| ベース以外の全アダプタ（候補・親・最良祖先）の `served_hash` 照合（隔離なしは gate を引く前と評価の後、箱では受け入れ時） | 単体テストのみ（実モデル未実行） | `tests/unit/test_pipeline_evaluate_isolated.py`（コミット `3f6f80d`） |
+| gate の報告の平均 API 呼び出し数と平均所要時間（隔離なし） | 単体テストのみ（実モデル未実行） | `tests/unit/test_pipeline_evaluate_summary.py` |
+| sealed の使用の定義（`definition.json`）と、条件の違う再実行の拒否（使用回数は消費しない） | 単体テストのみ（実モデル未実行） | `tests/unit/test_eval_sealed.py`（コミット `3f6f80d`）。sealed 評価そのものが実モデル未実行 |
+| 実験の共通評価（`rsi.eval.compare experiment`、`scripts/experiments/common_eval.sh`、評価ボックスでの変種 `box`／`fetch`） | 単体テストのみ（実モデル未実行） | `tests/unit/test_eval_compare.py`（コミット `45cec26`、代役のサーバー）。`rsi experiment E3 --list`／`--common-eval` と `scripts/run_experiment.sh E3 --common-eval --dry-run` の表示は dev コンテナで確認（2026-12-05）。共通評価を最後まで実行したことはない |
+| 多ターンの評価スイート（`revision`、`tool_use`）と `ItemResult` の `n_api_calls`／`n_tool_calls`、1世代の比較（`rsi.eval.compare generation`） | 単体テストのみ（実モデル未実行） | `tests/unit/test_eval_compare.py`。`generation` が候補の無い世代で終了コード 2、隔離した設定で拒否することは dev コンテナで確認（2026-12-05、モデルへの要求なし） |
+| 評価の入口の標準推論を1か所から（`scripts/run_eval.py`、`scripts/run_public_bench.py`、E0）と、条件の違う結果ファイルを `compare_runs.py` が対にしないこと | 単体テストのみ（実モデル未実行） | `tests/unit/test_eval_compare.py`（コミット `45cec26`） |
 
 ### 多世代とメタ
 
@@ -98,6 +112,8 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 | メタ試行（計画 → 試行 → 決定） | 単体テストのみ（実モデル未実行） | `scripts/run_meta_trials.sh` は `--dry-run` のみ |
 | Level 2 の測定スクリプト（`scripts/experiments/l2_*.sh`） | 単体テストのみ（実モデル未実行） | |
 | 実験の定義（`configs/experiments/`） | 単体テストのみ（実モデル未実行） | 全実験の全群が `--list` で実行可能と表示される。実行済みという意味ではない |
+| 正式な実験の検査（`rsi/cli.py` の `formal_problems`）と、計画の先頭の `preflight scripts/eval_isolation.sh probe` | 単体テストのみ（実モデル未実行） | `tests/unit/test_formal_experiments.py`、`test_eval_compare.py`。dev コンテナで Python だけ実行（2026-12-05）：正式な実験用の割り当ての URL では E2・E3・E4・E6・E7・E8・E9・ablation の全群が通り、既定の割り当て（評価専用レプリカなし）では世代・系譜の全群が拒否される。`probe` は実行していない |
+| メタ試行の `meta_dev` 評価を試行の予算から払い（学習は評価の取り置きを引いた額で）、学習と評価の合計を世代に計上 | 単体テストのみ（実モデル未実行） | `tests/unit/test_pipeline_meta.py`（コミット `45cec26`） |
 
 ### Track B と自己編集
 
@@ -106,6 +122,7 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 | varloop の配信（1 / 3 / 5 パス） | 実モデルで確認済み | compat.md「推論予算と精度」 |
 | varloop のロード、パス別ロジット、ループ自己蒸留（loop-SD）の学習、学習したアダプタの1パス配信 | 実モデルで確認済み | `rsi/train/loop_sd.py` 冒頭の計測記録、`runs/loop_sd_smoke`（ロードの検査、学習ログ、配信との突き合わせ）。compat.md「未実施（GPUが必要）」の該当項目は ⏳ のままだが、記録上は実施済み |
 | Track B の世代ループ（TEACH の L5、TRAIN、BUILD、教師パス数での EVAL、PROMOTE のガード） | 単体テストのみ（実モデル未実行） | `rsi/pipeline/trackb.py` 自身が「実モデル・実サーバーでは未実行」と明記。代役のレプリカとトレーナーでの結合テストのみ |
+| Track B の TRAIN の問題選び（STUDENT の出力の問題 ID・試行 ID から。ツールループの途中の要求とツール型の問題を除く） | 単体テストのみ（実モデル未実行） | `tests/unit/test_trackb_pipeline.py`（コミット `055dbd0`） |
 | LoopCD（`rsi/serve/loop_runner.py`、`rsi/teacher/loopcd.py`） | 単体テストのみ（実モデル未実行） | 小さな CPU モデルでのみ |
 | 自己編集（`rsi/edit/`、`scripts/run_selfwrite.*`） | 単体テストのみ（実モデル未実行） | 小さな CPU モデルと台本どおりの「モデルの返答」で試験 |
 
@@ -118,7 +135,7 @@ dry-run などで確認したこと：
 - `docker compose --env-file .env.example -f docker/compose.yaml`（全プロファイル）の `config -q` が通る。`scripts/runs/layout.sh env` を読み込んだ状態の `config` で、既定の割り当てでは `vllm0〜2` が GPU 0〜2・ポート 8000〜8002、train が GPU 3。`INFER_GPUS=0,1,2,3 TRAIN_GPU=7` では `vllm0〜3` が GPU 0〜3、train が 7。`run_generation.sh` が呼び出しごとに渡す `TRAIN_GPUS` が `TRAIN_GPU` より優先される。
 - `make -n` で `serve`、`serve-one`、`health`、`train-shell`、`shake`、`generation`、`lineage`、`stop`、`logs`、`test` のコマンド。`make lineage` が時分割の割り当てを拒否すること。
 - `scripts/runs/layout.sh` の `show`／`env`／`check` が、正しい割り当てと誤った割り当て（重複、合わせて5つ以上、時分割で推論1枚、評価用 GPU と学習 GPU の重複、数字でない、`--dedicated` での時分割）を見分けること。正式な実験用の割り当てで `vllm2` が評価専用（`RSI_EVAL_REPLICA_URLS` がポート 8002、`RSI_REPLICA_URLS` が 8000・8001）になること。
-- 正式な実験の検査（`rsi/cli.py` の `formal_problems`、dev コンテナで Python だけ実行）：正式な実験用の割り当ての URL では E8・E9 の全群が通り、既定の割り当て（評価専用レプリカなし）では全群が拒否されること。
+- 正式な実験の検査（`rsi/cli.py` の `formal_problems`、dev コンテナで Python だけ実行）：正式な実験用の割り当ての URL では E8・E9 の全群が通り、既定の割り当て（評価専用レプリカなし）では全群が拒否されること。その後、正式な実験になった E2・E3・E4・E6・E7・ablation でも同じ結果を確認した（2026-12-05、ドキュメントの更新時）。
 - `scripts/runs/shake.sh --dry-run` を、呼び出しを記録するだけの偽の `docker` を PATH の先頭に置いて実行（コンテナは起動しない）。専用構成：dev の全ステップに3つのレプリカの URL、TRAIN は GPU 3、評価の隔離は「無効」で何もしない。時分割：SELECT までを4つの URL で → `vllm3` の停止 → TRAIN を GPU 3 と残り3つの URL で → `INFER_GPU_3=3` で `vllm3` を起動 → BUILD 以降を4つの URL で。時分割で `--urls`／`--train-gpu`／`--restart-servers` を拒否すること。
 - `scripts/serve_trackb.sh up --dry-run`／`down --dry-run`：既定の割り当てで生徒 GPU 0,1・教師 GPU 2 と、それに合う `RSI_REPLICA_URLS`／`RSI_TRACKB_TEACHER_URLS` の表示。`TRAIN_GPU` を含む指定への警告。
 - `make test`。
@@ -134,10 +151,11 @@ dry-run などで確認したこと：
 2. **世代1**。親のアダプタからの継続学習、ANALYZE の持ち越し状態（難易度、開始段の統計、未解決プール）、過去の gate を除いた gate、（昇格していれば）3つ目のアダプタを含む評価が初めて通る。
 3. **自分のベンチマーク**。実データで `add_benchmark.py --check-only` → 保存 → まず `use: report` か `veto` で `benchmarks` に書き、ANALYZE の steer 評価と出題ヒント、EVAL の gate 評価が回るかを見る。`use: main` は gate 役割が約2,100問以上あるときだけ（[BENCHMARKS.md](BENCHMARKS.md) §4）。
 4. **系譜ループ**（`scripts/run_lineage.sh --gens 2` から）。途中で止めての再実行と、`rsi rollback` の後の続行も一度試す。
-5. **評価の隔離を通しで**（`eval.isolation.enabled=true`）。続けて sealed を1回（使用回数を1つ消費するので捨ててよい run 名で）。
-6. **オンポリシーのラウンド**（`loss=opsd`、ラウンド数を小さく）。dev と train の往復、途中評価、ラウンドの選択。次に `divergence=jsd`、`grpo`、`srt`、`srt_then_opsd`。
+5. **評価の隔離を通しで**（`eval.isolation.enabled=true`）。親と候補の両方のアダプタのハッシュ照合も箱の中で初めて通る。続けて sealed を1回（使用回数を1つ消費するので捨ててよい run 名で）。同じ節目を同じ条件で再実行して続きになること、`--limit` を変えた再実行が使用を消費せずに拒否されることもここで見る。
+6. **オンポリシーのラウンド**（`loss=opsd`、ラウンド数を小さく）。dev と train の往復、途中評価、ラウンドの選択、1回の更新ごとの損失の正規化（`grad_accum` > 1 で）。次に `divergence=jsd`、`teacher_sync_steps`、`grpo`、`srt`、`srt_then_opsd`。
+   続けて**同条件の比較**：隔離しない run で `python -m rsi.eval.compare generation --gen N`（小さな `--items-per-domain`）を1回、2群以上を回した実験で共通評価（`scripts/experiments/common_eval.sh`）を1回。4指標が同じ問題・同じ推論条件で出るかを見る。
 7. **勾配アライメント選別を TRAIN の中で**（`gradient_mode=lora`、候補を少なく）。20% 上限のもとでどの方式に落ちるか。
-8. **他の問題の型**を1つずつ `families` に足す（`math_sympy`、`logic_z3`、`bugfix`、`tool_use`）。実モデルで提案の妥当率が成り立つかが最初の関門。`tool_use` ではツール使用のエピソードでの学習も確かめる。
+8. **他の問題の型**を1つずつ `families` に足す（`math_sympy`、`logic_z3`、`bugfix`、`tool_use`）。実モデルで提案の妥当率が成り立つかが最初の関門。`tool_use` ではツール使用のエピソードでの学習も確かめる（推論過程つきで送り返したターンを vLLM がそのまま描画するか、ラウンドで組み立て直したエピソードがダイジェストの照合を通るか。`left_out` の件数）。
 9. **メタ試行**（`strategy.meta.enabled=true`、`k` と予算を小さく）。計画 → `run_meta_trials.sh` → 決定。
 10. **教師 L4、提案者の学習、教師ロジットのキャッシュ、診断用セット**。
 11. **Track B の世代ループ**、その後に LoopCD。
@@ -160,6 +178,8 @@ dry-run などで確認したこと：
 - 既定では評価は隔離されていない。gate は dev コンテナで生成・評価され、項目別結果は run の中に置かれる。計画の漏洩対策を成り立たせるには `eval.isolation.enabled` が要る。
 - 隔離しても、指定しなければ評価は学習側と同じレプリカを使う。
 - 1世代に作る候補は1つ（計画の条件7「複数候補から dev で絞る」は未実装）。
+- gate は1問1要求なので、gate の API 呼び出し数は世代間で変わらない。API 呼び出し数の比較は多ターンのスイート（共通評価、`rsi.eval.compare generation`）でだけ出る。`rsi.eval.compare generation` は隔離した run では使えず、隔離時の箱の gate の報告には API 呼び出し数が載らない。
+- 共通評価と `rsi.eval.compare generation` は予算の台帳に計上されない。
 - 壁時計のガードは信頼区間なしの点推定で、レプリカの混み具合に左右される。
 - 系譜ループの sealed 評価は、データ置き場に取得済みの公開ベンチマークがあればその sealed 半分も含める（外すオプションを渡さない）。このマシンの `/mnt/nvme/rsi-dd/bench` には取得済みのデータがある。外し方は [OPERATIONS.md](OPERATIONS.md) §7.9。
 - GPQA は取得していない（gated）。
@@ -173,7 +193,7 @@ dry-run などで確認したこと：
 **Track B**
 
 - 評価の隔離と併用できない（教師パス数のガードを外せば可。`pipeline/trackb.py` の `check_supported`）。
-- ループ自己蒸留のロールアウトはツールループなしの単発要求。`tool_use` の問題もツール無しでサンプルされる（`pipeline/rollout.py`、`pipeline/trackb.py`）。
+- ループ自己蒸留はツールループなしの単発要求だけを使い、ツールを提供する型（`tool_use`）の問題と複数の要求からなる試行は学習に使わない（`pipeline/trackb.py` の `student_stage_samples`）。
 - LoopCD のクライアントはツール定義を描画しない（`tools` を渡すと `NotImplementedError`。`rsi/teacher/loopcd.py`）。
 
 **問題の生成**
@@ -186,8 +206,7 @@ dry-run などで確認したこと：
 
 - `scripts/run_*.sh` は `.env` の `TRAIN_GPU` を読まず、`--train-gpu` も `RSI_TRAIN_GPU` も無いと学習 GPU を 0（レプリカの GPU）にする。`make` のターゲットと `scripts/runs/*.sh` は割り当てを渡す。直接呼ぶときは先に `eval "$(scripts/runs/layout.sh env)"`。`scripts/run_experiment.sh` の生成コマンドにも `--train-gpu` は付かない（同じく `RSI_TRAIN_GPU`）。
 - 時分割の構成（TRAIN の間だけレプリカを1つ止める）は `scripts/runs/generation.sh`（`make generation`、`make shake`）でだけ使える。系譜ループ、メタ試行、実験、Level 2 の測定、自己編集のスクリプトにはその手順が無い。
-- 4枚の既定構成には評価専用のレプリカが無く、正式な実験（E8、E9）は始まらない。正式な実験用の割り当て（`EVAL_GPUS=2`）ではステージ用のレプリカが2つ、評価が1枚になり、既定の gate では EVAL の壁時計が GPU 時間そのもの（173〜259時間）になる（OPERATIONS.md §1.1、§10.2）。
-- 系譜ループが節目で呼ぶ sealed 評価（`scripts/eval_isolation.sh sealed`）は、`$RSI_REPLICA_URLS` があると `eval.isolation.replica_urls` よりそちらを使う。割り当てを読み込んだシェルでは、正式な実験の sealed 評価がステージ用のレプリカで行われる（コードを読んで確認）。
+- 4枚の既定構成には評価専用のレプリカが無く、正式な実験（E2、E3、E4、E6、E7、E8、E9、ablation）は始まらない。正式な実験用の割り当て（`EVAL_GPUS=2`）ではステージ用のレプリカが2つ、評価が1枚になり、既定の gate では EVAL の壁時計が GPU 時間そのもの（173〜259時間）になる（OPERATIONS.md §1.1、§10.2）。
 - 評価ボックスとステージは同じ `RSI_MAX_CONCURRENCY` を使う。評価用のレプリカが1つなら、箱が3モデルを流すと1レプリカに 3 × 256 本が集まり、スループットが崩れた 512 本を超える。正式な実験用の割り当てでは 85 に下げる（ステージも遅くなる）。
 - `scripts/experiments/pilot_e2.sh` は今も4つのレプリカ（8000〜8003）と学習 GPU 7 を既定にしている（`URLS`／`TRAIN_GPU` で変える）。
 - レプリカ1組を同時に使える run は1つ。
@@ -195,7 +214,7 @@ dry-run などで確認したこと：
 
 **数値がまだ仮のもの**
 
-- `configs/base.yaml` と `configs/strategy/default.yaml` の大きさと予算（出力上限 8192、gate 各領域 6000 問など）は仮置き。予算のうち EVAL（300 GPU 時間）だけは実測のスループットからの計算で決め、世代全体（660）と META（66）をそれに合わせた。既定の gate では EVAL だけで 82〜259 GPU 時間かかり、PLAN の E8・E9 が1世代に見込む 250 GPU 時間と両立しない（OPERATIONS.md §10.2）。compat.md のベースライン計測では失敗の大半が出力上限での打ち切りだった。
+- `configs/base.yaml` と `configs/strategy/default.yaml` の大きさと予算（出力上限 8192、gate 各領域 6000 問など）は仮置き。予算のうち EVAL（300 GPU 時間）だけは実測のスループットからの計算で決め、世代全体（660）と META（66）をそれに合わせた。既定の gate では EVAL だけで 82〜259 GPU 時間かかり、PLAN の E8・E9 が1世代に見込む 250 GPU 時間と両立しない（OPERATIONS.md §10.2）。E2〜E7 と ablation も実験ファイルが gate の大きさを変えていないので、各群の1 run の EVAL が既定の gate（候補と親で 82〜173 GPU 時間）で走り、例えば E3 の `budget_gpu_hours`（実験全体で 150）を1 run で超えうる。共通評価も既定では1モデルあたり標準の問題を 15,000 回解く（E3 では22モデル、OPERATIONS.md §8.1）。compat.md のベースライン計測では失敗の大半が出力上限での打ち切りだった。
 - 選別の重み、ラウンド数、patience の既定値には根拠となる計測がまだ無い。
 - 昇格判定の雑音幅（同じ設定の再実行のばらつき、E0）は未測定。並行バッチ下での同一 seed の再現性も未確認。
 - effort を上げても正解率が上がらなかった（compat.md）ので、教師の伸び代は多サンプルと自己修正に依存する。その効果（E1）は未測定。
@@ -210,4 +229,4 @@ dry-run などで確認したこと：
 | 結合 | `tests/integration/` | 代役のサーバーで状態機械を全ステージ通す、途中で落として再開、ラウンドの往復、自分のベンチマーク、Track B の流れ |
 | red-team | `tests/redteam/` | サンドボックス脱出、テスト改変、常に真の比較、評価データへのアクセス、メタ制御からの範囲外設定、編集プログラムの悪用 |
 
-`make test`（並列、約2分）または `make test-serial`（約9分）。2,111 件（収集数）。この文書の作成時には全体を実行していないので、結果は `make test` で確認すること。compat.md の「`make test` ✅ 9件」は初期の記録。
+`make test`（並列、約2分）または `make test-serial`（約9分）。2026-12-05（コミット `d8e66da`、この文書の更新時）の `make test` は 2,110 件通過・75 件スキップ（torch が要る `test_train_accum.py` など、dev コンテナで動かないもの）。compat.md の「`make test` ✅ 9件」は初期の記録。

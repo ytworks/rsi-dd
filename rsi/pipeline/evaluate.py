@@ -160,7 +160,8 @@ def summarize(results: list[ItemResult]) -> dict:
         "n": len(results), "accuracy": round(sum(r.correct for r in results) / n, 6),
         "accuracy_by_domain": {d: round(sum(r.correct for r in v) / len(v), 6) for d, v in sorted(by.items())},
         "mean_tokens": round(sum(r.out_tokens for r in results) / n, 2),
-        # the other two of the four objectives (PLAN §2): API calls and time until the answer
+        # the other two of the four performance objectives of the original request (API calls and time
+        # until the answer; accuracy and tokens are above)
         "mean_api_calls": round(sum(getattr(r, "n_api_calls", 1) for r in results) / n, 4),
         "mean_wall_s": round(sum(r.wall_s for r in results) / n, 3),
         "truncated": sum(r.truncated for r in results), "failed": sum(r.failed for r in results),

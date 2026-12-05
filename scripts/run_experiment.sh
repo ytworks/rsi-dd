@@ -19,7 +19,7 @@
 #
 # An arm that today's pipeline cannot realise names what it needs in the file; it is not
 # launched (asking for it by name is an error, without --arm it is left out with a message).
-# A formal experiment (`formal: true` in its file: E8, E9) rests on the independent evaluation:
+# A formal experiment (`formal: true` in its file: E2, E3, E4, E6, E7, E8, E9, ablation) rests on the independent evaluation:
 # `rsi experiment` refuses it unless every arm that runs generations evaluates in the eval box on
 # replicas of its own (export RSI_EVAL_REPLICA_URLS=URL,... for them), and its plan starts with
 # `preflight scripts/eval_isolation.sh probe`, which must succeed (even with --keep-going) before

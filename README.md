@@ -91,7 +91,7 @@ docker compose --env-file .env -f docker/compose.yaml --profile dev run --rm dev
 | 7 | 世代0を、提案16回・生徒4サンプル・gate 各領域6問・SFT という極小サイズで ANALYZE から META まで通す。配管の確認であり、モデルの質については何も分からない。候補は棄却されるのが普通。予算は `configs/base.yaml` の値に十分収まる | 8枚の機械（レプリカ4つ）で全体約15分（TEACH 449秒、TRAIN 122秒、EVAL 124秒）。レプリカ3つでは推論の段が最大で約4/3倍（未計測） |
 
 ステップ7は `scripts/runs/shake.sh` → `scripts/runs/generation.sh` → `scripts/run_generation.sh` の順に呼び、割り当てどおりの `--urls`（レプリカ3つ）と `--train-gpu 3` を渡す。ホストからコンテナを切り替える：dev で ANALYZE〜SELECT → train（GPU 3）で TRAIN → dev で BUILD〜META。
-8枚の機械で従来どおり（推論 0〜3、学習 7）にするには `.env` を `INFER_GPUS=0,1,2,3`、`TRAIN_GPU=7` にする。正式な実験（E8、E9）は評価専用のレプリカを要するので、4枚では `INFER_GPUS=0,1`、`EVAL_GPUS=2`、`TRAIN_GPU=3` にする（OPERATIONS.md §1.1）。4枚すべてで推論し、TRAIN の間だけ GPU 3 のレプリカを止める時分割の構成もある（`INFER_GPUS=0,1,2,3`、`TRAIN_GPU=3`。得失は OPERATIONS.md §1）。
+8枚の機械で従来どおり（推論 0〜3、学習 7）にするには `.env` を `INFER_GPUS=0,1,2,3`、`TRAIN_GPU=7` にする。正式な実験（`formal: true`：E2、E3、E4、E6、E7、E8、E9、アブレーション）は評価専用のレプリカを要するので、4枚では `INFER_GPUS=0,1`、`EVAL_GPUS=2`、`TRAIN_GPU=3` にする（OPERATIONS.md §1.1）。4枚すべてで推論し、TRAIN の間だけ GPU 3 のレプリカを止める時分割の構成もある（`INFER_GPUS=0,1,2,3`、`TRAIN_GPU=3`。得失は OPERATIONS.md §1）。
 
 本番の大きさで回すとき（詳細は [docs/OPERATIONS.md](docs/OPERATIONS.md)）：
 

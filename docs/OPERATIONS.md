@@ -51,7 +51,7 @@ eval "$(scripts/runs/layout.sh env)"   # 割り当てをシェルに読み込む
 - 時分割：学習していない間は4枚とも推論し、TRAIN の間だけ GPU 3 のレプリカを止めてそこで学習する（`scripts/runs/generation.sh` が、SELECT まで → `vllm3` を停止 → TRAIN → `vllm3` を起動して健康になるまで待つ → BUILD 以降、と3回に分けて `run_generation.sh` を呼ぶ）。推論の段が最大で約25%短くなる一方、世代ごとにレプリカの再起動（約7分半）が1回入る。系譜ループ・メタ試行・実験・Level 2 の測定・自己編集のスクリプトは TRAIN の前にレプリカを止める手段を持たないので使えない（`make lineage` は拒否する。直接呼ぶと学習がレプリカと同じ GPU に載ってメモリ不足になる）。
 - 目安：大きな世代（推論が数十 GPU 時間以上）を1つずつ回すなら時分割の方が速い。shake のような小さな世代や、系譜・メタ・実験を回すなら専用。既定を専用にしたのは、すべての手順が同じ割り当てで動くため。
 
-**正式な実験（E8、E9）を4枚で回す。** 実験ファイルに `formal: true` がある実験は、結論が独立した評価に依るので、`scripts/run_experiment.sh`（`rsi experiment`）が次を満たさない限り何も起動しない：世代・系譜の群がすべて `eval.isolation.enabled=true`（群が自分で設定する）で、評価用のレプリカ（`RSI_EVAL_REPLICA_URLS`、または設定の `eval.isolation.replica_urls`）が生成・学習側のレプリカ（`RSI_REPLICA_URLS`、無ければ `replicas.urls`）とサーバーを1つも共有しないこと。計画の最初の行は `preflight scripts/eval_isolation.sh probe`（保護領域が dev と train から読めないことの確認。失敗すれば `--keep-going` でも先へ進まない）。既定の割り当てでは評価専用のレプリカが無いので拒否される。4枚では生成・学習側のレプリカを減らして1枚を評価に回す：
+**正式な実験を4枚で回す。** 実験ファイルに `formal: true` がある実験（E2、E3、E4、E6、E7、E8、E9、ablation）は、結論が独立した評価に依るので、`scripts/run_experiment.sh`（`rsi experiment`）が次を満たさない限り何も起動しない：世代・系譜の群がすべて `eval.isolation.enabled=true`（群が自分で設定する）で、評価用のレプリカ（`RSI_EVAL_REPLICA_URLS`、または設定の `eval.isolation.replica_urls`）が生成・学習側のレプリカ（`RSI_REPLICA_URLS`、無ければ `replicas.urls`）とサーバーを1つも共有しないこと。計画の最初の行は `preflight scripts/eval_isolation.sh probe`（保護領域が dev と train から読めないことの確認。失敗すれば `--keep-going` でも先へ進まない）。既定の割り当てでは評価専用のレプリカが無いので拒否される。4枚では生成・学習側のレプリカを減らして1枚を評価に回す：
 
 ```bash
 scripts/eval_isolation.sh init               # ホストごとに1回（§7.7）
@@ -66,7 +66,8 @@ scripts/run_experiment.sh E8
 - 得失：ステージのレプリカが2つになり、ロールアウトの壁時計は既定の約1.5倍。EVAL は評価用の1枚だけで回るので、既定の gate では 173〜259 GPU 時間がそのまま壁時計になる（§10.2）。E8・E9 の1世代 250 GPU 時間に収めるには gate の問題数を減らす必要がある（未決定）。`INFER_GPUS=0 EVAL_GPUS=1,2` にすれば EVAL は2枚、ステージは1枚。
 - `RSI_MAX_CONCURRENCY` は箱とステージで共通なので、上のように下げるとステージ側も1レプリカあたり約43本になり、スループットが落ちる（同時64本で約2,100 tok/s、実測）。
 - 時分割（評価用の GPU を TRAIN の間だけ学習に使う）は、同じ世代の中で TRAIN と EVAL が重ならないので原理的には可能だが、系譜ループと Level 2 のスクリプトにはレプリカを止めて起動し直す手順が無く、使えない。
-- **注意**：系譜ループが節目（`lineage.sealed_generations`、E8 は G0・G3・G6）で呼ぶ `scripts/eval_isolation.sh sealed` は、サーバーを `--urls`、無ければ `$RSI_REPLICA_URLS`、無ければ `eval.isolation.replica_urls` の順に選ぶ。割り当てを読み込んだシェルでは `RSI_REPLICA_URLS` があるので、sealed 評価はステージ用のレプリカで行われる（コードを読んで確認。実行はしていない）。評価専用のレプリカで行うには、系譜を `--no-sealed` で回し、節目ごとに `scripts/eval_isolation.sh sealed … --urls "$RSI_EVAL_REPLICA_URLS"` を手で実行する（§7.9）。
+- 系譜ループが節目（`lineage.sealed_generations`、E8 は G0・G3・G6）で呼ぶ `scripts/eval_isolation.sh sealed` は、明示した `--urls` だけを箱に渡し、`$RSI_EVAL_REPLICA_URLS` と `$RSI_REPLICA_URLS` は環境変数として箱に渡す。箱の中の `python -m rsi.eval.sealed` は `--urls`、`$RSI_EVAL_REPLICA_URLS`、`eval.isolation.replica_urls`、`$RSI_REPLICA_URLS`、`replicas.urls` の順に選ぶので、評価専用のレプリカがあればそちらで行われる（dry-run で確認。実行はしていない）。
+- E2〜E7 と ablation は世代の群（1 run に1世代）で、各 run の EVAL も評価専用のレプリカだけで回る。実験ファイルは gate の大きさを変えていないので、既定の gate では1 run の EVAL がモデル2つ（候補と親）で 173 GPU 時間（τ = 1,900 の場合、§10.2）、この割り当てではそのまま壁時計になる。共通評価（§8.1）も評価用のレプリカで回る。
 
 ### 1.2 起動と停止
 
@@ -204,6 +205,8 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 | 実行の経過 | `<データ置き場>/pipeline/<run>/orchestrator/gen_NNNN/run_log.jsonl` |
 | 学習の詳細 | `<データ置き場>/ckpt/pipeline/<run>/adapters/<ハッシュ16桁>/train_record.json` |
 | 完了済みステージを再計算して保存結果と比べる | `$RSI replay --gen N --state STATE`（記録には書かない） |
+| 実験の群どうしの比較（4指標） | `<データ置き場>/experiments/<ID>/common_eval/latest.json` が指す `report.json`（§8.1） |
+| 1世代の親と候補の多ターンでの比較 | `python -m rsi.eval.compare generation --gen N`（§8.2） |
 
 ## 5. 中断からの再開
 
@@ -220,6 +223,8 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 | `… track / base model / inference / gate / promotion settings changed` | 世代の途中で結果に影響する設定を変えた（`roles`、`track_b`、`benchmarks` 系、`diagnostic`、`tool_use` も含む） | 引数を元に戻す |
 | `… strategy file changed` | 世代の途中で戦略を変えた | 引数を元に戻す。変えるのはその世代を終えてから |
 | `… not started: generation budget exceeded …` | 予算切れ | 予算を上げて再実行（§10）。予算の変更はドリフトにならない |
+| `… not started: stage <STATE> budget exceeded …` | 同じステージ実行の前のプロセス（落ちる前、コンテナを往復する前）の消費だけで、そのステージの予算を超えている（§10） | `budgets.stages.<STATE>` を上げて再実行 |
+| `… served adapter file … has sha256 …, its checkpoint record names …`、`… the adapter changed after BUILD` | 評価するアダプタ（候補・親・最良祖先）の配信用ファイルが、BUILD で記録したハッシュと違う。何も採点されない | ファイルを BUILD 時の内容に戻す（記録の `served_hash` と一致すれば進む） |
 | `X is not allowed in this container` | ステージを担当外のコンテナで実行した | `rsi run` を直接呼ばず `scripts/run_generation.sh` を使う |
 | 終了コード 75 | ステージが別のコンテナでの続きを要求した | `run_generation.sh` 経由なら自動で処理される |
 
@@ -251,10 +256,11 @@ scripts/run_lineage.sh --run <run> --gens <N> …   # 同じコマンドで続�
 | 勾配アライメント選別 | `strategy.select.params.gradient_mode` | `none` |
 | 損失 | `strategy.train.params.loss` | `sft` |
 | OPSD の発散 | `strategy.train.params.opsd.divergence`（`reverse_kl` / `jsd`）、`…opsd.jsd_beta` | `reverse_kl`、0.5 |
+| OPSD の教師の同期 | `strategy.train.params.teacher_sync_steps` | なし（世代開始時のアダプタのまま） |
 | 学習例の目標 | `strategy.select.params.target`（`shortest` / `any`） | `shortest` |
 | ツール呼び出しを経た解を学習に使う | `strategy.select.params.include_tool_traces` | `true`（すべての損失） |
 | 問題の型の配分 | `strategy.curriculum.params.families` | `{azr: 1}` |
-| `tool_use` のツール呼び出し上限 | `tool_use.max_tool_calls` | `null`（標準推論の値、0 なら 16） |
+| `tool_use` のツール呼び出し上限 | `tool_use.max_tool_calls` | `null`（要求の推論設定の値、0 なら `inference.standard.max_tool_calls`、それも 0 なら 16）。設定すると常にこちらが優先 |
 | 教師の探索段（L4） | `strategy.teacher.params.max_level` | `3` |
 | 提案者の学習 | `strategy.train.params.train_proposer` | `false` |
 | 教師ロジットのキャッシュ | `strategy.train.params.teacher_cache` | `false` |
@@ -305,6 +311,15 @@ scripts/run_generation.sh --gen 2 --run main --set strategy.meta.enabled=true   
 
 値は `sft` / `srt` / `opsd` / `sft_then_opsd` / `srt_then_opsd` / `grpo`（意味は [ARCHITECTURE.md §9](ARCHITECTURE.md#9-学習目的と選び方)）。ラウンド制の損失では TRAIN が train と dev を往復する（`run_generation.sh` が処理する）。トレーナーへの追加引数は `strategy.train.params.opsd` / `…grpo` にマップで渡す（例：`{max_output_tokens: 4096}`。`lr` を入れるとラウンドの学習率になる）。
 
+```bash
+# OPSD の教師を、学習した更新が 200 に達するたびにその時点の生徒に置き換える（E4 の sync 群）
+--set strategy.train.params.loss=opsd --set strategy.train.params.steps_per_round=100 \
+--set strategy.train.params.teacher_sync_steps=200
+```
+
+- `teacher_sync_steps` は `steps_per_round` の倍数で、OPSD のラウンドを持つ損失（`opsd`、`sft_then_opsd`、`srt_then_opsd`）だけ。それ以外の損失に付けるか倍数でないと TRAIN が失敗する。ラウンドごとの教師のアダプタは `train_record.json` の `rounds` に残る。
+- 1回の更新の損失は、その更新のすべてのマイクロバッチの重み付きトークン数の合計で正規化される（SFT、`srt` の相、OPSD、ループ自己蒸留、GRPO）。同じ例を `batch_size` と `grad_accum` でどう分けても、1回の更新の勾配は変わらない。
+
 ### 7.5 問題の型と tool_use
 
 ```bash
@@ -313,7 +328,8 @@ scripts/run_generation.sh --gen 2 --run main --set strategy.meta.enabled=true   
 
 名前は `azr`、`bugfix`、`logic_z3`、`math_sympy`、`tool_use`、`lean`。値は提案回数の配分の重み。
 
-- `tool_use` の問題は `tool_use.max_tool_calls`（既定は標準推論の値、それが 0 なら 16）の上限でツールを使って解かれる。他の型の推論設定は変わらない。
+- `tool_use` の問題は `tool_use.max_tool_calls` の上限でツールを使って解かれる。設定すれば、標準推論が呼び出しを許していてもこちらが優先。未設定なら要求の推論設定の上限、それが 0 なら `inference.standard.max_tool_calls`、それも 0 なら 16。他の型の推論設定は変わらない。
+- ツールループは前のターンを推論過程つきで送り返し、各ターンのダイジェストを記録する。オンポリシーのラウンドはエピソードを組み立て直してダイジェストと照合し、合わないもの（推論過程なしで送り返していた古い記録など）は学習に使わない（件数は TRAIN の notes に理由ごとに出る）。Track B のループ自己蒸留は `tool_use` の問題を使わない。
 - `lean` は `lean` 実行ファイル（`RSI_LEAN_BIN` か PATH）が必要。イメージにもこのマシンにも入っていない。無いと問題を出さない。
 
 ### 7.6 診断用セット
@@ -369,6 +385,8 @@ scripts/run_lineage.sh --run main --gens 7 --set 'lineage.sealed_generations=[0,
 - 数字は「終わった世代の数」。0 はベースモデル（世代0の前）。最大4つ。
 - 系譜ループが該当の時点で `scripts/eval_isolation.sh sealed` を呼ぶ。評価用ホームが要るので先に `scripts/eval_isolation.sh init`。
 - 判定に使わない報告専用の評価で、1系譜につき4回まで（回数は保護領域の中で数える。上限は変えられない）。失敗すると系譜ループは止まる（その節目を飛ばして学習を進めない）。飛ばすなら `--no-sealed`。
+- 1回の使用は1つの評価。同じ節目・同じモデルの再実行は、最初と同じ条件なら続き（終わったチャンクを再利用）になる。最初の実行で保存した定義（`definition.json`：問題、seed、推論設定、モデル、公開ベンチマークの sealed 半分、自分のベンチマークの問題）と何か1つでも違うと（`--limit` を変えた・外した、`--no-public` の有無、推論設定や seed が変わった、ベンチマークの問題が変わった）、何も送らず結果も再利用せずに `SealedChanged`（`this sealed use (…) was started as another evaluation; it differs in: …`）で止まる。この拒否は使用回数を消費しない。続けるなら最初と同じ条件で再実行し、別の条件で測るなら別の節目名（`--milestone`）にする。後者は新しい使用として1回数える。
+- 箱の中の `python -m rsi.eval.sealed` は、`--urls` が無ければ `$RSI_EVAL_REPLICA_URLS`、`eval.isolation.replica_urls`、`$RSI_REPLICA_URLS`、`replicas.urls` の順にサーバーを選ぶ。`scripts/eval_isolation.sh sealed` は明示した `--urls` だけを渡す。
 - sealed の問題は、手続き生成の sealed 分割、設定した自分のベンチマークの sealed 役割、**データ置き場に取得済みの公開ベンチマークがあればその sealed 半分**。系譜ループは公開分を外すオプションを渡さない。公開ベンチマークを使わない方針なら、`<データ置き場>/bench/` に公開ベンチマークを置かないか、`--no-sealed` で回して節目ごとに手で実行する：
 
   ```bash
@@ -445,24 +463,88 @@ scripts/run_selfwrite.sh --run e10 --status
 PLAN §8 の各実験は `configs/experiments/E0.yaml`〜`E10.yaml` と `ablation.yaml` に定義されている。2026-12-05 時点で、全実験の全群が「いまのパイプラインで実行できる」と表示される（`--list` に `NOT RUNNABLE YET` は無い）。実モデルで実行済みという意味ではない。
 
 ```bash
-scripts/run_experiment.sh E3 --list                       # 仮説・対照・独立変数・各群
+scripts/run_experiment.sh E3 --list                       # 仮説・対照・独立変数・各群・最後の共通評価
 scripts/run_experiment.sh E3 --dry-run                    # 実行されるコマンド
-scripts/run_experiment.sh E3 --arm opsd-jsd --seeds 1     # 1群・1 seed
+scripts/run_experiment.sh E3 --arm opsd-jsd --seeds 1     # 1群・1 seed（共通評価は含まない）
 ```
 
 | 引数 | 意味 |
 |---|---|
 | `ID` | `E0`〜`E10`、`ablation`、または実験ファイルのパス |
-| `--arm NAME` | 1群だけ（既定は実行できる全群） |
-| `--seeds N` | 群あたりの学習 seed 数（既定は実験の値） |
+| `--arm NAME` | 1群だけ（既定は実行できる全群）。1群だけのときは共通評価を計画に入れない |
+| `--seeds N` | 群あたりの学習 seed 数（既定は実験の値）。共通評価にも渡る |
+| `--common-eval` | 共通評価（§8.1）だけを実行する。群の run が終わった後に使う |
 | `--list` / `--dry-run` | 説明だけ / コマンドの表示だけ |
-| `--keep-going` | 失敗しても次のコマンドへ進む |
+| `--keep-going` | 失敗しても次のコマンドへ進む（正式な実験の `preflight` の失敗では止まる） |
 
 - 生成されるコマンドは `--train-gpu` を含まない。先に `eval "$(scripts/runs/layout.sh env)"` で `RSI_TRAIN_GPU` と `RSI_REPLICA_URLS`（と `RSI_EVAL_REPLICA_URLS`）を export する（しないと学習 GPU は 0）。専用構成でだけ使える。
-- **正式な実験**（`formal: true`。E8 と E9）は、評価が評価ボックスで、生成・学習側とサーバーを共有しない評価用レプリカの上で行われる場合にだけ始まる。計画は `preflight scripts/eval_isolation.sh probe` から始まる。4枚での割り当ては §1.1。同じ群を試しに回すだけなら `scripts/run_lineage.sh` / `run_generation.sh` を直接使う（正式な実験としては数えない）。
-- 各群は `<ID>-<群>-s<seed>` という別の run になる。Track B の群（E5、E1 の `passes*`・`loopcd*`）は `configs/track_b.yaml` を使い、`RSI_REPLICA_URLS` は未設定か生徒パス数のレプリカにする。E10 の群は `scripts/run_selfwrite.sh`。
+- **正式な実験**（`formal: true`。E2、E3、E4、E6、E7、E8、E9、ablation）は、世代を回す各群の評価が評価ボックスで、生成・学習側とサーバーを共有しない評価用レプリカの上で行われる場合にだけ始まる。満たさなければ `rsi experiment` が理由を群ごとに挙げて何も起動しない。計画は `preflight scripts/eval_isolation.sh probe` から始まり、各群のコマンドには `--set eval.isolation.enabled=true`（実験ファイルの上書き）と、`RSI_EVAL_REPLICA_URLS` から作った `--set 'eval.isolation.replica_urls=[…]'` が付く。4枚での割り当ては §1.1。同じ群を試しに回すだけなら `scripts/run_lineage.sh` / `run_generation.sh` を直接使う（正式な実験としては数えない）。
+- 実験ファイルは gate の大きさを変えていないので、世代の群の各 run の EVAL は既定の gate（§10.2）で走る。
+- 各群は `<ID>-<群>-s<seed>` という別の run になる（世代の群では、seed s はその run の世代 s）。Track B の群（E5、E1 の `passes*`・`loopcd*`）は `configs/track_b.yaml` を使い、`RSI_REPLICA_URLS` は未設定か生徒パス数のレプリカにする。E10 の群は `scripts/run_selfwrite.sh`。
+- E0 の各群（`scripts/run_eval.py`）は `configs/base.yaml` の `inference.standard`（出力上限 8192 を含む、gate と同じ標準推論）を使い、effort の群は effort だけを変える。`revision`・`tool-use` 群は多ターンのスイート（ARCHITECTURE.md §10）。結果 `/data/runs/E0-<群>-s<seed>.jsonl` の隣に条件ファイル `.meta.json` が書かれ、`scripts/experiments/compare_runs.py A.jsonl B.jsonl` は条件の違う2ファイルを対にしない（終了コード 2。`--allow-different-conditions` で無視）。
 
-Level 2 の測定（`--help` あり、`--dry-run` は何も読まない）：
+### 8.1 実験を最後まで：各群と共通評価
+
+群ごとの gate は候補ごとのハッシュから引くので問題が違い、群どうしを対にできない。`common_eval` 節のある実験（E2、E3、E4、E6、E7、ablation）では、`rsi experiment` が全群のコマンドの後に**共通評価** `scripts/experiments/common_eval.sh <ID>` を置く。全群の候補とベースモデルが、全候補が決まった後に引く1つの問題集合を、同じ推論 seed・実験の標準推論で解く（仕組みは ARCHITECTURE.md §10）。
+
+```bash
+# 正式な実験：§1.1 の「4枚・正式な実験用」の割り当てで make serve を済ませておく
+eval "$(scripts/runs/layout.sh env)"          # RSI_REPLICA_URLS、RSI_EVAL_REPLICA_URLS、RSI_TRAIN_GPU
+export RSI_MAX_CONCURRENCY=85                 # §1.1（評価用のレプリカが1つ）
+scripts/run_experiment.sh E3 --dry-run        # preflight → 各群・各 seed の run → common_eval.sh E3
+scripts/run_experiment.sh E3                  # 順に実行。中断したら同じコマンド
+scripts/run_experiment.sh E3 --common-eval    # 共通評価だけ（群が全部終わった後）
+scripts/experiments/common_eval.sh E3 --seeds 1 --allow-incomplete   # 直接。終わった run だけで
+```
+
+`scripts/experiments/common_eval.sh` は dev コンテナで `python -m rsi.eval.compare experiment <ID>` を実行する。隔離しない実験ならそこで評価して終わる。正式な実験（または設定・群の run が `eval.isolation.enabled` の実験）では、dev 側は依頼書 `<データ置き場>/experiments/<ID>/common_eval/request.json` を書いて終了コード 3 で終わり、スクリプトが続けて evalbox で `python -m rsi.eval.compare box --request …`、dev で `python -m rsi.eval.compare fetch --request …` を実行する。
+
+| `common_eval.sh` の引数 | 意味 |
+|---|---|
+| `ID` | 実験（`E3` など） |
+| `--seeds N` | 群あたりの学習 seed 数（既定は実験の値） |
+| `--allow-incomplete` | 終わっていない run があっても、終わった run だけで評価する（結果は不完全と記される）。既定では止まる（終了コード 2） |
+| `--dry-run` | 何を評価するか（隔離時は依頼書の中身）を表示するだけ。派生した設定は `common_eval/config/` に書かれる |
+| `--items-per-domain N`、`--inference-seeds M`、`--suites standard,revision,tool_use` | 実験ファイルの `common_eval` 節（§9.10）の値を置き換える |
+| `--accept-config` | 箱に固定した実験の設定のコピーを置き換える（運用者の判断） |
+
+- レプリカ：隔離しないときは `$RSI_REPLICA_URLS`（無ければ設定の `replicas.urls`）。箱では `$RSI_EVAL_REPLICA_URLS`（無ければ `eval.isolation.replica_urls`）で、評価専用のレプリカでなければならない。隔離時に dev 側で `RSI_EVAL_REPLICA_URLS` も `eval.isolation.replica_urls` も無いと止まる。
+- 対象の run：各（群, seed）の run の世代 seed の候補。候補なしで終わった run（経験不足、発散）はベースモデルで代表させ、そう記す。別のベースモデルで学習した run があると止まる。各候補の配信用ファイルは、run が記録した `served_hash` と照合してから配信する。
+- 中断したら同じコマンド。終わったチャンクから続く。予算（§10）には計上されない。
+- 量：既定（`common_eval: {}`）では、評価するモデルは「群の数 × 学習 seed 数 + ベースモデル」で、各モデルが標準の問題を 5領域 × 1,000問 × 推論 seed 数（既定 `gate.seeds_per_item` = 3）= 15,000 回解き、さらに自己修正とツール使用のスイートを解く。例えば E3（7群 × 3 seed）では22モデル、標準の問題だけで 330,000 要求（計算）。
+
+結果：
+
+| 場所 | 内容 |
+|---|---|
+| `<データ置き場>/experiments/<ID>/common_eval/latest.json` | 最新の結果ディレクトリ（`dir`）、seed へのコミットメント、完全か（`complete`）、箱で評価したか（`in_box`） |
+| `…/common_eval/<コミットメント16桁>/report.json` | 全モデル・全スイートの4指標（正解率、API 呼び出し数、出力トークン、所要時間）と比較（対照でない各群 × 各対照群、各群 × ベースモデル。学習 seed をまとめた下限と seed ごと） |
+| `…/<コミットメント16桁>/manifest.json`、`<スイート>/<ラベル>.jsonl` | 隔離しないときだけ。モデル・ハッシュ・推論設定・大きさと、モデルごとの項目別の結果（ラベルは run 名とベースモデルの `base`）。箱で評価したときは保護領域に残り、ここには `report.json` だけが来る |
+
+```bash
+$DEV python -m rsi.eval.compare report /data/experiments/E3/common_eval        # 要点の表示（隔離しないときは report.json を作り直す）
+$DEV python scripts/experiments/compare_runs.py --experiment /data/experiments/E3/common_eval   # 項目別の結果から比較を作り直す（隔離しないときだけ）
+```
+
+### 8.2 1世代の親と候補を多ターンのスイートで比べる
+
+gate は1問1要求なので、API 呼び出し数の変化はここで見る（スイートは ARCHITECTURE.md §10）。隔離しない run だけで使える（隔離した run では拒否される）。run の環境で実行する：
+
+```bash
+docker compose --env-file .env -f docker/compose.yaml --profile dev run --rm \
+  -e RSI_REPLICA_URLS="$RSI_REPLICA_URLS" -e RSI_CKPT_DIR=/data/ckpt/pipeline/<run> \
+  -e RSI_CKPT_SERVE_PREFIX=/ckpt/pipeline/<run> dev \
+  python -m rsi.eval.compare generation --gen N \
+    --config /data/pipeline/<run>/config/base.yaml --data-root /data/pipeline/<run>
+```
+
+- 既定のスイートは `revision,tool_use`（`--suites` で変える。`standard` も可）。問題の seed は候補の `served_hash` から導き、その run がその世代までに引いた gate の問題を除く。標準推論は run の設定のもの。
+- 大きさは `--items-per-domain`（既定 200。自己修正の問題はここから領域ごとに 200 まで）、`--inference-seeds`（既定 `gate.seeds_per_item`）。ツール使用はテンプレートあたり 30 問。
+- 結果は `<データ置き場>/pipeline/<run>/pipeline/compare/gen_NNNN/<コミットメント16桁>/`（`--out` で変える）の `report.json` と項目別の結果。候補がまだ無ければ終了コード 2。
+
+### 8.3 Level 2 の測定
+
+スクリプトには `--help` があり、`--dry-run` は何も読まない：
 
 ```bash
 scripts/experiments/l2_self_gain.sh --run main --gens "0 1 2 3 4 5"               # L2a
@@ -510,7 +592,7 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `eval.public_veto.max_requests` | 正の整数 | 4000 | | 1世代の要求数の上限（候補と最良祖先の合計） |
 | `eval.public_veto.seeds_per_item` | 正の整数 | 1 | | 推論 seed 数 |
 | `eval.public_veto.benchmarks` | 名前のリスト / null | null（取得済みの全部） | | 対象 |
-| `tool_use.max_tool_calls` | 正の整数 / null | null | △ | `tool_use` の問題1回あたりのツール呼び出し上限。null は `inference.standard.max_tool_calls`、それが 0 なら 16 |
+| `tool_use.max_tool_calls` | 正の整数 / null | null | △ | `tool_use` の問題1回あたりのツール呼び出し上限。設定すれば要求の推論設定の上限より優先。null は要求の推論設定の上限（標準推論なら `inference.standard.max_tool_calls`）、それが 0 なら 16。共通評価・多ターンのスイートのツール使用もこの上限 |
 | `diagnostic.enabled` | 真偽 | false | △ | ANALYZE の診断用セット |
 | `diagnostic.items_per_template` | 正の整数 | 2 | △ | テンプレートあたり問題数 |
 | `diagnostic.seeds_per_item` | 正の整数 | 1 | △ | 推論 seed 数 |
@@ -605,7 +687,7 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `curriculum.params` | `families`（`{azr: 1}`）、`adaptive_difficulty`（true）、`reasoning_effort`・`max_tokens`（提案1回の推論設定。既定は標準推論）、`kinds`（AZR の種類。既定は3つ全部）、`n_refs`（3）、`n_inputs`（6）、`max_similarity`（0.85。AZR の近似重複の閾値）、`difficulty_gain`（0.5）、`difficulty_min_step`（0.02）、`difficulty_min_tasks`（4）、`pool_max`（256）、`pool_max_tries`（3）、`proposer_reward_threshold`（0.2）、`lambda_rep`（0.5） |
 | `teacher.params` | `k_schedule`（L2 のサンプル数の列）、`max_revisions`、`search_children`（3）、`search_beam`（4）、`search_expansions`（6）、`search_depth`（3）、`search_history`（2）、`adaptive_start`（true）、`cost_min_runs`（8）、`retry_pool`（true）、`reasoning_effort`・`max_tokens`（1サンプルの推論設定。既定は標準推論）、`max_parallel`（16）、`task_concurrency`（32） |
 | `select.params` | `target`（`shortest`。`any` も可）、`include_tool_traces`（true）、`max_similarity`（0.9。1 でフィルタなし）、`max_examples`（なし）、`include_reasoning`（true）、`max_retain`（512）、`gradient_mode: random`（対照群）、`sketch_dim`、`fallback_modes`、`reference_max`（64）、`retain_max`（32）、`previous_max`（256） |
-| `train.params` | `loss` に `srt_then_opsd` も可。`rank` または `lora_rank`（新しいアダプタのランク。16。続きの学習では変えられない）、`epochs`（3）、`max_steps`、`batch_size`（4）、`grad_accum`（1）、`max_batch_tokens`、`max_seq_len`（4096。これより長い例は落ちる）、`warmup_steps`（5）、`schedule`（cosine）、`weight_decay`（0）、`max_grad_norm`（1.0）、`gc_keep_layers`（0）、`base`（`unsloth/Inkling-2-Mini`）、`alpha`（以上は SFT 相のトレーナー引数）、`rollouts_per_task`（opsd 1、grpo 4）、`lambda_len`（0.1）、`privileged_reasoning`（false）、`teacher_cache`（false）、`opsd`・`grpo`（各トレーナーへの追加引数のマップ。`opsd` には `divergence`（reverse_kl / jsd）、`jsd_beta`（0.5）、`max_output_tokens` など）、`probe_items_per_template`（2）、`probe_seeds`（1）、`train_proposer`（false）、`srt_failures_per_task`（1）、`est_gpu_s`（学習時間の見積もりを直接与える） |
+| `train.params` | `loss` に `srt_then_opsd` も可。`rank` または `lora_rank`（新しいアダプタのランク。16。続きの学習では変えられない）、`epochs`（3）、`max_steps`、`batch_size`（4）、`grad_accum`（1）、`max_batch_tokens`、`max_seq_len`（4096。これより長い例は落ちる）、`warmup_steps`（5）、`schedule`（cosine）、`weight_decay`（0）、`max_grad_norm`（1.0）、`gc_keep_layers`（0）、`base`（`unsloth/Inkling-2-Mini`）、`alpha`（以上は SFT 相のトレーナー引数）、`teacher_sync_steps`（なし。OPSD のラウンドだけ。`steps_per_round` の倍数。学習した更新数がこの値の倍数に達するたびに教師をその時点の生徒に置き換える。なしなら世代開始時のアダプタのまま。§7.4）、`rollouts_per_task`（opsd 1、grpo 4）、`lambda_len`（0.1）、`privileged_reasoning`（false）、`teacher_cache`（false）、`opsd`・`grpo`（各トレーナーへの追加引数のマップ。`opsd` には `divergence`（reverse_kl / jsd）、`jsd_beta`（0.5）、`max_output_tokens` など）、`probe_items_per_template`（2）、`probe_seeds`（1）、`train_proposer`（false）、`srt_failures_per_task`（1）、`est_gpu_s`（学習時間の見積もりを直接与える） |
 
 ### 9.7 `track_b` 節（`configs/track_b.yaml`、スキーマは `rsi/pipeline/trackb.py`）
 
@@ -660,14 +742,37 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | sealed の使用回数上限（4） | `rsi/eval/sealed.py` |
 | メタ試行の予算割合の上限（10%） | `rsi/orchestrator/config.py` |
 
+### 9.10 実験ファイルの `formal` と `common_eval`（`configs/experiments/*.yaml`、スキーマは `rsi/orchestrator/config.py` の `ExperimentSpec`）
+
+| キー | 型 | 既定 | 意味 |
+|---|---|---|---|
+| `formal` | 真偽 | false | 正式な実験。世代・系譜の群がすべて `eval.isolation.enabled` で、評価用のレプリカが生成・学習側と別でなければ `rsi experiment` が何も起動しない（§1.1、§8）。`true` は E2、E3、E4、E6、E7、E8、E9、ablation |
+| `common_eval` | マップ / null | null（共通評価なし） | 群の後の共通評価（§8.1）。`{}` で下の既定値。E2、E3、E4、E6、E7、ablation が `{}` |
+| `common_eval.arms` | 群名のリスト | `[]`（実行できる世代の群すべて） | 評価する群。世代の群でなければエラー |
+| `common_eval.suites` | `standard` / `revision` / `tool_use` のリスト | 3つ全部 | 解かせるスイート（ARCHITECTURE.md §10） |
+| `common_eval.items_per_domain` | 正の整数 / null | 1000 | 標準の問題の領域あたり問題数。null なら `gate.items_per_domain` |
+| `common_eval.inference_seeds` | 正の整数 / null | null（`gate.seeds_per_item`） | 推論 seed 数 |
+| `common_eval.revision_items_per_domain` | 正の整数 | 200 | 自己修正の問題数（標準の問題の部分集合） |
+| `common_eval.revision_turns` | 正の整数 | 3 | 自己修正の1エピソードの要求数の上限 |
+| `common_eval.tool_per_template` | 正の整数 | 30 | ツール使用の問題のテンプレートあたり問題数 |
+
+`common_eval.*` の数は `scripts/experiments/common_eval.sh` の `--items-per-domain`・`--inference-seeds`・`--suites` で置き換えられる。
+
 ## 10. 予算
 
 - 単位は GPU 秒と出力トークン。`null` または未指定は無制限。
-- 世代の予算（`budgets.generation`）と、ステージ実行1回ごとの予算（`budgets.stages.<STATE>`）がある。上限を超える計上が起きるとそのステージは止まり、世代は `budget_exceeded` で終わる。
+- 世代の予算（`budgets.generation`）と、ステージ実行ごとの予算（`budgets.stages.<STATE>`）がある。上限を超えるとそのステージは止まり、世代は `budget_exceeded` で終わる。
 - モデルへの要求は、出力トークン数と「所要時間 ÷ そのレプリカで同時に処理中の要求数」を GPU 秒として計上する。学習は所要時間をそのまま GPU 秒とする。
-- 受理した消費は `orchestrator/gen_NNNN/budget.jsonl` に追記され、途中で落ちた実行の分も世代の消費に数える。
-- 予算を上げて同じコマンドを実行すれば、止まったステージの最初から再開する（要求済みの結果は再利用）。予算の変更はドリフトにならない。
-- メタ試行が派生 run で使った分は、決定時に元の世代の予算に計上される。
+- 消費は `orchestrator/gen_NNNN/budget.jsonl` に追記され、途中で落ちた実行の分も世代の消費に数える。
+
+上限を超えたとき（ARCHITECTURE.md §3「予算の計上」）：
+
+- 要求は送る前に、出力上限いっぱいのトークン数で残りを確かめる。返ってきた応答は、上限を超えていても先に attempt ID ごとに1回だけ台帳に書き、それからステージを止める。送信中だった要求の分だけ上限を超えることがあり、そのとき台帳の消費は上限より大きい。
+- 応答は台帳に書く前に保存されるので、再実行ではその応答を送り直さずに使う。台帳に載っている応答は再び計上されない。保存されたのに台帳に載っていない応答（保存の直後にプロセスが止まった）は、再実行で最初に使うときに計上され、そこで上限を超えればまた止まる。
+- ステージ実行（ステージと入力ハッシュの組）の予算は、再実行やコンテナの往復の前のプロセスが使った分も含めて1つ。同じ上限のまま再実行しても、前の消費が上限を超えていれば `… not started: stage <STATE> budget exceeded …` で始まらない。予算を上げて同じコマンドを実行すれば、止まったステージの最初から再開する（保存済みの応答は再利用）。予算の変更はドリフトにならない。
+- 評価ボックスが gate に使った分は、gate ごとに1回だけ EVAL の予算に計上される。
+- メタ試行：派生 run は試行の予算から `meta_dev` 評価の取り置きを引いた額で学習し、評価は試行の予算の残りから払う（足りなければ試行は `budget_exceeded` で失敗）。学習と評価を合わせた消費が、決定時に元の世代の予算に計上される（世代の残りが上限）。計画の取り置きは `meta/gen_NNNN/plan.json` の `dev_reserve`、試行ごとの消費は試行のディレクトリの `status.json`（`spent`、そのうち評価の分が `eval_spent`）。
+- 共通評価（§8.1）と `rsi.eval.compare generation` は予算の台帳に計上されない。
 - 消費の確認は `$RSI status`。
 
 ### 10.1 `configs/base.yaml` の値と、4枚構成での壁時計

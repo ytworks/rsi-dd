@@ -1,4 +1,4 @@
-"""The gate summary reports all four objectives of the requirements (PLAN §2): accuracy, tokens,
+"""The gate summary reports all four performance objectives of the original request: accuracy, tokens,
 API calls and time until the answer, on the same items and inference conditions."""
 from __future__ import annotations
 
