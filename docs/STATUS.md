@@ -32,10 +32,26 @@ E8・E9 の測定と判定については、レビュー #1 の指摘（E9 の�
 
 レビュー #1 の2つ目の優先事項（独立評価と同一推論予算）に対しても、コードとテストだけが入った：E2・E3・E4・E6・E7・ablation も正式な実験になり、群どうしは全群の後の共通評価（全候補が決まった後に引く共通の問題、同じ推論 seed、実験の標準推論、ベースモデルを含む）で比べる。正解率・API 呼び出し数・総生成トークン・所要時間の4指標を同じ問題と推論条件で報告する経路（共通評価、多ターンのスイート、`rsi.eval.compare generation`）はあるが、実モデルで報告したことはない。SELECT は提案者の例も含めて学習が読むものすべてをベンチマークと照合するようになり、E0 は gate と同じ出力上限を使う。
 
-レビュー #2（2026-12-05〜06）の対応も、コードとテスト（偽モデル、代役のサーバー・docker、例の2プロファイルの合成データ）だけで、実モデルでは動かしていない：
+レビュー #2（2026-12-05〜06）の対応は、指示 1/2 の最初の受け入れ単位（下）を除いて、コードとテスト（偽モデル、代役のサーバー・docker、例の2プロファイルの合成データ）だけで、実モデルでは動かしていない：
 
-- 指示 1/2（設定で対象を選べる特化型 LLM）：領域プロファイルと取り込み、ANALYZE〜配信の全ステージでのプロファイルの使用（技能の最低枠、領域の除外索引、反復上限・技能の枠・保持例の混合、`train_dev`／`meta_dev` での選択、DAPT→SFT の別群、評価パッケージを対象ベンチマークとする判定と必須 suite、共通評価と Level 2 の領域 suite、アダプタの結び付けと別領域の拒否、代表課題の再現）。docs/DOMAINS.md「9.」。**最初の受け入れ単位（1設定 → 自己出題 → 検証 → SFT → M0 との領域での独立比較 → 配信・復元）は実モデルで未実施。** 例のデータは必須の証拠に遠く及ばないので、実施するなら `benchmark_eval.gate.insufficient: continue` の小規模試験になり、判定は insufficient_evidence になる。
+- 指示 1/2（設定で対象を選べる特化型 LLM）：領域プロファイルと取り込み、ANALYZE〜配信の全ステージでのプロファイルの使用（技能の最低枠、領域の除外索引、反復上限・技能の枠・保持例の混合、`train_dev`／`meta_dev` での選択、DAPT→SFT の別群、評価パッケージを対象ベンチマークとする判定と必須 suite、共通評価と Level 2 の領域 suite、アダプタの結び付けと別領域の拒否、代表課題の再現）。docs/DOMAINS.md「9.」。**最初の受け入れ単位（1設定 → 自己出題 → 検証 → SFT → M0 との領域での独立比較 → 配信・復元）は実モデルで一度通した**（2026-12-05、run `acc-ja`、下の「受け入れ試験 acc-ja」）。例のデータは必須の証拠に遠く及ばないので判定は insufficient_evidence（昇格なし）で、領域の比較は3問で何も言えない。**領域の精度向上は示されていない。**
 - 指示 2/2（GPU 時間を減らす）：実費の精算と実験の台帳、学習前の段の共有（E3 で seed あたり7回→2回）、共通評価の初回応答の共有、生徒の適応サンプリング・教師の早期終了と段ごとの効率・長すぎる例の把握、損失を変えない forward の削減、META の successive halving と実測予算での採用、検出力からの評価の大きさと実行前の全工程の見積もり、4枚の計測スクリプト。docs/ARCHITECTURE.md「16.5」。**最初の費用比較（E2 の固定／適応教師、E3 の共有あり／なし、GRPO の旧 logprob 全件／使用行）と4枚の実測は未実施。**
+
+### 受け入れ試験 acc-ja（指示 1/2 の最初の受け入れ単位、2026-12-05）
+
+`scripts/run_generation.sh --gen 0 --run acc-ja --set domain=ja_procedures --set benchmark_eval.gate.insufficient=continue --gate-items 20 --n-proposals 64 --n-attempts 4 --min-experiences 4 --b-max-tokens 16000 --train-gpu 7`（Inkling 2 Mini、レプリカ GPU 0〜3、学習 GPU 7）。途中で見つかった不具合を直してから `--allow-drift` で続けたので、ANALYZE〜SELECT round 0 はコミット 157bbe2、round 1 以降はその後のコード。
+
+| 段 | 結果 |
+|---|---|
+| PROPOSE round 0 | 64 呼び出し → 有効 16。lookup_step は全件「答が根拠にない」で除外（「4番目」のような順序の答）。abstain・version_diff は素材なし |
+| （修正） | 順序の答は引用が同じ番号の手順で始まれば受理（`derived:ordinal`）。abstain は open book ならどの文書からも出題。round 1 の後、abstain の提案文を「答えられる質問と根拠を書く（根拠は後で消す）」に変更（round 1 では 10 件中 7 件が根拠なしの提案だった。変更後は未実行） |
+| SELECT round 0 | 候補 6 → 選別 3（必要 4）→ PROPOSE に戻る。ここで `--until SELECT` を繰り返すと完了済みの不足 SELECT で毎回止まる不具合が出て、修正 |
+| round 1 | PROPOSE 64 → 有効 26（deadline 14、lookup_step 8、required_docs 4、abstain 0、version_diff 素材なし：改版のある唯一の文書 proc-001 が評価用の役割にある）。STUDENT 28 問 × 4。TEACH 18 問中 17 を解く。SELECT 候補 23 → 選別 9 |
+| TRAIN | SFT（attention の LoRA、rank 16）9 例・9 ステップ、172 GPU 秒。`binding.json` は ja_procedures（profile d5fe8489…、データ版 f66fc1ce…）に結び付く。配信イメージが null だった（コンテナに `VLLM_IMAGE` が無い）のを修正 |
+| BUILD | 参照課題（train_dev の 11 問、seed 1）で候補 0.909 |
+| EVAL / PROMOTE | 手続き生成 gate 120 問 × seed 3：候補 0.644、親 0.642。領域の評価パッケージは gate 役割が 3 問（必要 180 問・20 クラスタ）なので、判定を変えられない領域の問題は評価せず、**insufficient_evidence で昇格なし** |
+| M0 との比較（`rsi.eval.compare generation --gen 0`） | 領域：3 問 × seed 3、M0 6/9、候補 5/9（差 −11 pp、片側下限 −33 pp）。標準（各領域 20 問）：0.639 → 0.656（差 +1.8 pp、下限 −1.4 pp）。どちらも差は示せない |
+| 配信・復元（`rsi.serve.reproduce --ckpt cand:0`） | アダプタを全レプリカから外してファイルから載せ直し、参照課題に答え直した。判定の一致 0.82（正→誤 2、誤→正 0、偶然とした p = 0.25）で、再現の判定は可。同じ seed でも出力は一致しない（1件ずつで 11 問中 2 問、同時で 0 問。compat.md）ので、固定の一致率 0.9 の判定は正しく戻したアダプタも落としていた。判定の入れ替わりの検定に変えた |
 
 ## 1. 機能ごとの状況
 
