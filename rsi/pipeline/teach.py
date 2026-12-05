@@ -262,6 +262,8 @@ class Teach:
                               "teacher_weights": cfg.teacher_weights,
                               "more_passes": [s.model_dump(mode="json") for s in cfg.steps()],
                               "loopcd": cfg.teach.loopcd.enabled,
+                              # what the servers were verified to serve before the ladder ran (rsi.serve.passcheck)
+                              "serving": l5.serving,
                               "n_solved_at_level_5": sum(
                                   s["solved"] and s["final_level"] == trackb.MORE_PASSES_LEVEL
                                   for s in results.values())}

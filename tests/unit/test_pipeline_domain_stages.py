@@ -477,3 +477,16 @@ def test_an_adapter_is_bound_to_its_domain_and_refused_elsewhere(env):
     with pytest.raises(binding.BindingError, match="already bound elsewhere"):
         write_adapter(env.rt.adapter_dir(h) / "peft", fill=4)
         binding.write(env.rt.adapter_dir(h), env.config, env.rt.adapter_dir(h) / "peft")
+
+
+def test_the_proposer_is_not_shown_buffer_references_that_carry_evaluation_material(env):
+    from rsi.curriculum.proposer import Reference, TripleBuffer
+    from rsi.pipeline.propose import shown_buffer, starter_references
+
+    clean = list(starter_references())
+    leak = Reference(ref_id="leak", program="def f(x):\n    return x + 1\n",
+                     examples=(("f(1)", "2"),), description="see RSI-CANARY-struct_convert-c41d02b8")
+    buffer = TripleBuffer([*clean, leak])
+    shown = shown_buffer(env.rt, buffer)
+    assert "leak" not in shown and len(shown) == len(clean)
+    assert shown_buffer(env.rt, TripleBuffer(clean)) is not None and len(shown_buffer(env.rt, TripleBuffer(clean))) == len(clean)

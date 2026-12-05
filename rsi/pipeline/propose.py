@@ -28,7 +28,9 @@ generation and seed so that a rerun starts from the state the first run saw.
     among the tasks derived from a program), n_refs (3), n_inputs (6), max_similarity (0.85)
 
 One limit, stated plainly: every accepted AZR program enters the buffer, not only those that
-survive the frontier filter.
+survive the frontier filter. What a proposal prompt shows of the buffer is checked like training
+text first (`shown_buffer`): a reference near a benchmark item or a target domain's evaluation
+item is not shown, silently.
 
 The task set records, besides the tasks: the family of every task (`task_family`), what each
 proposal call led to (`records`, the unit of the proposer reward), the prompt of every
@@ -167,6 +169,23 @@ def load_buffer(rt: Runtime, gen: int, prior_task_set_refs: tuple[str, ...]) -> 
     if ref is None:
         return TripleBuffer(starter_references())
     return TripleBuffer.from_json(rt.artifacts.get_bytes(ref).decode())
+
+
+def reference_text(ref: Any) -> str:
+    """Everything of a buffer reference a proposal prompt shows: program, worked examples, description."""
+    return "\n".join([ref.program, *(f"{call} -> {out}" for call, out in ref.examples), ref.description])
+
+
+def shown_buffer(rt: Runtime, buffer: TripleBuffer) -> TripleBuffer:
+    """The buffer without the references that are near a benchmark item or a target domain's evaluation
+    item (or carry a canary): the same silent check as every training example (`rsi.pipeline.select.
+    trainable`, with the domain's exclusion index), applied to what the proposer is shown. A pure function
+    of the recorded buffer and the run's registered benchmarks, so a rerun sees the same references."""
+    from rsi.pipeline.select import trainable
+
+    refs = list(buffer)
+    kept = trainable(refs, text_of=reference_text, stage="PROPOSE", extra=rt.domain_exclusion())
+    return buffer if len(kept) == len(refs) else TripleBuffer(kept, ngram=buffer.ngram)
 
 
 def family_weights(params: dict, default: dict[str, float] | None = None) -> dict[str, float]:
@@ -332,7 +351,7 @@ class Propose:
 
         inference = InferenceConfig(reasoning_effort=float(p.get("reasoning_effort", std.reasoning_effort)),
                                     max_tokens=int(p.get("max_tokens", std.max_tokens)))
-        buffer = load_buffer(rt, ctx.gen, inp.prior_task_set_refs)
+        buffer = shown_buffer(rt, load_buffer(rt, ctx.gen, inp.prior_task_set_refs))
         block, style_counts = style_references(rt, ctx.seed)
         cfg = azr_config(rt, p, inference, hint(AZR), block)
         state_dir = family_state_dir(rt, ctx)
