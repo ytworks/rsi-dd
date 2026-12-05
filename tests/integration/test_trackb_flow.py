@@ -41,6 +41,7 @@ from rsi.pipeline.testing import (
 )
 from rsi.pipeline.train import Train
 from rsi.serve.client import Completion, attempt_id_for
+from rsi.serve.testing import FakeServers
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
 from rsi.store.schemas import Attempt, Role, Track
@@ -96,6 +97,12 @@ class World:
         self.server_urls: list[str] = []   # GET /models and adapter loads, by replica
         self.replicas = {u: FakeReplica(self.config.base_model) for u in (*self.config.replicas.urls, *TEACHER_URLS)}
         self.loop_sd, self.sft = FakeRoundTrainer(kind="loop_sd"), FakeTrainer()
+        # the replicas' pass counts as started and attested on the host (scripts/serve_trackb.sh up / verify);
+        # the stages check them through `trackb.default_serving_check`, as in production
+        self.servers = FakeServers({**{u: 1 for u in self.config.replicas.urls}, **{u: 3 for u in TEACHER_URLS}},
+                                   self.config.base_model)
+        self.servers.attest({1: tuple(self.config.replicas.urls), 3: TEACHER_URLS}, tmp_path / "trackb")
+        monkeypatch.setattr(trackb, "default_serving_check", lambda rt: self.servers.check(tmp_path / "trackb"))
 
         def client(urls):
             return lambda model: FakeModel(lambda call: self.answer({**call, "urls": tuple(urls)}), model=model)
@@ -280,6 +287,11 @@ def test_track_b_promotion_fails_closed_and_track_a_is_decided_as_before(tmp_pat
             "models": {k: {"results_ref": refs[k]} for k in ("cand", "parent")}}
     path = trackb.teacher_eval_path(art, refs["cand"])
     path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(side))
+    # results whose pass counts were not verified on the replicas do not count
+    out_b, _ = decision(Track.b, 4)
+    assert not out_b.promote and any("not verified" in r for r in out_b.reasons)
+    side["serving"] = {str(p): {"passes": p, "verified_passes": p} for p in (1, 3)}  # as EVAL records it
     path.write_text(json.dumps(side))
     out_b, d_b = decision(Track.b, 2)
     assert out_b.promote and d_b["checks"][-1]["name"] == trackb.TEACHER_CHECK and d_b["checks"][-1]["passed"]

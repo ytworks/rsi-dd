@@ -34,6 +34,7 @@ from rsi.pipeline.testing import (
     write_adapter,
 )
 from rsi.serve.client import Completion, attempt_id_for
+from rsi.serve.testing import FakeServers
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
 from rsi.store.schemas import (
@@ -98,7 +99,12 @@ class Env:
                 verifier_version="1", evidence_hash=content_hash([task.task_id, text]),
                 flags=() if text == task.verifier_spec["answer"] else ("wrong_answer",)),
             train_fn=None)
-        self.tb = trackb.TrackB(self.rt, self.cfg, client_factory=self.client)
+        # the servers as started (scripts/serve_trackb.sh up), attested on the "host" (serve_trackb.sh verify)
+        self.servers = FakeServers({u: g.passes for g in self.cfg.replica_groups for u in g.urls}, BASE_MODEL)
+        self.serving_dir = tmp_path / "trackb"
+        self.servers.attest({g.passes: g.urls for g in self.cfg.replica_groups}, self.serving_dir)
+        self.tb = trackb.TrackB(self.rt, self.cfg, client_factory=self.client,
+                                serving_check=self.servers.check(self.serving_dir))
         h = content_hash(["base", "B", BASE_MODEL])
         self.base = f"base-{h}"
         self.sv.lineage.bootstrap(Checkpoint(ckpt_id=self.base, parent_id=None, track=Track.b, adapter_hash=None,
@@ -1002,3 +1008,107 @@ def test_the_base_weights_anchor_the_teacher_pass_accuracy(tmp_path):
     assert trackb.decide_trackb(better, same, same, same, teacher_passes=3, teacher_base=same).promote
     drifted = trackb.decide_trackb(better, same, worse, worse, teacher_passes=3, teacher_base=same)
     assert not drifted.promote and drifted.check(trackb.TEACHER_CHECK).passed
+
+
+# =============================================================================== serving: the pass counts on the servers
+#
+# vLLM fixes a replica's pass count at start; the stages verify it on the servers before they compute
+# (`TrackB.verify_serving`: the host's attestation from start arguments and a probe, probed again -
+# rsi.serve.passcheck, here against `FakeServers`).
+
+def five_passes(d):
+    """The configuration of E5's teacher5 arm: a 5-pass teacher group on the teacher ports."""
+    d["track_b"].update(teacher_passes=5, replica_groups=[{"passes": 1, "urls": list(STUDENT_URLS)},
+                                                          {"passes": 5, "urls": list(TEACHER_URLS)}])
+
+
+def as_the_three_pass_arm_left_them(env):
+    """The teacher replicas still at 3 passes, attested so by the previous (3-pass) arm."""
+    env.servers.started.update({u: 3 for u in TEACHER_URLS})
+    env.servers.attest({1: STUDENT_URLS, 3: TEACHER_URLS}, env.serving_dir)
+
+
+def test_level_five_refuses_teacher_replicas_of_another_pass_count(tmp_path):
+    """Review 4810811479: E5's 5-pass arm on the default 3-pass servers computes nothing and says why."""
+    env = Env(tmp_path, five_passes)
+    as_the_three_pass_arm_left_them(env)
+    ctx = env.ctx(State.TEACH)
+    t = env.task("hard")
+    env.answer = lambda call: "HARD"
+    more = trackb.MorePasses(env.tb, ctx)
+    with pytest.raises(StageFailure, match="attested at 3 passes.*5 are needed"):
+        more.prepare()
+    assert env.calls == [] and env.served(TEACHER_URLS) == [set(), set()]
+
+    async def extend(m):
+        try:
+            return await m.extend(trackb._no_attempt("hard", "exhausted"), t, verify, seed=1, budget_tokens=4000)
+        finally:
+            await m.aclose()
+
+    with pytest.raises(StageFailure, match="before the replicas were verified"):
+        asyncio.run(extend(more))
+    assert env.calls == []
+    # switched to 5 passes (scripts/serve_trackb.sh ensure): verified, recorded with the TEACH execution,
+    # and every level-5 attempt carries the verified count
+    env.servers.started.update({u: 5 for u in TEACHER_URLS})
+    env.servers.attest({1: STUDENT_URLS, 5: TEACHER_URLS}, env.serving_dir)
+    more = trackb.MorePasses(env.tb, ctx)
+    more.prepare()
+    assert {p: r["verified_passes"] for p, r in more.serving.items()} == {"1": 1, "5": 5}
+    rec = json.loads(trackb.serving_record_path(env.rt.artifacts, ctx.gen, "TEACH", ctx.input_hash).read_text())
+    assert rec["checks"][-1]["serving"]["5"]["verified_passes"] == 5
+    assert rec["checks"][-1]["serving"]["5"]["urls"] == list(TEACHER_URLS)
+    res = asyncio.run(extend(more))
+    assert res.solved and {a.config.loop_num_passes for a in res.attempts} == {5}
+    assert {c["urls"] for c in env.calls} == {TEACHER_URLS}
+    # a teacher replica restarted at 3 passes after the switch: the next TEACH stops before computing
+    env.servers.started[TEACHER_URLS[1]] = 3
+    n = len(env.calls)
+    fresh = trackb.TrackB(env.rt, env.cfg, client_factory=env.client, serving_check=env.servers.check(env.serving_dir))
+    with pytest.raises(StageFailure, match="probe moved"):
+        trackb.MorePasses(fresh, env.ctx(State.TEACH)).prepare()
+    assert len(env.calls) == n
+
+
+def test_eval_verifies_both_groups_and_promote_needs_the_record(tmp_path):
+    env, inp, _ = eval_env(tmp_path)
+    ctx = env.ctx(State.EVAL, parent=inp.parent_ckpt)
+    side = trackb.eval_teacher_passes(env.rt, ctx, inp, gate_tasks(), cand_results_ref="c" * 64, tb=env.tb)
+    assert {p: r["verified_passes"] for p, r in side["serving"].items()} == {"1": 1, "3": 3}
+    assert json.loads(trackb.teacher_eval_path(env.rt.artifacts, "c" * 64).read_text())["serving"] == side["serving"]
+    plain = decide(synthetic_results(0.7), synthetic_results(0.5))
+    assert trackb.guard_promotion(env.rt.artifacts, plain, "c" * 64).promote
+    # a pointer without the record: the guard does not pass
+    path = trackb.teacher_eval_path(env.rt.artifacts, "c" * 64)
+    path.write_text(json.dumps({k: v for k, v in side.items() if k != "serving"}))
+    d = trackb.guard_promotion(env.rt.artifacts, plain, "c" * 64)
+    assert not d.promote and "not verified" in d.check(trackb.TEACHER_CHECK).note
+    # the teacher replicas were restarted at 5 passes before EVAL: nothing is evaluated, no pointer is left
+    moved, inp2, _ = eval_env(tmp_path / "moved")
+    moved.servers.started.update({u: 5 for u in TEACHER_URLS})
+    with pytest.raises(StageFailure, match="probe moved"):
+        trackb.eval_teacher_passes(moved.rt, moved.ctx(State.EVAL, parent=inp2.parent_ckpt), inp2, gate_tasks(),
+                                   cand_results_ref="d" * 64, tb=moved.tb)
+    assert moved.calls == [] and not trackb.teacher_eval_path(moved.rt.artifacts, "d" * 64).exists()
+    # with the check off, the gate's student group is still verified and recorded
+    off, inp3, _ = eval_env(tmp_path / "off", lambda d: d["track_b"]["eval"].update(teacher_passes_check=False))
+    side = trackb.eval_teacher_passes(off.rt, off.ctx(State.EVAL, parent=inp3.parent_ckpt), inp3, gate_tasks(),
+                                      cand_results_ref="e" * 64, tb=off.tb)
+    assert list(side["serving"]) == ["1"] and side["serving"]["1"]["verified_passes"] == 1
+
+
+def test_train_samples_only_on_verified_student_replicas(tmp_path):
+    env, inp = train_env(tmp_path, lambda d: d["track_b"]["train"].update(rounds=2))
+    env.answer = lambda call: "resampled"
+    env.servers.started.update({u: 3 for u in STUDENT_URLS})  # restarted at 3 passes after the attestation
+    with pytest.raises(StageFailure, match="probe moved"):
+        trackb.train_trackb(env.rt, env.ctx(State.TRAIN), inp, tb=env.tb, trainers={"loop_sd": LoopSD()})
+    assert env.calls == []  # round 1 trained on STUDENT's samples; nothing was probed or sampled
+    env.servers.started.update({u: 1 for u in STUDENT_URLS})
+    tb = trackb.TrackB(env.rt, env.cfg, client_factory=env.client, serving_check=env.servers.check(env.serving_dir))
+    out = trackb.train_trackb(env.rt, env.ctx(State.TRAIN), inp, tb=tb, trainers={"loop_sd": LoopSD()})
+    rounds = json.loads((env.rt.adapter_dir(out.adapter_hash) / "train_record.json").read_text())["rounds"]["rounds"]
+    r1, r2 = (r["rollouts"] for r in rounds)
+    assert r1["source"] == "student_stage" and r1["serving"] is None
+    assert r2["source"] == "sampled" and r2["serving"]["1"]["verified_passes"] == 1
