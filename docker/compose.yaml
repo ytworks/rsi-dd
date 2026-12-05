@@ -16,6 +16,8 @@ x-vllm: &vllm
     HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
   volumes:
     - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+    # FlashInfer の自動調整結果などを残し、2回目以降の起動を速くする
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/cache/vllm:/root/.cache
   command:
     - ${RSI_MODEL:-thinkingmachines/Inkling-2-Mini}
     - --tensor-parallel-size=1
