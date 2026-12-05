@@ -45,6 +45,14 @@ def half_of(benchmark: str, cluster: str) -> str:
     return HALVES[digest[0] & 1]
 
 
+ROLES: tuple[str, str, str] = ("steer", "gate", "sealed")  # of a user benchmark (rsi.eval.benchmarks.roles)
+
+# Benchmark name -> role of one of its items. ``plugins.register`` installs an entry for every
+# user benchmark and nothing else writes here; a benchmark without an entry (every bundled one)
+# keeps the two-way split of ``half_of``.
+_ROLE_RESOLVERS: dict[str, Callable[[BenchItem], str]] = {}
+
+
 @dataclass(frozen=True)
 class BenchItem:
     item_id: str  # unique over all benchmarks: "<benchmark>/<native id>"
@@ -59,7 +67,21 @@ class BenchItem:
 
     @property
     def half(self) -> str:
+        """``gate`` or ``sealed`` for a bundled benchmark; the role for a user benchmark.
+
+        A user benchmark (``plugins.register``) has three roles, so its items answer ``steer``,
+        ``gate`` or ``sealed`` here. ``select_half(items, "gate")`` therefore never returns a
+        steer or sealed item of a user benchmark, whichever caller asks.
+        """
+        resolver = _ROLE_RESOLVERS.get(self.benchmark)
+        if resolver is not None:
+            return resolver(self)
         return half_of(self.benchmark, self.cluster)
+
+    @property
+    def role(self) -> str:
+        """``steer`` | ``gate`` | ``sealed`` (``rsi.eval.benchmarks.roles``); the half for a bundled benchmark."""
+        return self.half
 
     def to_task(self, gen: int = 0) -> Task:
         """Prompt-only view as a `Task`; the verifier spec carries no answer."""

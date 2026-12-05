@@ -6,8 +6,16 @@ Each benchmark is a module with ``load(root, ...) -> list[BenchItem]`` and
 ``bench_root()`` (``/data/bench/<name>/``) and is put there by
 ``scripts/fetch_benchmarks.py``. Public results are a veto in the promotion
 decision, never its main evidence (PLAN §4.9-5).
+
+The owner's own benchmarks are first-class entries of the same registry and need
+none of the bundled data: see ``plugins`` (registration, spec files, Python
+plug-ins), ``formats`` (the no-code formats), ``roles`` (steer / gate / sealed)
+and ``target`` (how such a benchmark steers the curriculum and gates promotion
+without its items becoming training data); docs/BENCHMARKS.md is the guide.
 """
 from __future__ import annotations
+
+import os as _os
 
 from rsi.eval.benchmarks import aime, arc_agi2, evalplus, gpqa, livecodebench
 from rsi.eval.benchmarks.base import HALVES, BenchItem, Benchmark, Score, bench_root, half_of, select_half
@@ -25,5 +33,16 @@ BENCHMARKS: dict[str, Benchmark] = {b.name: b for b in (
               index_by_cluster=True),
 )}
 
-__all__ = ["BENCHMARKS", "HALVES", "SMALL_STRATUM", "BenchItem", "Benchmark", "Score", "bench_root", "half_of",
-           "select_half"]
+BUNDLED: frozenset[str] = frozenset(BENCHMARKS)  # the adapters above; every other entry is a user benchmark
+
+# User benchmarks (docs/BENCHMARKS.md) join BENCHMARKS through `register`: from a spec file, from the data
+# root (scripts/add_benchmark.py) or from a Python module. Imported here, after BENCHMARKS and BUNDLED exist.
+from rsi.eval.benchmarks import plugins as _plugins
+from rsi.eval.benchmarks.base import ROLES
+from rsi.eval.benchmarks.plugins import register, unregister
+
+__all__ = ["BENCHMARKS", "BUNDLED", "HALVES", "ROLES", "SMALL_STRATUM", "BenchItem", "Benchmark", "Score",
+           "bench_root", "half_of", "register", "select_half", "unregister"]
+
+if _os.environ.get(_plugins.ENV_VAR):  # opt-in: plug-ins named in RSI_BENCHMARK_PLUGINS register themselves
+    _plugins.load_env()
