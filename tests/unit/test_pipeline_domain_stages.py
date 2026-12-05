@@ -392,3 +392,50 @@ def test_trainer_options_reach_the_trainers_only_when_servable():
                        ({"reuse_base": "yes"}, "true or false")):
         with pytest.raises(StageFailure, match=match):
             tr.trainer_options(bad)
+
+
+# ---------------------------------------------------------------- DAPT: continued pretraining, then SFT
+
+def test_dapt_reads_the_domains_train_documents_and_hands_its_adapter_on(env, monkeypatch):
+    from rsi.orchestrator.stages import TrainInput
+    from rsi.pipeline import train as tr
+    from rsi.pipeline.testing import write_adapter
+    from rsi.train import _runtime as rtr
+
+    calls = []
+
+    def fake_dapt(docs_path, out_dir, *, lr, seed, attention_only=True, init_adapter=None, rank=16, **kw):
+        docs = [json.loads(line) for line in Path(docs_path).read_text(encoding="utf-8").splitlines()]
+        calls.append({"ids": [d["id"] for d in docs], "lr": lr, "kw": kw, "init": init_adapter})
+        adapter = Path(out_dir) / "adapter"
+        write_adapter(adapter, fill=len(docs), rank=rank)
+        return {"kind": "dapt", "adapter_dir": str(adapter), "adapter_sha256": rtr.tensors_sha256(adapter),
+                "servable": rtr.is_servable(adapter), "steps": 5, "loss_first": 3.0, "loss_last": 2.0, "wall_s": 1.0}
+
+    t = env.strategy.train
+    spec = env.strategy.model_copy(update={"train": t.model_copy(update={"params": {
+        **t.params, "loss": "dapt_then_sft", "dapt": {"lr": 3e-4, "max_seq_len": 1024, "est_gpu_s": 60}}})})
+    sid = env.sv.strategies.put(spec)
+    ctx = make_ctx(env.root, State.TRAIN, strategy_id=sid, input_hash="dapt", parent=env.base, container="train")
+    ex = tr._Execution(tr.Train(env.rt, trainers={"dapt": fake_dapt}), ctx,
+                       TrainInput(selected_set_ref="unused", parent_ckpt=env.base, learning_rate=1e-4, lr_scale=1.0))
+    phases: list = []
+    adapter = ex._dapt(None, phases)
+    train_ids = {m.id for m in env.rt.domain_materials("train") if m.kind in ("document", "table")}
+    assert calls and set(calls[0]["ids"]) == train_ids and calls[0]["init"] is None
+    assert calls[0]["lr"] == 3e-4 and calls[0]["kw"]["max_seq_len"] == 1024 and "est_gpu_s" not in calls[0]["kw"]
+    assert phases[0]["name"] == "dapt" and phases[0]["adapter_hash"] == adapter.sha
+    assert tr.estimate_train_gpu_s(ex.cfg, ex.params, [100.0]) >= 60
+    monkeypatch.setattr(env.rt, "domain", lambda: None)
+    with pytest.raises(StageFailure, match="names no domain"):
+        ex._dapt(None, [])
+
+
+def test_document_windows_cover_every_token_once():
+    from rsi.train.dapt import document_windows
+
+    enc = lambda text: [ord(c) for c in text]  # noqa: E731 - one token per character
+    w = document_windows([("a", "x" * 50), ("b", "y" * 10)], enc, max_seq_len=20, min_tokens=5)
+    assert [len(x) for x in w] == [20, 20, 10, 10] and [x.id for x in w] == ["a#0", "a#1", "a#2", "b#0"]
+    assert all(x.labels == x.input_ids and x.n_prompt == 0 for x in w)
+    assert [len(x) for x in document_windows([("c", "z" * 23)], enc, 20, min_tokens=5)] == [20]

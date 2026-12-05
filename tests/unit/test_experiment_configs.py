@@ -22,7 +22,7 @@ from rsi.store.schemas import Track
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = REPO / "configs" / "base.yaml"
-IDS = [f"E{i}" for i in range(11)] + ["ablation"]
+IDS = [f"E{i}" for i in range(12)] + ["ablation"]
 # the arms today's pipeline cannot realise, and the file whose owner has to add the missing piece
 NEEDS: dict[tuple[str, str], str] = {}
 
@@ -188,8 +188,8 @@ def test_e5_switches_and_verifies_the_teacher_passes_before_every_arm(monkeypatc
 def test_budgets_follow_the_plan():
     hours = {e: load_experiment(e).budget_gpu_hours for e in IDS[:-1]}
     assert hours == {"E0": 80, "E1": 150, "E2": 120, "E3": 150, "E4": 200, "E5": 200, "E6": 200, "E7": 200,
-                     "E8": 1500, "E9": 2400, "E10": 100}  # E9: 6 x 250 + branch points 6 x 3 x 2 x 25
-    assert [load_experiment(e).phase for e in IDS[:-1]] == [1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 7]
+                     "E8": 1500, "E9": 2400, "E10": 100, "E11": 300}  # E9: 6 x 250 + branch points 6 x 3 x 2 x 25
+    assert [load_experiment(e).phase for e in IDS[:-1]] == [1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 7, 4]
 
 
 def test_ablation_matrix_is_generated(monkeypatch):

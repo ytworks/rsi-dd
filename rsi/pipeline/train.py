@@ -181,8 +181,9 @@ def trainer_options(params: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 LOSSES = ("sft", "opsd", "sft_then_opsd", "srt", "grpo")  # what the meta-controller may choose (its whitelist)
-EXTRA_LOSSES = ("srt_then_opsd",)  # compositions a strategy file may name as well
-SFT_PHASE = ("sft", "sft_then_opsd", "srt", "srt_then_opsd")
+EXTRA_LOSSES = ("srt_then_opsd", "dapt_then_sft")  # compositions a strategy file may name as well
+SFT_PHASE = ("sft", "sft_then_opsd", "srt", "srt_then_opsd", "dapt_then_sft")
+DAPT_PHASE = ("dapt_then_sft",)  # continued pretraining on the domain's training documents, then the sft phase
 SRT_PHASE = ("srt", "srt_then_opsd")  # the sft phase trains on generation + revision examples
 ROUND_TRAINER = {"opsd": "opsd", "sft_then_opsd": "opsd", "srt_then_opsd": "opsd", "grpo": "grpo"}
 # strategy value of select.params.gradient_mode -> gradient plan of rsi.select.grad_align.GradConfig.parse:
@@ -261,7 +262,7 @@ class TrainSettings:
         ranks = {_param("train", t, k, int, None, 1) for k in ("rank", "lora_rank") if k in t}
         if len(ranks) > 1:
             raise StageFailure(f"strategy train.params: rank ({t['rank']}) and lora_rank ({t['lora_rank']}) disagree")
-        for name in ("opsd", "grpo"):
+        for name in ("opsd", "grpo", "dapt"):
             if not isinstance(t.get(name, {}), dict):
                 raise StageFailure(f"strategy train.params.{name}: expected a mapping of trainer arguments")
         trainer_options(t)  # refused before anything trains
@@ -323,6 +324,8 @@ def estimate_train_gpu_s(cfg: TrainSettings, params: Mapping[str, Any], example_
         return 0.0
     per_example = STEP_COST_S[0] + STEP_COST_S[1] * statistics.fmean(example_tokens) / 1000.0
     total = 0.0
+    if cfg.loss in DAPT_PHASE:  # the documents are not known here: train.params.dapt.est_gpu_s, else one load
+        total += float((params.get("dapt") or {}).get("est_gpu_s", MODEL_LOAD_S))
     if cfg.loss in SFT_PHASE:
         if params.get("max_steps") is not None:
             seen = params["max_steps"] * params.get("batch_size", 4) * params.get("grad_accum", 1)
@@ -633,6 +636,8 @@ class _Execution:
 
         phases: list[dict] = []
         current = start
+        if cfg.loss in DAPT_PHASE:
+            current = self._dapt(current, phases)
         if cfg.loss in SFT_PHASE:
             current = self._sft(selected, items, current, phases, changed=selection is not None)
         best, rounds = current, None
@@ -694,6 +699,8 @@ class _Execution:
                 from rsi.train.grpo import train_grpo as fn
             elif kind == "srt_examples":
                 from rsi.train.srt import build_srt_examples as fn
+            elif kind == "dapt":
+                from rsi.train.dapt import train_dapt as fn
             elif kind == "select":
                 fn = gradient_select
             else:
@@ -915,6 +922,40 @@ class _Execution:
 
         m = self.steps.run("sft", fn, container="train")
         return self._trained("srt" if self.cfg.loss in SRT_PHASE else "sft", m, out_dir, phases)
+
+    def _dapt(self, current: _Adapter | None, phases: list[dict]) -> _Adapter:
+        """Continued pretraining (`rsi.train.dapt`) on the target domain's licensed training documents: the
+        `train` role's documents (and tables, one JSON row per line) of trainable sources, checked like
+        every trainer input (benchmarks, the domain's exclusion index). `train.params.dapt`: further
+        `train_dapt` arguments (lr 1e-4, epochs 1, max_seq_len 2048, ...)."""
+        rt, ctx, out_dir = self.rt, self.ctx, self.ctx.work_dir / "dapt"
+        if rt.domain() is None:
+            raise StageFailure(f"strategy train.params.loss={self.cfg.loss}: continued pretraining reads a target "
+                               "domain's training documents; the run configuration names no domain")
+        own = dict(self.params.get("dapt") or {})
+        own.pop("est_gpu_s", None)  # read by `estimate_train_gpu_s`, not a trainer argument
+
+        def fn() -> dict:
+            docs = []
+            for m in rt.domain_materials("train"):
+                if m.kind == "document" and (m.text or "").strip():
+                    docs.append({"id": m.id, "text": m.text})
+                elif m.kind == "table" and m.rows:
+                    docs.append({"id": m.id, "text": "\n".join(json.dumps(r, ensure_ascii=False, sort_keys=True)
+                                                               for r in m.rows)})
+            docs = _clean_lines(docs, rt)
+            if not docs:
+                raise StageFailure(f"domain {rt.domain()[0].id}: no training document to continue pretraining on")
+            path = ctx.work_dir / "dapt_documents.jsonl"
+            _write_lines(path, docs)
+            lr = float(own.pop("lr", 1e-4)) * self.inp.lr_scale
+            kw = self._shared(current) | trainer_options(self.params) | own
+            m = self._call("dapt", path, out_dir, lr=lr, seed=ctx.seed, attention_only=True,
+                           init_adapter=None if current is None else current.peft, **kw)
+            return {**m, "data": {"n_documents": len(docs)}}
+
+        m = self.steps.run("dapt", fn, container="train")
+        return self._trained("dapt", m, out_dir, phases)
 
     # ---------------------------------------------------------------- rounds
 
