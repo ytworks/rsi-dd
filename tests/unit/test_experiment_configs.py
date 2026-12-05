@@ -253,7 +253,19 @@ def test_commands_of_an_experiment(monkeypatch):
     e3 = cli.experiment_commands(load_experiment("E3"), seeds=1)
     assert len(e3) == 10  # the lock and replica checks, every arm (the JSD one included), the common evaluation
     (_, _, jsd) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
-    assert jsd in e3 and "strategy.train.params.opsd.divergence=jsd" in jsd
+    assert "strategy.train.params.opsd.divergence=jsd" in jsd and "--fork-from" not in jsd  # alone: nothing to share
+    # dev instruction 2/2 item 2: the arms that differ only after SELECT take ANALYZE..SELECT over from the first
+    # arm of their seed; opsd-effort0 changes the standard inference config and computes its own. 7 -> 2 per seed.
+    gens = [c for c in e3 if c[:2] == ["host", "scripts/run_generation.sh"]]
+    forks = {c[5]: (c[c.index("--fork-from") + 1] if "--fork-from" in c else None) for c in gens}
+    assert forks == {"E3-sft-s0": None, "E3-opsd-s0": "E3-sft-s0", "E3-opsd-top64-s0": "E3-sft-s0",
+                     "E3-sft-then-opsd-s0": "E3-sft-s0", "E3-opsd-effort0-s0": None, "E3-opsd-jsd-s0": "E3-sft-s0",
+                     "E3-grpo-s0": "E3-sft-s0"}
+    full_jsd = next(c for c in gens if c[5] == "E3-opsd-jsd-s0")
+    assert [w for w in full_jsd if w not in ("--fork-from", "E3-sft-s0")] == jsd
+    two = cli.experiment_commands(load_experiment("E3"), seeds=2)
+    assert ["host", "scripts/run_generation.sh", "--gen", "1", "--run", "E3-opsd-s1", "--fork-from", "E3-sft-s1"] \
+        == next(c for c in two if c[5:6] == ["E3-opsd-s1"])[:8]  # seed 1 forks from seed 1, never across seeds
     with pytest.raises(ConfigError, match="no arm"):
         cli.experiment_commands(e2, "nope")
     e1 = cli.experiment_commands(load_experiment("E1"), "L2-k8", seeds=1)[0]

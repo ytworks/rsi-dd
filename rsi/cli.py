@@ -70,6 +70,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--scratch", default=None, help="directory for the recomputed outputs (default: a temp dir)")
     sp = sub.add_parser("rollback")
     sp.add_argument("--reason", required=True)
+    sp = sub.add_parser("fork", help="start generation G from a sibling run's completed SELECT of the same conditions "
+                                     "(rsi/orchestrator/fork.py)")
+    sp.add_argument("--from", dest="src", required=True, help="the source run's data root, e.g. /data/pipeline/E3-sft-s0")
+    sp.add_argument("--gen", type=int, required=True)
     sp = sub.add_parser("next")
     sp.add_argument("--json", action="store_true")
     sp = sub.add_parser("experiment")
@@ -100,6 +104,34 @@ class _App:
                                 registry=self.registry, artifacts=self.artifacts)
 
 
+EXIT_FORK_REFUSED = 6  # `rsi fork`: the conditions differ; the run computes the stages itself
+
+
+def _fork(app: _App, args) -> int:
+    from rsi.orchestrator.fork import ForkRefused, fork_pretrain
+
+    src = Path(args.src)
+    if src.resolve() == app.root.resolve():
+        raise ConfigError("rsi fork: the source is this run")
+    if app.config.domain is not None:
+        from rsi.domain.data import DomainError, pin_generation
+
+        try:
+            pin_generation(gen_dir(app.root, args.gen), app.config.domain_pin())
+        except DomainError as e:
+            raise ConfigError(str(e)) from e
+    runner = app.runner()
+    runner.bootstrap_base()
+    manifest = runner.start(args.gen)
+    try:
+        counts = fork_pretrain(src, app.root, args.gen, manifest, src_run=src.name)
+    except ForkRefused as e:
+        print(f"rsi fork: {e}; this run computes ANALYZE..SELECT itself", file=sys.stderr)
+        return EXIT_FORK_REFUSED
+    print(json.dumps({"forked_from": str(src), "gen": args.gen, **counts}, sort_keys=True))
+    return 0
+
+
 def _run(app: _App, args) -> int:
     if args.gen < 0:
         raise ConfigError("--gen must be >= 0")
@@ -110,7 +142,7 @@ def _run(app: _App, args) -> int:
         from rsi.domain.data import DomainError, pin_generation, require_data  # the data version it started with
 
         try:
-            require_data(app.config.domain_profile(), app.root)
+            require_data(app.config.domain_profile(), app.config.domain_root())
             pin_generation(gen_dir(app.root, args.gen), app.config.domain_pin(), allow_change=args.allow_drift)
         except DomainError as e:
             raise ConfigError(str(e)) from e
@@ -556,6 +588,7 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
             out.append([*REPLICA_PREFLIGHT, "--eval", ",".join(reps["eval"]), "--train", ",".join(reps["train"])])
     urls = os.environ.get("RSI_REPLICA_URLS") or ",".join(
         load_config(Path(__file__).resolve().parents[1] / "configs" / "base.yaml")[0].replicas.urls)
+    first_with: dict[tuple[str, int], str] = {}  # (pre-training signature, seed) -> the first run computing it
     for name in chosen:
         a = arms[name]
         driver = a.driver or spec.driver
@@ -567,10 +600,15 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
         if driver == "lineage":
             out.append(["host", "scripts/run_lineage.sh", "--run", f"{spec.id}-{name}", *args, *sets])
             continue
+        key = pretrain_signature(spec, name, args) if driver == "generation" and tb_arm is None else None
         for s in range(seeds or a.seeds or spec.seeds):
             run = f"{spec.id}-{name}-s{s}"
             if driver == "generation":
-                out.append(["host", "scripts/run_generation.sh", "--gen", str(s), "--run", run, *args, *sets])
+                # an earlier arm of this seed with the same pre-training conditions: its ANALYZE..SELECT is taken
+                # over (rsi/orchestrator/fork.py; the fork checks the started manifests again and refuses otherwise)
+                src = first_with.setdefault((key, s), run) if key is not None else run
+                fork = ["--fork-from", src] if src != run else []
+                out.append(["host", "scripts/run_generation.sh", "--gen", str(s), "--run", run, *fork, *args, *sets])
             else:
                 words = [w.format(id=spec.id, arm=name, seed=s, run=run, urls=urls) for w in args]
                 if not words or (driver == "host" and not words[0].startswith(DEV_SCRIPTS)):
@@ -580,6 +618,28 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
     if arm is None and spec.common_eval is not None:  # last: it needs every arm's candidate
         out.extend(common_eval_commands(spec, seeds))
     return out
+
+
+def pretrain_signature(spec: ExperimentSpec, arm: str, args: Sequence[str] = ()) -> str | None:
+    """What decides an arm's ANALYZE..SELECT besides the generation: its derived run configuration's result
+    hash and track and its strategy's pre-training sections (`rsi.orchestrator.state_machine.pretrain_key`).
+    Arms with the same signature compute the same stages for the same seed (dev instruction 2/2 item 2).
+    None when it cannot be derived here (the arm is then planned without a fork)."""
+    import tempfile
+
+    from rsi.orchestrator.state_machine import pretrain_key
+    from rsi.pipeline.runconfig import derive
+
+    repo = Path(__file__).resolve().parents[1]
+    base = repo / (args[list(args).index("--config") + 1] if "--config" in args else "configs/base.yaml")
+    formal = formal_overrides() if spec.formal else []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = derive(base, Path(tmp), [*spec.arm_overrides(arm), *formal])
+            cfg, strategy = load_config(conf)
+            return f"{cfg.track.value}:{cfg.result_hash()}:{pretrain_key(strategy)}"
+    except (ConfigError, OSError, ValueError, SystemExit):
+        return None
 
 
 def experiment_entries(spec: ExperimentSpec, cmds: Sequence[Sequence[str]], seeds: int | None = None) -> list[str]:
@@ -677,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         app = _App(args)
         try:
             handler = {"run": _run, "resume": _run, "status": _status, "replay": _replay, "rollback": _rollback,
+                       "fork": _fork,
                        "next": _next}
             return handler[args.cmd](app, args)
         finally:

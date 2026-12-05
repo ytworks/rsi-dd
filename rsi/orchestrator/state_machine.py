@@ -105,6 +105,11 @@ class GenManifest(BaseModel):
     result_config_hash: str
     code_version: str
     rejections_before: int
+    # hash of the strategy sections the stages up to SELECT read (`pretrain_key`): their input hashes use it
+    # instead of the whole strategy, so two runs whose strategies differ only in TRAIN / stop / META settings
+    # compute the same ANALYZE..SELECT and can share them (rsi.orchestrator.fork). None: a manifest written
+    # before it existed, whose stages keep the whole strategy in their input hashes.
+    pretrain_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -247,10 +252,23 @@ def _write_json(path: Path, obj: dict) -> None:
     os.replace(tmp, path)
 
 
+PRETRAIN_STATES = ("ANALYZE", "PROPOSE", "STUDENT", "TEACH", "VERIFY", "SELECT")
+PRETRAIN_SECTIONS = ("curriculum", "student", "teacher", "select")  # what those stages read of a strategy
+
+
+def pretrain_key(strategy: StrategySpec) -> str:
+    """Hash of the strategy sections the stages up to SELECT read (`PRETRAIN_SECTIONS`)."""
+    d = strategy.model_dump(mode="json")
+    return content_hash({"v": 1, **{k: d.get(k) for k in PRETRAIN_SECTIONS}})
+
+
 def compute_input_hash(manifest: GenManifest, state: State, upstream: dict[str, str], inp: BaseModel) -> str:
+    strategy: dict[str, str] = {"strategy": manifest.strategy_id}
+    if manifest.pretrain_key is not None and state.value in PRETRAIN_STATES:
+        strategy = {"strategy_pretrain": manifest.pretrain_key}
     return content_hash({
         "v": 1, "gen": manifest.gen, "state": state.value, "upstream": upstream,
-        "input": inp.model_dump(mode="json"), "strategy": manifest.strategy_id, "parent": manifest.parent_ckpt,
+        "input": inp.model_dump(mode="json"), **strategy, "parent": manifest.parent_ckpt,
         "code": manifest.code_version, "config": manifest.result_config_hash,
     })
 
@@ -357,6 +375,12 @@ class GenerationRunner:
             return m.strategy_id, m.strategy_source
         return self.strategies.put(self.default_strategy), "config"
 
+    def start(self, gen: int, allow_drift: bool = False) -> GenManifest:
+        """The manifest of generation `gen`, written now when the generation was never started (what
+        `run` does first; `rsi fork` needs it before any stage runs)."""
+        gen_dir(self.root, gen).mkdir(parents=True, exist_ok=True)
+        return self._manifest(gen, allow_drift)
+
     def _manifest(self, gen: int, allow_drift: bool) -> GenManifest:
         cfg_hash = self.config.result_hash()
         m = read_manifest(self.root, gen)
@@ -369,7 +393,8 @@ class GenerationRunner:
             m = GenManifest(gen=gen, track=track, parent_ckpt=parent,
                             best_ancestor_ckpt=self.lineage.best_ancestor(parent), strategy_id=sid,
                             strategy_source=source, result_config_hash=cfg_hash, code_version=self.version,
-                            rejections_before=self.lineage.consecutive_rejections(track, before_gen=gen))
+                            rejections_before=self.lineage.consecutive_rejections(track, before_gen=gen),
+                            pretrain_key=pretrain_key(self.strategies.get(sid)))
             path = gen_dir(self.root, gen) / "manifest.json"
             tmp = path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as f:

@@ -199,11 +199,18 @@ class Spent:
     tokens: int = 0
     by_kind: dict[str, float] = field(default_factory=dict)
     source: str = ""
+    # computed once in another run and taken over by `rsi fork` (rsi/orchestrator/fork.py): part of this run's
+    # logical cost, not of the GPU time it used (`gpu_s` counts physical time once, in the run that computed it)
+    shared_gpu_s: float = 0.0
 
     def add(self, gpu_s: float, tokens: int = 0, kind: str = "other") -> None:
         self.gpu_s += gpu_s
         self.tokens += tokens
         self.by_kind[kind] = self.by_kind.get(kind, 0.0) + gpu_s
+
+    @property
+    def logical_gpu_s(self) -> float:
+        return self.gpu_s + self.shared_gpu_s
 
 
 def _line_kind(line: Mapping[str, Any]) -> str:
@@ -223,6 +230,9 @@ def run_spent(data_root: Path, run: str) -> Spent:
     for root in roots:
         for f in _ledger_files(root):
             for line in BudgetLedger(f).entries():
+                if line.get("shared_from"):  # computed (and counted) in the run it was forked from
+                    out.shared_gpu_s += float(line["gpu_s"])
+                    continue
                 out.add(float(line["gpu_s"]), int(line["tokens"]), _line_kind(line))
         charged = _meta_charged(root)
         if charged:
@@ -471,9 +481,11 @@ def cap_overrides(spec: Any, data_root: Path, e: PlanEntry, allowed_gpu_s: float
 
 # ================================================================ roll-ups
 
-def collect_lines(data_root: Path, runs: Iterable[str] | None = None) -> list[dict]:
+def collect_lines(data_root: Path, runs: Iterable[str] | None = None, *, include_shared: bool = False) -> list[dict]:
     """Every budget-ledger line of the runs under <data root>/pipeline (all, or `runs` and their
-    sub-runs), with `run`, `gen`, `experiment` (the run name up to its first '-') and `day` (UTC)."""
+    sub-runs), with `run`, `gen`, `experiment` (the run name up to its first '-') and `day` (UTC).
+    Lines a run took over from another by `rsi fork` (`shared_from`) are left out unless `include_shared`:
+    the GPU time they record was used once, in the run that computed it."""
     base = Path(data_root) / "pipeline"
     if not base.is_dir():
         return []
@@ -485,6 +497,8 @@ def collect_lines(data_root: Path, runs: Iterable[str] | None = None) -> list[di
         for f in _ledger_files(root):
             gen = int(f.parent.name[4:])
             for line in BudgetLedger(f).entries():
+                if line.get("shared_from") and not include_shared:
+                    continue
                 out.append({**line, "run": root.name, "gen": gen, "experiment": root.name.split("-", 1)[0],
                             "day": datetime.fromtimestamp(float(line["ts"]), tz=timezone.utc).strftime("%Y-%m-%d")})
     return out

@@ -53,6 +53,9 @@
 #   --train-gpu N         GPU index for training (train_sft uses one GPU)     [RSI_TRAIN_GPU, default: TRAIN_GPU of .env]
 #   --config PATH         base config, relative to the repo                   [RSI_BASE_CONFIG, configs/base.yaml]
 #   --until STATE         stop after this state
+#   --fork-from RUN       start the generation from run RUN's completed SELECT when both were started under
+#                         the same pre-training conditions (`rsi fork`, rsi/orchestrator/fork.py); otherwise
+#                         (or when RUN has not completed SELECT) compute it as usual
 #   --dry-run             print the stage / server commands instead of running them (the derived
 #                         config is still written and the generation's state is still read)
 #  fallback only:
@@ -87,6 +90,7 @@ RESTART="${RSI_RESTART_SERVERS:-0}"
 SERVE_GPUS="${RSI_SERVE_GPUS:-0,1,2,3}"
 PORT_BASE="${RSI_PORT_BASE:-8100}"
 UNTIL=""
+FORK_FROM=""
 KEEP=0
 DRY=0
 SETS=()
@@ -101,6 +105,7 @@ while [[ $# -gt 0 ]]; do
     --train-gpu) need "$@"; TRAIN_GPU="$2"; shift 2 ;;
     --config) need "$@"; BASE_CONFIG="$2"; shift 2 ;;
     --until) need "$@"; UNTIL="$2"; shift 2 ;;
+    --fork-from) need "$@"; FORK_FROM="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --restart-servers) RESTART=1; shift ;;
     --serve-gpus) need "$@"; SERVE_GPUS="$2"; shift 2 ;;
@@ -285,6 +290,18 @@ set_args=(); for s in ${SETS[@]+"${SETS[@]}"}; do set_args+=(--set "$s"); done
 read_phase
 log "generation $GEN is at: $PHASE${WAITING:+ (a stage waits for the $WAITING container)}"
 if [[ "$PHASE" == done ]]; then log "nothing to do"; exit 0; fi
+
+# 0. the pre-training stages of a sibling run with the same conditions (dev instruction 2/2 item 2)
+if [[ -n "$FORK_FROM" && "$PHASE" == pre ]]; then
+  [[ "$FORK_FROM" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--fork-from needs a run name"
+  rc=0
+  run "${DEV[@]}" dev "${RSI[@]}" fork --from "/data/pipeline/$FORK_FROM" --gen "$GEN" || rc=$?
+  case "$rc" in
+    0) log "ANALYZE..SELECT of generation $GEN taken from run '$FORK_FROM' (same conditions)"; read_phase ;;
+    6) log "run '$FORK_FROM' was started under other conditions: generation $GEN computes ANALYZE..SELECT itself" ;;
+    *) exit "$rc" ;;
+  esac
+fi
 
 # 1. ANALYZE .. SELECT (dev image). `--until SELECT` stops after every SELECT, also one that came
 # up short and loops back to PROPOSE (at most twice), so this repeats until enough experiences
