@@ -98,10 +98,15 @@ def _gens(args: Sequence[str]) -> int:
     return 1
 
 
+EST_TOOL_CALLS = 6  # tool calls of a tool-use episode (the family's reference programs need 2-5)
+
+
 def common_eval_estimate(spec: Any, n_models: int, seeds: int | None = None) -> float:
-    """GPU seconds of the common evaluation of `n_models` models: every suite's requests at most
-    (standard items x inference seeds, self-revision episodes x turns, tool episodes x (tool calls + 1))
-    x min(standard max_tokens, EST_OUTPUT_TOKENS) / EST_TOK_PER_S."""
+    """GPU seconds of the common evaluation of `n_models` models: every suite's requests (standard items x
+    inference seeds, sized by `common_eval.power` when given; self-revision episodes x their later turns -
+    the first turn is the standard request, answered once (`rsi.eval.compare.SharedResponses`); tool
+    episodes x (min(tool calls, EST_TOOL_CALLS) + 1)) x min(standard max_tokens, EST_OUTPUT_TOKENS) /
+    EST_TOK_PER_S."""
     from rsi.eval import compare
     from rsi.eval.holdout_gen import DOMAINS
     from rsi.eval.multiturn import TOOL_TEMPLATES
@@ -119,13 +124,116 @@ def common_eval_estimate(spec: Any, n_models: int, seeds: int | None = None) -> 
     if "standard" in sizes.suites:
         req += len(DOMAINS) * sizes.items_per_domain * n_seeds
     if "revision" in sizes.suites:
-        req += len(DOMAINS) * min(sizes.revision_items_per_domain, sizes.items_per_domain) * n_seeds * sizes.revision_turns
+        first = 0 if "standard" in sizes.suites else 1  # with the standard suite the first turn is reused
+        req += (len(DOMAINS) * min(sizes.revision_items_per_domain, sizes.items_per_domain) * n_seeds
+                * (sizes.revision_turns - 1 + first))
     if "tool_use" in sizes.suites:
-        req += len(TOOL_TEMPLATES) * sizes.tool_per_template * n_seeds * (sizes.max_tool_calls + 1)
+        req += len(TOOL_TEMPLATES) * sizes.tool_per_template * n_seeds * (min(sizes.max_tool_calls, EST_TOOL_CALLS) + 1)
     if getattr(sizes, "retention", False):
         req += int(getattr(sizes, "retention_max_requests", 0))
     tokens = min(cfg.inference.standard.to_inference_config().max_tokens, EST_OUTPUT_TOKENS)
     return n_models * req * tokens / EST_TOK_PER_S
+
+
+EST_TASKS_PER_CALL = 1.0  # tasks one proposal call leaves (accepted proposals of every family, measured ~0.6-1.5)
+EST_TEACH_SHARE = 0.5  # of the tasks the student does not solve every time
+EST_SELECTED_SHARE = 0.4  # of the tasks that become training examples
+
+
+def generation_estimate(cfg: Any, strategy: Any, *, n_models_eval: int = 3) -> dict[str, float]:
+    """GPU seconds of one generation of a run with configuration `cfg` and strategy `strategy`, per stage,
+    before anything runs: proposal calls, student samples (every sample at the output cap's mean, the
+    schedule's largest size), the teacher's budget on the share it is given, training (the trainers' cost
+    model, `rsi.pipeline.train.estimate_train_gpu_s`), the gate (domains x items x seeds x candidate, parent
+    and ancestor; with a target domain its items too) and META's share. Upper-end planning figures; the
+    measured throughput (`EST_TOK_PER_S`) is that of long outputs."""
+    from rsi.eval.holdout_gen import DOMAINS
+    from rsi.pipeline.train import TrainSettings, estimate_train_gpu_s
+
+    out_tok = min(cfg.inference.standard.max_tokens, EST_OUTPUT_TOKENS)
+    p = strategy.curriculum.params
+    calls = int(p.get("n_proposals", strategy.curriculum.n_tasks))
+    tasks = calls * EST_TASKS_PER_CALL
+    samples = max(strategy.student.params.get("schedule") or [strategy.student.n_attempts])
+    samples = min(int(samples), strategy.student.n_attempts)
+    est: dict[str, float] = {}
+    est["PROPOSE"] = calls * min(int(p.get("max_tokens", cfg.inference.standard.max_tokens)), EST_OUTPUT_TOKENS) \
+        / EST_TOK_PER_S
+    est["STUDENT"] = tasks * samples * out_tok / EST_TOK_PER_S
+    est["TEACH"] = tasks * EST_TEACH_SHARE * strategy.teacher.b_max_tokens / EST_TOK_PER_S
+    n_examples = int(tasks * EST_SELECTED_SHARE)
+    if "max_examples" in strategy.select.params:
+        n_examples = min(n_examples, int(strategy.select.params["max_examples"]))
+    try:
+        est["TRAIN"] = estimate_train_gpu_s(TrainSettings.from_spec(strategy), dict(strategy.train.params),
+                                            [float(out_tok)] * max(1, n_examples))
+    except Exception:  # noqa: BLE001 - a strategy the trainers would refuse: no estimate
+        est["TRAIN"] = 0.0
+    gate_req = len(DOMAINS) * cfg.gate.items_per_domain * cfg.gate.seeds_per_item * n_models_eval
+    est["EVAL"] = gate_req * out_tok / EST_TOK_PER_S
+    if strategy.meta.enabled and cfg.budgets.generation.gpu_s is not None:
+        est["META"] = strategy.meta.budget_fraction * cfg.budgets.generation.gpu_s
+    est["total"] = sum(est.values())
+    return {k: round(v, 1) for k, v in est.items()}
+
+
+def experiment_estimate(spec: Any, seeds: int | None = None) -> dict[str, Any]:
+    """The whole experiment before it runs: per generation arm and seed the estimate of `generation_estimate`
+    under the arm's derived configuration (a fork of an earlier arm's identical pre-training stages counts
+    only TRAIN onwards), the common evaluation with its sizing design, and the total against the budget."""
+    import tempfile
+
+    from rsi.cli import experiment_commands
+    from rsi.orchestrator.config import load_config
+    from rsi.pipeline.runconfig import derive
+
+    repo = Path(__file__).resolve().parents[2]
+    cmds = experiment_commands(spec, None, seeds) if not spec.formal else _formal_free_commands(spec, seeds)
+    rows: list[dict[str, Any]] = []
+    for cmd in cmds:
+        if cmd[:2] != ["host", "scripts/run_generation.sh"]:
+            continue
+        sets = [cmd[i + 1] for i, w in enumerate(cmd) if w == "--set"]
+        run = cmd[cmd.index("--run") + 1]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, strategy = load_config(derive(repo / "configs" / "base.yaml", Path(tmp), sets))
+        est = generation_estimate(cfg, strategy)
+        forked = "--fork-from" in cmd
+        if forked:
+            est = {**est, **{k: 0.0 for k in ("PROPOSE", "STUDENT", "TEACH")}}
+            est["total"] = round(sum(v for k, v in est.items() if k != "total"), 1)
+        rows.append({"run": run, "forked_from": cmd[cmd.index("--fork-from") + 1] if forked else None, **est})
+    out: dict[str, Any] = {"experiment": spec.id, "budget_gpu_h": spec.budget_gpu_hours, "runs": rows}
+    total = sum(r["total"] for r in rows)
+    if getattr(spec, "common_eval", None) is not None:
+        from rsi.eval import compare
+
+        ce = spec.common_eval
+        n_models = len(rows) + 1
+        gpu = (ce.reserve_gpu_hours * 3600.0) if ce.reserve_gpu_hours is not None else common_eval_estimate(spec, n_models,
+                                                                                                         seeds)
+        info: dict[str, Any] = {"models": n_models, "gpu_s": round(gpu, 1)}
+        if ce.power is not None:
+            from rsi.eval import sizing
+            from rsi.eval.holdout_gen import DOMAINS
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg, _ = load_config(derive(compare._experiment_base_config(spec), Path(tmp), list(spec.overrides)))
+            info["design"] = sizing.plan(ce.power, groups=list(DOMAINS),
+                                         seeds=ce.inference_seeds or cfg.gate.seeds_per_item)
+        out["common_eval"] = info
+        total += gpu
+    out["total_gpu_h"] = round(total / 3600.0, 1)
+    out["fits"] = total <= spec.budget_gpu_hours * 3600.0
+    return out
+
+
+def _formal_free_commands(spec: Any, seeds: int | None) -> list[list[str]]:
+    """The generation commands of a formal experiment without its preflight checks (they need the eval box)."""
+    from rsi.cli import experiment_commands
+
+    plain = spec.model_copy(update={"formal": False})
+    return [c for c in experiment_commands(plain, None, seeds)]
 
 
 def plan_entries(spec: Any, *, seeds: int | None = None, arm: str | None = None,

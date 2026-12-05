@@ -56,7 +56,11 @@ arms:
 # problem set drawn once all candidates are fixed, same inference seeds, inference.standard of the
 # experiment (not of an arm), standard + self-revision + tool-use suites (rsi/eval/compare.py). The
 # self-revision suite measures what the reviser phase is for: API calls until solved.
-common_eval: {}
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
 analysis:
   - "common evaluation (the last step; scripts/run_experiment.sh E4 --common-eval runs it alone): <data root>/experiments/E4/common_eval/latest.json -> report.json - accuracy, API calls, tokens and time of every arm and the base model on the same items, every arm against opsd and against the base model (lower bounds pooled over training seeds); per-item files <suite>/<run>.jsonl for scripts/experiments/compare_runs.py"
   - "<data root>/ckpt/pipeline/<run>/adapters/<hash16>/train_record.json: rounds.teacher_sync_steps and, per round, the teacher adapter it trained against"

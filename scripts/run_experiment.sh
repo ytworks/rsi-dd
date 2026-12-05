@@ -104,6 +104,10 @@ if [[ $LIST -eq 1 ]]; then exec "${RSI[@]}" experiment "$ID" --list; fi
 
 plan="$("${RSI[@]}" experiment "$ID" --entries ${ARGS[@]+"${ARGS[@]}"})"
 [[ -n "$plan" ]] || { echo "run_experiment: nothing to run" >&2; exit 1; }
+# before anything runs: the whole pipeline's estimate (every generation's stages, the common evaluation with
+# its power design, the total against the budget; dev instruction 2/2 item 7) - shown, the owner decides
+echo "run_experiment: estimate of experiment $ID (rsi experiment $ID --estimate):" >&2
+"${RSI[@]}" experiment "$ID" --estimate >&2 || true
 # the experiment's GPU ledger: reservations of every entry before anything starts
 if [[ $DRY -eq 1 ]]; then "${LEDGER[@]}" open --dry-run < /dev/null || true
 else "${LEDGER[@]}" open < /dev/null || { echo "run_experiment: the experiment's GPU budget does not allow it; nothing is started" >&2; exit 4; }

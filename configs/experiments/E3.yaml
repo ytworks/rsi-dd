@@ -44,7 +44,11 @@ arms:
 # arm, `rsi experiment` runs the common evaluation: every arm's candidate and the base model on one
 # problem set drawn once all candidates are fixed, same inference seeds, inference.standard of the
 # experiment (not of an arm), standard + self-revision + tool-use suites (rsi/eval/compare.py).
-common_eval: {}
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
 analysis:
   - "common evaluation (the last step; scripts/run_experiment.sh E3 --common-eval runs it alone): <data root>/experiments/E3/common_eval/latest.json -> report.json - accuracy, API calls, tokens and time of every arm and the base model on the same items, every arm against the sft arm (seed by seed and pooled) and against the base model (lower bounds pooled over training seeds); per-item files <suite>/<run>.jsonl for scripts/experiments/compare_runs.py"
   - "opsd-effort0 trains and is gated at reasoning effort 0.0, but the common evaluation compares it at the experiment's C_std (the report lists it under arms_trained_at_another_inference)"

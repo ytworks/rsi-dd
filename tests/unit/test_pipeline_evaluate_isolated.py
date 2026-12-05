@@ -62,7 +62,9 @@ def test_a_generation_is_evaluated_in_the_box_and_applied_by_the_state_machine(t
     req = json.loads(ev.write_request(h.rt, 0).read_text())
     assert req["lineage"] == LINEAGE and req["candidate"]["ckpt"] == built.candidate_ckpt
     assert req["parent"] == {"ckpt": h.base, "adapter_hash": None, "path": None, "served_hash": None}
-    assert req["ancestor"] is None and req["config"]["gate"] == {"items_per_domain": 4, "seeds_per_item": 2}
+    gate = req["config"]["gate"]
+    assert req["ancestor"] is None and (gate["items_per_domain"], gate["seeds_per_item"]) == (4, 2)
+    assert gate["power"]["mde_pp"] == 2.0  # the base config's design travels with the pin (rsi.eval.sizing)
 
     rep = h.box(req)
     assert rep["models"]["cand"]["accuracy"] == 1.0 and 0 < rep["models"]["parent"]["accuracy"] < 1.0

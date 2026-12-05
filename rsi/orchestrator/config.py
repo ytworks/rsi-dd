@@ -84,8 +84,30 @@ class InferenceSection(_Strict):
 
 
 class GateConfig(_Strict):
-    items_per_domain: int = Field(gt=0)
+    """The procedural gate of EVAL. `power` (rsi.eval.sizing.PowerDesign: the smallest improvement promotion must
+    detect, with what power), from which `items_per_domain` is computed over the gate's domains (dev
+    instruction 2/2 item 7); an explicit `items_per_domain` (a smoke run, a test) is used as given, and
+    `rsi.eval.sizing.mde_for` tells what it can detect."""
+
+    items_per_domain: int | None = Field(default=None, gt=0)
     seeds_per_item: int = Field(gt=0)
+    power: Any = None  # rsi.eval.sizing.PowerDesign (typed below: the eval package is imported lazily)
+
+    @model_validator(mode="after")
+    def _sized(self):
+        if self.power is None:
+            if self.items_per_domain is None:
+                raise ValueError("gate needs items_per_domain or power")
+            return self
+        from rsi.eval.holdout_gen import DOMAINS
+        from rsi.eval.sizing import PowerDesign, items_needed, per_group
+
+        design = self.power if isinstance(self.power, PowerDesign) else PowerDesign.model_validate(self.power)
+        need = per_group(items_needed(design, seeds=self.seeds_per_item), len(DOMAINS), design.min_items)
+        object.__setattr__(self, "power", design)
+        if self.items_per_domain is None:
+            object.__setattr__(self, "items_per_domain", need)
+        return self
 
 
 class PromotionPointer(_Strict):
@@ -778,6 +800,18 @@ class CommonEvalSpec(_Strict):
     # GPU-hours set aside for the common evaluation in the experiment's ledger before any arm starts
     # (rsi.orchestrator.ledger); None: estimated from the sizes above (ledger.common_eval_estimate)
     reserve_gpu_hours: float | None = Field(default=None, gt=0)
+    # size the standard (and domain) items from what the comparison must detect (rsi.eval.sizing.PowerDesign):
+    # items_per_domain is then computed (dev instruction 2/2 item 7); null: the fixed sizes above
+    power: Any = None
+
+    @model_validator(mode="after")
+    def _power(self):
+        if self.power is not None:
+            from rsi.eval.sizing import PowerDesign
+
+            if not isinstance(self.power, PowerDesign):
+                object.__setattr__(self, "power", PowerDesign.model_validate(self.power))
+        return self
 
 
 class ExperimentSpec(_Strict):

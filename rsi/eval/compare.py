@@ -977,8 +977,17 @@ def _sizes(ce: Any, cfg: Any, overrides: Mapping[str, Any]) -> Sizes:
     from rsi.pipeline.runtime import tool_call_cap
 
     get = lambda k: overrides.get(k) if overrides.get(k) is not None else getattr(ce, k)
-    return Sizes(items_per_domain=get("items_per_domain") or cfg.gate.items_per_domain,
-                 inference_seeds=get("inference_seeds") or cfg.gate.seeds_per_item,
+    seeds = get("inference_seeds") or cfg.gate.seeds_per_item
+    items = get("items_per_domain") or cfg.gate.items_per_domain
+    design = getattr(ce, "power", None)
+    if design is not None and overrides.get("items_per_domain") is None:  # sized from what it must detect
+        from rsi.eval.holdout_gen import DOMAINS
+        from rsi.eval.sizing import discordance_of, items_needed, per_group
+
+        items = per_group(items_needed(design, seeds=seeds, discordance=discordance_of(design)), len(DOMAINS),
+                          design.min_items)
+    return Sizes(items_per_domain=items,
+                 inference_seeds=seeds,
                  suites=tuple(get("suites")), revision_items_per_domain=get("revision_items_per_domain"),
                  revision_turns=get("revision_turns"), tool_per_template=get("tool_per_template"),
                  max_tool_calls=tool_call_cap(cfg), retention=bool(getattr(ce, "retention", False)),

@@ -22,7 +22,11 @@ inference:
     max_tool_calls: 0
 
 gate:
-  items_per_domain: 6000   # PLAN §4.9 guide value; to be confirmed in Phase 0
+  # sized from what promotion must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 2 pp improvement at
+  # power 0.8 with the per-generation alpha 0.05/6, discordance 0.15 until E0 measures it (discordance_file) ->
+  # 786 items per domain (PLAN's fixed 6000 detected ~0.7 pp at about 260 GPU-h per generation). An explicit
+  # items_per_domain may stand beside it only when it is at least what the design asks for.
+  power: {mde_pp: 2.0, power: 0.8, alpha: 0.0083}
   seeds_per_item: 3
 
 promotion:

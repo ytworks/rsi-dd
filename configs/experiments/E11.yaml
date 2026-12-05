@@ -44,7 +44,11 @@ arms:
   dapt-then-sft:
     description: Continued pretraining on the domain's train-role documents (rsi.train.dapt), then the same SFT.
     overrides: [strategy.train.params.loss=dapt_then_sft]
-common_eval: {}
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
 analysis:
   - "rsi status on each run: the gate line with the domain target (required suite, per-skill lower bounds) and the PROMOTE decision"
   - "TRAIN's train_record.json of each arm: the train_dev probe per round and per skill (which rounds improved the domain)"

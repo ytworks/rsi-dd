@@ -81,6 +81,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--arm", default=None, help="one arm (default: every arm today's pipeline can run)")
     sp.add_argument("--seeds", type=int, default=None, help="training seeds per arm (default: the experiment's)")
     sp.add_argument("--list", action="store_true", help="describe the experiment and its arms instead")
+    sp.add_argument("--estimate", action="store_true",
+                    help="the whole experiment's estimated GPU time before it runs: every generation's stages per arm "
+                         "and seed, the common evaluation with its sizing design, the total against the budget")
     sp.add_argument("--entries", action="store_true",
                     help="prefix every command with its entry of the experiment's GPU ledger (rsi.orchestrator.ledger; "
                          "'-' for a check), as scripts/run_experiment.sh reads the plan")
@@ -698,6 +701,16 @@ def _experiment(args) -> int:
         if spec.common_eval is not None:
             print("  then: every arm's candidate and the base model on one common problem set "
                   f"({', '.join(spec.common_eval.suites)}): {shlex.join(common_eval_command(spec)[1:])}")
+        return EXIT_OK
+    if args.estimate:
+        from rsi.orchestrator.ledger import experiment_estimate
+
+        est = experiment_estimate(spec, args.seeds)
+        print(json.dumps(est, indent=1, sort_keys=True))
+        if not est["fits"]:
+            print(f"rsi: experiment {spec.id} is estimated at {est['total_gpu_h']} GPU-h, over its budget of "
+                  f"{spec.budget_gpu_hours:g}: raise budget_gpu_hours, accept a larger detectable difference "
+                  "(common_eval.power.mde_pp) or fewer seeds - the decision is the owner's", file=sys.stderr)
         return EXIT_OK
     if args.common_eval:
         cmds = common_eval_commands(spec, args.seeds, args.id)
