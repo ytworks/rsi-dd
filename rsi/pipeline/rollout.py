@@ -16,6 +16,10 @@ Samples are not written to the registry: they come from adapters that are no che
 the capability profile of the next generation is computed from the registry's attempts. They
 are kept as JSONL chunks in the stage's work directory, so an interrupted sampling pass
 continues with the missing chunks.
+
+A sample is one plain request (no tools are offered). Verdicts come from
+`rsi.pipeline.runtime.verify_answer`, i.e. from the task's family. An answer that contains
+tool calls is never turned into a training record: the training renderer has no tool turns.
 """
 from __future__ import annotations
 
@@ -31,8 +35,7 @@ from rsi.eval.harness import evaluate
 from rsi.eval.holdout_gen import generate, split_of
 from rsi.orchestrator.budget import BudgetExceeded
 from rsi.orchestrator.stages import StageContext, StageFailure
-from rsi.pipeline import runtime as _runtime
-from rsi.pipeline.runtime import RecordingClient, Runtime
+from rsi.pipeline.runtime import RecordingClient, Runtime, family_for, verify_answer
 from rsi.serve.client import Completion
 from rsi.store.schemas import Attempt, InferenceConfig, Role, Task, Verdict, derive_seed
 from rsi.teacher.ladder import failure_feedback
@@ -60,27 +63,15 @@ class Item:
     student_attempt_ids: tuple[str, ...] = ()
 
 
-# ---------------------------------------------------------------- verifier, through the task's family
-
-async def verify_sample(rt: Runtime, task: Task, att: Attempt, sem: asyncio.Semaphore) -> Verdict:
-    """Verdict of one sampled answer, as the STUDENT stage gets it: through the task's family
-    where the runtime dispatches on families, and failed without a run when it was cut off."""
-    family_aware = getattr(_runtime, "verify_answer", None)
-    if family_aware is not None:
-        return await family_aware(rt, task, att, sem)
-    return await rt.verify_attempt(task, att, sem)
-
+# ---------------------------------------------------------------- feedback, through the task's family
 
 def revision_feedback(task: Task, verdict: Verdict) -> str:
     """The revision instruction the teacher ladder would send for this failed answer: the task
     family's feedback, else the ladder's own. Built from the verdict's flags only."""
-    family_for = getattr(_runtime, "family_for", None)
-    if family_for is not None:
-        try:
-            return family_for(task).feedback(verdict)
-        except StageFailure:  # no family owns this kind
-            pass
-    return failure_feedback(verdict)
+    try:
+        return family_for(task).feedback(verdict)
+    except StageFailure:  # no family owns this kind
+        return failure_feedback(verdict)
 
 
 # ---------------------------------------------------------------- privileged context
@@ -134,11 +125,11 @@ class Sampler:
 
 def _sample_record(task_id: str, index: int, *, answer: str, reasoning: str | None, out_tokens: int,
                    max_tokens: int, finish_reason: str | None, passed: bool | None, flags: Sequence[str] = (),
-                   source: str) -> dict:
+                   source: str, tool_calls: bool = False) -> dict:
     truncated = out_tokens >= max_tokens or finish_reason == "length"
     return {"task_id": task_id, "index": index, "answer": answer, "reasoning": reasoning or None,
             "out_tokens": out_tokens, "complete": not truncated, "passed": passed, "flags": list(flags),
-            "source": source}
+            "source": source, "tool_calls": tool_calls}
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -177,11 +168,12 @@ def sample_rollouts(rt: Runtime, ctx: StageContext, *, model: str, ckpt: str, ta
                 return None
             att, passed, flags = full.attempt, None, ()
             if verify:
-                verdict = await verify_sample(rt, task, att, sem)
+                verdict = await verify_answer(rt, task, att, sem)
                 passed, flags = verdict.passed, verdict.flags
             return _sample_record(task.task_id, i, answer=att.text, reasoning=full.reasoning,
                                   out_tokens=att.out_tokens, max_tokens=config.max_tokens,
-                                  finish_reason=full.finish_reason, passed=passed, flags=flags, source="sampled")
+                                  finish_reason=full.finish_reason, passed=passed, flags=flags, source="sampled",
+                                  tool_calls=bool(att.tool_calls))
 
         out: list[dict] = []
         try:
@@ -211,13 +203,15 @@ def student_samples(rt: Runtime, gen: int, items: Sequence[Item], k: int, adapte
                     config: InferenceConfig, *, need_verdicts: bool = False) -> list[dict] | None:
     """The STUDENT stage's samples of the items' tasks as rollout samples (up to `k` per task, in
     sampling order), or None unless every task has at least one sample that is on-policy for
-    `adapter_hash`: a single request at `config` to a checkpoint with exactly that adapter (None:
-    the base model). With `need_verdicts` a sample without a stored verdict also means None.
+    `adapter_hash`: a single request without tool calls at `config` to a checkpoint with exactly
+    that adapter (None: the base model). With `need_verdicts` a sample without a stored verdict
+    also means None.
     """
     ckpt_adapter: dict[str, str | None] = {}
 
     def on_policy(att: Attempt | None) -> bool:
-        if att is None or att.role != Role.student or att.config != config or att.n_api_calls != 1:
+        if att is None or att.role != Role.student or att.config != config or att.n_api_calls != 1 \
+                or att.tool_calls:
             return False
         if att.ckpt not in ckpt_adapter:
             try:
@@ -250,7 +244,8 @@ def student_samples(rt: Runtime, gen: int, items: Sequence[Item], k: int, adapte
 # ---------------------------------------------------------------- training records
 
 def _usable(sample: dict) -> bool:
-    return bool(sample["answer"] or sample["reasoning"])
+    """Some text, and no tool call: the training renderer cannot show tool turns."""
+    return bool(sample["answer"] or sample["reasoning"]) and not sample.get("tool_calls")
 
 
 def opsd_rollouts(items: Sequence[Item], samples: Sequence[dict], *, effort: str | float,

@@ -274,7 +274,7 @@ def retain_examples(rt: Runtime, gen: int, student_ckpt: str, effort: str, limit
     for att in rt.registry.iter_records(Attempt, gen):
         v = verdicts.get(att.attempt_id)
         if v is not None and att.role == Role.student and att.level == 0 and att.ckpt == student_ckpt \
-                and att.config == rt.standard:
+                and att.config == rt.standard and not att.tool_calls:  # no tool turns in training text
             by_task.setdefault(att.task_id, []).append((att, v.passed))
     solved = sorted((tid for tid, rows in by_task.items() if all(ok for _, ok in rows)),
                     key=lambda tid: content_hash([seed, tid]))
@@ -306,7 +306,8 @@ def srt_records(rt: Runtime, gen: int, items: Sequence[ro.Item], failures_per_ta
         failed = []
         for aid in item.student_attempt_ids:
             att, v = rt.registry.get(Attempt, aid), verdicts.get(aid)
-            if att is not None and v is not None and not v.passed and att.text.strip() and att.n_api_calls <= 1:
+            if att is not None and v is not None and not v.passed and att.text.strip() and att.n_api_calls <= 1 \
+                    and not att.tool_calls:  # a tool trace cannot be rendered as the failed turn
                 failed.append((att, v))
         for j, (att, v) in enumerate(failed[:failures_per_task]):
             out.append({**base, "failed_answer": att.text, "feedback": ro.revision_feedback(item.task, v),

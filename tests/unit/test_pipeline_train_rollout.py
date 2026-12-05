@@ -41,7 +41,8 @@ def test_teacher_sees_the_prompt_and_then_the_verified_solution():
 def test_opsd_rollouts_keep_truncated_samples_and_drop_empty_ones():
     items = [item(1), item(2), item(3)]
     samples = [sample(1), sample(2, complete=False, answer="", reasoning="half a thou"),
-               sample(3, answer="", reasoning=None), sample(9)]  # no text; not a selected task
+               sample(3, answer="", reasoning=None), sample(9),  # no text; not a selected task
+               sample(3, 1, tool_calls=True)]  # an answer with tool calls is never a training record
     rollouts = ro.opsd_rollouts(items, samples, effort="medium", round_no=2)
     assert [r.id for r in rollouts] == ["e1:r2:0", "e2:r2:0"] and all(isinstance(r, Rollout) for r in rollouts)
     full, cut = rollouts
@@ -61,6 +62,8 @@ def test_grpo_reward_and_groups():
     assert [(ln["group"], ln["reward"]) for ln in lines] == [("t1", 0.95), ("t1", 0.0), ("t2", 0.995), ("t2", 0.995)]
     assert lines[0]["messages"] == [{"role": "user", "content": "What is 1 + 1?"}] and lines[0]["id"] == "e1:r1:0"
     assert ro.mixed_groups(lines) == 1 and ro.mixed_groups(lines[2:]) == 0
+    assert ro.grpo_rollouts([item(1)], [sample(1, tool_calls=True)], effort="medium", round_no=1, b_std=1000,
+                            lambda_len=0.1) == []
     with pytest.raises(ValueError, match="has no verdict"):
         ro.grpo_rollouts([item(1)], [sample(1, passed=None)], effort="medium", round_no=1, b_std=1000, lambda_len=0.1)
 
@@ -122,7 +125,7 @@ def test_sample_rollouts_records_reasoning_and_truncation_and_charges_the_budget
                               config=CONFIG, seed=5, verify=False, cache_dir=c.work_dir / "samples")
     assert [(r["task_id"], r["index"]) for r in recs] == [("t1", 0), ("t1", 1), ("t2", 0), ("t2", 1)]
     assert recs[0] == {"task_id": "t1", "index": 0, "answer": "2", "reasoning": "thinking it over", "out_tokens": 10,
-                       "complete": True, "passed": None, "flags": [], "source": "sampled"}
+                       "complete": True, "passed": None, "flags": [], "source": "sampled", "tool_calls": False}
     assert not recs[2]["complete"] and recs[2]["out_tokens"] == CONFIG.max_tokens
     calls = server.calls
     assert {x["model"] for x in calls} == {"rsi-abc"} and {x["ckpt"] for x in calls} == {"base+rsi-abc"}
