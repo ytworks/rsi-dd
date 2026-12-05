@@ -954,7 +954,7 @@ class _Train:
         if held:
             records, _ = loop_sd_records(samples, self._prompts(held), held, effort=self.effort, round_no=0,
                                          per_task=plan.rollouts_per_task)
-            records = clean_records(records)  # benchmark material never reaches a trainer input (silently)
+            records = clean_records(records, extra=self.rt.domain_exclusion())  # benchmark material: silently out
             write_records(self.work / "data" / "heldout.jsonl", records)
             out.update(heldout_path="data/heldout.jsonl", n_heldout_records=len(records))
         return out
@@ -999,7 +999,7 @@ class _Train:
                     seed=derive_seed(ctx.seed, "round", r), verify=False, cache_dir=d / "samples")
             records, counts = loop_sd_records(samples, self._prompts(task_ids), task_ids, effort=self.effort,
                                               round_no=r, per_task=plan.rollouts_per_task)
-            records = clean_records(records)  # benchmark material never reaches a trainer input (silently)
+            records = clean_records(records, extra=self.rt.domain_exclusion())  # benchmark material: silently out
             write_records(d / "rollouts.jsonl", records)
             return {"path": str((d / "rollouts.jsonl").relative_to(self.work)), "n_rollouts": len(records),
                     **{k: v for k, v in counts.items() if k != "n_records"},

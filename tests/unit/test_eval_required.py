@@ -336,6 +336,12 @@ def test_the_target_report_sets_the_measures_side_by_side():
     assert (m["cells"], m["items"], m["solved"], m["solve_rate"]) == (3, 2, 2, round(2 / 3, 6))
     assert m["n_api_calls"]["mean_solved"] == 2.0 and m["timeout_rate"] == round(1 / 3, 6)
     assert m["out_tokens"]["per_solved"] == 7.0 and m["failed_rate"] == round(1 / 3, 6)
+    assert m["flag_rates"] == {}
+    cited = [dataclasses.replace(c, correct=False, flags=("wrong_version",)) for c in cells("q4", (1, 2))]
+    tools = dataclasses.replace(cells("q5", (1,))[0], correct=False,
+                                flags=("forbidden_tool", "forbidden_tool:delete_record", "wrong_final_state"))
+    m = target.target_measures([*cited, tools, *cells("q6", (1,))])
+    assert m["flag_rates"] == {"forbidden_tool": 0.25, "wrong_final_state": 0.25, "wrong_version": 0.5}
 
 
 # ------------------------------------------------------------------ the same in the eval box

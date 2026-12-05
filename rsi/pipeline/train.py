@@ -434,16 +434,17 @@ def _write_lines(path: Path, lines: Sequence[dict]) -> None:
     os.replace(tmp, path)
 
 
-def _clean_lines(lines: Sequence[dict]) -> list[dict]:
+def _clean_lines(lines: Sequence[dict], rt: Runtime) -> list[dict]:
     """The records of a trainer's input file (SFT examples, OPSD rollouts, GRPO lines) without those
     whose text - everything the trainer reads of them: every message, reasoning, tool call and tool
     result, the teacher's privileged context, the answer (`rsi.pipeline.select.record_text`) - is a
     near-duplicate of a benchmark item or carries a benchmark canary. Silent, as SELECT's check is
     (`rsi.pipeline.select.trainable`): nothing records which records or why; `StageFailure` when a
-    registered benchmark cannot be covered."""
+    registered benchmark cannot be covered. With a target domain also against its exclusion index
+    (`Runtime.domain_exclusion`)."""
     from rsi.pipeline.select import clean_records
 
-    return clean_records(lines, stage="TRAIN")
+    return clean_records(lines, stage="TRAIN", extra=rt.domain_exclusion())
 
 
 def _tokens(ex: SFTExample) -> float:
@@ -843,7 +844,7 @@ class _Execution:
         else:
             lines = [e.to_dict() for e in selected]
         lines += [e.to_dict() for e in extra]
-        clean = _clean_lines(lines)
+        clean = _clean_lines(lines, rt)
         if cfg.loss in SRT_PHASE:
             info.update(n_srt_records=len(records),
                         n_revision=sum(str(d.get("id", "")).endswith(":rev") for d in clean))
@@ -917,7 +918,7 @@ class _Execution:
                     left_out=left)]
             # the samples are the student's own text (the STUDENT stage's or new ones): checked against the
             # benchmarks before the trainer can read them; GRPO's groups are judged on what is left
-            lines = _clean_lines(lines)
+            lines = _clean_lines(lines, rt)
             _write_lines(d / "rollouts.jsonl", lines)
             judged = [s for s in samples if s["passed"] is not None]
             return {"path": str((d / "rollouts.jsonl").relative_to(ctx.work_dir)), "n_rollouts": len(lines),
@@ -935,7 +936,7 @@ class _Execution:
             # checked again before the trainer reads it, and the GRPO groups judged again on what is left
             path = ctx.work_dir / res["path"]
             lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
-            clean = _clean_lines(lines)
+            clean = _clean_lines(lines, rt)
             if len(clean) != len(lines):
                 _write_lines(path, clean)
                 res = {**res, "n_rollouts": len(clean),

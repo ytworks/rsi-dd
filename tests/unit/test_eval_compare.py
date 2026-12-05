@@ -689,10 +689,13 @@ def test_e8_end_point_compares_the_lineage_and_the_control_on_one_isolated_set(t
     assert rows["base"]["gpu_s"] == 0.0 and rows["X8-lineage"]["gpu_s"] == spent and rows["X8-lineage"]["driver"] == "lineage"
     assert rows["X8-lineage"]["gpu_h"] == round(spent / 3600, 4)
     assert out["retention_items"]["skipped"] == {"gpqa_diamond": "not fetched"}
-    # every model answered the same cells of every suite, the public items included
+    # every model answered the same cells of every suite, the public items included (a revision turn
+    # follows a wrong first answer only, so which models get one depends on their answers: first turns here;
+    # the box draws the items with its own seed, and an item whose answer the adapters give is revised by M0 only)
     cells = {}
     for model, t, s in asked:
-        cells.setdefault(model, set()).add((t, s))
+        if "/revision" not in t:
+            cells.setdefault(model, set()).add((t, s))
     assert len(cells) == 3 and len({frozenset(v) for v in cells.values()}) == 1
     assert {t for _, t, _ in bench} == {"aime-0", "aime-1", "aime-2", "arc-0"}
     req_path = root / "experiments" / "X8" / "common_eval" / "request.json"

@@ -288,7 +288,8 @@ class Runtime:
     train_fn: Callable[..., dict] | None = None  # None: rsi.train.sft.train_sft (imported lazily)
     extras: ExtraStore = field(init=False)
     benchmark_names: tuple[str, ...] = field(init=False, default=())  # configured benchmarks, in order
-    _domain: Any = field(init=False, default=None, repr=False)  # (profile, manifest), loaded on first use
+    _domain: Any = field(init=False, default=None, repr=False)
+    _exclusion: Any = field(init=False, default=None, repr=False)  # the domain's exclusion index, loaded on first use  # (profile, manifest), loaded on first use
 
     def __post_init__(self) -> None:
         self.extras = ExtraStore(self.root)
@@ -313,6 +314,24 @@ class Runtime:
             except DomainError as e:
                 raise StageFailure(f"domain {profile.id}: {e}") from e
         return self._domain
+
+    def domain_exclusion(self) -> list[Any]:
+        """The target domain's exclusion index (`rsi.domain.data.exclusion_index`: every item of the
+        domain that is not `train` - evaluation package and training-side evaluation sets - and its
+        canaries, as keyed hashes), as a list to pass where extra training-text indexes are taken
+        (`rsi.pipeline.select.trainable`, `clean_records`); [] without a domain."""
+        dom = self.domain()
+        if dom is None:
+            return []
+        if self._exclusion is None:
+            from rsi.domain.data import DomainError, exclusion_index
+
+            try:
+                self._exclusion = exclusion_index(dom[1])
+            except DomainError as e:
+                raise StageFailure(f"domain {dom[0].id}: training text cannot be checked against its evaluation "
+                                   f"items: {e}") from e
+        return [self._exclusion]
 
     def domain_materials(self, role: str) -> list[Any]:
         """Training-side material of one role of the run's domain (`rsi.domain.data.materials`): `train`

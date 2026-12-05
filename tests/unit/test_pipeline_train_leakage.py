@@ -143,7 +143,7 @@ def test_no_trainer_input_of_any_loss_holds_benchmark_material(tmp_path, bench, 
 
 def test_without_the_check_the_material_would_reach_the_trainers(tmp_path, bench, monkeypatch):
     """The control: the same world with TRAIN's check switched off leaks into every kind of input."""
-    monkeypatch.setattr(tr, "_clean_lines", list)
+    monkeypatch.setattr(tr, "_clean_lines", lambda lines, rt: list(lines))
     w, _ = _leaky_world(tmp_path, bench, LOSSES["srt_then_opsd"])
     w.drive()
     assert _leaks(w.sft.calls[0]["examples_path"]) and _leaks(w.rounds.calls[0]["rollouts_path"])
@@ -155,7 +155,7 @@ def test_stored_rollouts_are_checked_again_before_they_are_trained_on(tmp_path, 
     w, _ = _leaky_world(tmp_path, bench, LOSSES["grpo"])
     w.rounds.fail_at = {1: Crash()}
     with monkeypatch.context() as m:
-        m.setattr(tr, "_clean_lines", list)  # an older version wrote the file
+        m.setattr(tr, "_clean_lines", lambda lines, rt: list(lines))  # an older version wrote the file
         with pytest.raises(Crash):
             w.drive()
     path = w.rounds.calls[0]["rollouts_path"]

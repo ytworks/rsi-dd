@@ -107,7 +107,7 @@ def task_tools(task: Task) -> tuple[dict[str, Any], ...] | None:
         name = family_for(task).name
     except StageFailure:
         return None
-    return offered_tools(name)
+    return offered_tools(name, task)
 
 
 # ---------------------------------------------------------------- feedback, through the task's family

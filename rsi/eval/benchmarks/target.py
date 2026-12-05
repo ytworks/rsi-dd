@@ -823,7 +823,8 @@ def _rate(values: Sequence[float], n: int, digits: int = 6) -> float | None:
 def target_measures(results: Sequence[ItemResult]) -> dict[str, Any]:
     """One model on the target, side by side with the others: solve rate (Pass@1: one attempt per (item,
     seed) cell), and API calls, generated tokens and seconds per attempt and per solved cell, with the
-    rates of truncation, failed requests and timeouts (failed requests whose error names a timeout)."""
+    rates of truncation, failed requests and timeouts (failed requests whose error names a timeout) and
+    of every scorer flag (`flag_rates`: the share of cells whose answer carried it)."""
     n = len(results)
     solved = [r for r in results if r.correct]
     out: dict[str, Any] = {"cells": n, "items": len({r.task_id for r in results}), "solved": len(solved),
@@ -836,6 +837,11 @@ def target_measures(results: Sequence[ItemResult]) -> dict[str, Any]:
     out["truncated_rate"] = _rate([float(r.truncated) for r in results], n)
     out["failed_rate"] = _rate([float(r.failed) for r in results], n)
     out["timeout_rate"] = _rate([float(r.failed and "timeout" in r.error.lower()) for r in results], n)
+    # the scorer's findings per cell (a domain's: wrong_source, missing_citation, wrong_version,
+    # should_abstain, missing_required_call, forbidden_tool, wrong_final_state, ...): grounding and
+    # tool correctness beside the solve rate
+    flags = Counter(h for r in results for h in {f.partition(":")[0] for f in getattr(r, "flags", ()) or ()})
+    out["flag_rates"] = {f: _rate([1.0] * k, n) for f, k in sorted(flags.items())}
     return out
 
 

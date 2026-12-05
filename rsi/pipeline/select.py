@@ -67,10 +67,24 @@ effort. Steps, in order:
 5. Size: the best `fraction` of what is left, at most `max_examples`. When the strategy asks
    for gradient selection (`gradient_mode` other than "none") this step is left to TRAIN,
    which applies both to the gradient-alignment score; they are not applied twice.
+   With a target domain (`domain:` of the run config, docs/DOMAINS.md), before the size limit:
+   a repetition cap - no source material (document, table, case: `material_of`) serves more
+   than `max_per_material` examples (8; counted as `n_repetition_capped`) - and per-skill
+   minimum slots - the best `skill_floors[skill]` examples of every skill (default the
+   profile's `min_train_items`) are kept even when better-ranked examples of other skills
+   would fill the limit, so unlearned, rare and hard skills keep their share. Every example is
+   also checked against the domain's exclusion index (its evaluation items, training-side
+   evaluation sets and canaries), silently like the benchmark check of step 4. The summary
+   counts candidates and selected examples per skill (`domain`).
+6. Retention mix: `retain_mix` r > 0 adds r / (1 - r) earlier-verified examples per new one
+   (examples SELECT kept in earlier generations, newest first, not of this generation's tasks,
+   checked again like every example; `retention_mix`), after the new examples, as
+   `retain-mix:<gen>:<id>`; counts in the summary (`retain_mix`).
 
 `select.params` of the strategy: max_similarity (0.9; 1 turns the filter off), fraction (1.0),
 max_examples (none), include_reasoning (true), include_tool_traces (true, see 2), max_retain (512),
-target (shortest | any, see above).
+target (shortest | any, see above); with a domain max_per_material (8; 0 = no cap), skill_floors
+(true = the profile's min_train_items, a mapping skill -> count, or false); retain_mix (0.0).
 `curriculum.params`: proposer_reward_threshold (0.2), lambda_rep (0.5).
 
 Outputs:
@@ -102,6 +116,7 @@ computed here. This stage leaves what it needs: the labels above.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -120,8 +135,8 @@ from rsi.curriculum.frontier import (
 )
 from rsi.curriculum.proposer import jaccard, ngram_set
 from rsi.orchestrator.config import StrategySpec
-from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext, StageFailure
-from rsi.pipeline.runtime import Runtime, family_registry, verify_answer
+from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext, StageFailure, State
+from rsi.pipeline.runtime import Runtime, family_registry, stage_runs, verify_answer
 from rsi.serve.client import attempt_id_for
 from rsi.store.schemas import Attempt, Experience, Task, content_hash, derive_seed
 from rsi.train.data import SFTExample, served_effort_name
@@ -224,11 +239,15 @@ def answer_target(params: Mapping[str, Any]) -> str:
     return value
 
 
-def offered_tools(family: str) -> tuple[dict[str, Any], ...] | None:
+def offered_tools(family: str, task: Task | None = None) -> tuple[dict[str, Any], ...] | None:
     """The tool specs a family offers in its function-calling loop: its `tool_specs` attribute
-    when it has one, and the simulator's for the built-in tool-use family
-    (`ToolUseFamily.attempt` offers `rsi.verify.toolsim.TOOL_SPECS`). None: not known."""
+    when it has one - a list, or a function of the task for a family whose tools differ per task
+    (`StructTransformFamily.tool_specs`: the allowed tools of a procedure task, None for a plain
+    one) - and the simulator's for the built-in tool-use family (`ToolUseFamily.attempt` offers
+    `rsi.verify.toolsim.TOOL_SPECS`). None: no tools, or not known."""
     specs = getattr(family_registry().FAMILIES.get(family), "tool_specs", None)
+    if callable(specs):
+        specs = specs(task) if task is not None else None
     if specs is None and family == "tool_use":
         from rsi.verify import toolsim
 
@@ -317,7 +336,6 @@ class _Episodes:
         self.records = {a.attempt_id: recs for a in attempts if (recs := trace_records(a)) is not None}
         self.requests: dict[str, Attempt] = {}
         self.final: dict[str, str] = {}  # episode attempt id -> attempt id of the request with the final answer
-        self._tools: dict[str, tuple[dict[str, Any], ...] | None] = {}
         for a in attempts:
             recs = self.records.get(a.attempt_id)
             if recs is None:
@@ -340,9 +358,8 @@ class _Episodes:
         recs = self.records.get(att.attempt_id)
         if recs is None:
             return "not a trace of executed tool calls", None
-        if plain.family not in self._tools:
-            self._tools[plain.family] = offered_tools(plain.family)
-        tools = self._tools[plain.family]
+        # the task's own (per task for a family like struct_transform), else the family's list
+        tools = plain.tools if plain.tools is not None else offered_tools(plain.family)
         if tools is None:
             return f"the tools offered by family {plain.family or '?'} are not known", None
         final = reasoning.get(self.final.get(att.attempt_id, ""))
@@ -397,34 +414,153 @@ def record_text(record: Mapping[str, Any]) -> str:
     return "\n".join(s for f in fields for s in _strings(record.get(f)) if s)
 
 
-def clean_records(records: Sequence[Mapping[str, Any]], stage: str = "TRAIN") -> list[Any]:
+def clean_records(records: Sequence[Mapping[str, Any]], stage: str = "TRAIN", extra: Sequence[Any] = ()
+                  ) -> list[Any]:
     """`trainable` for the records of a trainer's input file, on `record_text`: what is written
     right before a trainer reads it. Silent like SELECT's check (see `trainable`)."""
-    return trainable(records, text_of=record_text, stage=stage)
+    return trainable(records, text_of=record_text, stage=stage, extra=extra)
 
 
-def trainable(items: Sequence[Any], text_of: Callable[[Any], str], stage: str = "SELECT") -> list[Any]:
+def trainable(items: Sequence[Any], text_of: Callable[[Any], str], stage: str = "SELECT",
+              extra: Sequence[Any] = ()) -> list[Any]:
     """`items` without the ones whose text (`text_of`: all of what training would read of it) is a
     near-duplicate of a benchmark item (bundled benchmarks on disk, registered and installed user
-    benchmarks) or carries a benchmark canary. Silent by contract: the result says nothing about
-    what was removed, and the caller must not either. Without benchmark data (no bench root, or an
-    empty one, and no registered user benchmark) nothing is checked. `StageFailure` when a
+    benchmarks) or carries a benchmark canary, nor near anything of the `extra` indexes (the target
+    domain's exclusion index, `Runtime.domain_exclusion`: its evaluation items, training-side
+    evaluation sets and canaries). Silent by contract: the result says nothing about what was
+    removed, and the caller must not either. Without benchmark data (no bench root, or an empty one,
+    and no registered user benchmark) and no extra index nothing is checked. `StageFailure` when a
     registered benchmark cannot be covered: then nothing can be passed as clean."""
     from rsi.eval.benchmarks import bench_root, plugins, target
     from rsi.eval.isolation import filter_training_tasks
 
+    out = list(items)
+    for index in extra:
+        out = filter_training_tasks(out, text_of=text_of, index=index) if out else out
     root = bench_root()
     try:
         on_disk = os.path.isdir(root) and any(True for _ in os.scandir(root))
     except OSError:
         on_disk = False
-    if not items or not (on_disk or plugins.user_benchmarks()):
-        return list(items)
+    if not out or not (on_disk or plugins.user_benchmarks()):
+        return out
     try:
         index = target.training_index(root)
     except target.FilterUnavailable as e:
         raise StageFailure(f"{stage} cannot check the training examples against the benchmarks: {e}") from e
-    return filter_training_tasks(list(items), text_of=text_of, index=index)
+    return filter_training_tasks(out, text_of=text_of, index=index)
+
+
+# ---------------------------------------------------------------- the target domain and retention
+
+DEFAULT_MAX_PER_MATERIAL = 8  # examples one source material (document, table, case) may serve per generation
+
+
+def domain_skills(profile: Any, tasks: Sequence[Task]) -> dict[str, str]:
+    """task id -> skill, for the tasks of the target domain (`verifier_spec.skill` of a domain family)."""
+    known = {sk.id for sk in profile.skills}
+    return {t.task_id: sk for t in tasks if t.domain == profile.id
+            and (sk := (t.verifier_spec or {}).get("skill")) in known}
+
+
+def material_of(task: Task) -> str | None:
+    """The source material a domain task was written from (its first material id), None for other tasks."""
+    spec = task.verifier_spec or {}
+    for ids in (spec.get("material_ids"), (spec.get("reference") or {}).get("source_aliases"),
+                [m.get("material_id") for m in spec.get("shown") or () if isinstance(m, Mapping)]):
+        if ids:
+            return str(ids[0])
+    return None
+
+
+def repetition_cap(order: Sequence[int], materials: Sequence[str | None], cap: Any) -> tuple[list[int], list[int]]:
+    """`order` (indices, best first) without the examples beyond the `cap`-th of the same source material
+    (`select.params.max_per_material`; None or 0: no cap); (kept, dropped)."""
+    if not cap:
+        return list(order), []
+    seen: Counter[str] = Counter()
+    kept, dropped = [], []
+    for i in order:
+        m = materials[i]
+        if m is not None and seen[m] >= int(cap):
+            dropped.append(i)
+            continue
+        if m is not None:
+            seen[m] += 1
+        kept.append(i)
+    return kept, dropped
+
+
+def skill_floors(profile: Any, params: Mapping[str, Any]) -> dict[str, int]:
+    """Minimum examples per skill kept before the size limit (`select.params.skill_floors`: a mapping skill
+    -> count, false for none; default every skill's `min_train_items` of the profile)."""
+    raw = params.get("skill_floors", True)
+    if raw is False or raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        known = {sk.id for sk in profile.skills}
+        unknown = sorted(set(raw) - known)
+        if unknown:
+            raise StageFailure(f"select.params.skill_floors names skills the profile does not have: {unknown}")
+        return {str(k): int(v) for k, v in raw.items() if int(v) > 0}
+    return {sk.id: sk.min_train_items for sk in profile.skills if sk.min_train_items > 0}
+
+
+def with_floors(order: Sequence[int], skills: Sequence[str | None], floors: Mapping[str, int], limit: int,
+                max_examples: Any = None) -> list[int]:
+    """The examples kept, best first: first up to `floors[skill]` of every skill (unlearned, rare and hard
+    skills keep their minimum even when better-ranked examples of other skills would fill the limit),
+    then the best of the rest up to `limit`; never more than `max_examples` (floors included)."""
+    picked: set[int] = set()
+    have: Counter[str] = Counter()
+    for i in order:
+        sk = skills[i]
+        if sk is not None and have[sk] < floors.get(sk, 0):
+            picked.add(i)
+            have[sk] += 1
+    total = max(limit, len(picked))
+    if max_examples is not None:
+        total = min(total, int(max_examples))
+    for i in order:
+        if len(picked) >= total:
+            break
+        picked.add(i)
+    out = [i for i in order if i in picked]
+    return out[:total]
+
+
+def retention_mix(rt: Runtime, ctx: StageContext, params: Mapping[str, Any], n_new: int, current: set[str],
+                  check: Callable[[list[SFTExample]], list[SFTExample]]) -> tuple[list[SFTExample], dict | None]:
+    """Examples selected and verified in earlier generations, mixed into this generation's training set at
+    the rate `select.params.retain_mix` r (share of the mixed set: r / (1 - r) old examples per new one; 0,
+    the default, mixes none). Drawn from the newest generations first, deterministically from the stage
+    seed, without the tasks of this generation, checked again like every training example (`check`), and
+    marked `retain-mix:<gen>:<id>`. Returns the examples and what the summary records."""
+    r = float(params.get("retain_mix", 0.0) or 0.0)
+    if not 0.0 <= r < 1.0:
+        raise StageFailure(f"select.params.retain_mix must be in [0, 1), got {r!r}")
+    if r == 0.0 or n_new == 0:
+        return [], ({"rate": r, "n": 0} if r else None)
+    want = int(r / (1.0 - r) * n_new)
+    pool: list[tuple[int, SFTExample]] = []
+    seen: set[str] = set()
+    for g in range(ctx.gen - 1, -1, -1):
+        for _, out in stage_runs(rt, g, State.SELECT):
+            for line in rt.artifacts.get_bytes(out["selected_set_ref"]).decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ex = SFTExample.from_dict(json.loads(line))
+                base = ex.id.split(":", 2)[-1] if ex.id.startswith("retain-mix:") else ex.id
+                exp = rt.registry.get(Experience, base) if base else None
+                if base in seen or (exp is not None and exp.task_id in current):
+                    continue
+                seen.add(base)
+                pool.append((g, dataclasses.replace(ex, id=f"retain-mix:{g}:{base}")))
+    pool.sort(key=lambda x: (-x[0], content_hash([ctx.seed, x[1].id])))
+    picked = check([ex for _, ex in pool[:max(want * 2, want)]])[:want]  # some may no longer pass the check
+    gens = Counter(int(ex.id.split(":")[1]) for ex in picked)
+    return picked, {"rate": r, "wanted": want, "n": len(picked), "pool": len(pool),
+                    "from_gens": {str(g): k for g, k in sorted(gens.items())}}
 
 
 class Select:
@@ -469,16 +605,18 @@ class Select:
         episodes = _Episodes(rt, [a for a in attempts.values() if a.tool_calls] if include_traces else [])
         tools_of: dict[str, tuple[dict[str, Any], ...] | None] = {}
 
-        def family_tools(family: str) -> tuple[dict[str, Any], ...] | None:
-            if family not in tools_of:
-                tools_of[family] = offered_tools(family)
-            return tools_of[family]
+        def task_tools(row: dict) -> tuple[dict[str, Any], ...] | None:
+            """The tools offered at the task of `row` (its family's, or the task's own)."""
+            tid = row["task_id"]
+            if tid not in tools_of:
+                tools_of[tid] = offered_tools(row.get("family", ""), tasks.get(tid))
+            return tools_of[tid]
 
         # an answer a family's loop gave without calling a tool: its reasoning is that of the loop's request
         replies: dict[str, str] = {}
         for row, sol in [*((trusted[a.stats.task_id], solution[a.stats.task_id]) for a in part.keep),
                          *((c, c["solution"]) for c in retain)]:
-            if family_tools(row.get("family", "")):
+            if task_tools(row):
                 rid = direct_reply_id(rt, attempts[sol["attempt_id"]])
                 if rid is not None:
                     replies[sol["attempt_id"]] = rid
@@ -497,7 +635,7 @@ class Select:
             family = row.get("family", "")
             cand = Candidate(row["task_id"], tasks[row["task_id"]].prompt, att.text,
                              reasoning.get(replies.get(att.attempt_id, att.attempt_id)), att.out_tokens, score, p_s,
-                             family, row.get("kind", ""), tools=family_tools(family))
+                             family, row.get("kind", ""), tools=task_tools(row))
             if not att.tool_calls:
                 episode = cand
             else:
@@ -535,7 +673,8 @@ class Select:
         # (`rewarded` in proposals.jsonl) that are not in proposer_examples.jsonl.
         clean = {id(x) for x in trainable(
             [*cands, *(kept for _, kept in retain), *proposer],
-            text_of=lambda x: trained_text(x if isinstance(x, SFTExample) else x.example(effort, "")))}
+            text_of=lambda x: trained_text(x if isinstance(x, SFTExample) else x.example(effort, "")),
+            extra=rt.domain_exclusion())}
         cands = [c for c in cands if id(c) in clean]
         retain = [(c, kept) for c, kept in retain if id(kept) in clean]
         proposer = [ex for ex in proposer if id(ex) in clean]
@@ -546,12 +685,24 @@ class Select:
                                        float(params.get("max_similarity", 0.9)))
         similarity = dict(zip(order, sims))
         distinct = [i for i, ok in zip(order, keep) if ok]
+        n_distinct = len(distinct)
+        dom = rt.domain()
+        skill_of = domain_skills(dom[0], [tasks[c.task_id] for c in cands]) if dom is not None else {}
+        capped: list[int] = []
+        if dom is not None:  # no source material serves more than max_per_material examples
+            distinct, capped = repetition_cap(distinct, [material_of(tasks[c.task_id]) for c in cands],
+                                              params.get("max_per_material", DEFAULT_MAX_PER_MATERIAL))
         limit = len(distinct)
+        chosen = distinct
         if params.get("gradient_mode", "none") == "none":  # else TRAIN cuts, by the gradient score
             limit = math.ceil(float(params.get("fraction", 1.0)) * limit)
             if "max_examples" in params:
                 limit = min(limit, int(params["max_examples"]))
-        rank = {i: r for r, i in enumerate(distinct[:limit])}
+            floors = skill_floors(dom[0], params) if dom is not None else {}
+            chosen = with_floors(distinct, [skill_of.get(c.task_id) for c in cands], floors, limit,
+                                 params.get("max_examples"))
+        rank = {i: r for r, i in enumerate(chosen if params.get("gradient_mode", "none") == "none"
+                                           else distinct[:limit])}
 
         selected, experiences = [], []
         for i, c in enumerate(cands):
@@ -590,7 +741,9 @@ class Select:
                 "shortest_tokens": kept.out_tokens, "teacher_cost_tokens": 0, "carried": False,
                 "select": 0.0, "redundancy": 0.0, "selected": False, "rank": None}})
 
-        data = _jsonl([ex for _, ex in sorted(selected, key=lambda x: x[0])])
+        mixed, mix_info = retention_mix(rt, ctx, params, len(selected), {c.task_id for c in cands},
+                                        lambda xs: trainable(xs, text_of=trained_text, extra=rt.domain_exclusion()))
+        data = _jsonl([ex for _, ex in sorted(selected, key=lambda x: x[0])] + [ex.to_dict() for ex in mixed])
         files = {EXPERIENCES: _jsonl(experiences), PROPOSER_EXAMPLES: _jsonl([ex.to_dict() for ex in proposer]),
                  PROPOSALS: _jsonl(proposals)}
         for name, blob in files.items():
@@ -600,9 +753,11 @@ class Select:
                    "n_selected": len(selected), "with_reasoning": sum(cands[i].reasoning is not None for i in rank),
                    "unsolved_pool": sorted(a.stats.task_id for a in part.hold),
                    "flagged_families": sorted(flagged), "n_excluded_flagged": len(excluded),
-                   # keep = n_tool_trace + n_scored_out + n_redundant + n_over_limit + n_selected
+                   # keep = n_tool_trace + n_scored_out + n_redundant + n_repetition_capped + n_over_limit
+                   #        + n_selected
                    "n_tool_trace": n_tool_trace, "n_scored_out": len(cands) - len(order),
-                   "n_redundant": n_built - (len(cands) - len(order)) - len(distinct),
+                   "n_redundant": n_built - (len(cands) - len(order)) - n_distinct,
+                   "n_repetition_capped": len(capped),
                    "n_over_limit": len(distinct) - len(rank), "n_retain": len(experiences) - len(cands),
                    "tool_traces": {"include": include_traces, "reason": trace_reason,
                                    "n_rendered": sum(bool(c.turns) for c in cands) + sum(bool(k.turns) for _, k in retain),
@@ -614,6 +769,17 @@ class Select:
                    "files": {name: rt.put_blob(ctx, name, blob) for name, blob in files.items()}}
         if drawn is not None:
             summary["target"] = drawn
+        if mix_info is not None:
+            summary["retain_mix"] = mix_info
+        if dom is not None:  # per skill of the target domain: candidates and selected examples
+            per: dict[str, dict[str, int]] = {sk.id: {"candidates": 0, "selected": 0} for sk in dom[0].skills}
+            for i, c in enumerate(cands):
+                sk = skill_of.get(c.task_id)
+                if sk in per:
+                    per[sk]["candidates"] += 1
+                    per[sk]["selected"] += i in rank
+            summary["domain"] = {"id": dom[0].id, "skills": per, "floors": skill_floors(dom[0], params),
+                                 "max_per_material": params.get("max_per_material", DEFAULT_MAX_PER_MATERIAL)}
         (ctx.work_dir / "select_summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
         return SelectOutput(selected_set_ref=rt.put_blob(ctx, "selected.jsonl", data),
                             n_candidates=len(part.keep), n_selected=len(selected))

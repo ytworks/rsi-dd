@@ -220,3 +220,89 @@ def test_analyze_reads_the_previous_generation_per_skill(env):
     assert sum(r["tasks"] for r in rows.values()) == len(tasks)
     assert sum(r["requested"] for r in rows.values()) == 6
     assert sum(r["accepted"] for r in rows.values()) == 6
+
+
+# ---------------------------------------------------------------- SELECT: repetition cap, skill floors, retention
+
+def test_no_material_serves_more_than_the_cap_and_every_skill_keeps_its_floor():
+    from rsi.pipeline import select as sel
+
+    order = list(range(8))
+    materials = ["a", "a", "a", "b", None, "a", "b", "c"]
+    kept, dropped = sel.repetition_cap(order, materials, 2)
+    assert kept == [0, 1, 3, 4, 6, 7] and dropped == [2, 5]
+    assert sel.repetition_cap(order, materials, 0) == (order, [])
+    skills = ["x", "x", "x", "x", "y", "y", "z", None]
+    # limit 3 alone would keep 0, 1, 2 (all x); within the same limit the floors keep one y and one z
+    assert sel.with_floors(order, skills, {"y": 1, "z": 1}, 3) == [0, 4, 6]
+    assert sel.with_floors(order, skills, {"y": 1, "z": 1}, 4) == [0, 1, 4, 6]
+    assert sel.with_floors(order, skills, {"y": 2, "z": 1}, 2, max_examples=3) == [4, 5, 6]
+    assert sel.with_floors(order, skills, {}, 3) == [0, 1, 2]
+
+
+def test_skill_floors_default_to_the_profiles_min_train_items():
+    from rsi.pipeline import select as sel
+
+    prof = profile_of("struct_convert")
+    assert sel.skill_floors(prof, {}) == {"field_mapping": 20, "value_normalization": 20, "aggregation": 10,
+                                          "tool_procedure": 10}
+    assert sel.skill_floors(prof, {"skill_floors": False}) == {}
+    assert sel.skill_floors(prof, {"skill_floors": {"aggregation": 3}}) == {"aggregation": 3}
+    with pytest.raises(StageFailure, match="does not have"):
+        sel.skill_floors(prof, {"skill_floors": {"nope": 1}})
+
+
+def test_material_of_reads_both_domain_task_formats():
+    from rsi.pipeline import select as sel
+
+    def task(spec):
+        return Task(task_id="t", gen=0, domain="d", kind="k", prompt="p", verifier_spec=spec, proposer_ckpt="",
+                    seed=0)
+    assert sel.material_of(task({"material_ids": ["records/r1"]})) == "records/r1"
+    assert sel.material_of(task({"reference": {"source_aliases": ["manual/proc-001-r2"]}})) == "manual/proc-001-r2"
+    assert sel.material_of(task({"reference": None, "shown": [{"material_id": "manual/x"}]})) == "manual/x"
+    assert sel.material_of(task({"type": "azr"})) is None
+
+
+def test_the_retention_mix_takes_earlier_verified_examples_at_the_rate(env):
+    from rsi.orchestrator.stages import SelectOutput
+    from rsi.pipeline import select as sel
+    from rsi.train.data import SFTExample
+
+    def examples(gen, n):
+        return [SFTExample(messages=({"role": "user", "content": f"q{gen}-{i}"},), answer=f"a{gen}-{i}",
+                           id=f"e{gen}-{i}") for i in range(n)]
+    for gen, n in ((0, 6), (1, 6)):
+        blob = "".join(json.dumps(ex.to_dict()) + "\n" for ex in examples(gen, n)).encode()
+        ref = env.rt.artifacts.put_bytes(blob)
+        env.record(gen, State.SELECT, AnalyzeInput(prev_gen=None), SelectOutput(selected_set_ref=ref, n_candidates=n,
+                                                                                 n_selected=n))
+    ctx = env.ctx(State.SELECT, gen=2)
+    picked, info = sel.retention_mix(env.rt, ctx, {"retain_mix": 0.5}, 4, set(), lambda xs: xs)
+    assert info["wanted"] == 4 and info["n"] == 4 and info["pool"] == 12
+    assert info["from_gens"] == {"1": 4} and all(ex.id.startswith("retain-mix:1:") for ex in picked)
+    again, _ = sel.retention_mix(env.rt, ctx, {"retain_mix": 0.5}, 4, set(), lambda xs: xs)
+    assert [x.id for x in again] == [x.id for x in picked]  # deterministic
+    assert sel.retention_mix(env.rt, ctx, {}, 4, set(), lambda xs: xs) == ([], None)
+    with pytest.raises(StageFailure, match="retain_mix"):
+        sel.retention_mix(env.rt, ctx, {"retain_mix": 1.0}, 4, set(), lambda xs: xs)
+    dropped, info = sel.retention_mix(env.rt, ctx, {"retain_mix": 0.5}, 4, set(), lambda xs: xs[:1])
+    assert info["n"] == 1  # what the benchmark / domain check removes is not replaced beyond the pool drawn
+
+
+def test_the_tools_of_a_struct_transform_task_are_its_procedures(tmp_path):
+    """SELECT / rollouts declare per-task tools for a family whose tools differ per task."""
+    from rsi.pipeline import select as sel
+    from rsi.pipeline.rollout import task_tools
+    from rsi.verify import toolsim
+
+    profile = profile_of("struct_convert")
+    manifest = data.import_domain(profile, tmp_path / "data")
+    d = bench.local_package_dir(tmp_path / "data", profile.id, manifest.data_version)
+    tasks = [it.payload for it in bench.build(profile, d).items]
+    proc = next(t for t in tasks if t.verifier_spec["procedure"])
+    plain = next(t for t in tasks if not t.verifier_spec["procedure"])
+    want = tuple(toolsim.state_tool_specs(proc.verifier_spec["procedure"]["allowed"]))
+    assert sel.offered_tools("struct_transform", proc) == want and task_tools(proc) == want
+    assert sel.offered_tools("struct_transform", plain) is None and task_tools(plain) is None
+    assert sel.offered_tools("struct_transform") is None
