@@ -482,6 +482,56 @@ def test_micro_batches_of_a_step_add_up_to_the_full_batch_update(no_gpu):
     assert c_full["loss"] == pytest.approx(-sum(adv) / 9, abs=1e-5)  # token mean, ratio 1
 
 
+def test_old_logps_of_the_used_rows_only_give_the_same_round(no_gpu):
+    """The micro-batches are fixed from the seed before any forward; π_old is then computed for the
+    rollouts they use, once each. Against scoring every rollout (the earlier implementation): the same
+    batches, the same cached log-probs, the same losses and the same updated weights, bit for bit."""
+    torch = no_gpu
+    rng = random.Random(4)
+    encoded = []
+    for g in range(8):  # 8 tasks x 3 rollouts
+        prompt = [rng.randrange(VOCAB) for _ in range(4)]
+        for adv in G.group_advantages([1, 0, 0], [g] * 3):
+            encoded.append(_enc(prompt, [rng.randrange(VOCAB) for _ in range(rng.randint(2, 6))], adv, f"r{len(encoded)}"))
+    kw = {"steps": 3, "lr": 0.03, "seed": 5, "batch_size": 2, "grad_accum": 2, "log": lambda s: None}
+    idx = D.epoch_batches([len(e) for e in encoded], 2, seed=5, n_batches=6)
+    used = G.used_rows(idx)
+    assert len(used) < len(encoded)  # 6 micro-batches of up to 2 out of 24 rollouts: some are never used
+    runs = {}
+    for mode in ("all", "used"):
+        model = _tiny_lm(torch)
+        seen = []
+        real = G.round_start_logps
+
+        def spy(m, rows, **k):
+            seen.extend(e.id for e in rows)
+            out = real(m, rows, **k)
+            runs.setdefault(mode + "_old", dict(zip((e.id for e in rows), out)))
+            return out
+
+        G.round_start_logps, saved = spy, G.round_start_logps
+        try:
+            loop, stats = G.grpo_round(model, encoded, old_logps=mode, **kw)
+        finally:
+            G.round_start_logps = saved
+        no_grad = [c for c in model.calls if not c[1]]
+        runs[mode] = (_params(model), loop, stats, seen, no_grad)
+    (p_all, l_all, s_all, seen_all, ng_all), (p_used, l_used, s_used, seen_used, ng_used) = runs["all"], runs["used"]
+    assert seen_all == [e.id for e in encoded] and seen_used == [encoded[i].id for i in used]
+    assert len(ng_all) == len(encoded) and len(ng_used) == len(used)  # one no-grad forward per scored rollout
+    for rid, o in runs["used_old"].items():
+        assert torch.equal(o, runs["all_old"][rid])
+    for a, b in zip(p_all, p_used):
+        assert torch.equal(a, b)
+    strip = [[{k: v for k, v in c.items() if k != "step_s"} for c in lp["curve"]] for lp in (l_all, l_used)]
+    assert strip[0] == strip[1]
+    assert (s_all["old_logp_rows"], s_used["old_logp_rows"]) == (len(encoded), len(used))
+    assert s_used["rollouts_unused"] == s_all["rollouts_unused"] == len(encoded) - len(used)
+    assert s_used["old_logp_tokens"] == sum(encoded[i].n_output for i in used)
+    with pytest.raises(ValueError, match="old_logps"):
+        G.grpo_round(_tiny_lm(torch), encoded, old_logps="some", **kw)
+
+
 def test_a_round_raises_good_rollouts_and_lowers_bad_ones_within_the_clip(no_gpu):
     torch = no_gpu
     model = _tiny_lm(torch)
@@ -579,7 +629,7 @@ def test_train_grpo_end_to_end_on_a_tiny_model(no_gpu, monkeypatch, tmp_path):
     with pytest.raises(G.NoLearningSignal, match="max_seq_len"):
         G.train_grpo(f, tmp_path / "o4", **(kw | {"max_seq_len": 5}))
 
-    def diverge(model, batch):
+    def diverge(model, batch, **kw):
         return torch.full((sum(e.n_output for e in batch),), float("nan"), requires_grad=True)
 
     monkeypatch.setattr(G, "token_logps", diverge)
@@ -649,7 +699,7 @@ def test_teacher_cache_returns_exactly_what_was_stored(tmp_path):
     assert cache.has(a) and not cache.has(b) and cache.written == 1
     assert torch.equal(got[0], idx) and torch.equal(got[1], top) and torch.equal(got[2], tail)
     assert [t.dtype for t in got] == [idx.dtype, top.dtype, tail.dtype] == [torch.int64, torch.float32, torch.float32]
-    assert [p.name for p in (tmp_path / "c").iterdir()] == [cache.path(a).name]  # no temporary file is left
+    assert sorted(p.name for p in (tmp_path / "c").iterdir()) == sorted([cache.path(a).name, "manifest.json"])  # no temporary file
 
     # the file name covers everything the targets depend on, and not the rollout id
     same_tokens = _opsd_rollout([1, 2, 3], [1, 2, 3, 30, 31], [4, 5, 6, 99], "other id")
@@ -670,8 +720,12 @@ def test_teacher_cache_returns_exactly_what_was_stored(tmp_path):
     cache.put(b, idx, top, tail)  # 4 positions stored for a 3-token rollout
     with pytest.raises(RuntimeError, match="does not match"):
         cache.get(b)
-    assert cache.stats() == {"dir": str(tmp_path / "c"), "teacher": "base-model|base", "top_k": 5,
-                             "hits": 0, "misses": 0, "written": 2}
+    st = cache.stats()
+    assert {k: st[k] for k in ("dir", "teacher", "top_k", "passes", "hits", "misses", "written", "hit_rate")} == {
+        "dir": str(tmp_path / "c"), "teacher": "base-model|base", "top_k": 5, "passes": None,
+        "hits": 0, "misses": 0, "written": 2, "hit_rate": None}
+    # three files: two of this teacher's, one of the full-vocabulary teacher's
+    assert st["dir_files"] == 3 and 0 < st["bytes_written"] < st["dir_bytes"] and st["other_teachers"] == 3
 
 
 def test_opsd_loss_is_bit_identical_with_the_cache_and_skips_the_teacher(tmp_path):
@@ -701,11 +755,13 @@ def test_opsd_loss_is_bit_identical_with_the_cache_and_skips_the_teacher(tmp_pat
     loss, grad, calls = loss_and_grad(model, [batch[1]], later)
     # (stored from a padded batch of two, compared with the rollout alone: equal up to rounding)
     assert calls == ["student"] and torch.allclose(loss, loss_and_grad(model, [batch[1]], None)[0], atol=1e-6)
-    # a half-stored batch is recomputed as a whole and only the new rollout is written
+    # a half-stored batch: the stored rollout is read, the teacher runs on the other one only
     c = _opsd_rollout([5], [5, 6, 7], [9, 8], "c")
     mixed, _, calls = loss_and_grad(model, [batch[0], c], later)
-    assert calls == ["teacher", "student"] and later.written == 1 and later.has(c)
-    assert torch.equal(mixed, loss_and_grad(model, [batch[0], c], None)[0])
+    assert calls == ["teacher", "student"] and later.has(c)
+    assert (later.hits, later.misses, later.written) == (2, 1, 1)
+    # (the stored targets of batch[0] came from a padded batch with batch[1]: equal up to rounding)
+    assert torch.allclose(mixed, loss_and_grad(model, [batch[0], c], None)[0], atol=1e-6)
 
     # evaluation fills and uses the cache too, with the same value
     fresh = TeacherCache(tmp_path / "d", teacher="t", top_k=6)
@@ -745,10 +801,14 @@ def test_train_opsd_gives_the_same_adapter_with_and_without_the_cache(no_gpu, mo
     assert (on["eval_kl_before"], on["eval_kl_after"]) == (off["eval_kl_before"], off["eval_kl_after"])
     assert on["eval_kl_after"] < on["eval_kl_before"]
     # every rollout is scored once (by the first evaluation); only the drift probes run the teacher after that
-    assert on["teacher_cache"] == {"dir": str(tmp_path / "cache"), "teacher": "unsloth/Inkling-2-Mini|base",
-                                   "top_k": 8, "hits": 14, "misses": 4, "written": 4}
+    tc = on["teacher_cache"]
+    assert {k: tc[k] for k in ("dir", "top_k", "hits", "misses", "written", "hit_rate")} == {
+        "dir": str(tmp_path / "cache"), "top_k": 8, "hits": 14, "misses": 4, "written": 4,
+        "hit_rate": pytest.approx(14 / 18, abs=1e-6)}
+    assert tc["teacher"].startswith("unsloth/Inkling-2-Mini@") and tc["teacher"].endswith("|base")
+    assert tc["bytes_read"] > 0 and tc["dir_files"] == 4 and tc["other_teachers"] == 0
     assert models[-1].calls.count("teacher") == 2 + 4
-    assert len(list((tmp_path / "cache").iterdir())) == 4
+    assert len(list((tmp_path / "cache").glob("*.safetensors"))) == 4
 
     rerun = opsd.train_opsd(f, tmp_path / "rerun", teacher_cache_dir=tmp_path / "cache", **kw)
     assert rerun["adapter_sha256"] == off["adapter_sha256"]

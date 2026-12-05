@@ -31,7 +31,13 @@ reverse KL as β → 1. Gradients flow to the student only, also through M.
 Teacher targets can be kept on disk (`TeacherCache`, `teacher_cache_dir`; off by
 default; docs/PLAN.md §6.1 "Teacher Logit Cache"): the teacher is frozen, so its
 top-K targets for a rollout never change and later passes over the same rollouts
-skip the teacher forward.
+skip the teacher forward; a batch of which only some rollouts are stored runs the
+teacher on the others only.
+
+The diagnostic KL (`eval_kl_before` / `eval_kl_after`, not part of the loss) is measured on a
+fixed sample of the round's rollouts stratified by length (`eval_rollouts`, 64 by default; all
+of them when the round has no more), before and after the round and every `eval_every` steps;
+`simulate_diagnostic` measures how often such a sample misjudges the direction of the change.
 
     python scripts/train_opsd.py ROLLOUTS.jsonl OUT_DIR --steps 200
 """
@@ -41,12 +47,14 @@ import hashlib
 import json
 import math
 import os
+import random
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from rsi.train import _runtime as rt
+from rsi.train import heads as hd
 from rsi.train.data import (
     PAD_TOKEN_ID,
     EncodedRollout,
@@ -57,11 +65,13 @@ from rsi.train.data import (
     load_rollouts,
     make_encoder,
     pad_batch,
+    stratified_sample,
 )
 
 DEFAULT_TOP_K = 256
 DIVERGENCES = ("reverse_kl", "jsd")  # the per-token loss of `train_opsd(divergence=...)`
 DEFAULT_JSD_BETA = 0.5
+DEFAULT_EVAL_ROLLOUTS = 64  # the diagnostic sample (see `simulate_diagnostic`)
 
 
 def check_divergence(divergence: str, jsd_beta: float, *, training: bool = False) -> None:
@@ -236,34 +246,99 @@ def divergence_from_teacher(student_logits: Any, idx: Any, t_top: Any, t_tail: A
     raise AssertionError(divergence)
 
 
+def base_fingerprint(base: str) -> str:
+    """What identifies the base weights in a cache key, without reading 20 GB: for a local
+    directory, the names, sizes and modification times of its weight files and the bytes of its
+    config.json; for a Hugging Face id, the commit of its cached snapshot (the hub's snapshots are
+    content-addressed). "unresolved" when neither is available; the name alone then stands for it."""
+    p = Path(base)
+    if p.is_dir():
+        h = hashlib.sha256()
+        for f in sorted(p.glob("*.safetensors")):
+            st = f.stat()
+            h.update(f"{f.name}\0{st.st_size}\0{st.st_mtime_ns}\0".encode())
+        if (p / "config.json").is_file():
+            h.update((p / "config.json").read_bytes())
+        return "dir:" + h.hexdigest()[:16]
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        hit = try_to_load_from_cache(base, "config.json")
+    except Exception:  # noqa: BLE001 - no hub library or a malformed id: not resolvable
+        hit = None
+    return f"rev:{Path(hit).parent.name}" if isinstance(hit, str) else "unresolved"
+
+
+def teacher_identity(base: str, teacher_adapter: str | Path | None) -> str:
+    """The teacher's weights as `TeacherCache` keys them: the base (name and `base_fingerprint`) and
+    the frozen adapter's tensor hash, or "base" for the adapter-disabled teacher."""
+    weights = f"adapter:{rt.tensors_sha256(teacher_adapter)}" if teacher_adapter is not None else "base"
+    return f"{base}@{base_fingerprint(base)}|{weights}"
+
+
 class TeacherCache:
     """Directory of teacher targets: the `teacher_topk` triple of one rollout per file.
 
-    A file is named by the SHA-256 of what its content depends on: `teacher` (a
-    string that identifies the teacher weights), `top_k`, and the rollout's teacher
-    input tokens and positions. A changed teacher, K, prompt or rollout therefore
-    reads as a miss, never as a stale hit; the rollout id is kept in the file's
-    metadata only.
+    A file is named by the SHA-256 of everything its content depends on: `teacher` (a string
+    that identifies the teacher's weights, `teacher_identity`: the base and its snapshot, and the
+    frozen adapter's hash), `passes` (the loop pass count of the teacher forward; None for a
+    model without one), `top_k`, and the rollout's teacher input tokens and the positions read.
+    A changed teacher, pass count, K, prompt, rollout or position therefore reads as a miss,
+    never as a stale hit. The rollout id is kept in the file's metadata only, next to the teacher,
+    pass count and K, which a read checks again.
+
+    `manifest.json` records the format and every teacher identity written into the directory.
+    A directory of another format is refused when opened; `compatibility()` lists the identities
+    of other teachers (an earlier generation's: their files are never read for this teacher, and
+    are what can be deleted when the generation moves on).
 
     Tensors are stored as computed (float32 log-probs; indices as int32, read back
     as int64), so a read returns exactly what was written: 8 bytes per kept token,
-    about 2 kB per rollout token at K=256. Files are written atomically.
+    about 2 kB per rollout token at K=256. Files are written atomically. `stats()` reports the
+    hit rate (per rollout), the bytes and seconds read and written, and the directory's size.
     """
 
-    FORMAT = 1
+    FORMAT = 2
+    MANIFEST = "manifest.json"
 
-    def __init__(self, cache_dir: str | Path, *, teacher: str, top_k: int | None):
+    def __init__(self, cache_dir: str | Path, *, teacher: str, top_k: int | None, passes: int | None = None):
         self.dir = Path(cache_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.teacher, self.top_k = teacher, top_k
+        self.teacher, self.top_k, self.passes = teacher, top_k, passes
         self.hits = self.misses = self.written = 0  # rollouts read / computed / stored
+        self.bytes_read = self.bytes_written = 0
+        self.read_s = self.write_s = 0.0
+        self.manifest = self._register()
+
+    def identity(self) -> dict[str, Any]:
+        return {"teacher": self.teacher, "top_k": self.top_k, "passes": self.passes}
+
+    def _register(self) -> dict[str, Any]:
+        path = self.dir / self.MANIFEST
+        man = json.loads(path.read_text()) if path.is_file() else {"format": self.FORMAT, "teachers": []}
+        if man.get("format") != self.FORMAT:
+            raise ValueError(f"teacher cache {self.dir} has format {man.get('format')!r}, this code writes "
+                             f"{self.FORMAT}: use another directory")
+        if self.identity() not in man["teachers"]:
+            man["teachers"].append(self.identity())
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(man, indent=1))
+            os.replace(tmp, path)
+        return man
+
+    def compatibility(self) -> dict[str, Any]:
+        """The directory's format and the other teachers whose targets it holds (as the manifest
+        says now: other runs may have added theirs since this one opened it)."""
+        path = self.dir / self.MANIFEST
+        man = json.loads(path.read_text()) if path.is_file() else self.manifest
+        return {"format": self.FORMAT, "other_teachers": [t for t in man["teachers"] if t != self.identity()]}
+
+    def key(self, r: EncodedRollout) -> str:
+        return json.dumps([self.FORMAT, self.teacher, self.passes, self.top_k, r.n_teacher_prompt, r.n_output,
+                           list(r.teacher_ids), list(r.teacher_pos)])
 
     def path(self, r: EncodedRollout) -> Path:
-        key = json.dumps([self.FORMAT, self.teacher, self.top_k, r.n_teacher_prompt, r.n_output,
-                          list(r.teacher_ids)]
-                         # the positions of an episode's model turns (a single reply's follow from the above)
-                         + ([list(r.teacher_positions)] if r.teacher_positions is not None else []))
-        return self.dir / f"{hashlib.sha256(key.encode()).hexdigest()}.safetensors"
+        return self.dir / f"{hashlib.sha256(self.key(r).encode()).hexdigest()}.safetensors"
 
     def has(self, r: EncodedRollout) -> bool:
         return self.path(r).is_file()
@@ -271,37 +346,56 @@ class TeacherCache:
     def get(self, r: EncodedRollout, device: Any = None):
         """The stored (indices, top log-probs, tail log-prob) of `r`, or None."""
         import torch
-        from safetensors.torch import load_file
+        from safetensors import safe_open
 
         path = self.path(r)
         if not path.is_file():
             return None
-        t = load_file(str(path))
+        t0 = time.perf_counter()
+        with safe_open(str(path), framework="pt") as f:
+            meta = f.metadata() or {}
+            t = {k: f.get_tensor(k) for k in f.keys()}
         idx, top, tail = t.get("idx"), t["top"], t.get("tail")
         if top.shape[0] != r.n_output or (idx is None) != (tail is None):
             raise RuntimeError(f"teacher cache file {path} does not match its rollout")
+        if (meta.get("teacher"), meta.get("top_k"), meta.get("passes")) != (
+                self.teacher, str(self.top_k), str(self.passes)):
+            raise RuntimeError(f"teacher cache file {path} was written for another teacher: {meta}")
         if idx is not None:
             idx = idx.to(torch.long)
-        return tuple(x if x is None or device is None else x.to(device) for x in (idx, top, tail))
+        out = tuple(x if x is None or device is None else x.to(device) for x in (idx, top, tail))
+        self.read_s += time.perf_counter() - t0
+        self.bytes_read += path.stat().st_size
+        return out
 
     def put(self, r: EncodedRollout, idx: Any, top: Any, tail: Any) -> None:
         import torch
         from safetensors.torch import save_file
 
+        t0 = time.perf_counter()
         tensors = {"top": top.detach().cpu().contiguous()}
         if idx is not None:
             tensors["idx"] = idx.detach().to("cpu", torch.int32).contiguous()
             tensors["tail"] = tail.detach().cpu().contiguous()
         path = self.path(r)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        save_file(tensors, str(tmp), metadata={"id": r.id, "teacher": self.teacher,
-                                               "top_k": str(self.top_k)})
+        save_file(tensors, str(tmp), metadata={"id": r.id, "teacher": self.teacher, "top_k": str(self.top_k),
+                                               "passes": str(self.passes), "format": str(self.FORMAT)})
         os.replace(tmp, path)
         self.written += 1
+        self.bytes_written += path.stat().st_size
+        self.write_s += time.perf_counter() - t0
 
     def stats(self) -> dict[str, Any]:
-        return {"dir": str(self.dir), "teacher": self.teacher, "top_k": self.top_k,
-                "hits": self.hits, "misses": self.misses, "written": self.written}
+        files = list(self.dir.glob("*.safetensors"))
+        looked = self.hits + self.misses
+        return {"dir": str(self.dir), "teacher": self.teacher, "top_k": self.top_k, "passes": self.passes,
+                "hits": self.hits, "misses": self.misses, "written": self.written,
+                "hit_rate": round(self.hits / looked, 6) if looked else None,
+                "bytes_read": self.bytes_read, "bytes_written": self.bytes_written,
+                "read_s": round(self.read_s, 3), "write_s": round(self.write_s, 3),
+                "dir_files": len(files), "dir_bytes": sum(f.stat().st_size for f in files),
+                "other_teachers": len(self.compatibility()["other_teachers"])}
 
 
 def _split_targets(batch: Sequence[EncodedRollout], targets: tuple) -> list[tuple]:
@@ -331,6 +425,24 @@ def _positions(batch: list[EncodedRollout], which: str, dev: Any):
     return torch.tensor(rows, device=dev), torch.tensor(cols, device=dev)
 
 
+def _padded(seqs: Sequence[Sequence[int]], dev: Any):
+    """(input ids, attention mask) of right-padded sequences."""
+    import torch
+
+    return (torch.tensor(pad_batch(seqs, PAD_TOKEN_ID), device=dev),
+            torch.tensor(pad_batch([[1] * len(s) for s in seqs], 0), device=dev))
+
+
+def _passes(model: Any) -> int | None:
+    """The loop pass count the model's forward runs with (Inkling 2: 3), None for a model without one."""
+    from rsi.train import loop_utils as lu
+
+    try:
+        return lu.get_passes(model)
+    except (TypeError, AttributeError):
+        return None
+
+
 def _forward_at(model: Any, seqs: list[tuple[int, ...]], rows: Any, cols: Any):
     import torch
 
@@ -340,14 +452,22 @@ def _forward_at(model: Any, seqs: list[tuple[int, ...]], rows: Any, cols: Any):
     return model(input_ids=ids, attention_mask=mask).logits[rows, cols]
 
 
+def _apply_at(model: Any, seqs: list[tuple[int, ...]], rows: Any, cols: Any, fn: Callable[..., Any],
+              extra: Sequence[Any] = (), *, head: str = "full", head_chunk: int | None = None):
+    """`fn(logits at (rows, cols), *extra)` of a padded batch; with the reference head this is
+    `fn(_forward_at(...), *extra)`, otherwise `rsi.train.heads.apply_at`."""
+    ids, mask = _padded(seqs, model.device)
+    return hd.apply_at(model, ids, mask, rows, cols, fn, extra=extra, head=head, head_chunk=head_chunk)
+
+
 def teacher_targets(model: Any, batch: list[EncodedRollout], *, top_k: int | None,
-                    frozen_teacher: bool, cache: TeacherCache | None = None):
+                    frozen_teacher: bool, cache: TeacherCache | None = None, head: str = "full",
+                    head_chunk: int | None = None):
     """Teacher pass (no grad): top-K log-probs at every rollout position.
 
-    With `cache`, a batch whose rollouts are all stored is read from disk and the
-    forward is skipped. Otherwise the forward runs exactly as without a cache, its
-    result is returned and the rollouts not yet stored are written. A stored value
-    is what the teacher computed the first time it saw the rollout, so training
+    With `cache`, the stored rollouts of the batch are read from disk and the teacher
+    forward runs on the others only (none: no forward); those are then written. A stored
+    value is what the teacher computed the first time it saw the rollout, so training
     with and without the cache is the same computation as long as the teacher
     forward of a rollout does not depend on its batch partners: always with
     `batch_size=1`; with larger batches the padded forward is equal in exact
@@ -355,21 +475,30 @@ def teacher_targets(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
     """
     import torch
 
+    stored: list[Any] = []
+    todo = list(batch)
     if cache is not None:
         if cache.top_k != top_k:
             raise ValueError(f"teacher cache was built for top_k={cache.top_k}, not {top_k}")
-        if all(cache.has(r) for r in batch):
-            cache.hits += len(batch)
-            return _cat_targets([cache.get(r, model.device) for r in batch])
-    rows, cols = _positions(batch, "teacher_pos", model.device)
+        stored = [cache.get(r, model.device) for r in batch]
+        todo = [r for r, s in zip(batch, stored) if s is None]
+        cache.hits += len(batch) - len(todo)
+        if not todo:
+            return _cat_targets(stored)
+    rows, cols = _positions(todo, "teacher_pos", model.device)
     with torch.no_grad(), rt.teacher_mode(model, frozen_teacher):
-        out = teacher_topk(_forward_at(model, [r.teacher_ids for r in batch], rows, cols), top_k)
-    if cache is not None:
-        cache.misses += len(batch)
-        for r, part in zip(batch, _split_targets(batch, out)):
+        out = _apply_at(model, [r.teacher_ids for r in todo], rows, cols, lambda z: teacher_topk(z, top_k),
+                        head=head, head_chunk=head_chunk)
+    if cache is None:
+        return out
+    cache.misses += len(todo)
+    parts = iter(_split_targets(todo, out))
+    for k, r in enumerate(batch):
+        if stored[k] is None:
+            stored[k] = next(parts)
             if not cache.has(r):
-                cache.put(r, *part)
-    return out
+                cache.put(r, *stored[k])
+    return out if len(todo) == len(batch) else _cat_targets(stored)
 
 
 def rollout_batch_weight(batch: Sequence[EncodedRollout]) -> float:
@@ -380,20 +509,22 @@ def rollout_batch_weight(batch: Sequence[EncodedRollout]) -> float:
 def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
                     frozen_teacher: bool = False, cache: TeacherCache | None = None,
                     divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA,
-                    denominator: float | None = None):
+                    denominator: float | None = None, head: str = "full", head_chunk: int | None = None):
     """Weighted divergence over the rollout tokens of one batch, Σ_i w_i Σ_t D_it divided by
     `denominator`, D the reverse KL or the JSD_β (`divergence`); None: by this batch's own
     Σ_i w_i T_i (its weighted token mean). Training passes 1 and lets `run_loop` divide by the
-    whole optimiser step's Σ w_i T_i (`rollout_batch_weight`).
+    whole optimiser step's Σ w_i T_i (`rollout_batch_weight`). `head` / `head_chunk`: where the
+    LM head runs, for the teacher and the student (`rsi.train.heads`).
     Returns (loss, input tokens, extras)."""
     import torch
 
     check_divergence(divergence, jsd_beta)
     idx, t_top, t_tail = teacher_targets(model, batch, top_k=top_k, frozen_teacher=frozen_teacher,
-                                         cache=cache)
+                                         cache=cache, head=head, head_chunk=head_chunk)
     rows, cols = _positions(batch, "student_pos", model.device)
-    s_logits = _forward_at(model, [r.student_ids for r in batch], rows, cols)
-    kl = divergence_from_teacher(s_logits, idx, t_top, t_tail, divergence=divergence, jsd_beta=jsd_beta)
+    kl = _apply_at(model, [r.student_ids for r in batch], rows, cols,
+                   lambda z, i, t, tl: divergence_from_teacher(z, i, t, tl, divergence=divergence, jsd_beta=jsd_beta),
+                   (idx, t_top, t_tail), head=head, head_chunk=head_chunk)
     w = torch.tensor([r.weight for r in batch], device=kl.device, dtype=torch.float32)[rows]
     loss = (kl * w).sum() / (w.sum().clamp_min(1e-8) if denominator is None else denominator)
     n_in = sum(len(r.student_ids) + len(r.teacher_ids) for r in batch)
@@ -403,26 +534,34 @@ def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
 def evaluate_divergences(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
                          frozen_teacher: bool = False, cache: TeacherCache | None = None,
                          divergences: Sequence[str] = ("reverse_kl",),
-                         jsd_beta: float = DEFAULT_JSD_BETA) -> dict[str, float]:
-    """Token-mean of each divergence over a whole rollout set, no gradients (unweighted),
-    all from one teacher and one student pass per rollout."""
+                         jsd_beta: float = DEFAULT_JSD_BETA, weights: Sequence[float] | None = None,
+                         head: str = "full", head_chunk: int | None = None) -> dict[str, float]:
+    """Token-mean of each divergence over a rollout set, no gradients (the rollouts' own `weight`
+    is not used), all from one teacher and one student pass per rollout. `weights`: a sample's
+    expansion weights (`rsi.train.data.stratified_sample`), giving Σ w_i Σ_t D_it / Σ w_i T_i."""
     import torch
 
     for d in divergences:
         check_divergence(d, jsd_beta)
+    if weights is not None and len(weights) != len(rollouts):
+        raise ValueError("weights and rollouts differ in length")
+
+    def per_div(z, i, t, tl):
+        return tuple(divergence_from_teacher(z, i, t, tl, divergence=d, jsd_beta=jsd_beta) for d in divergences)
+
     was_training = model.training
     model.eval()
     total, n = dict.fromkeys(divergences, 0.0), 0
     with torch.no_grad():
-        for r in rollouts:
-            idx, t_top, t_tail = teacher_targets(model, [r], top_k=top_k, frozen_teacher=frozen_teacher,
-                                                 cache=cache)
+        for k, r in enumerate(rollouts):
+            targets = teacher_targets(model, [r], top_k=top_k, frozen_teacher=frozen_teacher, cache=cache,
+                                      head=head, head_chunk=head_chunk)
             rows, cols = _positions([r], "student_pos", model.device)
-            s_logits = _forward_at(model, [r.student_ids], rows, cols)
-            for d in divergences:
-                v = divergence_from_teacher(s_logits, idx, t_top, t_tail, divergence=d, jsd_beta=jsd_beta)
-                total[d] += float(v.sum().item())
-            n += r.n_output
+            vals = _apply_at(model, [r.student_ids], rows, cols, per_div, targets, head=head, head_chunk=head_chunk)
+            w = 1.0 if weights is None else float(weights[k])
+            for d, v in zip(divergences, vals):
+                total[d] += float(v.sum().item()) if weights is None else w * float(v.sum().item())
+            n += r.n_output if weights is None else w * r.n_output
     model.train(was_training)
     return {d: v / max(1, n) for d, v in total.items()}
 
@@ -432,6 +571,55 @@ def evaluate_kl(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None
     """Token-mean reverse KL over a whole rollout set, no gradients (unweighted)."""
     return evaluate_divergences(model, rollouts, top_k=top_k, frozen_teacher=frozen_teacher,
                                 cache=cache)["reverse_kl"]
+
+
+# ---------------------------------------------------------------- the diagnostic sample, simulated
+
+def simulate_diagnostic(n_rollouts: int, sample_sizes: Sequence[int], *, rounds: int = 1000, seed: int = 0,
+                        spread: float = 0.3, effect_range: tuple[float, float] = (-0.3, 0.1),
+                        thresholds: Sequence[float] = (0.02, 0.05, 0.10), n_strata: int = 4) -> list[dict[str, Any]]:
+    """How often the diagnostic sample misjudges a round, on synthetic rounds (pure Python).
+
+    A round has `n_rollouts` rollouts with log-normal lengths (median 1,500 tokens, σ 0.8) and a
+    per-token KL before the round drawn from Gamma(2, 0.1) (mean 0.2 nats); the round multiplies
+    each rollout's KL by exp(e + `spread`·z), z standard normal, with the round's true log-effect e
+    uniform in `effect_range` (between a 26% fall and an 11% rise). The full set's judgement is
+    the direction of its token-mean change; a sample of size n (`stratified_sample` with the
+    round's seed, the same rollouts before and after) judges by its weighted token means.
+    Misjudged: the two directions differ. Per sample size: the misjudged share of all rounds and of
+    the rounds whose full-set change is at least each threshold in size (`misjudged_ge_<t>`, None
+    without such rounds), and the mean absolute error of the relative change in percentage points."""
+    rng = random.Random(seed)
+    acc = {n: {"all": [0, 0], **{t: [0, 0] for t in thresholds}, "err": 0.0} for n in sample_sizes}
+    for k in range(rounds):
+        lengths = [max(8, int(rng.lognormvariate(math.log(1500), 0.8))) for _ in range(n_rollouts)]
+        before = [n * rng.gammavariate(2.0, 0.1) for n in lengths]
+        effect = rng.uniform(*effect_range)
+        after = [b * math.exp(effect + spread * rng.gauss(0.0, 1.0)) for b in before]
+        full = math.fsum(after) / math.fsum(before) - 1.0
+        for n in sample_sizes:
+            idx, w = stratified_sample(lengths, n, seed=seed * 1_000_003 + k, n_strata=n_strata)
+            est = (math.fsum(wi * after[i] for i, wi in zip(idx, w))
+                   / math.fsum(wi * before[i] for i, wi in zip(idx, w)) - 1.0)
+            wrong = (est < 0) != (full < 0)
+            a = acc[n]
+            a["all"][0] += wrong
+            a["all"][1] += 1
+            for t in thresholds:
+                if abs(full) >= t:
+                    a[t][0] += wrong
+                    a[t][1] += 1
+            a["err"] += abs(est - full)
+    out = []
+    for n in sample_sizes:
+        a = acc[n]
+        row: dict[str, Any] = {"sample": min(n, n_rollouts), "rollouts": n_rollouts, "rounds": rounds,
+                               "misjudged": round(a["all"][0] / a["all"][1], 4)}
+        for t in thresholds:
+            row[f"misjudged_ge_{t:g}"] = round(a[t][0] / a[t][1], 4) if a[t][1] else None
+        row["mean_abs_error_pp"] = round(100 * a["err"] / rounds, 3)
+        out.append(row)
+    return out
 
 
 def _teacher_probe(model: Any, r: EncodedRollout, frozen_teacher: bool):
@@ -455,6 +643,10 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
                init_adapter: str | Path | None = None, teacher_adapter: str | Path | None = None,
                gc_keep_layers: str | int | None = 0, eval_kl: bool = True,
                teacher_cache_dir: str | Path | None = None,
+               eval_rollouts: int | None = DEFAULT_EVAL_ROLLOUTS, eval_every: int | None = None,
+               lora_modules: Sequence[str] | None = None, lora_layers: Sequence[int] | None = None,
+               gradient_checkpointing: str | bool = "unsloth", head: str = "full",
+               head_chunk: int | None = None, reuse_base: bool = False,
                log: Callable[[str], None] = print) -> dict[str, Any]:
     """One OPSD round: `steps` optimiser steps on a fixed rollout set, then save
     `out_dir/adapter` + `out_dir/metrics.json`. 200 steps is one round of the plan's
@@ -468,29 +660,43 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     `train_sft` (0 = lowest VRAM; None = Unsloth's default, which fills free VRAM).
     `teacher_cache_dir` keeps the teacher targets of every rollout in that directory
     (`TeacherCache`) and reuses them, in this run and in later runs with the same
-    base name, teacher adapter and `top_k`; it needs a `top_k`. The targets do not
-    depend on the divergence, so one cache serves both.
+    base snapshot, teacher adapter, pass count and `top_k`; it needs a `top_k`. The targets do
+    not depend on the divergence, so one cache serves both.
     `divergence`: the per-token loss, "reverse_kl" (KL(student ‖ teacher)) or "jsd"
     (JSD_β with β = `jsd_beta`, 0 < β < 1). `eval_kl_*` is the reverse KL either way, so
     runs with different divergences stay comparable; a JSD run adds `eval_jsd_*`.
+    The diagnostic (`eval_kl`) is measured on a fixed sample of `eval_rollouts` rollouts
+    stratified by length (`rsi.train.data.stratified_sample`, weighted back to the token mean of
+    the set; None or a larger number: all rollouts), before and after the round and, with
+    `eval_every`, after every that many optimiser steps (`eval_kl` in the loss curve). It is not
+    part of the loss. `lora_modules`, `lora_layers`, `gradient_checkpointing`, `reuse_base`: as in
+    `rsi.train._runtime.load_model`; `head` / `head_chunk`: where the LM head runs
+    (`rsi.train.heads`, verified against the reference on the first rollout).
     Returns the metrics dict.
     """
     t_wall = time.perf_counter()
     config = {k: v for k, v in locals().items() if k not in ("log", "t_wall")}
     check_divergence(divergence, jsd_beta, training=True)
+    hd.check_head(head, head_chunk)
     if teacher_cache_dir is not None and top_k is None:
         raise ValueError("teacher_cache_dir needs top_k: full-vocabulary targets are not cached")
+    if eval_rollouts is not None and eval_rollouts < 1:
+        raise ValueError("eval_rollouts must be >= 1 or None")
+    if eval_every is not None and eval_every < 1:
+        raise ValueError("eval_every must be >= 1 or None")
     rollouts = load_rollouts(rollouts_path)
     model, tok, info = rt.load_model(base, max_seq_len=max_seq_len, rank=rank, alpha=alpha,
                                      attention_only=attention_only, seed=seed,
-                                     init_adapter=init_adapter, gc_keep_layers=gc_keep_layers)
+                                     init_adapter=init_adapter, gc_keep_layers=gc_keep_layers,
+                                     **rt.lora_options(lora_modules, lora_layers, gradient_checkpointing,
+                                                       reuse_base))
     frozen = teacher_adapter is not None
     if frozen:
         rt.add_frozen_teacher(model, teacher_adapter)
     cache = None
     if teacher_cache_dir is not None:
-        weights = f"adapter:{rt.tensors_sha256(teacher_adapter)}" if frozen else "base"
-        cache = TeacherCache(teacher_cache_dir, teacher=f"{base}|{weights}", top_k=top_k)
+        cache = TeacherCache(teacher_cache_dir, teacher=teacher_identity(base, teacher_adapter), top_k=top_k,
+                             passes=_passes(model))
     check = check_against_template(tok, rollouts)
     if not check.ok:
         raise RuntimeError(f"rollout prompts differ from the chat template: {check.mismatches[:3]}")
@@ -508,32 +714,54 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         f"longest input {max(lengths)} tokens, teacher = "
         f"{'frozen adapter' if frozen else 'base (adapter disabled)'}, loss = "
         f"{f'JSD (beta {jsd_beta})' if jsd else 'reverse KL'}")
+    head_kw = {"head": head, "head_chunk": head_chunk}
+    extra: dict[str, Any] = {}
+    if not hd.is_reference(head, head_chunk):
+        first = encoded[0]
+        rows, cols = _positions([first], "student_pos", model.device)
+        extra["head_check"] = hd.verify_head(
+            model, *_padded([first.student_ids], model.device), rows, cols, **head_kw)
+    diag_idx, diag_w = stratified_sample([r.n_output for r in encoded], eval_rollouts, seed=seed,
+                                         keys=[r.id for r in encoded])
+    diag = [encoded[i] for i in diag_idx]
+    diag_weights = None if len(diag) == len(encoded) else diag_w
 
     def evaluate():
         if not eval_kl:
             return {}
-        return evaluate_divergences(model, encoded, top_k=top_k, frozen_teacher=frozen, cache=cache,
+        return evaluate_divergences(model, diag, top_k=top_k, frozen_teacher=frozen, cache=cache,
                                     divergences=("reverse_kl", "jsd") if jsd else ("reverse_kl",),
-                                    jsd_beta=jsd_beta)
+                                    jsd_beta=jsd_beta, weights=diag_weights, **head_kw)
+
+    n_steps = len(rt.step_groups(len(micro), grad_accum))
+
+    def every(n: int) -> dict | None:
+        if not (eval_kl and eval_every) or n % eval_every or n == n_steps:
+            return None  # (the last step is measured by `after`)
+        res = evaluate()
+        return {"eval_kl": round(res["reverse_kl"], 6), **({"eval_jsd": round(res["jsd"], 6)} if jsd else {})}
 
     probe_before = _teacher_probe(model, encoded[0], frozen)
     before = evaluate()
     rt.seed_everything(seed)
     loop = rt.run_loop(
         model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen, cache=cache,
-                                                divergence=divergence, jsd_beta=jsd_beta, denominator=1.0),
+                                                divergence=divergence, jsd_beta=jsd_beta, denominator=1.0,
+                                                **head_kw),
         lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
-        weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=rollout_batch_weight, log=log)
+        weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=rollout_batch_weight, log=log,
+        **({"after_step": every} if eval_kl and eval_every else {}))
     after = evaluate()
     drift = float((_teacher_probe(model, encoded[0], frozen) - probe_before).abs().max())
     saved = rt.save_adapter(model, out_dir)
     metrics = {
-        "kind": "opsd", "config": config, "seed": seed, **info, **saved,
+        "kind": "opsd", "config": config, "seed": seed, **info, **saved, **extra,
         "teacher": "frozen_adapter" if frozen else "base",
         "divergence": divergence, "jsd_beta": jsd_beta if jsd else None,
         "n_rollouts": len(encoded), "n_dropped_too_long": n_dropped,
         "max_len_tokens": max(lengths), "rollout_tokens": sum(r.n_output for r in encoded),
         "template_check": check.n_checked,
+        "eval_rollouts": len(diag) if eval_kl else 0, "eval_tokens": sum(r.n_output for r in diag) if eval_kl else 0,
         "eval_kl_before": before.get("reverse_kl"), "eval_kl_after": after.get("reverse_kl"),
         **({"eval_jsd_before": before.get("jsd"), "eval_jsd_after": after.get("jsd")} if jsd else {}),
         "teacher_drift_max_abs_logit": drift,

@@ -610,8 +610,8 @@ def test_opsd_loss_of_an_episode_is_taken_at_its_model_turns_on_both_sides(tmp_p
     # the tool result between the two model turns is never a predicted token: its positions are skipped
     gaps = [b - a for a, b in zip(e.student_pos, e.student_pos[1:])]
     assert max(gaps) == len(_small_encode('<|message_tool|>read_file<|content_text|>x\ny<|end_message|>')) + 1
-    # the teacher cache tells apart two episodes that differ only in where the model's tokens are, and keeps
-    # the file names of single replies (stored before positions were part of the name)
+    # the teacher cache tells apart two episodes that differ only in where the model's tokens are; the key
+    # holds the format, the teacher, the pass count, K, the teacher's input tokens and the positions read
     cache = TeacherCache(tmp_path, teacher="t", top_k=4)
     a = D.EncodedRollout((1, 2, 3, 4, 5), (1, 2, 3, 4, 5), 2, 2, (3, 5), student_positions=(1, 3),
                          teacher_positions=(1, 3))
@@ -619,5 +619,147 @@ def test_opsd_loss_of_an_episode_is_taken_at_its_model_turns_on_both_sides(tmp_p
                          teacher_positions=(1, 2))
     assert cache.path(a) != cache.path(b)
     single = _batch()[0]
-    key = json.dumps([TeacherCache.FORMAT, "t", 4, single.n_teacher_prompt, single.n_output, list(single.teacher_ids)])
+    key = json.dumps([2, "t", None, 4, single.n_teacher_prompt, single.n_output, list(single.teacher_ids),
+                      list(single.teacher_pos)])
+    assert TeacherCache.FORMAT == 2 and cache.key(single) == key
     assert cache.path(single).name == hashlib.sha256(key.encode()).hexdigest() + ".safetensors"
+
+
+# ---------------------------------------------------------------- teacher cache: keys, compatibility, partial hits
+
+def test_teacher_cache_keys_manifest_and_compatibility(tmp_path):
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import TeacherCache, base_fingerprint, teacher_identity, teacher_topk
+
+    r = _batch()[0]
+    base = TeacherCache(tmp_path / "c", teacher="m@rev:1|base", top_k=4, passes=3)
+    # every input of the targets is in the key: teacher weights, pass count, K, tokens, positions
+    for other in (TeacherCache(tmp_path / "c", teacher="m@rev:2|base", top_k=4, passes=3),
+                  TeacherCache(tmp_path / "c", teacher="m@rev:1|adapter:ab", top_k=4, passes=3),
+                  TeacherCache(tmp_path / "c", teacher="m@rev:1|base", top_k=4, passes=1),
+                  TeacherCache(tmp_path / "c", teacher="m@rev:1|base", top_k=5, passes=3)):
+        assert other.path(r) != base.path(r)
+    moved = D.EncodedRollout(r.student_ids, r.teacher_ids, r.n_student_prompt, r.n_teacher_prompt, r.output_ids,
+                             teacher_positions=tuple(p + 0 for p in r.teacher_pos[:-1]) + (r.teacher_pos[-1] - 1,))
+    assert base.path(moved) != base.path(r)
+    # the manifest lists every teacher written into the directory; a generation sees the others' entries
+    assert len(base.compatibility()["other_teachers"]) == 4
+    later = TeacherCache(tmp_path / "c", teacher="m@rev:1|base", top_k=4, passes=3)
+    assert later.compatibility() == base.compatibility()
+    man = json.loads((tmp_path / "c" / "manifest.json").read_text())
+    assert man["format"] == 2 and len(man["teachers"]) == 5
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "manifest.json").write_text(json.dumps({"format": 1, "teachers": []}))
+    with pytest.raises(ValueError, match="format"):
+        TeacherCache(tmp_path / "old", teacher="t", top_k=4)
+    # a file read back under another teacher's name is an error, not a hit
+    idx, top, tail = teacher_topk(torch.randn(r.n_output, VOCAB), 4)
+    base.put(r, idx, top, tail)
+    impostor = TeacherCache(tmp_path / "c", teacher="m@rev:1|base", top_k=4, passes=2)
+    impostor.path(r).write_bytes(base.path(r).read_bytes())
+    with pytest.raises(RuntimeError, match="another teacher"):
+        impostor.get(r)
+    got = base.get(r)
+    assert torch.equal(got[1], top) and base.bytes_read == base.bytes_written > 0 and base.read_s >= 0
+
+    # base identity: a local directory by its weight files, a hub id by its cached snapshot
+    d = tmp_path / "base"
+    d.mkdir()
+    (d / "config.json").write_text("{}")
+    (d / "model.safetensors").write_bytes(b"x" * 10)
+    fp = base_fingerprint(str(d))
+    assert fp.startswith("dir:") and base_fingerprint(str(d)) == fp
+    (d / "model.safetensors").write_bytes(b"x" * 11)
+    assert base_fingerprint(str(d)) != fp
+    assert base_fingerprint("no-such-org/no-such-model-for-rsi-tests") == "unresolved"
+    assert teacher_identity("no-such-org/no-such-model-for-rsi-tests", None) == \
+        "no-such-org/no-such-model-for-rsi-tests@unresolved|base"
+
+
+def test_a_partial_cache_hit_runs_the_teacher_on_the_missing_rollouts_only(tmp_path):
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import TeacherCache, opsd_batch_loss, teacher_targets
+
+    model = _adapter_lm(torch)
+    shapes = []
+    forward = model.forward
+
+    def spy(input_ids, attention_mask=None):
+        shapes.append(("student" if model.enabled else "teacher", tuple(input_ids.shape)))
+        return forward(input_ids, attention_mask)
+
+    model.forward = spy
+    a, b = _batch()
+    c = _rollout([5], [5, 6, 7], [9, 8], "c")
+    cache = TeacherCache(tmp_path, teacher="t", top_k=6)
+    with torch.no_grad():
+        teacher_targets(model, [a], top_k=6, frozen_teacher=False, cache=cache)
+        teacher_targets(model, [c], top_k=6, frozen_teacher=False, cache=cache)
+        shapes.clear()
+        got = teacher_targets(model, [a, b, c], top_k=6, frozen_teacher=False, cache=cache)
+        assert shapes == [("teacher", (1, len(b.teacher_ids)))]  # b alone, not the batch of three
+        want = teacher_targets(model, [a, b, c], top_k=6, frozen_teacher=False)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and torch.allclose(x.float(), y.float(), atol=1e-6)
+    st = cache.stats()
+    assert (st["hits"], st["misses"], st["written"], st["dir_files"]) == (2, 3, 3, 3)
+    assert st["hit_rate"] == pytest.approx(0.4)
+    shapes.clear()
+    loss, _, _ = opsd_batch_loss(model, [a, b, c], top_k=6, cache=cache)  # all stored now: no teacher at all
+    assert [m for m, _ in shapes] == ["student"]
+    assert torch.allclose(loss, opsd_batch_loss(model, [a, b, c], top_k=6)[0], atol=1e-6)
+
+
+# ---------------------------------------------------------------- the diagnostic sample and interval
+
+def test_simulated_misjudgement_of_the_diagnostic_sample_falls_with_its_size():
+    from rsi.train.opsd import simulate_diagnostic
+
+    rows = simulate_diagnostic(200, [8, 32, 128, 500], rounds=300, seed=1)
+    assert [r["sample"] for r in rows] == [8, 32, 128, 200]
+    miss = [r["misjudged"] for r in rows]
+    err = [r["mean_abs_error_pp"] for r in rows]
+    assert miss == sorted(miss, reverse=True) and err == sorted(err, reverse=True)
+    assert miss[-1] == 0.0 and err[-1] == 0.0  # the whole set judges itself
+    by_size = rows[2]
+    # a large change is judged right far more often than a small one
+    assert by_size["misjudged_ge_0.1"] <= by_size["misjudged_ge_0.02"] <= by_size["misjudged"]
+    assert by_size["misjudged_ge_0.05"] < 0.05
+    assert set(rows[0]) == {"sample", "rollouts", "rounds", "misjudged", "misjudged_ge_0.02", "misjudged_ge_0.05",
+                            "misjudged_ge_0.1", "mean_abs_error_pp"}
+
+
+def test_train_opsd_measures_the_diagnostic_on_a_fixed_sample_at_an_interval(no_gpu, monkeypatch, tmp_path):
+    torch = no_gpu
+    from rsi.train import opsd
+
+    models = []
+    _fake_runtime(monkeypatch, torch, models)
+    monkeypatch.setattr(opsd, "check_against_template", lambda tok, exs: D.TemplateCheck(n_checked=len(exs)))
+    answers = ["42", "41", "forty-two", "7", "6*7=42", "x" * 30]
+    rows = [{"id": f"r{i}", "messages": MSGS, "answer": ans, "reasoning_effort": "medium",
+             "teacher_messages": [{"role": "user", "content": "The answer is 42.\n\n" + MSGS[0]["content"]}]}
+            for i, ans in enumerate(answers)]
+    f = tmp_path / "rollouts.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    kw = {"steps": 5, "lr": 0.02, "top_k": 8, "seed": 1, "warmup_steps": 0, "log": lambda s: None}
+
+    full = opsd.train_opsd(f, tmp_path / "full", eval_rollouts=None, **kw)
+    assert full["eval_rollouts"] == 6 and models[-1].calls.count("teacher") == 2 + 6 + 5 + 6
+    sampled = opsd.train_opsd(f, tmp_path / "sampled", eval_rollouts=3, eval_every=2, **kw)
+    # drift probes, 3 before, 5 steps, 3 after steps 2 and 4 each, 3 after the round
+    assert models[-1].calls.count("teacher") == 2 + 3 + 5 + 3 * 2 + 3
+    assert sampled["eval_rollouts"] == 3 and sampled["eval_tokens"] < full["eval_tokens"]
+    assert [c["step"] for c in sampled["loss_curve"] if "eval_kl" in c] == [2, 4]
+    # the diagnostic is not part of the training: the same adapter and losses
+    assert sampled["adapter_sha256"] == full["adapter_sha256"]
+    assert [c["loss"] for c in sampled["loss_curve"]] == [c["loss"] for c in full["loss_curve"]]
+    assert sampled["eval_kl_after"] < sampled["eval_kl_before"]
+    # the default sample covers rounds of up to 64 rollouts whole: unchanged from before
+    default = opsd.train_opsd(f, tmp_path / "default", **kw)
+    assert (default["eval_kl_before"], default["eval_kl_after"]) == (full["eval_kl_before"], full["eval_kl_after"])
+    assert default["config"]["eval_rollouts"] == opsd.DEFAULT_EVAL_ROLLOUTS == 64
+    monkeypatch.setattr(rt, "load_model", lambda *a, **k: pytest.fail("the model must not be loaded"))
+    for bad in ({"eval_rollouts": 0}, {"eval_every": 0}, {"head": "rows"}, {"head_chunk": 0}):
+        with pytest.raises(ValueError):
+            opsd.train_opsd(f, tmp_path / "x", **(kw | bad))

@@ -67,6 +67,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi.train import _runtime as rt
+from rsi.train import heads as hd
 from rsi.train import loop_utils as lu
 from rsi.train.data import (
     EOS_TOKEN_ID,
@@ -243,6 +244,23 @@ def _logits_at(model: Any, seqs: Sequence[Sequence[int]], rows: Any, cols: Any, 
         return model(input_ids=ids, attention_mask=mask).logits[rows, cols]
 
 
+def _apply_at(model: Any, seqs: Sequence[Sequence[int]], rows: Any, cols: Any, passes: int,
+              fn: Callable[..., Any], extra: Sequence[Any] = (), *, head: str = "full",
+              head_chunk: int | None = None):
+    """`fn(logits at (rows, cols) at `passes` passes, *extra)`; the reference head is
+    `fn(_logits_at(...), *extra)`, the others go through `rsi.train.heads.apply_at` (the head of a
+    chunk is recomputed outside the pass-count context: it does not depend on the pass count)."""
+    import torch
+
+    if hd.is_reference(head, head_chunk):
+        return fn(_logits_at(model, seqs, rows, cols, passes), *extra)
+    dev = model.device
+    ids = torch.tensor(pad_batch(seqs, PAD_TOKEN_ID), device=dev)
+    mask = torch.tensor(pad_batch([[1] * len(s) for s in seqs], 0), device=dev)
+    with lu.loop_passes(model, passes):
+        return hd.apply_at(model, ids, mask, rows, cols, fn, extra=extra, head=head, head_chunk=head_chunk)
+
+
 @contextmanager
 def teacher_weights(model: Any, kind: str) -> Iterator[None]:
     """Weights of the teacher forward: adapter disabled ("base"), the frozen teacher
@@ -287,7 +305,7 @@ def sync_snapshot_teacher(model: Any) -> int:
 
 def teacher_targets(model: Any, batch: Sequence[EncodedRollout], *, teacher_passes: int,
                     teacher: str = "base", top_k: int | None = DEFAULT_TOP_K,
-                    cache: dict[int, tuple] | None = None):
+                    cache: dict[int, tuple] | None = None, head: str = "full", head_chunk: int | None = None):
     """Teacher forward (no grad) at `teacher_passes`: the `teacher_topk` triple for all
     rollout positions of the batch. With `cache` (keyed by `id(rollout)`, valid while
     the teacher weights are fixed) each rollout is scored once, alone, and kept on CPU
@@ -300,8 +318,8 @@ def teacher_targets(model: Any, batch: Sequence[EncodedRollout], *, teacher_pass
     def score(rs):
         rows, cols = _positions(rs, "teacher_pos", dev)
         with torch.no_grad(), teacher_weights(model, teacher):
-            return teacher_topk(_logits_at(model, [r.teacher_ids for r in rs], rows, cols, teacher_passes),
-                                top_k)
+            return _apply_at(model, [r.teacher_ids for r in rs], rows, cols, teacher_passes,
+                             lambda z: teacher_topk(z, top_k), head=head, head_chunk=head_chunk)
 
     if cache is None or top_k is None or teacher == "live":
         return score(list(batch))
@@ -319,19 +337,20 @@ def teacher_targets(model: Any, batch: Sequence[EncodedRollout], *, teacher_pass
 def loop_sd_batch_loss(model: Any, batch: Sequence[EncodedRollout], *, student_passes: int = 1,
                        teacher_passes: int = 3, teacher: str = "base",
                        top_k: int | None = DEFAULT_TOP_K, cache: dict[int, tuple] | None = None,
-                       denominator: float | None = None):
+                       denominator: float | None = None, head: str = "full", head_chunk: int | None = None):
     """Weighted KL(student at `student_passes` ‖ teacher at `teacher_passes`) over the rollout
     tokens of one batch, Σ_i w_i Σ_t KL_it divided by `denominator`; None: by this batch's own
     Σ_i w_i T_i (its weighted token mean). Training passes 1 and lets `run_loop` divide by the
-    whole optimiser step's Σ w_i T_i (`rsi.train.opsd.rollout_batch_weight`).
+    whole optimiser step's Σ w_i T_i (`rsi.train.opsd.rollout_batch_weight`). `head` /
+    `head_chunk`: where the LM head runs (`rsi.train.heads`).
     Returns (loss, input tokens, extras)."""
     import torch
 
     idx, t_top, t_tail = teacher_targets(model, batch, teacher_passes=teacher_passes, teacher=teacher,
-                                         top_k=top_k, cache=cache)
+                                         top_k=top_k, cache=cache, head=head, head_chunk=head_chunk)
     rows, cols = _positions(batch, "student_pos", model.device)
-    s_logits = _logits_at(model, [r.student_ids for r in batch], rows, cols, student_passes)
-    kl = kl_from_teacher(s_logits, idx, t_top, t_tail)
+    kl = _apply_at(model, [r.student_ids for r in batch], rows, cols, student_passes, kl_from_teacher,
+                   (idx, t_top, t_tail), head=head, head_chunk=head_chunk)
     w = torch.tensor([r.weight for r in batch], device=kl.device, dtype=torch.float32)[rows]
     loss = (kl * w).sum() / (w.sum().clamp_min(1e-8) if denominator is None else denominator)
     return loss, sum(len(r.student_ids) for r in batch), {}
@@ -339,12 +358,16 @@ def loop_sd_batch_loss(model: Any, batch: Sequence[EncodedRollout], *, student_p
 
 def evaluate_loop_kl(model: Any, rollouts: Sequence[EncodedRollout], *, student_passes: int = 1,
                      teacher_passes: int = 3, teacher: str = "base", student: str = "adapter",
-                     top_k: int | None = DEFAULT_TOP_K) -> dict[str, Any]:
+                     top_k: int | None = DEFAULT_TOP_K, head: str = "full",
+                     head_chunk: int | None = None) -> dict[str, Any]:
     """Token-mean KL(student ‖ teacher) and top-1 agreement over a rollout set, no
     gradients, unweighted. `student="adapter"` uses the current adapter,
     `student="base"` disables it (the untrained student at `student_passes`).
     `per_rollout` holds each rollout's own token-mean KL, in input order."""
     import torch
+
+    def kl_and_best(z, i, t, tl):
+        return kl_from_teacher(z, i, t, tl), z.argmax(-1)
 
     was_training = model.training
     model.eval()
@@ -354,15 +377,16 @@ def evaluate_loop_kl(model: Any, rollouts: Sequence[EncodedRollout], *, student_
         with torch.no_grad():
             for r in rollouts:
                 idx, t_top, t_tail = teacher_targets(model, [r], teacher_passes=teacher_passes,
-                                                     teacher=teacher, top_k=top_k)
+                                                     teacher=teacher, top_k=top_k, head=head, head_chunk=head_chunk)
                 rows, cols = _positions([r], "student_pos", model.device)
                 with teacher_weights(model, "base" if student == "base" else "live"):
-                    s = _logits_at(model, [r.student_ids], rows, cols, student_passes)
-                kl_r = float(kl_from_teacher(s, idx, t_top, t_tail).sum())
+                    kl_v, s_best = _apply_at(model, [r.student_ids], rows, cols, student_passes, kl_and_best,
+                                             (idx, t_top, t_tail), head=head, head_chunk=head_chunk)
+                kl_r = float(kl_v.sum())
                 kl_sum += kl_r
                 per.append(kl_r / max(1, r.n_output))
                 t_best = t_top.argmax(-1) if idx is None else idx[:, 0]
-                agree += int((s.argmax(-1) == t_best).sum())
+                agree += int((s_best == t_best).sum())
                 n += r.n_output
     finally:
         model.train(was_training)
@@ -530,7 +554,10 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
                   samples_per_prompt: int = 1, gen_batch_rows: int = 16, regenerate: bool = False,
                   cache_teacher: bool = True,
                   allow_privileged: bool = False, gc_keep_layers: str | int | None = 0,
-                  n_reference: int = 8, log: Callable[[str], None] = print) -> dict[str, Any]:
+                  n_reference: int = 8, lora_modules: Sequence[str] | None = None,
+                  lora_layers: Sequence[int] | None = None, gradient_checkpointing: str | bool = "unsloth",
+                  head: str = "full", head_chunk: int | None = None,
+                  log: Callable[[str], None] = print) -> dict[str, Any]:
     """Loop self-distillation of an attention-only LoRA adapter; writes
     `out_dir/adapter`, `out_dir/metrics.json`, `out_dir/serve_reference.json`, the
     rollouts it trained and evaluated on (`rollouts_round_K.jsonl`,
@@ -551,11 +578,15 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
     `teacher`: "base" | "snapshot" | "live" (see the module docstring).
     `teacher_adapter`: with "snapshot", the frozen adapter of round 1 (default: the
     student's start, i.e. `init_adapter` or the base model). `steps=0` only evaluates.
-    `gc_keep_layers` as in `train_sft` (0 = lowest VRAM). Returns the metrics dict.
+    `gc_keep_layers` as in `train_sft` (0 = lowest VRAM). The rounds share one loaded base (no
+    reload per round; `load_s` is that one load). `lora_modules`, `lora_layers`,
+    `gradient_checkpointing`: as in `rsi.train._runtime.load_model`; `head` / `head_chunk`: where
+    the LM head runs (`rsi.train.heads`). Returns the metrics dict.
     """
     t_wall = time.perf_counter()
     config = {k: v for k, v in locals().items() if k not in ("log", "t_wall")}
     check_setup(student_passes, teacher_passes, teacher, rounds, steps, top_k)
+    hd.check_head(head, head_chunk)
     if teacher_adapter is not None and teacher != "snapshot":
         raise ValueError("teacher_adapter needs teacher='snapshot'")
     if steps == 0 and rounds != 1:
@@ -573,9 +604,11 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
 
     model, tok, info = rt.load_model(base, max_seq_len=max_seq_len, rank=rank, alpha=alpha,
                                      attention_only=True, seed=seed, init_adapter=init_adapter,
-                                     gc_keep_layers=gc_keep_layers)
+                                     gc_keep_layers=gc_keep_layers,
+                                     **rt.lora_options(lora_modules, lora_layers, gradient_checkpointing))
     info["loop"] = lu.loop_info(model)
     default_passes = lu.get_passes(model)
+    head_kw = {} if hd.is_reference(head, head_chunk) else {"head": head, "head_chunk": head_chunk}
     if teacher == "snapshot":
         attach_snapshot_teacher(model)
         if teacher_adapter is not None:
@@ -615,12 +648,12 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
     def heldout_eval() -> dict[str, Any] | None:
         if not held:
             return None
-        kw = {"student_passes": student_passes, "teacher_passes": teacher_passes, "top_k": top_k}
+        kw = {"student_passes": student_passes, "teacher_passes": teacher_passes, "top_k": top_k, **head_kw}
         res = {"to_base_teacher": evaluate_loop_kl(model, held, teacher="base", **kw),
                # how far the adapter moved the teacher_passes model itself
                "kl_teacher_adapter_to_base": evaluate_loop_kl(
                    model, held, student_passes=teacher_passes, teacher_passes=teacher_passes,
-                   teacher="base", top_k=top_k)["kl"]}
+                   teacher="base", top_k=top_k, **head_kw)["kl"]}
         if teacher != "base":
             res["to_training_teacher"] = evaluate_loop_kl(model, held, teacher=teacher, **kw)
         return res
@@ -641,7 +674,7 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
     if held:
         untrained = evaluate_loop_kl(model, held, student="base", teacher="base",
                                      student_passes=student_passes, teacher_passes=teacher_passes,
-                                     top_k=top_k)
+                                     top_k=top_k, **head_kw)
     eval_before = heldout_eval()
     if eval_before:
         log(f"held-out before: KL to base {teacher_passes}-pass teacher "
@@ -682,7 +715,7 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
             model, micro,
             lambda b, cache=cache: loop_sd_batch_loss(
                 model, b, student_passes=student_passes, teacher_passes=teacher_passes,
-                teacher=teacher, top_k=top_k, cache=cache, denominator=1.0),
+                teacher=teacher, top_k=top_k, cache=cache, denominator=1.0, **head_kw),
             lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
             weight_decay=weight_decay, max_grad_norm=max_grad_norm, norm_fn=rollout_batch_weight, log=log)
         for c in loop["curve"]:

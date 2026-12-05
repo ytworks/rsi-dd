@@ -919,3 +919,36 @@ def test_every_turn_of_the_tool_loop_saw_its_training_tokens():
         assert len(starts) == len(seen), name
         for k, want in enumerate(seen):
             assert ids[:starts[k]] == want, f"{name}: turn {k} was sampled after other tokens"
+
+
+# ---------------------------------------------------------------- the diagnostic sample
+
+def test_stratified_sample_is_fixed_covers_every_length_and_weights_back_to_the_set():
+    import random
+
+    rng = random.Random(3)
+    sizes = [rng.randint(5, 6000) for _ in range(250)]
+    keys = [f"roll-{i}" for i in range(250)]
+    idx, w = D.stratified_sample(sizes, 40, seed=7, keys=keys)
+    assert len(idx) == 40 == len(w) and idx == sorted(set(idx))
+    assert sum(w) == pytest.approx(250)  # every stratum weighted back to its count
+    assert D.stratified_sample(sizes, 40, seed=7, keys=keys) == (idx, w)  # fixed
+    assert D.stratified_sample(sizes, 40, seed=8, keys=keys)[0] != idx
+    # every quarter of the lengths is drawn from, the long ones (most of the tokens) the most
+    order = sorted(range(250), key=lambda i: (sizes[i], keys[i]))
+    quarter = {i: q * 4 // 250 for q, i in enumerate(order)}
+    drawn = [sum(quarter[i] == q for i in idx) for q in range(4)]
+    assert min(drawn) >= 1 and drawn[3] == max(drawn)
+    # by key, the draw does not depend on the order of the input
+    perm = list(range(250))
+    rng.shuffle(perm)
+    idx2, _ = D.stratified_sample([sizes[i] for i in perm], 40, seed=7, keys=[keys[i] for i in perm])
+    assert sorted(keys[perm[j]] for j in idx2) == sorted(keys[i] for i in idx)
+    # the whole set when it is not larger than the sample
+    assert D.stratified_sample(sizes[:30], 40, seed=7) == (list(range(30)), [1.0] * 30)
+    assert D.stratified_sample(sizes, None, seed=7) == (list(range(250)), [1.0] * 250)
+    # fewer draws than strata, and duplicate keys (then the index is the key)
+    small, w_small = D.stratified_sample(sizes, 2, seed=1, keys=["same"] * 250)
+    assert len(small) == 2 and sum(w_small) == pytest.approx(250)
+    with pytest.raises(ValueError):
+        D.stratified_sample(sizes, 0, seed=1)

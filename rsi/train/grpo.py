@@ -11,7 +11,11 @@ that round. For a task q with rollouts o_1..o_G and rewards R_1..R_G:
 - π_old is the policy at the START of the round (base + `init_adapter`). Its token
   log-probabilities are computed once, without gradients, and cached. They are
   the model's own log-probabilities at temperature 1, the serving default; the
-  rollouts must be sampled that way.
+  rollouts must be sampled that way. The micro-batches of the round are fixed by the
+  seed first (they depend on the lengths only), and π_old is computed for the rollouts
+  they use, once each (`old_logps="used"`, the default): a rollout no micro-batch
+  reaches is never in the loss, so leaving it out changes no update. `old_logps="all"`
+  scores every rollout, as before, for the cost comparison.
 - DAPO: decoupled clip range with a wider upper bound (ε_low 0.2, ε_high 0.28);
   no KL penalty; the loss is the mean over all model-turn tokens of the optimiser
   step (token-level loss, not a mean of per-rollout means); groups whose rewards
@@ -48,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi.train import _runtime as rt
+from rsi.train import heads as hd
 from rsi.train.data import (
     PAD_TOKEN_ID,
     Encode,
@@ -64,6 +69,7 @@ from rsi.train.data import (
 DEFAULT_CLIP_LOW = 0.2
 DEFAULT_CLIP_HIGH = 0.28
 ADV_EPS = 1e-4
+OLD_LOGPS = ("used", "all")  # which rollouts π_old is computed for
 
 
 class NoLearningSignal(ValueError):
@@ -291,11 +297,8 @@ def clipped_surrogate(logp_new: Any, logp_old: Any, advantages: Any, *,
     return torch.minimum(ratio * advantages, ratio.clamp(1.0 - clip_low, 1.0 + clip_high) * advantages)
 
 
-def token_logps(model: Any, batch: Sequence[EncodedGRPO]) -> Any:
-    """log π(o_t | prompt, o_<t) of every output token of the batch, float32, shape
-    (Σ_i T_i,), rollouts concatenated in batch order."""
+def _batch_tensors(model: Any, batch: Sequence[EncodedGRPO]):
     import torch
-    import torch.nn.functional as F
 
     dev = model.device
     ids = torch.tensor(pad_batch([e.input_ids for e in batch], PAD_TOKEN_ID), device=dev)
@@ -303,6 +306,19 @@ def token_logps(model: Any, batch: Sequence[EncodedGRPO]) -> Any:
     rows = torch.tensor([i for i, e in enumerate(batch) for _ in range(e.n_output)], device=dev)
     cols = torch.tensor([p for e in batch for p in e.positions], device=dev)
     tgt = torch.tensor([t for e in batch for t in e.output_ids], device=dev)
+    return ids, mask, rows, cols, tgt
+
+
+def token_logps(model: Any, batch: Sequence[EncodedGRPO], *, head: str = "full",
+                head_chunk: int | None = None) -> Any:
+    """log π(o_t | prompt, o_<t) of every output token of the batch, float32, shape
+    (Σ_i T_i,), rollouts concatenated in batch order. `head` / `head_chunk`: where the LM
+    head runs (`rsi.train.heads`)."""
+    import torch.nn.functional as F
+
+    ids, mask, rows, cols, tgt = _batch_tensors(model, batch)
+    if not hd.is_reference(head, head_chunk):
+        return -hd.apply_at(model, ids, mask, rows, cols, hd.nll, extra=(tgt,), head=head, head_chunk=head_chunk)
     # keep only the output positions before the 200k-wide softmax
     logits = model(input_ids=ids, attention_mask=mask).logits[rows, cols]
     return -F.cross_entropy(logits.float(), tgt, reduction="none")
@@ -310,7 +326,7 @@ def token_logps(model: Any, batch: Sequence[EncodedGRPO]) -> Any:
 
 def grpo_batch_loss(model: Any, batch: Sequence[EncodedGRPO], old_logps: Sequence[Any], *,
                     clip_low: float = DEFAULT_CLIP_LOW, clip_high: float = DEFAULT_CLIP_HIGH,
-                    n_tokens: int | None = None):
+                    n_tokens: int | None = None, head: str = "full", head_chunk: int | None = None):
     """−Σ_i Σ_t objective_it / n_tokens over the output tokens of one batch.
     `n_tokens` defaults to the tokens of this batch; training passes 1 (the sums) and lets
     `run_loop` divide by the output tokens of the whole optimiser step, so the step's loss is
@@ -318,10 +334,12 @@ def grpo_batch_loss(model: Any, batch: Sequence[EncodedGRPO], old_logps: Sequenc
     extras); the extras are sums over this batch divided by `n_tokens`:
     clip_frac (tokens whose gradient the clip removes), approx_kl (mean of
     log π_old − log π_θ on the sampled tokens: the usual PPO estimate of the
-    policy change, which can be negative) and ratio_mean."""
+    policy change, which can be negative) and ratio_mean. `head` / `head_chunk` as in
+    `token_logps`."""
     import torch
 
-    logp = token_logps(model, batch)
+    logp = token_logps(model, batch, **({} if hd.is_reference(head, head_chunk)
+                                        else {"head": head, "head_chunk": head_chunk}))
     old = torch.cat([o.reshape(-1) for o in old_logps]).to(logp.device, torch.float32)
     if old.shape != logp.shape:
         raise ValueError(f"cached log-probs have {old.numel()} tokens, the batch has {logp.numel()}")
@@ -338,47 +356,67 @@ def grpo_batch_loss(model: Any, batch: Sequence[EncodedGRPO], old_logps: Sequenc
     return loss, sum(len(e) for e in batch), extras
 
 
-def round_start_logps(model: Any, encoded: Sequence[EncodedGRPO]) -> list[Any]:
+def round_start_logps(model: Any, encoded: Sequence[EncodedGRPO], *, head: str = "full",
+                      head_chunk: int | None = None) -> list[Any]:
     """log π_old of every output token under the model's current weights: one
     no-grad forward per rollout (the cached value then does not depend on batch
     partners or padding), kept on CPU as float32."""
     import torch
 
+    kw = {} if hd.is_reference(head, head_chunk) else {"head": head, "head_chunk": head_chunk}
     out = []
     with torch.no_grad():
         for e in encoded:
-            out.append(token_logps(model, [e]).detach().float().cpu())
+            out.append(token_logps(model, [e], **kw).detach().float().cpu())
     return out
+
+
+def used_rows(batches: Sequence[Sequence[int]]) -> list[int]:
+    """The rollouts (indices) that at least one micro-batch uses, ascending, each once."""
+    return sorted({i for b in batches for i in b})
 
 
 def grpo_round(model: Any, encoded: Sequence[EncodedGRPO], *, steps: int, lr: float, seed: int,
                clip_low: float = DEFAULT_CLIP_LOW, clip_high: float = DEFAULT_CLIP_HIGH,
                batch_size: int = 1, grad_accum: int = 8, max_batch_tokens: int | None = None,
                warmup_steps: int = 0, schedule: str = "constant", weight_decay: float = 0.0,
-               max_grad_norm: float | None = 1.0,
+               max_grad_norm: float | None = 1.0, old_logps: str = "used", head: str = "full",
+               head_chunk: int | None = None,
                log: Callable[[str], None] = print) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The update of one round on an already loaded model: cache log π_old, then
-    `steps` optimiser steps of `grad_accum` micro-batches each. Returns
-    (`run_loop` result, {"old_logp_mean", "old_logp_s", "micro_batches"})."""
+    """The update of one round on an already loaded model: fix the micro-batches from the seed,
+    cache log π_old of the rollouts they use (`old_logps="used"`; "all": of every rollout), then
+    `steps` optimiser steps of `grad_accum` micro-batches each. Returns (`run_loop` result,
+    {"old_logp_mean" (over the tokens scored), "old_logp_s", "old_logp_rows", "old_logp_tokens",
+    "micro_batches", "rollouts_unused"})."""
     check_clip(clip_low, clip_high)
+    if old_logps not in OLD_LOGPS:
+        raise ValueError(f"old_logps must be one of {OLD_LOGPS}, got {old_logps!r}")
+    hd.check_head(head, head_chunk)
     if steps < 1:
         raise ValueError("steps must be >= 1")
     if not encoded:
         raise NoLearningSignal("no rollouts to train on")
     model.train()
-    t0 = time.perf_counter()
-    old = round_start_logps(model, encoded)
-    n_tokens = sum(e.n_output for e in encoded)
-    stats = {"old_logp_mean": sum(float(o.sum()) for o in old) / n_tokens,
-             "old_logp_s": round(time.perf_counter() - t0, 2)}
+    # the update batch sequence depends on the seed and the lengths only: fix it before any forward
     idx = epoch_batches([len(e) for e in encoded], batch_size, seed=seed, n_batches=steps * grad_accum,
                         max_batch_tokens=max_batch_tokens)
+    rows = used_rows(idx) if old_logps == "used" else list(range(len(encoded)))
+    t0 = time.perf_counter()
+    scored = round_start_logps(model, [encoded[i] for i in rows], head=head, head_chunk=head_chunk)
+    old: list[Any] = [None] * len(encoded)
+    for i, o in zip(rows, scored):
+        old[i] = o
+    n_tokens = sum(encoded[i].n_output for i in rows)
+    stats = {"old_logp_mean": sum(float(o.sum()) for o in scored) / n_tokens,
+             "old_logp_s": round(time.perf_counter() - t0, 2), "old_logp_rows": len(rows),
+             "old_logp_tokens": n_tokens, "rollouts_unused": len(encoded) - len(used_rows(idx))}
     micro = micro_batches(idx, encoded, old)
     stats["micro_batches"] = len(micro)
 
     def loss_fn(mb: GRPOBatch):
         # sums over this micro-batch; run_loop divides them by the output tokens of the step
-        return grpo_batch_loss(model, mb.items, mb.old_logps, clip_low=clip_low, clip_high=clip_high, n_tokens=1)
+        return grpo_batch_loss(model, mb.items, mb.old_logps, clip_low=clip_low, clip_high=clip_high, n_tokens=1,
+                               head=head, head_chunk=head_chunk)
 
     rt.seed_everything(seed)
     loop = rt.run_loop(model, micro, loss_fn, lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps,
@@ -395,11 +433,18 @@ def train_grpo(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
                gc_keep_layers: str | int | None = 0, attention_only: bool = True,
                batch_size: int = 1, grad_accum: int = 8, adv_eps: float = ADV_EPS,
                min_reward_spread: float = 0.0, warmup_steps: int = 0, schedule: str = "constant",
-               weight_decay: float = 0.0, max_grad_norm: float | None = 1.0,
+               weight_decay: float = 0.0, max_grad_norm: float | None = 1.0, old_logps: str = "used",
+               lora_modules: Sequence[str] | None = None, lora_layers: Sequence[int] | None = None,
+               gradient_checkpointing: str | bool = "unsloth", head: str = "full",
+               head_chunk: int | None = None, reuse_base: bool = False,
                log: Callable[[str], None] = print) -> dict[str, Any]:
     """One GRPO round: `steps` optimiser steps on a fixed set of scored rollouts, then
     save `out_dir/adapter` + `out_dir/metrics.json`. The caller samples the next
     round's rollouts with the saved adapter and passes it as `init_adapter`.
+    `old_logps`: π_old for the rollouts the round's micro-batches use ("used") or for all
+    ("all"); the updates are the same. `lora_modules`, `lora_layers`, `gradient_checkpointing`,
+    `reuse_base`: as in `rsi.train._runtime.load_model`; `head` / `head_chunk`: where the LM
+    head runs (`rsi.train.heads`, verified against the reference on the first rollout).
 
     The rollouts must have been sampled from base + `init_adapter` (base alone when
     None): that is π_old. One optimiser step is `grad_accum` micro-batches of up to
@@ -415,6 +460,9 @@ def train_grpo(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     t_wall = time.perf_counter()
     config = {k: v for k, v in locals().items() if k not in ("log", "t_wall")}
     check_clip(clip_low, clip_high)
+    hd.check_head(head, head_chunk)
+    if old_logps not in OLD_LOGPS:
+        raise ValueError(f"old_logps must be one of {OLD_LOGPS}, got {old_logps!r}")
     if steps < 1:
         raise ValueError("steps must be >= 1")
     rollouts = load_grpo_rollouts(rollouts_path)
@@ -427,7 +475,9 @@ def train_grpo(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
 
     model, tok, info = rt.load_model(base, max_seq_len=max_seq_len, rank=rank, alpha=alpha,
                                      attention_only=attention_only, seed=seed,
-                                     init_adapter=init_adapter, gc_keep_layers=gc_keep_layers)
+                                     init_adapter=init_adapter, gc_keep_layers=gc_keep_layers,
+                                     **rt.lora_options(lora_modules, lora_layers, gradient_checkpointing,
+                                                       reuse_base))
     check = check_against_template(tok, [rollouts[i].rollout() for i in keep])
     if not check.ok:
         raise RuntimeError(f"rollout prompts differ from the chat template: {check.mismatches[:3]}")
@@ -439,12 +489,18 @@ def train_grpo(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     log(f"GRPO: {len(encoded)} rollouts of {n_groups - n_groups_dropped} groups "
         f"({n_groups_dropped} of {n_groups} groups dropped for equal rewards, {n_dropped} rollouts "
         f"dropped as too long), longest input {max(lengths)} tokens")
+    if not hd.is_reference(head, head_chunk):
+        ids, mask, rows, cols, _ = _batch_tensors(model, encoded[:1])
+        stats_head = {"head_check": hd.verify_head(model, ids, mask, rows, cols, head=head, head_chunk=head_chunk)}
+    else:
+        stats_head = {}
 
     loop, stats = grpo_round(model, encoded, steps=steps, lr=lr, seed=seed, clip_low=clip_low,
                              clip_high=clip_high, batch_size=batch_size, grad_accum=grad_accum,
                              max_batch_tokens=max_batch_tokens, warmup_steps=warmup_steps,
                              schedule=schedule, weight_decay=weight_decay, max_grad_norm=max_grad_norm,
-                             log=log)
+                             old_logps=old_logps, head=head, head_chunk=head_chunk, log=log)
+    stats.update(stats_head)
     saved = rt.save_adapter(model, out_dir)
     first, last = loop["curve"][0], loop["curve"][-1]
     metrics = {

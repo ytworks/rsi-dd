@@ -817,6 +817,139 @@ def pad_batch(seqs: Sequence[Sequence[int]], pad_value: int) -> list[list[int]]:
     return [list(s) + [pad_value] * (n - len(s)) for s in seqs]
 
 
+# ---------------------------------------------------------------- packing
+
+def pack_batches(lengths: Sequence[int], max_tokens: int, *, seed: int) -> list[list[int]]:
+    """Packs of example indices whose lengths add up to at most `max_tokens`, deterministic in
+    `seed`: first-fit in order of decreasing length (ties in a seeded random order), then the packs
+    in a seeded random order; inside a pack the examples keep the order they were placed in. Every
+    index appears exactly once. An example longer than `max_tokens` is an error (drop it first)."""
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
+    long = [i for i, n in enumerate(lengths) if n > max_tokens]
+    if long:
+        raise ValueError(f"{len(long)} examples are longer than max_tokens={max_tokens}")
+    rng = random.Random(seed)
+    order = list(range(len(lengths)))
+    rng.shuffle(order)
+    order.sort(key=lambda i: -lengths[i])  # stable: equal lengths keep the shuffled order
+    packs: list[list[int]] = []
+    room: list[int] = []
+    for i in order:
+        for k, free in enumerate(room):
+            if lengths[i] <= free:
+                packs[k].append(i)
+                room[k] -= lengths[i]
+                break
+        else:
+            packs.append([i])
+            room.append(max_tokens - lengths[i])
+    rng.shuffle(packs)
+    return packs
+
+
+def epoch_packs(lengths: Sequence[int], max_tokens: int, *, seed: int, n_batches: int) -> list[list[int]]:
+    """`n_batches` packs, re-packing with a new seed for every pass over the data (as `epoch_batches`)."""
+    out: list[list[int]] = []
+    epoch = 0
+    while len(out) < n_batches:
+        b = pack_batches(lengths, max_tokens, seed=seed * 1_000_003 + epoch)
+        if not b:
+            raise ValueError("no examples to pack")
+        out.extend(b)
+        epoch += 1
+    return out[:n_batches]
+
+
+@dataclass(frozen=True)
+class PackedRow:
+    """Several encoded examples in one row. Each keeps its own positions (0, 1, ... from its first
+    token) and its index in `seq_idx`, so a model that separates packed sequences by their
+    positions sees every example as if alone. A label is never the first token of an example, so no
+    position predicts across a boundary."""
+    input_ids: tuple[int, ...]
+    labels: tuple[int, ...]
+    position_ids: tuple[int, ...]
+    seq_idx: tuple[int, ...]
+    weights: tuple[float, ...]  # per token, the weight of its example
+
+    def __len__(self) -> int:
+        return len(self.input_ids)
+
+
+def pack_examples(batch: Sequence[EncodedExample]) -> PackedRow:
+    ids: list[int] = []
+    labels: list[int] = []
+    pos: list[int] = []
+    seq: list[int] = []
+    w: list[float] = []
+    for k, e in enumerate(batch):
+        ids += e.input_ids
+        labels += [IGNORE_INDEX, *e.labels[1:]]
+        pos += range(len(e))
+        seq += [k] * len(e)
+        w += [e.weight] * len(e)
+    return PackedRow(tuple(ids), tuple(labels), tuple(pos), tuple(seq), tuple(w))
+
+
+# ---------------------------------------------------------------- diagnostic sample
+
+def _allocate(totals: Sequence[float], caps: Sequence[int], n: int) -> list[int]:
+    """`n` draws over strata in proportion to `totals` (largest remainder), at least one per stratum
+    when `n` allows it, at most `caps[h]` in stratum h."""
+    k = len(totals)
+    alloc = [min(1, caps[h]) for h in range(k)] if n >= k else [0] * k
+    left = n - sum(alloc)
+    while left > 0:
+        open_ = [h for h in range(k) if alloc[h] < caps[h]]
+        if not open_:
+            break
+        mass = sum(totals[h] for h in open_) or float(len(open_))
+        share = {h: left * ((totals[h] / mass) if mass else 1.0 / len(open_)) for h in open_}
+        add = {h: min(caps[h] - alloc[h], int(share[h])) for h in open_}
+        if sum(add.values()) == 0:  # hand out the remainder one by one, largest fraction first
+            h = max(open_, key=lambda j: (share[j] - int(share[j]), totals[j], -j))
+            add = {h: 1}
+        for h, a in add.items():
+            alloc[h] += a
+            left -= a
+    return alloc
+
+
+def stratified_sample(sizes: Sequence[int], n: int | None, *, seed: int, keys: Sequence[str] | None = None,
+                      n_strata: int = 4) -> tuple[list[int], list[float]]:
+    """A fixed sample of at most `n` items for a token-weighted diagnostic, and each sampled item's
+    expansion weight N_h / n_h (the stratum's item count over its draws).
+
+    The items are sorted by size (a rollout's output tokens) and cut into `n_strata` strata of
+    nearly equal count; the draws go to the strata in proportion to their total size (the long
+    rollouts carry most of a token mean), at least one per stratum. Inside a stratum the items with
+    the smallest sha256(seed, key) are drawn, `key` being `keys[i]` when the keys are unique and
+    non-empty and the index otherwise: the same rollouts for the same seed. `n` None or >= the
+    number of items: every item, weight 1. Returns (sorted indices, weights in that order)."""
+    import hashlib
+
+    m = len(sizes)
+    if n is None or n >= m:
+        return list(range(m)), [1.0] * m
+    if n < 1:
+        raise ValueError("n must be >= 1 or None")
+    use_keys = keys is not None and len(set(keys)) == len(keys) and all(keys)
+    names = [str(keys[i]) if use_keys else str(i) for i in range(m)]
+    order = sorted(range(m), key=lambda i: (sizes[i], names[i]))
+    h_count = max(1, min(n_strata, n))
+    strata = [order[(h * m) // h_count:((h + 1) * m) // h_count] for h in range(h_count)]
+    alloc = _allocate([float(sum(sizes[i] for i in s)) for s in strata], [len(s) for s in strata], n)
+    picked: list[tuple[int, float]] = []
+    for s, a in zip(strata, alloc):
+        if a == 0:
+            continue
+        draw = sorted(s, key=lambda i: hashlib.sha256(f"{seed}\0{names[i]}".encode()).hexdigest())[:a]
+        picked += [(i, len(s) / a) for i in draw]
+    picked.sort()
+    return [i for i, _ in picked], [w for _, w in picked]
+
+
 # ---------------------------------------------------------------- template check
 
 @dataclass
