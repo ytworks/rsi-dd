@@ -253,7 +253,11 @@ def proposal_prompt(pv: ProfileView, plan: CallPlan, text: str, *, difficulty: f
         f"You are writing practice questions for a specialised assistant: {pv.title}.",
         f"\nPurpose: {pv.purpose}" if pv.purpose else "",
         f"\nOut of scope (never ask about this): {'; '.join(pv.out_of_scope)}" if pv.out_of_scope else "",
-        f"\n\nThe question must exercise the skill `{skill.id}`: {skill.description}",
+        (f"\n\nWrite an ordinary question that this document answers, with its answer and evidence. It trains "
+         f"the skill `{skill.id}` ({skill.description}): the evidence is removed from the document before the "
+         "question is asked, so the solver must see that what is left no longer answers it."
+         if plan.variant == "unanswerable_only" else
+         f"\n\nThe question must exercise the skill `{skill.id}`: {skill.description}"),
         (f"\nTarget difficulty: {difficulty:.2f} on a scale from 0 to 1 ({difficulty_word(difficulty)}): easy "
          "questions ask for a value stated in one sentence; harder ones need conditions or exceptions of the "
          "passage to be combined, or a simple calculation from numbers in it."),

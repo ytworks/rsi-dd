@@ -345,10 +345,15 @@ async def test_an_abstention_skill_is_served_by_documents_tagged_with_other_skil
     # evidence-removed variants, which any document gives in open-book mode
     prof = profile(skills=[{"id": "lookup_step", "description": "手順の期限や窓口を引く"},
                            {"id": "abstain", "description": "根拠がない照会には保留で答える"}])
-    batch, _ = await run({"addr": [Q_ADDR]}, mats=[M_ADDR], n=1, prof=prof, quotas={"abstain": 1},
-                         state_dir=tmp_path)
+    batch, client = await run({"addr": [Q_ADDR]}, mats=[M_ADDR], n=1, prof=prof, quotas={"abstain": 1},
+                              state_dir=tmp_path)
     (rec,) = batch.records
     assert rec["skill"] == "abstain" and rec["status"] == "accepted" and rec["variant"] == "unanswerable_only"
+    # the proposer is asked for an answerable question with its evidence (removed afterwards), not for an
+    # unanswerable one: otherwise it writes questions without evidence that cannot be checked
+    (call,) = client.calls
+    assert "Write an ordinary question that this document answers" in call["prompt"]
+    assert "must exercise the skill `abstain`" not in call["prompt"]
     closed = dq.DocQaFamily(context="closed_book")
     batch, client = await run({}, mats=[M_ADDR], fam=closed, prof=prof, quotas={"abstain": 1},
                               state_dir=tmp_path / "closed")
