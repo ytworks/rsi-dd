@@ -1325,7 +1325,14 @@ def box_generation(store: Any, request: Mapping[str, Any], *, serving: Any, clie
         raise iso.IsolationError("a generation comparison names exactly a parent and a candidate")
     entries = [(label, by[label], {"ckpt": by[label].get("ckpt"), "served_hash": by[label].get("served_hash")})
                for label in ("parent", "cand")]
-    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), cfg.base_model, entries)
+    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), cfg.base_model, entries, request)
+    dom_items = None
+    if cfg.domain is not None:  # the target domain's gate items from the box's own package
+        from rsi.eval.benchmarks import target
+        from rsi.pipeline.evaluate import box_domain_benchmark
+        from rsi.pipeline.runtime import load_domain_benchmark
+
+        dom_items = target.gate_items(box_domain_benchmark(store, request, cfg, load_domain_benchmark))
     # parent and candidate (the base model takes part only as a parent without adapter), under their checkpoint ids
     models = [dataclasses.replace(m, ckpt=by[m.label].get("ckpt") or m.ckpt) for m in models[1:]]
     if models[0].name == models[1].name:
@@ -1335,7 +1342,8 @@ def box_generation(store: Any, request: Mapping[str, Any], *, serving: Any, clie
     manifest = {"kind": "generation", "run": lineage, "gen": gen, "seed_kind": "box"}
     report = _box_evaluate(store, cfg, models, admitted, request, seed=seed,
                            exclude=box_earlier_gate_prompts(store, lineage, gen + 1), out_dir=out_dir,
-                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency)
+                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency,
+                           domain_items=dom_items)
     name = generation_outbox_name(lineage, gen)
     store.export(name, report)
     return report, name
@@ -1485,7 +1493,8 @@ def _generation_cmd(a: argparse.Namespace) -> int:
                     if rt.lineage.checkpoint(cand).adapter_hash else cfg.base_model}
         results = run_common(models, seed=seed, exclude=earlier_gate_prompts(rt, a.gen + 1, write=False), sizes=sizes,
                              standard=rt.standard, out_dir=out_dir, serving=serving, client_factory=rt.client_factory,
-                             manifest=manifest, concurrency=rt.max_concurrency)
+                             manifest=manifest, concurrency=rt.max_concurrency,
+                             domain_items=domain_items(cfg))  # the target domain's items too (parent = M0 at gen 0)
     finally:
         reg.close()
     report = build_report(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")), results,
@@ -1518,6 +1527,7 @@ def _generation_request(rt: Any, cfg: Any, a: argparse.Namespace, models: Sequen
     top = Path(a.out) if a.out else rt.root / "pipeline" / "compare" / f"gen_{a.gen:04d}"
     request = {"v": REQUEST_VERSION, "kind": "generation", "lineage": lineage_id(rt.root), "gen": a.gen,
                "config": result_config(cfg), "models": entries,
+               "domain": cfg.domain_pin() if cfg.domain is not None else None,
                "sizes": {k: v for k, v in sizes_json(sizes).items() if k != "max_tool_calls"},
                "replica_urls": urls, "out": str(top)}
     path = generation_request_path(rt.root, a.gen)
