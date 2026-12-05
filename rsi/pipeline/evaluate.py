@@ -670,6 +670,12 @@ def bundled_veto_names(configured: Sequence[str], names: Sequence[str] | None) -
     return target.names_for("veto", pool)
 
 
+# what turns a domain's evaluation items into tasks and scores them (pinned like a plug-in's module)
+DOMAIN_BENCH_MODULES = ("rsi.domain.bench", "rsi.domain.scorers", "rsi.curriculum.families.domain_common",
+                        "rsi.curriculum.families.doc_qa", "rsi.curriculum.families.struct_transform",
+                        "rsi.verify.toolsim")
+
+
 def benchmark_code(names: Sequence[str], plugin_refs: Sequence[str] = ()) -> dict[str, str]:
     """sha256 of what the configured user benchmarks are made of, where this process reads them: the
     manifest of an installed one (it holds the data's hash, checked on every load), the spec file
@@ -699,7 +705,11 @@ def benchmark_code(names: Sequence[str], plugin_refs: Sequence[str] = ()) -> dic
         if not plugins.is_user(name):
             continue
         reg = plugins.registered(name)
-        if reg.spec is not None and reg.frozen_roles:
+        if reg.fingerprint.startswith("domain:"):  # a domain's evaluation package (rsi.domain.bench)
+            out[f"{name}:package"] = reg.fingerprint
+            for mod in DOMAIN_BENCH_MODULES:
+                out[f"{name}:code:{mod}"] = digest(module_file(mod))
+        elif reg.spec is not None and reg.frozen_roles:
             out[f"{name}:manifest"] = digest(os.path.join(reg.source, plugins.MANIFEST))
         elif reg.spec is not None:
             out[f"{name}:spec"] = digest(reg.source)
@@ -990,6 +1000,14 @@ def build_request(rt: Runtime, gen: int) -> dict:
     m0 = lineage_base(rt, m.parent_ckpt)
     if m0 is not None and m0 not in (m.parent_ckpt, m.best_ancestor_ckpt):  # M0 on the target items (Level 1)
         out["base"] = entry(m0)
+    if rt.config.domain is not None:  # which of the box's domain packages is the target (id, hash, data version)
+        try:
+            out["domain"] = rt.config.domain_pin()
+        except Exception as e:  # noqa: BLE001 - ConfigError, named for the operator
+            raise StageFailure(f"the target domain cannot be pinned for the eval box: {e}") from e
+        if out["domain"].get("data_version") is None:
+            raise StageFailure(f"domain {out['domain']['id']} has no imported data; run `rsi domain import "
+                               f"{out['domain']['id']} --to-box | <evalbox> python -m rsi.eval.isolation import-domain`")
     return out
 
 
@@ -1000,6 +1018,31 @@ def write_request(rt: Runtime, gen: int) -> Path:
 
 
 # ------------------------------------------------------------- box side: run
+
+def box_domain_benchmark(store: Any, request: dict, cfg: Any, load: Callable[..., str | None]) -> str:
+    """Register the target domain's evaluation package from the box's copy (`domains/<id>/<version>/`,
+    put there by `import-domain`) for the data version and profile hash the request names."""
+    from rsi.domain.bench import profile_from_package
+    from rsi.eval import isolation as iso
+
+    pin = request.get("domain")
+    if not isinstance(pin, dict) or not pin.get("id") or not pin.get("data_version"):
+        raise iso.IsolationError("the run has a target domain but the request names no domain data version")
+    pid, dv = iso.check_name(str(pin["id"]), "domain id"), iso.check_name(str(pin["data_version"]), "version")
+    pdir = iso.domain_package_dir(store, pid, dv)
+    if pdir is None:
+        raise iso.IsolationError(f"domain {pid} data version {dv} is not in the eval box: `rsi domain import {pid} "
+                                 "--to-box | <evalbox> python -m rsi.eval.isolation import-domain` (docs/DOMAINS.md)")
+    profile = profile_from_package(pdir)
+    if profile.get("profile_hash") != pin.get("profile_hash"):
+        raise iso.IsolationError(f"the box's package of domain {pid} {dv} was made from profile "
+                                 f"{str(profile.get('profile_hash'))[:12]}…, the request names "
+                                 f"{str(pin.get('profile_hash'))[:12]}…")
+    name = load(cfg, pdir, profile)
+    if name is None:
+        raise iso.IsolationError(f"domain {pid}: its evaluation package could not be registered")
+    return name
+
 
 def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable[[str], Any],
             spec: Any = None, allow_new_candidate: bool = False, accept_config: bool = False,
@@ -1027,12 +1070,16 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
     base_model = cfg.base_model
     broot = bench_root or iso.bench_root_for_box(store)
     bench_names: tuple[str, ...] = ()
-    if cfg.benchmarks or cfg.benchmark_plugins:  # registered from the PINNED configuration, read where the box reads
+    if cfg.benchmarks or cfg.benchmark_plugins or cfg.domain is not None:
+        # registered from the PINNED configuration, read where the box reads; the target domain from the
+        # box's own copy of its evaluation package (the data version the request names)
         from rsi.orchestrator.config import ConfigError
-        from rsi.pipeline.runtime import load_benchmarks
+        from rsi.pipeline.runtime import load_benchmarks, load_domain_benchmark
 
         try:
-            bench_names = load_benchmarks(cfg, broot)
+            bench_names = load_benchmarks(cfg, broot, domain=False)
+            if cfg.domain is not None:
+                bench_names += (box_domain_benchmark(store, request, cfg, load_domain_benchmark),)
         except ConfigError as e:
             raise iso.IsolationError(str(e)) from e
         store.pin(f"benchmark_code/{lineage}", benchmark_code(bench_names, cfg.benchmark_plugins),
@@ -1390,9 +1437,12 @@ class BoxPromoter:
 
 
 def designates_target(rt: Runtime) -> bool:
-    """Whether the run's promotion rests on a designated target: a `use: main` benchmark or a required suite."""
+    """Whether the run's promotion rests on a designated target: a `use: main` benchmark, a required
+    suite, or a target domain (its evaluation package is the target, `rsi.domain.bench`)."""
     from rsi.eval.benchmarks import target
 
+    if rt.config.domain is not None:
+        return True
     if not rt.benchmark_names:
         return False
     return bool(target.names_for("main", list(rt.benchmark_names)) or target.configured_suites(rt.config))

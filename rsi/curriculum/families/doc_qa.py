@@ -99,6 +99,14 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _version_key(version: str) -> tuple:
+    """Numeric versions in numeric order, others after them in text order."""
+    try:
+        return (0, float(version), version)
+    except ValueError:
+        return (1, 0.0, version)
+
+
 # --- proposals --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -464,6 +472,66 @@ class DocQaFamily(DomainFamily):
         return Task(task_id="docqa-" + content_hash({"kind": KIND, "spec": spec, "prompt": prompt}), gen=ctx.gen,
                     domain=pv.id, kind=KIND, prompt=prompt, verifier_spec=spec, proposer_ckpt=ctx.ckpt,
                     seed=ctx.seed, novelty=ctx.novelty, est_difficulty=ctx.difficulty)
+
+    # -- the operator's evaluation items -----------------------------------------------------------
+    def eval_task(self, profile: Any, item: Any, context: Sequence[Any]) -> Task | str:
+        """An operator's question (``question`` / ``prompt``, ``doc_id``, ``answer`` = {value, source_id,
+        version} or an abstention word, ``evidence`` = {source_id, version, span}) as a task: every revision
+        of its document in the same role is shown (open book), in version order; the reference span is the
+        evidence quote's position in the cited version, which must occur there."""
+        pv = ProfileView.of(profile)
+        m = MaterialView.of(item)
+        lang = pv.language
+        tokens = abstain_tokens(lang, pv.abstain)
+        verifier = dict(m.meta.get("verifier") or {})
+        raw = getattr(item, "answer", None) if not isinstance(item, Mapping) else item.get("answer")
+        doc_id = str(m.meta.get("doc_id") or "")
+        docs = sorted((d for d in map(MaterialView.of, context)
+                       if d.kind == "document" and (not doc_id or d.doc_id == doc_id) and (d.text or "").strip()),
+                      key=lambda d: (_version_key(d.version), d.id))
+        if not doc_id or not docs:
+            return "no_document"
+        value = raw.get("value") if isinstance(raw, Mapping) else raw
+        if not isinstance(value, str | int | float) or isinstance(value, bool) or not str(value).strip():
+            return "no_answer_value"
+        value = str(value)
+        answerable = not is_abstention(value, tokens, lang)
+        shown = [{"source_id": d.doc_id, "source_version": d.version, "material_id": d.id} for d in docs]
+        base_spec: dict[str, Any] = {
+            "type": TYPE, "version": VERSION, "scorer": self.scorer, "scorer_version": DocGroundedScorer.version,
+            "profile": pv.lineage(), "skill": (m.skill_ids or ("",))[0], "language": lang, "abstain": list(tokens),
+            "context": self.context, "question": m.text, "shown": shown, "operator_item": m.id,
+        }
+        if answerable:
+            ev = verifier.get("evidence") or {}
+            sid = str(ev.get("source_id") or (raw.get("source_id") if isinstance(raw, Mapping) else "") or doc_id)
+            ver = str(ev.get("version") or (raw.get("version") if isinstance(raw, Mapping) else "") or "")
+            quote = ev.get("span") if isinstance(ev.get("span"), str) else ev.get("text")
+            target = next((d for d in docs if d.doc_id == sid and d.version == ver), None)
+            if target is None:
+                return "cited_version_not_in_package"
+            if not isinstance(quote, str) or not quote.strip():
+                return "no_evidence_span"
+            spans = find_spans(target.text or "", quote)
+            if not spans:
+                return "evidence_not_found"
+            s, e = spans[0]
+            spec = {**base_spec, "answerable": True, "variant": "operator",
+                    "reference": {"value": value, "source_id": target.doc_id, "source_aliases": [target.id],
+                                  "source_version": target.version, "span": [s, e]},
+                    "document": target.text, "document_offset": 0, "document_sha256": _sha(target.text or ""),
+                    "derivation": None}
+            reference = json.dumps({"answer": value, "source_id": target.doc_id, "version": target.version,
+                                    "evidence": (target.text or "")[s:e]}, ensure_ascii=False)
+        else:
+            spec = {**base_spec, "answerable": False, "variant": "operator", "reference": None}
+            reference = json.dumps({"answer": tokens[0]}, ensure_ascii=False)
+        if not DocGroundedScorer().score(spec, reference).passed:
+            return "reference_fails_scorer"
+        docs_shown = [(d.doc_id, d.version, d.text if self.context == "open_book" else None) for d in docs]
+        prompt = task_prompt(pv, m.text or "", docs_shown, self.context, tokens[0])
+        return Task(task_id="docqa-eval-" + content_hash({"kind": KIND, "spec": spec, "prompt": prompt}), gen=0,
+                    domain=pv.id, kind=KIND, prompt=prompt, verifier_spec=spec, proposer_ckpt="", seed=0)
 
     # -- answers --------------------------------------------------------------------------------
     def verify(self, task: Task, attempt_text: str, *, attempt_id: str = "") -> Verdict:

@@ -15,7 +15,7 @@ import pytest
 
 from rsi.curriculum import registry
 from rsi.curriculum.families.domain_common import DomainBatch, skill_stats
-from rsi.domain import data
+from rsi.domain import bench, data
 from rsi.orchestrator.config import StrategyStore, load_config
 from rsi.orchestrator.factories import Services
 from rsi.orchestrator.generation import Lineage
@@ -134,8 +134,6 @@ class Env:
         self.config, self.strategy = load_config(conf, str(self.root))
         self.profile = self.config.domain_profile()
         self.manifest = data.import_domain(self.profile, self.root)
-        self.family = RecordingDomainFamily()
-        monkeypatch.setitem(registry.FAMILIES, self.family.name, self.family)
         reg, art = Registry(self.root), ArtifactStore(self.root)
         self.sv = Services(self.config, reg, art, StrategyStore(self.root), Lineage(reg))
         self.pool = ModelPool(lambda call: "ok")
@@ -145,6 +143,10 @@ class Env:
                                         load_adapter=lambda url, name, path: served.add(name),
                                         unload_adapter=lambda url, name: served.discard(name),
                                         train_fn=FakeTrainer())
+        # the runtime registered the domain's evaluation package with the real family; PROPOSE gets the fake
+        assert self.rt.benchmark_names == ("domain-struct_convert",)
+        self.family = RecordingDomainFamily()
+        monkeypatch.setitem(registry.FAMILIES, self.family.name, self.family)
         self.stages = build_stages(self.rt)
         self.runner = GenerationRunner(config=self.config, strategy=self.strategy, stages=self.stages,
                                        registry=reg, artifacts=art, version="test")
@@ -178,7 +180,9 @@ class Env:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    return Env(tmp_path, monkeypatch)
+    yield Env(tmp_path, monkeypatch)
+    for b in bench.registered_all():
+        bench.forget(b.name)
 
 
 def test_propose_hands_the_domain_family_its_profile_manifest_train_materials_and_quotas(env):

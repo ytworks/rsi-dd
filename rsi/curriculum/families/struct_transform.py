@@ -274,14 +274,16 @@ _EN = {
 }
 
 
-def task_prompt(pv: ProfileView, instruction: str, rows: Any, example: tuple[Any, Any], schema: Any,
+def task_prompt(pv: ProfileView, instruction: str, rows: Any, example: tuple[Any, Any] | None, schema: Any,
                 codes: Mapping[str, Any] | None, procedure: Mapping[str, Any] | None) -> str:
+    """The solver's prompt. ``example``: (other input, its output) shown as a worked example, or None
+    (an operator's evaluation item has none)."""
     t = _JA if pv.language == "ja" else _EN
-    parts = [instruction.strip(),
-             f"{t['input']}\n```json\n{dumps(rows)}\n```",
-             (f"{t['example']}\n{t['in']}\n```json\n{dumps(example[0])}\n```\n{t['out']}\n```json\n"
-              f"{dumps(example[1])}\n```"),
-             f"{t['schema']}\n```json\n{dumps(schema)}\n```"]
+    parts = [instruction.strip(), f"{t['input']}\n```json\n{dumps(rows)}\n```"]
+    if example is not None:
+        parts.append(f"{t['example']}\n{t['in']}\n```json\n{dumps(example[0])}\n```\n{t['out']}\n```json\n"
+                     f"{dumps(example[1])}\n```")
+    parts.append(f"{t['schema']}\n```json\n{dumps(schema)}\n```")
     if codes:
         parts.append(f"{t['codes']}\n```json\n{dumps(codes)}\n```")
     if procedure:
@@ -520,6 +522,108 @@ class StructTransformFamily(DomainFamily):
                      "expected_state": store.state(), "target_table": target, "key_field": key_field,
                      "lookup_tables": lookup_tables, "min_calls": len(trace), "simulator": toolsim.STATE_VERSION}
         return procedure, trace
+
+    # -- the operator's evaluation items ---------------------------------------------------------------
+    def eval_task(self, profile: Any, item: Any, context: Sequence[Any]) -> Task | str:
+        """An operator's conversion case (``prompt``, ``input`` rows, ``answer`` = the expected output;
+        with a procedure also ``tool_history`` and ``expected_state``) as a task. Code tables come from
+        the package's tool specs. A procedure's rules: ``required_sequence`` / ``forbidden_tools`` of the
+        item when it names them, else the tools of its ``tool_history`` in order of first use, and the
+        allowed state tools it never uses that delete; its expected state is the operator's trace
+        replayed on the record store, which must give the item's ``expected_state``. A plain case shows
+        the code tables; a procedure case shows them only when its trace never calls ``lookup_code``."""
+        pv = ProfileView.of(profile)
+        m = MaterialView.of(item)
+        meta, verifier = dict(m.meta), dict(m.meta.get("verifier") or {})
+        expected = getattr(item, "answer", None) if not isinstance(item, Mapping) else item.get("answer")
+        rows = meta.get("input")
+        schema = pv.output_schema
+        if schema is None:
+            return "no_output_schema"
+        if not isinstance(rows, list) or not rows:
+            return "no_input_rows"
+        if not is_json(expected) or schema_check.validate(expected, schema):
+            return "answer_violates_schema"
+        codes: dict[str, dict[str, Any]] = {}
+        for c in map(MaterialView.of, context):
+            if c.kind == "tool_spec" and isinstance(c.template, Mapping) and isinstance(c.template.get("codes"), Mapping):
+                codes.update({str(k): dict(v) for k, v in c.template["codes"].items()})
+        history = verifier.get("tool_history")
+        procedure = None
+        trace: list[dict[str, Any]] = []
+        if history is not None or verifier.get("expected_state") is not None:
+            res = self._eval_procedure(pv, meta, verifier, expected, codes, schema)
+            if isinstance(res, str):
+                return res
+            procedure, trace = res
+        uses_lookup = any(c["name"] == "lookup_code" for c in trace)
+        shown_codes = codes if codes and not uses_lookup else None
+        spec = {
+            "type": TYPE, "version": VERSION, "scorer": self.scorer, "scorer_version": StructSchemaScorer.version,
+            "profile": pv.lineage(), "skill": (m.skill_ids or ("",))[0], "language": pv.language, "schema": schema,
+            "expected": expected, "float_tol": self.float_tol, "procedure": procedure, "uses_codes": uses_lookup,
+            "input": rows, "material_ids": [m.id], "reference_program": None, "operator_item": m.id,
+        }
+        reference = f"```json\n{json.dumps(expected, ensure_ascii=False)}\n```"
+        if not StructSchemaScorer().score(spec, reference, tool_calls=trace).passed:
+            return "reference_fails_scorer"
+        prompt = task_prompt(pv, m.text or "", rows, None, schema, shown_codes, procedure)
+        return Task(task_id="struct-eval-" + content_hash({"kind": KIND, "spec": spec, "prompt": prompt}), gen=0,
+                    domain=pv.id, kind=KIND, prompt=prompt, verifier_spec=spec, proposer_ckpt="", seed=0)
+
+    def _eval_procedure(self, pv: ProfileView, meta: Mapping[str, Any], verifier: Mapping[str, Any], expected: Any,
+                        codes: Mapping[str, Any], schema: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | str:
+        allowed = [n for n in toolsim.STATE_TOOL_NAMES if n in pv.tools]
+        history = verifier.get("tool_history") or []
+        if not isinstance(history, list) or not all(isinstance(c, Mapping) and isinstance(c.get("name"), str)
+                                                    and isinstance(c.get("arguments", {}), Mapping) for c in history):
+            return "bad_tool_history"
+        names = [str(c["name"]) for c in history]
+        if any(n not in allowed for n in names):
+            return "tool_not_allowed"
+        order = list(dict.fromkeys(names))
+        req = [str(n) for n in meta.get("required_sequence") or order]
+        forb = [str(n) for n in meta.get("forbidden_tools")
+                or [n for n in ("delete_record",) if n in allowed and n not in names]]
+        if set(req) & set(forb) or any(n not in allowed for n in req + forb):
+            return "procedure_contradiction"
+        puts = [c for c in history if c["name"] == "put_record"]
+        tables = list(dict.fromkeys(str((c.get("arguments") or {}).get("table") or "") for c in puts))
+        target = str(meta.get("target_table") or (tables[0] if len(tables) == 1 else ""))
+        if not target:
+            return "no_target_table"
+        field_ = meta.get("records_field")
+        if field_ is None and isinstance(expected, dict):
+            field_ = next((k for k, v in expected.items() if isinstance(v, list) and v
+                           and all(isinstance(r, dict) for r in v)), None)
+        key_field = str(meta.get("key_field") or "id")
+        initial = {"tables": {target: dict(meta.get("initial_records") or {})}, "codes": dict(codes),
+                   "required_fields": {target: _item_required(schema, field_)}}
+        store = toolsim.RecordStore(initial, allowed=allowed)
+        trace = []
+        for c in history:
+            res = store.call(c["name"], dict(c.get("arguments") or {}))
+            trace.append({"name": c["name"], "arguments": dict(c.get("arguments") or {}), "status": res.status})
+        if any(c["status"] != "ok" for c in trace):
+            return "operator_trace_fails"
+        state = store.state()
+        want = verifier.get("expected_state")
+        if want is not None:
+            want_tables = want.get("tables", want) if isinstance(want, Mapping) else None
+            if not isinstance(want_tables, Mapping) or not json_equal(state["tables"], {
+                    t: {k: recs[k] for k in sorted(recs)} for t, recs in sorted(want_tables.items())}):
+                return "expected_state_mismatch"
+            if isinstance(want, Mapping) and "committed" in want and bool(want["committed"]) != state["committed"]:
+                return "expected_state_mismatch"
+        procedure = {"initial_state": initial, "allowed": allowed, "required_sequence": req, "forbidden": forb,
+                     "expected_state": state, "target_table": target, "key_field": key_field,
+                     "lookup_tables": sorted({str((c.get("arguments") or {}).get("table"))
+                                              for c in history if c["name"] == "lookup_code"}),
+                     "min_calls": len(trace), "simulator": toolsim.STATE_VERSION}
+        return procedure, trace
+
+    def eval_attempt_needs_tools(self, task: Task) -> bool:
+        return bool(task.verifier_spec.get("procedure"))
 
     # -- attempts ----------------------------------------------------------------------------------
     @staticmethod

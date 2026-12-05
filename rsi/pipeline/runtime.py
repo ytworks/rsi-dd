@@ -112,7 +112,8 @@ def _default_client(urls: tuple[str, ...], concurrency: int) -> Callable[[str], 
     return make
 
 
-def load_benchmarks(config: Any, root: str | os.PathLike[str] | None = None) -> tuple[str, ...]:
+def load_benchmarks(config: Any, root: str | os.PathLike[str] | None = None, *, domain: bool = True
+                    ) -> tuple[str, ...]:
     """Register what the run configuration's `benchmarks` / `benchmark_plugins` name (docs/BENCHMARKS.md),
     with `rsi.eval.benchmarks.plugins.load_configured`; returns the configured names in order.
 
@@ -120,19 +121,51 @@ def load_benchmarks(config: Any, root: str | os.PathLike[str] | None = None) -> 
     stage of the process (SELECT's training-data filter too) sees the same registry; calling it
     again with the same configuration changes nothing. Nothing is imported when neither key is set.
     Relative paths were made absolute against the config file's directory when it was loaded.
-    `root` is the bench root (default: $RSI_BENCH_ROOT, else <$RSI_DATA_ROOT>/bench).
+    `root` is the bench root (default: $RSI_BENCH_ROOT, else <$RSI_DATA_ROOT>/bench). `domain`: also
+    the target domain's evaluation package when it is readable here (`load_domain_benchmark`; the eval
+    box registers its own copy instead).
     """
     entries = getattr(config, "benchmarks", None) or ()
     modules = tuple(getattr(config, "benchmark_plugins", None) or ())
-    if not entries and not modules:
-        return ()
-    from rsi.eval.benchmarks import plugins
+    names: tuple[str, ...] = ()
+    if entries or modules:
+        from rsi.eval.benchmarks import plugins
+        from rsi.orchestrator.config import ConfigError
+
+        try:
+            names = tuple(plugins.load_configured(config.benchmark_entries(), plugin_modules=modules, root=root))
+        except plugins.PluginError as e:
+            raise ConfigError(f"the configured benchmarks cannot be registered: {e}") from e
+    dom = load_domain_benchmark(config) if domain else None
+    return names + ((dom,) if dom is not None and dom not in names else ())
+
+
+def load_domain_benchmark(config: Any, package_dir: str | os.PathLike[str] | None = None,
+                          profile: Any = None) -> str | None:
+    """Register the target domain's evaluation package as the benchmark `domain-<id>` (`use: main`,
+    `rsi.domain.bench`) when the run configuration has a domain and the package is readable here:
+    `package_dir`, else the local package of the current data version (an import without a box). With
+    the package in the eval box only, nothing is registered on the training side (the box registers it
+    from its own copy). Returns the benchmark name or None."""
+    if getattr(config, "domain", None) is None:
+        return None
+    from rsi.domain import bench
+    from rsi.domain.data import DomainError
     from rsi.orchestrator.config import ConfigError
 
+    if package_dir is None:
+        prof = config.domain_profile()
+        pin = config.domain_pin()
+        if pin["data_version"] is None:  # nothing imported yet: the stages that need the data say so
+            return None
+        package_dir = bench.local_package_dir(config.root(), prof.id, pin["data_version"])
+        if not (Path(package_dir) / "domain.json").is_file():
+            return None
+        profile = prof
     try:
-        return tuple(plugins.load_configured(config.benchmark_entries(), plugin_modules=modules, root=root))
-    except plugins.PluginError as e:
-        raise ConfigError(f"the configured benchmarks cannot be registered: {e}") from e
+        return bench.register(bench.profile_from_package(package_dir, profile), package_dir, config=config).name
+    except (DomainError, ValueError, OSError) as e:
+        raise ConfigError(f"domain evaluation package {package_dir}: {e}") from e
 
 
 TOOL_USE_FAMILY = "tool_use"
@@ -149,25 +182,43 @@ def tool_call_cap(config: Any) -> int:
     return std if std > 0 else DEFAULT_TOOL_CALLS
 
 
-def with_tool_calls(rt: Runtime, task: Task, config: InferenceConfig) -> InferenceConfig:
-    """The inference config of one attempt at `task`. A task of the `tool_use` family gets the cap
-    in `tool_call_cap`'s order: `tool_use.max_tool_calls` of the run configuration when it is set
-    (whatever `config` allows), else the cap `config` already has when above 0, else
-    `tool_call_cap` (`inference.standard.max_tool_calls` when above 0, else `DEFAULT_TOOL_CALLS`);
-    it needs calls allowed, or its loop ends before the first call. Every other task gets `config`
-    itself, unchanged, so the attempt ids of a run without tool-use tasks are what they were."""
-    try:
-        name = family_for(task).name
-    except StageFailure:
-        return config
-    if name != TOOL_USE_FAMILY:
-        return config
-    explicit = getattr(getattr(rt.config, "tool_use", None), "max_tool_calls", None)
+def procedure_min_calls(task: Task) -> int | None:
+    """The tool calls a task's fixed procedure needs at least (a domain task with a record-store
+    procedure, e.g. `struct_transform`: `verifier_spec.procedure.min_calls`); None for other tasks."""
+    proc = (task.verifier_spec or {}).get("procedure")
+    if not isinstance(proc, dict):
+        return None
+    return int(proc.get("min_calls") or 1)
+
+
+def tool_cap_for(config: Any, task: Task, given: int) -> int | None:
+    """The tool-call cap of one attempt at `task` (None: the task uses no tools, keep `given`). A task
+    of the `tool_use` family, or a domain task with a fixed procedure, gets `tool_use.max_tool_calls` of
+    the run configuration when it is set, else `given` when above 0, else `tool_call_cap`; a procedure
+    task at least its procedure's `min_calls` (fewer could never satisfy it)."""
+    need = procedure_min_calls(task)
+    if need is None:
+        try:
+            if family_for(task).name != TOOL_USE_FAMILY:
+                return None
+        except StageFailure:
+            return None
+    explicit = getattr(getattr(config, "tool_use", None), "max_tool_calls", None)
     if explicit is not None:
         cap = int(explicit)
     else:
-        cap = config.max_tool_calls if config.max_tool_calls > 0 else tool_call_cap(rt.config)
-    return config if cap == config.max_tool_calls else config.model_copy(update={"max_tool_calls": cap})
+        cap = given if given > 0 else tool_call_cap(config)
+    return max(cap, need or 0)
+
+
+def with_tool_calls(rt: Runtime, task: Task, config: InferenceConfig) -> InferenceConfig:
+    """The inference config of one attempt at `task`: with the cap of `tool_cap_for` for a task that
+    uses tools (it needs calls allowed, or its loop ends before the first call). Every other task gets
+    `config` itself, unchanged, so the attempt ids of a run without tool tasks are what they were."""
+    cap = tool_cap_for(rt.config, task, config.max_tool_calls)
+    if cap is None or cap == config.max_tool_calls:
+        return config
+    return config.model_copy(update={"max_tool_calls": cap})
 
 
 class ExtraStore:

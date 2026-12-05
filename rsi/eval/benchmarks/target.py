@@ -696,14 +696,19 @@ def suite_from(entry: Any) -> SuiteRequirement:
 
 def configured_suites(config: Any) -> list[Any]:
     """The required-suite entries of a run configuration: ``benchmark_eval.gate.required``, then the
-    suites of a domain profile when the configuration has one (``config.domain`` with a
-    ``required_suites`` attribute or method giving entries of the same shape)."""
+    suite of the target domain when its evaluation package is registered in this process as the
+    benchmark ``domain-<id>`` (``rsi.domain.bench.required_suites``: the whole benchmark with the
+    profile's ``required.min_clusters`` and every important skill with its ``min_eval_items``). A
+    configured entry that already names that benchmark replaces the profile's suite."""
     gate = getattr(getattr(config, "benchmark_eval", None), "gate", None)
     out = list(getattr(gate, "required", ()) or ())
-    domain = getattr(config, "domain", None)
-    hook = getattr(domain, "required_suites", None) if domain is not None else None
-    if hook is not None:
-        out += list(hook() if callable(hook) else hook)
+    if getattr(config, "domain", None) is not None:
+        from rsi.domain import bench
+
+        named = {b for e in out for b in (suite_from(e).benchmarks)}
+        for built in bench.registered_all():
+            if built.name not in named:
+                out += bench.required_suites(built)
     return out
 
 

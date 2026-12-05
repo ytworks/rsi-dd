@@ -60,8 +60,8 @@ def test_item_results_written_before_the_new_fields_still_load_as_one_call():
     old = {"task_id": "t", "domain": "d", "cluster": "c", "difficulty": 0, "ckpt": "k", "seed": 0, "correct": True,
            "out_tokens": 5, "wall_s": 1.0, "truncated": False, "failed": False, "format_violation": False, "error": ""}
     r = ItemResult(**old)
-    assert r.n_api_calls == 1 and r.n_tool_calls == 0
-    assert set(dataclasses.asdict(r)) == set(old) | {"n_api_calls", "n_tool_calls"}
+    assert r.n_api_calls == 1 and r.n_tool_calls == 0 and r.flags == ()
+    assert set(dataclasses.asdict(r)) == set(old) | {"n_api_calls", "n_tool_calls", "flags"}
 
 
 async def test_the_standard_harness_counts_one_call_per_item_and_a_failed_one_too():

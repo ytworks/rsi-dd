@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -113,6 +113,11 @@ class Benchmark:
     uses_sandbox: bool = False
     stratum: str | None = None  # domains pooled into one stratum for the public veto (PLAN §4.9-5)
     index_by_cluster: bool = False  # near-duplicate index: one document per cluster instead of per item
+    # An episode the benchmark runs itself instead of one completion of ``prompt`` (a tool loop):
+    # ``async solve(solver, item, *, task_id, config, seed, ckpt) -> Attempt``.
+    solve: Callable[..., Awaitable[Any]] | None = None
+    # Scoring of whole attempts (text and tool-call trace) instead of ``score(item, texts)``.
+    score_attempts: Callable[[BenchItem, Sequence[Any]], Score] | None = None
 
 
 def as_texts(attempt_text: str | Sequence[str]) -> list[str]:

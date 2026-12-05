@@ -71,7 +71,11 @@ async def run_bench(
 
     async def complete(item: BenchItem, seed: int, k: int):
         task_id = item.item_id if k == 0 else f"{item.item_id}#attempt{k}"
+        bench = BENCHMARKS[item.benchmark]
         async with gen_sem:
+            if bench.solve is not None:  # an episode (e.g. a tool loop) the benchmark runs itself
+                return await bench.solve(solver, item, task_id=task_id, config=config,
+                                         seed=attempt_seed(seed, item.item_id, k), ckpt=ckpt)
             return await solver.complete(task_id=task_id, prompt=item.prompt, config=config,
                                          seed=attempt_seed(seed, item.item_id, k), role=Role.student, level=0,
                                          ckpt=ckpt)
@@ -89,19 +93,26 @@ async def run_bench(
                                      error=f"{type(e).__name__}: {e}"[:300]), item.half)
         out_tokens = sum(a.out_tokens for a in attempts)
         wall_s = sum(a.wall_s for a in attempts)
-        usable = [a.text for a in attempts if a.out_tokens < config.max_tokens]
+        n_api = sum(int(getattr(a, "n_api_calls", 1) or 1) for a in attempts)
+        n_tools = sum(len(getattr(a, "tool_calls", ()) or ()) for a in attempts)
+        kept = [a for a in attempts if a.out_tokens < config.max_tokens]
+        usable = [a.text for a in kept]
         truncated = len(usable) < len(attempts)
         if not usable:
             if on_output is not None:
                 on_output(item, seed, [a.text for a in attempts], None)
-            return Scored(ItemResult(**base, correct=False, out_tokens=out_tokens, wall_s=wall_s, truncated=True),
+            return Scored(ItemResult(**base, correct=False, out_tokens=out_tokens, wall_s=wall_s, truncated=True,
+                                     n_api_calls=n_api, n_tool_calls=n_tools, flags=("truncated",)),
                           item.half, ("truncated",))
+        # a benchmark that scores whole attempts (its answer includes the tool-call trace) gets them
+        score = (lambda it, _texts: bench.score_attempts(it, kept)) if bench.score_attempts is not None \
+            else bench.score
         try:
             if bench.uses_sandbox:
                 async with box_sem:
-                    sc = await asyncio.to_thread(bench.score, item, usable)
+                    sc = await asyncio.to_thread(score, item, usable)
             else:
-                sc = bench.score(item, usable)
+                sc = score(item, usable)
         except (asyncio.CancelledError, SandboxUnavailable):
             raise
         except Exception as e:  # noqa: BLE001 - a scorer fault on one item is recorded, not fatal
@@ -111,7 +122,8 @@ async def run_bench(
             on_output(item, seed, [a.text for a in attempts], sc)
         return Scored(
             ItemResult(**base, correct=sc.correct, out_tokens=out_tokens, wall_s=wall_s, truncated=truncated,
-                       format_violation=sc.format_violation and not truncated),
+                       format_violation=sc.format_violation and not truncated, n_api_calls=n_api,
+                       n_tool_calls=n_tools, flags=tuple(sc.flags)),
             item.half, tuple(sc.flags), dict(sc.detail),
         )
 

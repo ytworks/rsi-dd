@@ -831,9 +831,13 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
         "evidence_shortfalls": shortfalls,
     }
     data_version = _sha(_dumps(core))[:16]
+    schema = None  # the file's text (key order kept: prompts show it), for an evaluator without the profile file
+    if profile.io.output_schema:
+        schema = profile.resolve(profile.io.output_schema).read_bytes().decode("utf-8")  # bytes as hashed
     package[PACKAGE_META] = (_dumps({"profile": profile.identity(), "canonical_profile": profile.canonical(),
                                      "data_version": data_version, "roles": list(box_roles),
-                                     "files": core["eval_package"]["files"]}) + "\n").encode()
+                                     "files": core["eval_package"]["files"], "output_schema_text": schema}) + "\n"
+                             ).encode()
 
     top = _domain_dir(data_root, profile.id)
     dest = top / data_version

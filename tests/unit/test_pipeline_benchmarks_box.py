@@ -3,6 +3,7 @@ sealed evaluation (rsi/eval/sealed.py): gate role inside the box, gate uniquenes
 gates in the protected store, and one usage ledger for the sealed role. Fake model, invented
 benchmark; nothing here talks to a real model."""
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -90,7 +91,8 @@ def test_the_box_evaluates_the_gate_role_by_use_and_only_aggregates_leave_it(tmp
     assert manifest == {"digest": bench["digest"], "labels": {"cand": bench["digest"], "parent": bench["digest"]}}
     assert (h.store.root / "pins" / "benchmark_code" / f"{LINEAGE}.json").is_file()
     out = json.dumps(rep)
-    assert not any(i in out for i in asked) and "quarry" not in out and "900" not in out.replace("0.900", "")
+    plain = re.sub(r"[0-9a-f]{12,}", "", out)  # digests and commitments may hold any digits
+    assert not any(i in out for i in asked) and "quarry" not in out and "900" not in plain.replace("0.900", "")
     # the dev side takes the box's veto bound and decision
     res = ev.apply(h.rt, h.strategy, 0, version="test")
     envs = {s: read_envelope(h.rt.artifacts, ref) for s, _, ref in h.rt.registry.done_states(0)}

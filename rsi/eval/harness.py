@@ -49,6 +49,13 @@ class ItemResult:
     # them reads as one call without tools, which is what the single-turn gate made).
     n_api_calls: int = 1  # model requests, including a request that failed
     n_tool_calls: int = 0  # tool calls the episode executed (rsi.eval.multiturn tool-use suite)
+    # The scorer's flags of a benchmark answer (statuses only: e.g. wrong_source, missing_citation,
+    # procedure:order_violated), so grounding and tool correctness are reported beside the solve rate.
+    flags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:  # a result read back from JSON has a list
+        if not isinstance(self.flags, tuple):
+            object.__setattr__(self, "flags", tuple(self.flags))
 
 
 _BOXED = re.compile(r"\\boxed\s*\{")

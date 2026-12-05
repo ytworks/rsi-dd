@@ -48,7 +48,7 @@ from rsi.curriculum.families.base import (
     count_rejections,
     make_record,
 )
-from rsi.store.schemas import InferenceConfig, content_hash, derive_seed
+from rsi.store.schemas import InferenceConfig, Task, content_hash, derive_seed
 
 VALIDATED = "validated"   # flag of a built proposal: its answer was determined by machine
 
@@ -430,6 +430,20 @@ class DomainFamily(ProposalFamily):
 
     def check_profile(self, pv: ProfileView) -> None:
         """Family-specific profile requirements (raise ValueError)."""
+
+    # -- the operator's evaluation items ------------------------------------------------------
+    def eval_task(self, profile: Any, item: Any, context: Sequence[Any]) -> Task | str:
+        """An operator-written evaluation item (a ``benchmark`` material of the domain's evaluation
+        package: prompt in ``text``, expected answer in ``answer``, hidden fields in
+        ``meta["verifier"]``) as a task of this family, scored exactly like the family's own tasks;
+        or the reason it cannot be one (a data error of the item, counted by the caller).
+        ``context``: the other materials of the same role of the package (documents, tables,
+        tool specs). For the evaluator only: the result holds the answer."""
+        return "family_has_no_eval_tasks"
+
+    def eval_attempt_needs_tools(self, task: Task) -> bool:
+        """Whether an attempt at an evaluation task of this family is an episode with tools."""
+        return False
 
     @staticmethod
     def _decorate(rec: dict, skill: str, material_ids: list[str], variant: str) -> dict:
