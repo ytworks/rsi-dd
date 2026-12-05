@@ -18,8 +18,8 @@ gpu-check:        ## ドライバとコンテナからのGPU可視性を確認
 serve-one:        ## GPU0 に vLLM を1レプリカ起動（Phase 0 用）
 	$(COMPOSE) --profile serve up -d vllm0
 
-serve:            ## 4レプリカ起動（ポート 8000-8003）
-	$(COMPOSE) --profile serve up -d
+serve:            ## 4レプリカ起動（ポート 8000-8003、GPU 0-3）
+	$(COMPOSE) --profile serve up -d vllm0 vllm1 vllm2 vllm3
 
 stop:
 	$(COMPOSE) --profile serve --profile train --profile dev down

@@ -68,6 +68,9 @@ services:
   # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand
   vllm-adhoc:
     <<: *vllm
+    # 別プロファイルにして、`--profile serve up` で巻き込まれて起動しないようにする
+    # （`run vllm-adhoc` と明示すれば自動で有効になる）。
+    profiles: ["adhoc"]
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${VLLM_GPU:-0}"]}]}}}
 
   # 学習（Unsloth / PEFT / TRL）。使うGPUは TRAIN_GPUS で指定。

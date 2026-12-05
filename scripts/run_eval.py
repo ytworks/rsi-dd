@@ -29,15 +29,17 @@ async def main():
     ap.add_argument("--effort", type=float, default=0.7)
     ap.add_argument("--max-tokens", type=int, default=16000)
     ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--concurrency", type=int, default=256, help="total across replicas; keep <= ~256 per replica")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
     tasks = generate(a.split, a.seed, a.n_per_template)
     cfg = InferenceConfig(reasoning_effort=a.effort, max_tokens=a.max_tokens)
-    client = Client(a.base.split(","), model=a.model)
+    client = Client(a.base.split(","), model=a.model, max_concurrency=a.concurrency)
     t0 = time.perf_counter()
     try:
-        results = await evaluate(client, tasks, cfg, [int(s) for s in a.seeds.split(",")], a.ckpt)
+        results = await evaluate(client, tasks, cfg, [int(s) for s in a.seeds.split(",")], a.ckpt,
+                                 concurrency=a.concurrency)
     finally:
         await client.aclose()
     wall = time.perf_counter() - t0
