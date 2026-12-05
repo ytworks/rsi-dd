@@ -443,3 +443,61 @@ def test_training_index_works_as_the_index_of_the_isolation_filter(tmp_path):
     sample = plugins.load_items("mine")[20].source_text
     kept = isolation.filter_training_tasks([sample, novel(2)], index=target.training_index(), home=tmp_path / "none")
     assert kept == [novel(2)]
+    # its default index is this one: the keyed hashed indexes, not the benchmark text
+    assert isolation.filter_training_tasks([sample, novel(2)], home=tmp_path / "none") == [novel(2)]
+
+
+def test_an_installed_benchmark_is_covered_by_its_keyed_index_without_reading_its_items(tmp_path, monkeypatch):
+    """Review 4810811449: the training side reuses the admin import's hashed index; it does not
+    read the benchmark text, even when the benchmark is registered here and its data is readable."""
+    root = tmp_path / "bench"
+    bench = add_bench(tmp_path, canary="MINE-CANARY-0b9e44c1-not-for-training")
+    sample = bench.load()[11].source_text
+    plugins.install(plugins.registered("mine").spec, tmp_path / "src_mine" / "items.jsonl", root)
+    plugins.reset()
+    plugins.register_installed("mine", root)
+    real = plugins.get
+
+    def no_items(name):  # the registered benchmark, with a load that must not be called
+        b = real(name)
+        return dataclasses.replace(b, load=lambda *a, **k: pytest.fail("the training side read the items"))
+
+    monkeypatch.setattr(plugins, "get", no_items)
+    index = target.training_index(refresh=True)
+    assert index.coverage["mine"] == 240 and all(p.sealed for p in index.parts if len(p))
+    assert index.blocks(sample) and index.blocks("x mine-canary-0b9e 44c1-not-for-training y")
+    assert not index.blocks(novel(4))
+    key = root / "user_index" / dedup.KEY_FILE
+    assert key.stat().st_mode & 0o777 == 0o600 and (root / "user_index" / "mine.idx").stat().st_mode & 0o777 == 0o644
+
+
+def test_an_unusable_index_file_stops_the_filter(tmp_path):
+    root = tmp_path / "bench"
+    add_bench(tmp_path)
+    plugins.install(plugins.registered("mine").spec, tmp_path / "src_mine" / "items.jsonl", root)
+    plugins.reset()
+    idx = root / "user_index" / "mine.idx"
+    blob = idx.read_bytes()
+    idx.write_bytes(b"RSINEAR1" + blob[8:])  # the unkeyed format of an older version
+    with pytest.raises(FilterUnavailable, match="older version.*rebuild"):
+        target.training_index(refresh=True)
+    idx.write_bytes(blob)
+    (root / "user_index" / dedup.KEY_FILE).unlink()  # the key is gone: the hashes cannot be checked
+    with pytest.raises(FilterUnavailable, match="key"):
+        target.training_index(refresh=True)
+
+
+def test_hashed_canaries_and_benchmarks_installed_while_running(tmp_path):
+    root = tmp_path / "bench"
+    assert not target.training_index().blocks(novel(5))
+    add_bench(tmp_path, "late", recs=[{"id": "z", "prompt": novel(5), "answer": 1}])
+    plugins.install(plugins.registered("late").spec, tmp_path / "src_late" / "items.jsonl", root)
+    plugins.reset()
+    assert target.training_index().blocks(novel(5))  # a new index file is read at the next call
+    # canary metadata as keyed hashes (sealed with the index directory's key): no text on disk
+    canaries = dedup.CanarySet(dedup.filter_key(root / "user_index"))
+    canaries.add("LATE-CANARY-61f0aa2e-keep-out")
+    meta = root / "user_index" / "late.json"
+    meta.write_text(json.dumps({"name": "late", "canary_hashes": canaries.entries()}))
+    assert "61f0aa2e" not in meta.read_text()
+    assert target.training_index().blocks("so late-canary-61f0aa2e-keep-out it is")

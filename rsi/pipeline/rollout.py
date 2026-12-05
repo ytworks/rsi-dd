@@ -44,6 +44,14 @@ exactly as the server renders it (e.g. a call whose arguments are no JSON object
 tool calls are not an executed episode, becomes no record either; `opsd_rollouts` /
 `grpo_rollouts` count it under its reason (`left_out`), and a GRPO group is then formed by the
 samples that remain.
+
+Benchmark material. A sample is the student's own text, which SELECT never saw: before TRAIN
+writes the records for a trainer it checks every one against the benchmarks on all the text
+the trainer reads of it - prompt, episode turns, final answer and reasoning, and the OPSD
+teacher's privileged context (`rsi.pipeline.select.clean_records`) - and leaves out, silently,
+those that hold a benchmark item or a canary; GRPO's groups and their learning signal
+(`mixed_groups`) are judged on what is left. A records file written earlier (a resumed stage)
+is checked again before it is trained on (`rsi.pipeline.train`).
 """
 from __future__ import annotations
 

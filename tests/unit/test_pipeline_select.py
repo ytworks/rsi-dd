@@ -691,3 +691,59 @@ def test_a_benchmark_that_cannot_be_covered_stops_select(tmp_path, monkeypatch):
     with pytest.raises(StageFailure, match="cannot check the training examples against the benchmarks.*'mine'"):
         w.select()
     assert list(w.rt.registry.iter_records(Experience, 0)) == []
+
+
+JA_ITEMS = ["配送予定日の変更手順を教えてください。",
+            "注文番号ＡＢ１２３４５の配送先住所を、東京都新宿区西新宿二丁目に変更したいのですが、どのような手続きが必要ですか。",
+            "パスワードを忘れてしまい、ログインできません。登録済みのメールアドレスに再設定用のリンクを送ってもらうことはできますか。"]
+
+
+def test_japanese_items_are_kept_out_of_solver_and_proposer_examples_by_the_installed_index(tmp_path, monkeypatch):
+    """Review 4810811449 at SELECT: a Japanese benchmark, installed by the admin import (keyed hashed
+    index, not registered here), copied exactly into a solver's prompt, in other widths and kana into
+    a solver's answer, and into the PROMPT of a proposer example (what the proposer was shown)."""
+    import yaml
+
+    from rsi.eval.benchmarks import plugins
+
+    bench, src = tmp_path / "bench", tmp_path / "src_ja"
+    monkeypatch.setenv("RSI_BENCH_ROOT", str(bench))
+    monkeypatch.delenv(plugins.ENV_VAR, raising=False)
+    src.mkdir()
+    (src / "items.jsonl").write_text("".join(json.dumps({"id": f"q{i}", "prompt": p, "answer": i}, ensure_ascii=False)
+                                             + "\n" for i, p in enumerate(JA_ITEMS)), encoding="utf-8")
+    (src / "ja.yaml").write_text(yaml.safe_dump({"name": "ja", "format": "exact", "data": "items.jsonl"}))
+    plugins.reset()
+    plugins.install(plugins.load_spec(src / "ja.yaml"), src / "items.jsonl", bench)
+    plugins.reset()
+    try:
+        w = World(tmp_path / "w")
+        wide = JA_ITEMS[1].translate({ord(c): ord(c) - 0xFEE0 for c in "ＡＢ１２３４５"}).replace("パスワード", "ぱすわーど")
+        rows = {"clean": ("一から十までの整数の和を求めてください。", "55"),
+                "exact": (JA_ITEMS[0], "マイページから変更できます。"),
+                "variant": ("次の問い合わせへの返答を書いてください。", f"了解です。{wide}への返答は以下の通りです。")}
+        tasks = {}
+        for i, (name, (prompt, answer)) in enumerate(rows.items()):
+            tasks[name] = w.plain_task(prompt)
+            w.candidate(tasks[name], w.answer(tasks[name], answer, seed=80 + i))
+        records, prompts, atts = [], {}, {}
+        shown = {"clean": "注文の確認方法を説明する問題を一つ作ってください。",
+                 "quoted": "次の文に似た問題を作ってください：" + JA_ITEMS[2].replace("。", "．")}
+        for i, (name, prompt) in enumerate(shown.items()):
+            atts[name] = proposal(w, 90 + i, f"### Program\ndef f(x):\n    return x + {i}\n### Input\n1", "ok")
+            task = w.plain_task(f"Proposed task {name}: what does f return?")
+            w.candidate(task, w.answer(task, str(i), seed=95 + i))
+            records.append({"family": "azr", "index": i, "attempt_id": atts[name].attempt_id, "status": "accepted",
+                            "task_ids": [task.task_id], "redundancy": 0.0})
+            prompts[atts[name].attempt_id] = [{"role": "user", "content": prompt}]
+        task_set = {"round": 0, "records": records,
+                    "prompts_ref": w.rt.artifacts.put_bytes(json.dumps(prompts, ensure_ascii=False).encode())}
+        ctx, _, _, examples = w.select(task_set_ref=w.rt.artifacts.put_bytes(json.dumps(task_set).encode()))
+        kept = {ex.messages[0]["content"] for ex in examples}
+        assert rows["clean"][0] in kept and rows["exact"][0] not in kept and rows["variant"][0] not in kept
+        (proposer,) = D.load_examples(ctx.work_dir / sel.PROPOSER_EXAMPLES)
+        assert proposer.id == f"proposal:{atts['clean'].attempt_id}"
+        for text in [p.read_text(encoding="utf-8") for p in ctx.work_dir.iterdir()]:
+            assert "配送予定日" not in text and "西新宿" not in text and "再設定用" not in text
+    finally:
+        plugins.reset()

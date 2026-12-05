@@ -60,7 +60,10 @@ effort. Steps, in order:
    `Experience` record and is in none of the files below. That removal is silent by contract
    (PLAN §4.9): nothing here records which examples or how many; in the summary a solver
    example is part of `n_redundant`, and a proposer example is one of the rewarded proposals
-   that has no example, like one whose text was not recorded.
+   that has no example, like one whose text was not recorded. TRAIN adds text SELECT never saw
+   (the student's failed answers in SRT revision examples, new on-policy samples) and runs the
+   same check (`clean_records`, on `record_text`) on every file a trainer reads, right before
+   it is written.
 5. Size: the best `fraction` of what is left, at most `max_examples`. When the strategy asks
    for gradient selection (`gradient_mode` other than "none") this step is left to TRAIN,
    which applies both to the gradient-alignment score; they are not applied twice.
@@ -373,7 +376,34 @@ def trained_text(ex: SFTExample) -> str:
     return "\n".join(s for s in (*_strings(list(ex.messages)), ex.answer, ex.reasoning or "") if s)
 
 
-def trainable(items: Sequence[Any], text_of: Callable[[Any], str]) -> list[Any]:
+# The fields of a trainer's input record (an SFT example `rsi.train.data.SFTExample`, an OPSD rollout
+# `Rollout` with the teacher's privileged context, a GRPO line `rsi.train.grpo.GRPORollout`, a loop
+# self-distillation record) in the order their text is read; any other field is read after them,
+# except the ones below that hold no written text (ids, numbers, efforts) and the declared tools (the
+# family's fixed specs). A field added to a record later is checked without a change here.
+RECORD_TEXT_FIELDS = ("messages", "teacher_messages", "turns", "answer", "reasoning")
+RECORD_NOT_TEXT = frozenset({"id", "group", "tools", "reasoning_effort", "teacher_reasoning_effort", "train_turns",
+                             "output_token_ids", "weight", "reward", "complete"})
+
+
+def record_text(record: Mapping[str, Any]) -> str:
+    """Every text of a trainer's input record (a line of its JSONL file) that the trainer reads, in
+    order: each message's content, a model turn's reasoning and tool calls with their arguments, the
+    tool results - of the student's messages, the teacher's messages and the episode's turns -, then
+    the final answer and its reasoning, then any other text field. For an SFT example it is
+    `trained_text`."""
+    fields = [*RECORD_TEXT_FIELDS, *sorted(k for k in record if k not in RECORD_TEXT_FIELDS
+                                           and k not in RECORD_NOT_TEXT)]
+    return "\n".join(s for f in fields for s in _strings(record.get(f)) if s)
+
+
+def clean_records(records: Sequence[Mapping[str, Any]], stage: str = "TRAIN") -> list[Any]:
+    """`trainable` for the records of a trainer's input file, on `record_text`: what is written
+    right before a trainer reads it. Silent like SELECT's check (see `trainable`)."""
+    return trainable(records, text_of=record_text, stage=stage)
+
+
+def trainable(items: Sequence[Any], text_of: Callable[[Any], str], stage: str = "SELECT") -> list[Any]:
     """`items` without the ones whose text (`text_of`: all of what training would read of it) is a
     near-duplicate of a benchmark item (bundled benchmarks on disk, registered and installed user
     benchmarks) or carries a benchmark canary. Silent by contract: the result says nothing about
@@ -393,7 +423,7 @@ def trainable(items: Sequence[Any], text_of: Callable[[Any], str]) -> list[Any]:
     try:
         index = target.training_index(root)
     except target.FilterUnavailable as e:
-        raise StageFailure(f"SELECT cannot check the training examples against the benchmarks: {e}") from e
+        raise StageFailure(f"{stage} cannot check the training examples against the benchmarks: {e}") from e
     return filter_training_tasks(list(items), text_of=text_of, index=index)
 
 

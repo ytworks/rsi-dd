@@ -107,7 +107,6 @@ import os
 import shutil
 import statistics
 import sys
-import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -115,6 +114,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi.meta.strategy_schema import WHITELIST
+from rsi.orchestrator.budget import MeteredRun
 from rsi.orchestrator.config import StrategySpec
 from rsi.orchestrator.stages import (
     StageContext,
@@ -434,6 +434,18 @@ def _write_lines(path: Path, lines: Sequence[dict]) -> None:
     os.replace(tmp, path)
 
 
+def _clean_lines(lines: Sequence[dict]) -> list[dict]:
+    """The records of a trainer's input file (SFT examples, OPSD rollouts, GRPO lines) without those
+    whose text - everything the trainer reads of them: every message, reasoning, tool call and tool
+    result, the teacher's privileged context, the answer (`rsi.pipeline.select.record_text`) - is a
+    near-duplicate of a benchmark item or carries a benchmark canary. Silent, as SELECT's check is
+    (`rsi.pipeline.select.trainable`): nothing records which records or why; `StageFailure` when a
+    registered benchmark cannot be covered."""
+    from rsi.pipeline.select import clean_records
+
+    return clean_records(lines, stage="TRAIN")
+
+
 def _tokens(ex: SFTExample) -> float:
     return (len(ex.prompt_text()) + len(ex.target_text())) / CHARS_PER_TOKEN
 
@@ -645,21 +657,13 @@ class _Execution:
         return fn
 
     def _call(self, kind: str, data: Path, out_dir: Path, **kw) -> dict[str, Any]:
-        """One training call: charged with its wall time (one GPU), metrics as stored with the sub-step."""
-        fn = self._trainer(kind)
-        t0 = time.monotonic()
-        try:
-            metrics = fn(data, out_dir, **kw)
-        except FloatingPointError as e:  # rsi.train._runtime.run_loop: non-finite loss
-            self.ctx.budget.charge(gpu_s=time.monotonic() - t0)
-            raise TrainDiverged(str(e)) from e
-        except ModuleNotFoundError as e:
-            raise StageFailure(f"TRAIN cannot import {e.name!r}: the {kind} trainer needs the training image "
-                               "(scripts/run_generation.sh runs each sub-step in the right container)") from e
-        finally:
-            _free_gpu()
-        self.ctx.budget.charge(gpu_s=time.monotonic() - t0)
-        return _slim(metrics, out_dir)
+        """One training call, metrics as stored with the sub-step. Its wall time on one GPU is
+        settled under its own execution id when it ends - also when it diverged, failed or went
+        past the limit; a completed call made again is reused, an interrupted one resumes from
+        its checkpoint (`rsi.pipeline.metered.train_call`)."""
+        from rsi.pipeline.metered import train_call
+
+        return train_call(self.ctx, kind, self._trainer(kind), data, out_dir, kw, slim=_slim, cleanup=_free_gpu)
 
     def _trained(self, name: str, m: Mapping[str, Any], out_dir: Path, phases: list[dict]) -> _Adapter:
         """Checks on a completed training sub-step (from its recorded metrics, so a rerun repeats
@@ -735,19 +739,19 @@ class _Execution:
             previous = previous_examples(rt, ctx.gen, cfg.previous_max)
             _write_lines(d / "previous.jsonl", [ex.to_dict() for ex in previous])
             est = estimate_train_gpu_s(cfg, self.params, [_tokens(ex) for ex, _ in cands])
-            ctx.budget.check(gpu_s=SELECT_COST_FRACTION * est)
-            t0 = time.monotonic()
-            try:
-                res = self._trainer("select")(
-                    d / "candidates.jsonl", d / "reference.jsonl", d / "retain.jsonl",
-                    previous_path=d / "previous.jsonl", select_params=grad_select_params(self.select_params),
-                    train_gpu_s=est, init_adapter=None if start is None else start.peft, seed=ctx.seed,
-                    **self._shared(start))
-            except ModuleNotFoundError as e:
-                raise StageFailure(f"gradient selection cannot import {e.name!r}: it needs the training image") from e
-            finally:
-                _free_gpu()
-            ctx.budget.charge(gpu_s=time.monotonic() - t0)
+            # settled with its wall time (one GPU) however it ends, as a training call is
+            with MeteredRun(ctx.budget, ctx.work_dir, "select", est_gpu_s=SELECT_COST_FRACTION * est):
+                try:
+                    res = self._trainer("select")(
+                        d / "candidates.jsonl", d / "reference.jsonl", d / "retain.jsonl",
+                        previous_path=d / "previous.jsonl", select_params=grad_select_params(self.select_params),
+                        train_gpu_s=est, init_adapter=None if start is None else start.peft, seed=ctx.seed,
+                        **self._shared(start))
+                except ModuleNotFoundError as e:
+                    raise StageFailure(f"gradient selection cannot import {e.name!r}: it needs the training "
+                                       "image") from e
+                finally:
+                    _free_gpu()
             out = {**{k: res[k] for k in ("ids", "scores", "selected", "rank", "report")},
                    "est_train_gpu_s": est, "budget_gpu_s": SELECT_COST_FRACTION * est, "sets": source,
                    "n_candidates": len(cands), "n_reference": len(reference), "n_retain": len(kept),
@@ -815,7 +819,13 @@ class _Execution:
     # ------------------------------------------------------------------- sft
 
     def _sft_examples(self, selected: Sequence[SFTExample], items: Sequence[ro.Item], changed: bool) -> tuple[Path, dict]:
-        """The examples file of the sft / srt phase and what went into it."""
+        """The examples file of the sft / srt phase and what went into it.
+
+        Right before the file is written every example is checked against the benchmarks on all
+        the text the trainer reads of it (`_clean_lines`): SELECT checked the selected set, but a
+        revision example adds the student's failed answer, and a benchmark may have been
+        registered since SELECT. An example that fails is left out silently, as SELECT leaves one
+        out: nothing records which one or why."""
         cfg, rt, ctx = self.cfg, self.rt, self.ctx
         info: dict[str, Any] = {"n_selected": len(selected)}
         extra: list[SFTExample] = []
@@ -824,20 +834,24 @@ class _Execution:
             src = None if d is None or not (d / PROPOSER_EXAMPLES).is_file() else d / PROPOSER_EXAMPLES
             extra = [ex for ex, _ in _read_with_meta(src)] if src is not None else []
             info["proposer_examples"] = {"path": None if src is None else str(src), "n": len(extra)}
+        records: list[dict] = []
         if cfg.loss in SRT_PHASE:
             experiences = {it.exp_id for it in items}
             records = srt_records(rt, ctx.gen, items, cfg.srt_failures_per_task)
             lines = list(self._trainer("srt_examples")(records, reasoning_effort=self.effort))
             lines += [e.to_dict() for e in selected if e.id not in experiences]  # no experience: generation only
-            info.update(n_srt_records=len(records), n_revision=sum(r["failed_answer"] is not None for r in records))
-        elif not extra and not changed:
-            return rt.artifacts.get_path(self.inp.selected_set_ref), info  # the selected set as SELECT wrote it
         else:
             lines = [e.to_dict() for e in selected]
         lines += [e.to_dict() for e in extra]
+        clean = _clean_lines(lines)
+        if cfg.loss in SRT_PHASE:
+            info.update(n_srt_records=len(records),
+                        n_revision=sum(str(d.get("id", "")).endswith(":rev") for d in clean))
+        elif not extra and not changed and len(clean) == len(lines):
+            return rt.artifacts.get_path(self.inp.selected_set_ref), info  # the selected set as SELECT wrote it
         path = ctx.work_dir / "data" / "sft_examples.jsonl"
-        _write_lines(path, lines)
-        return path, {**info, "n_examples": len(lines)}
+        _write_lines(path, clean)
+        return path, {**info, "n_examples": len(clean)}
 
     def _sft(self, selected: Sequence[SFTExample], items: Sequence[ro.Item], current: _Adapter | None,
              phases: list[dict], changed: bool) -> _Adapter:
@@ -880,8 +894,10 @@ class _Execution:
             reuse = ro.student_samples(rt, ctx.gen, items, cfg.rollouts_per_task,
                                        None if current is None else current.sha, rt.standard,
                                        need_verdicts=kind == "grpo")
+        ran: list[bool] = []
 
         def fn() -> dict:
+            ran.append(True)
             if reuse is not None:
                 samples = reuse
             else:
@@ -899,6 +915,9 @@ class _Execution:
                 lines = [x.to_dict() for x in ro.opsd_rollouts(
                     items, samples, effort=self.effort, round_no=r, privileged_reasoning=cfg.privileged_reasoning,
                     left_out=left)]
+            # the samples are the student's own text (the STUDENT stage's or new ones): checked against the
+            # benchmarks before the trainer can read them; GRPO's groups are judged on what is left
+            lines = _clean_lines(lines)
             _write_lines(d / "rollouts.jsonl", lines)
             judged = [s for s in samples if s["passed"] is not None]
             return {"path": str((d / "rollouts.jsonl").relative_to(ctx.work_dir)), "n_rollouts": len(lines),
@@ -911,6 +930,16 @@ class _Execution:
                     "source": "student_stage" if reuse is not None else "sampled", "model": self._model(current)}
 
         res = self.steps.run(name, fn, container=None if reuse is not None else "dev")
+        if not ran and res.get("n_rollouts") and not self.steps.done(f"r{r}.train"):
+            # written by an earlier call (a resumed stage, an older version, a benchmark registered since):
+            # checked again before the trainer reads it, and the GRPO groups judged again on what is left
+            path = ctx.work_dir / res["path"]
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            clean = _clean_lines(lines)
+            if len(clean) != len(lines):
+                _write_lines(path, clean)
+                res = {**res, "n_rollouts": len(clean),
+                       "mixed_groups": ro.mixed_groups(clean) if kind == "grpo" else None}
         if res.get("left_out"):
             self.notes.append(f"round {r}: {sum(res['left_out'].values())} of {res['n_samples']} samples became no "
                               f"{kind} record: " + ", ".join(f"{n} {why}" for why, n in res["left_out"].items()))

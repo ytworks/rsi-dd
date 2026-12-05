@@ -14,8 +14,10 @@ no other container uses. Layout of the eval home, created by `scripts/eval_isola
         sealed/<lineage>/      usage.jsonl (at most 4 uses) and the sealed runs
         ability/<lineage>/     item difficulties fitted on the base model
         filter/counts.jsonl    how many training tasks the near-duplicate filter dropped (counts only)
-        bench/                 optional private copy of the public benchmarks
-    <home>/outbox/       0755  what leaves the box: aggregate reports and decisions, nothing per item
+        bench/                 optional private copy of the public benchmarks; bench/user/<name>/ also
+                               holds user benchmarks installed --private, put here by `import-private`
+        domains/<id>/<ver>/    evaluation packages of domain data (gate, sealed): `import-domain`
+    <home>/outbox/      0755  what leaves the box: aggregate reports and decisions, nothing per item
     <home>/drop/         1733  other uids can put a file in but cannot list or read: filter counts
 
 The dev and training containers see the home under the same path (it lies inside the data
@@ -30,6 +32,12 @@ secret salt, that an audit inside the box can open later (`audit`). A generation
 gate: a second candidate for the same generation is refused.
 
     python -m rsi.eval.isolation init | status | audit --lineage L --gen N | probe | import-bench
+    ... | python -m rsi.eval.isolation import-private --name NAME     (a tar of an installed benchmark on stdin)
+    ... | python -m rsi.eval.isolation import-domain [--manifest M]   (`rsi domain import ID --to-box` on stdin)
+
+The two admin imports read what only its owner can read (a benchmark installed with --private, a
+domain's evaluation roles) from a pipe that the owner opens on the host, so the data goes from the
+owner's uid to the eval uid without lying anywhere another uid could read it.
 """
 from __future__ import annotations
 
@@ -757,11 +765,15 @@ def filter_training_tasks(tasks: Sequence[Any], *, text_of: Callable[[Any], str]
 
     A task is a `Task`, a dict with "prompt", or a string; `text_of` overrides how its text
     is obtained (e.g. to include the answer that would be trained on). `index` defaults to
-    the near-duplicate index of the fetched benchmarks (`rsi.eval.benchmarks.dedup`).
+    `rsi.eval.benchmarks.target.training_index(bench_root)`: the keyed hashed indexes the admin
+    import built (bundled and user benchmarks, their canaries), never the benchmark text itself
+    when such an index exists (`rsi.eval.benchmarks.dedup`); `FilterUnavailable` when a registered
+    benchmark cannot be covered.
     """
-    from rsi.eval.benchmarks import dedup  # not at module level: the adapters are heavier than this module
+    # not at module level: the adapters are heavier than this module
+    from rsi.eval.benchmarks import dedup, target
 
-    idx = index if index is not None else dedup.default_index(bench_root)
+    idx = index if index is not None else target.training_index(bench_root)
     get = text_of or _text
     kept = []
     for t in tasks:
@@ -780,18 +792,162 @@ def bench_root_for_box(store: ProtectedStore) -> str | None:
     return str(store.root / "bench") if (store.root / "bench").is_dir() else None
 
 
-def import_bench(store: ProtectedStore, src: str | os.PathLike[str]) -> int:
-    """Copy the fetched benchmarks into the store (download caches are skipped). Returns the file count."""
+def import_bench(store: ProtectedStore, src: str | os.PathLike[str], *, skip_unreadable: bool = False) -> int:
+    """Copy the fetched benchmarks into the store (download caches are skipped). Returns the file count.
+    Directories this uid cannot list are never entered; with `skip_unreadable` files it cannot read
+    are left out too (else they raise)."""
     n = 0
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d != ".cache"]
         rel = os.path.relpath(root, src)
         target = store.dir("bench", *(() if rel == "." else Path(rel).parts))
         for name in files:
-            shutil.copyfile(os.path.join(root, name), target / name)
+            try:
+                shutil.copyfile(os.path.join(root, name), target / name)
+            except PermissionError:
+                if not skip_unreadable:
+                    raise
+                continue
             os.chmod(target / name, 0o600)
             n += 1
     return n
+
+
+# -------------------------------------------------- admin imports (stdin packages)
+
+BENCH_PACKAGE = ("items.jsonl", "manifest.json", "spec.json")  # what plugins.install writes for a benchmark
+DOMAIN_PACKAGE_META = "domain.json"  # rsi.domain.data.PACKAGE_META
+MAX_PACKAGE_BYTES = 8 << 30
+_MEMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_DOMAIN_ID = re.compile(r"^[a-z0-9_]{1,64}$")
+_DATA_VERSION = re.compile(r"^[0-9a-f]{16}$")
+
+
+def read_package(stream: Any, *, max_bytes: int = MAX_PACKAGE_BYTES, max_files: int = 64) -> dict[str, bytes]:
+    """The files of a tar stream handed to an admin import. Only regular files with a plain name are
+    accepted (a top-level ``.`` directory entry is skipped); links, other directories, devices, paths,
+    a name given twice and more than the limits are refused."""
+    import tarfile
+
+    out: dict[str, bytes] = {}
+    total = 0
+    try:
+        with tarfile.open(fileobj=stream, mode="r|*") as tf:
+            for m in tf:
+                name = m.name.removeprefix("./")
+                if m.isdir() and name in ("", "."):
+                    continue
+                if not m.isreg():
+                    raise IsolationError(f"package member {m.name!r} is not a regular file")
+                if not _MEMBER.match(name) or ".." in name:
+                    raise IsolationError(f"package member {m.name!r} is not a plain file name")
+                if name in out:
+                    raise IsolationError(f"package member {name!r} occurs twice")
+                total += m.size
+                if total > max_bytes or len(out) >= max_files:
+                    raise IsolationError(f"the package exceeds {max_files} files or {max_bytes} bytes")
+                f = tf.extractfile(m)
+                out[name] = f.read() if f is not None else b""
+    except tarfile.TarError as e:
+        raise IsolationError(f"not a tar package ({e})") from None
+    return out
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_member(files: dict[str, bytes], name: str) -> Any:
+    try:
+        return json.loads(files[name])
+    except KeyError:
+        raise IsolationError(f"the package has no {name}") from None
+    except ValueError:
+        raise IsolationError(f"{name} of the package is not JSON") from None
+
+
+def import_private_bench(store: ProtectedStore, name: str, files: dict[str, bytes], *,
+                         public_src: str | os.PathLike[str] | None = None) -> dict:
+    """Put a user benchmark that only its owner can read (installed with ``--private``) into the box,
+    as ``bench/user/<name>/`` of the box's benchmark copy, where the box's gate and sealed evaluations
+    read it (`bench_root_for_box`). `files` are the installed ``items.jsonl``, ``spec.json`` and
+    ``manifest.json``; both data files must have the sha256 the manifest records.
+
+    When the box has no benchmark copy yet, the readable part of the bench root (`public_src`,
+    default the bench root of this process) is copied first, so that the box keeps seeing the
+    bundled and the other user benchmarks once it reads from its own copy. Returns counts only."""
+    from rsi.eval.benchmarks.plugins import PluginError
+    from rsi.eval.benchmarks.plugins import check_name as bench_name
+
+    try:
+        bench_name(name)
+    except PluginError as e:
+        raise IsolationError(str(e)) from None
+    if set(files) != set(BENCH_PACKAGE):
+        raise IsolationError(f"a benchmark package holds exactly {', '.join(BENCH_PACKAGE)}; got {sorted(files)}")
+    manifest, spec = _json_member(files, "manifest.json"), _json_member(files, "spec.json")
+    if not isinstance(manifest, dict) or not isinstance(spec, dict) or manifest.get("name") != name \
+            or spec.get("name") != name:
+        raise IsolationError(f"the package is not the installed benchmark {name!r}")
+    try:
+        recorded = {e["path"]: e["sha256"] for e in manifest["files"]}
+    except (KeyError, TypeError):
+        raise IsolationError("manifest.json of the package lists no files") from None
+    for f in ("items.jsonl", "spec.json"):
+        if recorded.get(f) != _sha256(files[f]):
+            raise IsolationError(f"{f} of the package is not the file its manifest records")
+    copied = 0
+    if bench_root_for_box(store) is None:
+        from rsi.eval.benchmarks.base import bench_root
+
+        copied = import_bench(store, public_src or bench_root(), skip_unreadable=True)
+    dest = store.dir("bench", "user", name)
+    for f in BENCH_PACKAGE:
+        store.write_bytes(dest / f, files[f])
+    return {"name": name, "items_sha256": recorded["items.jsonl"], "copied_readable_bench_files": copied}
+
+
+def domain_package_dir(store: ProtectedStore, profile_id: str, data_version: str) -> Path | None:
+    """The box's copy of a domain's evaluation package (None: not imported)."""
+    d = store.root / "domains" / profile_id / data_version
+    return d if (d / DOMAIN_PACKAGE_META).is_file() else None
+
+
+def import_domain_package(store: ProtectedStore, files: dict[str, bytes], *, expected: dict | None = None) -> dict:
+    """Put a domain's evaluation package (``rsi domain import ID --to-box``) into the box as
+    ``domains/<id>/<data_version>/``. Every file must have the sha256 that ``domain.json`` lists, and,
+    with `expected` (the training side's ``manifest.json`` of that version), the package must be the
+    one it records. Importing the same package again changes nothing. Returns counts only."""
+    meta = _json_member(files, DOMAIN_PACKAGE_META)
+    try:
+        pid, dv, listed = meta["profile"]["id"], meta["data_version"], dict(meta["files"])
+        phash = meta["profile"]["profile_hash"]
+    except (KeyError, TypeError, ValueError):
+        raise IsolationError(f"{DOMAIN_PACKAGE_META} of the package is incomplete") from None
+    if not isinstance(pid, str) or not _DOMAIN_ID.match(pid) or not isinstance(dv, str) or not _DATA_VERSION.match(dv):
+        raise IsolationError("the package names no valid domain id and data version")
+    names = set(files) - {DOMAIN_PACKAGE_META}
+    if names != set(listed) or any(not n.endswith(".jsonl") for n in names):
+        raise IsolationError(f"the package holds {sorted(names)}, its {DOMAIN_PACKAGE_META} lists {sorted(listed)}")
+    for n in names:
+        if _sha256(files[n]) != listed[n]:
+            raise IsolationError(f"{n} of the package is not the file {DOMAIN_PACKAGE_META} records")
+    if expected is not None:
+        try:
+            same = (expected["data_version"] == dv and expected["profile"]["id"] == pid
+                    and expected["profile"]["profile_hash"] == phash and expected["eval_package"]["files"] == listed)
+        except (KeyError, TypeError):
+            same = False
+        if not same:
+            raise IsolationError(f"the package of {pid} {dv} is not the one the training side's manifest records")
+    dest = store.dir("domains", pid, dv)
+    if (dest / DOMAIN_PACKAGE_META).is_file() and (dest / DOMAIN_PACKAGE_META).read_bytes() == files[DOMAIN_PACKAGE_META]:
+        return {"profile": pid, "data_version": dv, "files": len(names), "already_imported": True}
+    for n in sorted(names):
+        store.write_bytes(dest / n, files[n])
+    store.write_bytes(dest / DOMAIN_PACKAGE_META, files[DOMAIN_PACKAGE_META])  # last: marks the copy complete
+    return {"profile": pid, "data_version": dv, "files": len(names), "already_imported": False,
+            "items": {n[:-len(".jsonl")]: sum(1 for line in files[n].splitlines() if line.strip()) for n in sorted(names)}}
 
 
 def probe(home: Path) -> dict:
@@ -829,6 +985,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--reveal", action="store_true", help="also print seed and salt (makes the gate public)")
     sp = sub.add_parser("import-bench", help="copy the fetched public benchmarks into the store")
     sp.add_argument("--from", dest="src", default=None)
+    sp = sub.add_parser("import-private", help="a benchmark installed --private, as a tar on stdin, into the store")
+    sp.add_argument("--name", required=True)
+    sp = sub.add_parser("import-domain", help="a domain's evaluation package (rsi domain import ID --to-box) from stdin")
+    sp.add_argument("--manifest", default=None, help="the training side's manifest.json of that data version "
+                    "(default: <$RSI_DATA_ROOT>/domains/<id>/<version>/manifest.json)")
     a = ap.parse_args(argv)
     home = eval_home(a.home)
     if home is None:
@@ -866,6 +1027,23 @@ def main(argv: list[str] | None = None) -> int:
             from rsi.eval.benchmarks.base import bench_root
 
             print(f"copied {import_bench(store, a.src or bench_root())} files into {store.root / 'bench'}")
+        elif a.cmd == "import-private":
+            print(json.dumps(import_private_bench(store, a.name, read_package(sys.stdin.buffer)), sort_keys=True))
+        elif a.cmd == "import-domain":
+            files = read_package(sys.stdin.buffer)
+            meta = _json_member(files, DOMAIN_PACKAGE_META)
+            path = a.manifest
+            if path is None:
+                try:
+                    pid, dv = check_name(meta["profile"]["id"], "domain id"), check_name(meta["data_version"], "version")
+                except (KeyError, TypeError):
+                    raise IsolationError(f"{DOMAIN_PACKAGE_META} of the package is incomplete") from None
+                path = os.path.join(os.environ.get("RSI_DATA_ROOT", "/data"), "domains", pid, dv, "manifest.json")
+            try:
+                expected = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise IsolationError(f"cannot read the training side's manifest {path} ({e}); pass --manifest") from None
+            print(json.dumps(import_domain_package(store, files, expected=expected), sort_keys=True))
     except IsolationError as e:
         print(f"isolation: {e}", file=sys.stderr)
         return 1

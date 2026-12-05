@@ -24,6 +24,10 @@ listed in each section; nothing else in those files knows Track B):
 
     configuration   `TrackBConfig`, `load_trackb_config`, `trackb_config`
     groups          `TrackB` (`group`, `resolve`, `client`, `serve`), `Endpoint`
+    serving         `TrackB.verify_serving`, `serving_groups`: before a stage computes on a group, the
+                    replicas must be shown to serve its pass count - attested on the host from the
+                    servers' start arguments and a probe, probed again here (`rsi.serve.passcheck`);
+                    a mismatch stops the stage, the verified count goes with its results
     loop-SD data    `student_stage_attempts`, `student_stage_samples`, `choose_tasks`, `loop_sd_records`
     TRAIN           `train_trackb`: rounds of `rsi.train.loop_sd.train_loop_sd` on student rollouts
                     (teacher "base" by default), optionally followed by SFT at the student pass
@@ -52,7 +56,6 @@ import math
 import os
 import shutil
 import sys
-import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +101,7 @@ from rsi.pipeline.runtime import (
     stage_runs,
     write_json_atomic,
 )
+from rsi.pipeline.select import clean_records
 from rsi.store.schemas import (
     Attempt,
     DistillKind,
@@ -246,6 +250,15 @@ class TrackBConfig(_Strict):
     def loopcd_last(self) -> int:
         return self.teach.loopcd.last_passes or self.teacher_passes
 
+    def serving_passes(self) -> tuple[int, ...]:
+        """The pass counts whose replica groups the stages compute on: the student's (STUDENT, the
+        ladder's levels 1-4, TRAIN's rollouts and probes, the gate), every level-5 step's, and the
+        teacher's when EVAL checks there. (LoopCD runs in-process; BUILD only loads adapters.)"""
+        out = {self.student_passes, *(s.passes for s in self.steps())}
+        if self.eval.teacher_passes_check:
+            out.add(self.teacher_passes)
+        return tuple(sorted(out))
+
     def result_fields(self) -> dict[str, Any]:
         """The settings that change what the stages compute (everything but the URLs)."""
         return self.model_dump(mode="json", exclude={"replica_groups"})
@@ -340,6 +353,66 @@ def inference_at(config: InferenceConfig, passes: int) -> InferenceConfig:
 # =============================================================================== replica groups
 
 ClientFactory = Callable[[tuple[str, ...], str], Any]  # (URLs of a group, served model name) -> client
+# (pass count -> URLs of the groups a stage is about to use) -> per count the verification record
+# (`rsi.serve.passcheck.check_serving`); raises `rsi.serve.passcheck.PassMismatch`
+ServingCheck = Callable[[Mapping[int, tuple[str, ...]]], dict[str, dict]]
+
+
+def _env_urls(value: str | None) -> tuple[str, ...]:
+    return tuple(u.strip() for u in (value or "").split(",") if u.strip())
+
+
+def group_urls_of(cfg: TrackBConfig, passes: int, student_urls: Sequence[str],
+                  env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """The URLs of the replica group of `passes` as a run uses them: the student group is the
+    runtime's (`student_urls`: $RSI_REPLICA_URLS, else `replicas.urls`), the teacher group is
+    $RSI_TRACKB_TEACHER_URLS when set, every other group the configured one. KeyError when none."""
+    if passes == cfg.student_passes:
+        return tuple(student_urls)
+    env = os.environ if env is None else env
+    urls = _env_urls(env.get(TEACHER_URLS_ENV)) if passes == cfg.teacher_passes else ()
+    return urls or cfg.urls(passes)
+
+
+def serving_groups(run: RunConfig, cfg: TrackBConfig, env: Mapping[str, str] | None = None) -> dict[int, tuple[str, ...]]:
+    """Pass count -> URLs of every group a run of this configuration computes on
+    (`TrackBConfig.serving_passes`), resolved as the run will resolve them (`group_urls_of`). The
+    experiment driver checks exactly these before it starts an arm (rsi.cli, scripts/serve_trackb.sh
+    ensure)."""
+    env = os.environ if env is None else env
+    student = _env_urls(env.get("RSI_REPLICA_URLS")) or tuple(run.replicas.urls)
+    return {p: group_urls_of(cfg, p, student, env) for p in cfg.serving_passes()}
+
+
+def default_serving_check(rt: Runtime) -> ServingCheck:
+    """The check of a real run: the host's attestation (<data root>/trackb/serving.json, written by
+    scripts/serve_trackb.sh) and a fresh probe of every replica (`rsi.serve.passcheck`)."""
+    from rsi.serve import passcheck
+
+    def check(groups: Mapping[int, tuple[str, ...]]) -> dict[str, dict]:
+        return passcheck.check_serving(groups, model=rt.config.base_model, attestation=passcheck.load_attestation(),
+                                       probe=passcheck.http_probe)
+
+    return check
+
+
+def serving_record_path(artifacts: Any, gen: int, state: str, input_hash: str) -> Path:
+    """<data root>/artifacts/trackb_serving/gen_<gen>/<state>-<input hash>.json: the pass counts a
+    stage execution verified before it computed (next to `teacher_eval_path`)."""
+    return Path(artifacts.root).parent / "trackb_serving" / f"gen_{gen:04d}" / f"{state}-{input_hash[:16]}.json"
+
+
+def record_serving(rt: Runtime, ctx: StageContext, serving: Mapping[str, Any], what: str) -> None:
+    """Append one verification (`TrackB.verify_serving`) to the stage execution's record."""
+    if ctx.replay:
+        return
+    state = getattr(ctx.state, "value", ctx.state)
+    path = serving_record_path(rt.artifacts, ctx.gen, str(state), ctx.input_hash)
+    old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"gen": ctx.gen, "state": state,
+                                                                               "checks": []}
+    old["checks"].append({"what": what, "serving": dict(serving)})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, old)
 
 
 @dataclass(frozen=True)
@@ -360,13 +433,16 @@ class TrackB:
     """A `Runtime` of a Track B run with its replica groups.
 
     `client_factory` builds the client of a group (default: `rsi.serve.client.Client` on the
-    group's URLs through the runtime). The student group is the runtime itself.
+    group's URLs through the runtime). The student group is the runtime itself. `serving_check`
+    verifies the pass counts the groups really serve (default: `default_serving_check`).
     """
 
     rt: Runtime
     cfg: TrackBConfig
     client_factory: ClientFactory | None = None
+    serving_check: ServingCheck | None = None
     _groups: dict[int, Runtime] = field(default_factory=dict, init=False, repr=False)
+    _verified: dict[int, dict] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
     def open(cls, rt: Runtime, cfg: TrackBConfig | None = None, *,
@@ -381,14 +457,37 @@ class TrackB:
         return cls(rt, cfg, client_factory)
 
     def group_urls(self, passes: int) -> tuple[str, ...]:
-        if passes == self.cfg.student_passes:
-            return tuple(self.rt.urls)
-        env = os.environ.get(TEACHER_URLS_ENV, "") if passes == self.cfg.teacher_passes else ""
-        urls = tuple(u.strip() for u in env.split(",") if u.strip())
         try:
-            return urls or self.cfg.urls(passes)
+            return group_urls_of(self.cfg, passes, self.rt.urls)
         except KeyError as e:
             raise StageFailure(f"track_b.replica_groups: {e.args[0]}") from e
+
+    def verify_serving(self, *passes: int) -> dict[str, dict]:
+        """Check, on the servers, that the groups of these pass counts serve them, before anything
+        is computed there: per count the record of `rsi.serve.passcheck.check_serving`
+        (`verified_passes`, the attestation it rests on, the probe distances). A count verified
+        once by this object is not asked again. `StageFailure` when a group does not serve its
+        count or cannot be shown to."""
+        from rsi.serve.passcheck import PassMismatch
+
+        want = sorted(set(passes))
+        todo = {p: self.group_urls(p) for p in want if p not in self._verified}
+        if todo:
+            check = self.serving_check or default_serving_check(self.rt)
+            try:
+                got = check(todo)
+            except PassMismatch as e:
+                raise StageFailure(f"Track B: the replica groups do not verifiably serve the pass counts "
+                                   f"{sorted(todo)} this stage computes at - {e}. Switch or restart them with "
+                                   "scripts/serve_trackb.sh ensure (the experiment driver does this before every "
+                                   "arm)") from e
+            for p, urls in todo.items():
+                rec = got.get(str(p)) or {}
+                if rec.get("verified_passes") != p:
+                    raise StageFailure(f"Track B: the replicas {list(urls)} were not verified at {p} passes "
+                                       f"({rec or 'no record'})")
+                self._verified[p] = dict(rec)
+        return {str(p): self._verified[p] for p in want}
 
     def group(self, passes: int) -> Runtime:
         """The runtime pointed at the replicas of one pass count: same stores, other URLs."""
@@ -853,10 +952,11 @@ class _Train:
                                "n_student_samples": len(samples),
                                "n_student_tasks": len({s["task_id"] for s in samples})}
         if held:
-            records, counts = loop_sd_records(samples, self._prompts(held), held, effort=self.effort, round_no=0,
-                                              per_task=plan.rollouts_per_task)
+            records, _ = loop_sd_records(samples, self._prompts(held), held, effort=self.effort, round_no=0,
+                                         per_task=plan.rollouts_per_task)
+            records = clean_records(records)  # benchmark material never reaches a trainer input (silently)
             write_records(self.work / "data" / "heldout.jsonl", records)
-            out.update(heldout_path="data/heldout.jsonl", n_heldout_records=counts["n_records"])
+            out.update(heldout_path="data/heldout.jsonl", n_heldout_records=len(records))
         return out
 
     def _label(self, adapter: _Adapter | None, start: _Adapter | None) -> str:
@@ -868,12 +968,16 @@ class _Train:
     def _model(self, adapter: _Adapter | None) -> str:
         return self.rt.config.base_model if adapter is None else adapter_name(adapter.sha)
 
-    def _serve(self, adapter: _Adapter | None) -> None:
-        """Load an adapter of this stage into the student-pass replicas."""
+    def _serve(self, adapter: _Adapter | None) -> dict[str, dict]:
+        """Verify that the student-pass replicas serve the student pass count (`TrackB.verify_serving`,
+        `StageFailure` if not), then load an adapter of this stage into them. Returns the verification,
+        which the sub-step records with what it computed there."""
+        serving = self.tb.verify_serving(self.tb.cfg.student_passes)
         if adapter is None:
             self.student_rt.ensure_served(base=True)
         else:
             self.student_rt.ensure_served(adapter_hashes=[adapter.sha])
+        return serving
 
     def _rollouts(self, r: int, chosen: Mapping[str, Any], current: _Adapter | None, start: _Adapter | None) -> dict:
         plan, ctx, rt = self.plan, self.ctx, self.rt
@@ -882,23 +986,25 @@ class _Train:
         reuse = r == 1 and chosen["n_student_samples"] > 0  # round 1 starts from the adapter STUDENT sampled with
 
         def fn() -> dict:
+            serving = None  # round 1: STUDENT's samples, taken before TEACH verified the student group
             if reuse:
                 samples = student_stage_samples(rt, ctx.gen, self.student_ckpt)
             else:
                 from rsi.pipeline import rollout as ro
 
-                self._serve(current)
+                serving = self._serve(current)
                 samples = ro.sample_rollouts(
                     self.student_rt, ctx, model=self._model(current), ckpt=self._label(current, start),
                     tasks=rt.tasks(task_ids), k=plan.rollouts_per_task, config=rt.standard,
                     seed=derive_seed(ctx.seed, "round", r), verify=False, cache_dir=d / "samples")
             records, counts = loop_sd_records(samples, self._prompts(task_ids), task_ids, effort=self.effort,
                                               round_no=r, per_task=plan.rollouts_per_task)
+            records = clean_records(records)  # benchmark material never reaches a trainer input (silently)
             write_records(d / "rollouts.jsonl", records)
-            return {"path": str((d / "rollouts.jsonl").relative_to(self.work)), "n_rollouts": counts["n_records"],
+            return {"path": str((d / "rollouts.jsonl").relative_to(self.work)), "n_rollouts": len(records),
                     **{k: v for k, v in counts.items() if k != "n_records"},
                     "source": "student_stage" if reuse else "sampled", "model": self._model(current),
-                    "passes": self.tb.cfg.student_passes}
+                    "passes": self.tb.cfg.student_passes, "serving": serving}
 
         return self.steps.run(name, fn, container=None if reuse else "dev")
 
@@ -916,26 +1022,20 @@ class _Train:
         raise KeyError(kind)
 
     def _call(self, kind: str, data: Path, out_dir: Path, **kw: Any) -> dict[str, Any]:
-        """One training call: the estimate is checked against the budget before it starts, its
-        wall time (one GPU) is charged when it ends."""
-        fn = self._trainer(kind)
-        self.ctx.budget.check(gpu_s=self.plan.est_gpu_s)
-        t0 = time.monotonic()
-        try:
-            metrics = fn(data, out_dir, **kw)
-        except FloatingPointError as e:  # rsi.train._runtime.run_loop: non-finite loss
-            self.ctx.budget.charge(gpu_s=time.monotonic() - t0)
-            raise TrainDiverged(str(e)) from e
-        except ModuleNotFoundError as e:
-            raise StageFailure(f"TRAIN cannot import {e.name!r}: the {kind} trainer needs the training image "
-                               "(scripts/run_generation.sh runs each sub-step in the right container)") from e
-        finally:
+        """One training call: the estimate is checked against the budget before it starts (the
+        pre-start check); its wall time (one GPU) is settled under its own execution id when it
+        ends - also when it diverged, failed or went past the limit. A completed call made again
+        is reused, an interrupted one resumes from its checkpoint (`rsi.pipeline.metered`)."""
+        from rsi.pipeline.metered import train_call
+
+        def cleanup() -> None:
             gc.collect()
             torch = sys.modules.get("torch")
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        self.ctx.budget.charge(gpu_s=time.monotonic() - t0)
-        return _slim(metrics, out_dir)
+
+        return train_call(self.ctx, kind, self._trainer(kind), data, out_dir, kw, slim=_slim, cleanup=cleanup,
+                          est_gpu_s=self.plan.est_gpu_s)
 
     def _round_train(self, r: int, roll: Mapping[str, Any], chosen: Mapping[str, Any],
                      current: _Adapter | None) -> dict:
@@ -988,11 +1088,11 @@ class _Train:
         def fn() -> dict:
             from rsi.pipeline import rollout as ro
 
-            self._serve(adapter)
+            serving = self._serve(adapter)
             tasks = ro.probe_tasks(derive_seed(ctx.seed, "probe"), plan.probe_items_per_template)
             seeds = [derive_seed(ctx.seed, "probe-infer", i) for i in range(plan.probe_seeds)]
-            return ro.run_probe(self.student_rt, ctx, model=self._model(adapter), ckpt=self._label(adapter, start),
-                                tasks=tasks, seeds=seeds)
+            return {**ro.run_probe(self.student_rt, ctx, model=self._model(adapter), ckpt=self._label(adapter, start),
+                                   tasks=tasks, seeds=seeds), "serving": serving}
 
         return float(self.steps.run(f"r{r}.probe", fn, container="dev")["accuracy"])
 
@@ -1186,14 +1286,27 @@ class MorePasses:
         self.max_parallel = int(p.get("max_parallel", 16))
         self.steps = [(s, tb.resolve(ctx, Role.teacher, MORE_PASSES_LEVEL, passes=s.passes)) for s in tb.cfg.steps()]
         self._clients: dict[int, RecordingClient] = {}
+        self.serving: dict[str, dict] | None = None  # what `prepare` verified
 
     @property
     def enabled(self) -> bool:
         return bool(self.steps)
 
     def prepare(self) -> None:
-        """Make the teacher-pass replicas serve what level 5 asks them for (blocking)."""
+        """Before the ladder runs (blocking): verify on the servers that the student group (levels
+        1-4) and the group of every level-5 step serve their pass counts - `StageFailure` if not;
+        the record is kept with this TEACH execution (`serving_record_path`) and every level-5
+        attempt carries the verified count in its config - then make the teacher-pass replicas
+        serve what level 5 asks them for."""
+        self.serving = self.tb.verify_serving(self.tb.cfg.student_passes, *[ep.passes for _, ep in self.steps])
+        record_serving(self.tb.rt, self.ctx, self.serving, "ladder (levels 1-4 at the student passes, level 5)")
         self.tb.serve(*[ep for _, ep in self.steps])
+
+    def verified_passes(self, passes: int) -> int:
+        rec = (self.serving or {}).get(str(passes))
+        if rec is None or rec.get("verified_passes") != passes:
+            raise StageFailure(f"ladder level 5 at {passes} passes before the replicas were verified (prepare())")
+        return int(rec["verified_passes"])
 
     def _client(self, ep: Endpoint) -> RecordingClient:
         if ep.passes not in self._clients:
@@ -1214,7 +1327,7 @@ class MorePasses:
         A solved result, or one that stopped for lack of budget, is returned unchanged."""
         if not self.steps or res.solved or res.stop_reason == "budget":
             return res
-        steps = [PassStep(f"passes{s.passes}", self._client(ep), ep.ckpt, s.passes, s.samples)
+        steps = [PassStep(f"passes{s.passes}", self._client(ep), ep.ckpt, self.verified_passes(s.passes), s.samples)
                  for s, ep in self.steps]
         more = await more_passes(steps, task, verify_fn, seed=seed, budget_tokens=budget_tokens - res.total_tokens,
                                  reasoning_effort=self.reasoning_effort, max_tokens=self.max_tokens,
@@ -1290,7 +1403,6 @@ def loopcd_teach(rt: Runtime, ctx: StageContext, tasks: Sequence[Task], results:
         decode = loopcd_decode(tb.cfg, max_new_tokens=max_tokens, use_adapter=ep.adapter_hash is not None)
         adapter = None if ep.adapter_hash is None else rt.adapter_dir(ep.adapter_hash) / "peft"
         ctx.budget.check(tokens=sum(j["max_tokens"] for j in jobs))
-        t0 = time.monotonic()
 
         async def main():
             if client_factory is not None:
@@ -1308,10 +1420,15 @@ def loopcd_teach(rt: Runtime, ctx: StageContext, tasks: Sequence[Task], results:
             finally:
                 await client.aclose()
 
-        got = asyncio.run(main())
-        done = [g for g in got if not isinstance(g, BaseException)]
+        # the training GPU for the whole generation, settled however it ends (rsi.orchestrator.budget)
+        from rsi.orchestrator.budget import MeteredRun
+
+        with MeteredRun(ctx.budget, ctx.work_dir, "loopcd") as job:
+            got = asyncio.run(main())
+            done = [g for g in got if not isinstance(g, BaseException)]
+            job.tokens = sum(g.attempt.out_tokens for g in done)
+            job.note(n_requests=len(got), n_failed=len(got) - len(done))
         errors = [f"{type(g).__name__}: {g}"[:300] for g in got if isinstance(g, BaseException)]
-        ctx.budget.charge(tokens=sum(g.attempt.out_tokens for g in done), gpu_s=time.monotonic() - t0)
         if errors and not done:
             raise StageFailure(f"every LoopCD generation failed ({len(errors)}), e.g. {errors[0]}")
         return {"attempts": [{"attempt": g.attempt.model_dump(mode="json"), "reasoning": g.reasoning,
@@ -1404,14 +1521,38 @@ def eval_teacher_passes(rt: Runtime, ctx: StageContext, inp: EvalInput, tasks: S
     inference seeds. The results go to the artifact store and a pointer to them to
     `teacher_eval_path`; the returned dict is that pointer (for the report). With
     `track_b.eval.teacher_passes_check: false` nothing is evaluated and the pointer says so.
-    Finished (model, chunk) pairs are kept in the work directory."""
+    Finished (model, chunk) pairs are kept in the work directory.
+
+    Before anything is evaluated at the teacher passes, both groups are verified on the servers
+    (`TrackB.verify_serving`: the student group the gate ran on, the teacher group): the pointer
+    carries the record as `serving` (`verified_passes` per count), PROMOTE's guard requires it, and
+    a group that does not serve its count stops the stage. A rerun with nothing left to evaluate
+    keeps the record of the run that evaluated."""
     from rsi.orchestrator.promoter import dump_results, load_results
 
     tb = tb or TrackB.open(rt)
     passes = tb.cfg.teacher_passes
     side: dict[str, Any] = {"gen": ctx.gen, "cand_results_ref": cand_results_ref, "passes": passes,
                             "student_passes": tb.cfg.student_passes, "required": tb.cfg.eval.teacher_passes_check}
-    if tb.cfg.eval.teacher_passes_check:
+    counts = (tb.cfg.student_passes, passes) if tb.cfg.eval.teacher_passes_check else (tb.cfg.student_passes,)
+    serving_log = ctx.work_dir / "eval_teacher_passes" / "serving.json"
+
+    def verify() -> dict[str, dict]:
+        serving = tb.verify_serving(*counts)
+        history = json.loads(serving_log.read_text(encoding="utf-8")) if serving_log.is_file() else []
+        write_json_atomic(serving_log, [*history, serving])
+        record_serving(rt, ctx, serving, "gate (student passes) and its check at the teacher passes")
+        return serving
+
+    def verified_before() -> dict[str, dict] | None:
+        if not serving_log.is_file():
+            return None
+        last = json.loads(serving_log.read_text(encoding="utf-8"))[-1]
+        return last if all(str(p) in last for p in counts) else None
+
+    if not tb.cfg.eval.teacher_passes_check:
+        side["serving"] = verified_before() or verify()
+    else:
         group = tb.group(passes)
         models = [("cand", inp.ckpt_id), ("parent", inp.parent_ckpt)]
         if rt.lineage.checkpoint(inp.parent_ckpt).adapter_hash is not None:
@@ -1459,7 +1600,10 @@ def eval_teacher_passes(rt: Runtime, ctx: StageContext, inp: EvalInput, tasks: S
             return out
 
         if any(not path(label, k).is_file() for label, _ in models for k in range(len(chunks))):
+            side["serving"] = verify()
             group.ensure_served([ckpt for _, ckpt in models])  # a finished evaluation needs no server
+        else:
+            side["serving"] = verified_before() or verify()
         results = asyncio.run(main())
         side["models"] = {label: {"ckpt": ckpt, "model": group.model_name(ckpt),
                                   "results_ref": rt.put_blob(ctx, f"results-{label}-p{passes}.jsonl",
@@ -1543,6 +1687,11 @@ def guard_promotion(artifacts: Any, decision: Decision, cand_results_ref: str, *
     except KeyError as e:
         return with_guard(decision, fixed(False, f"the teacher-pass results are incomplete ({e})"))
     passes = int(side["passes"])
+    unverified = [p for p in (int(side.get("student_passes", 1)), passes)
+                  if ((side.get("serving") or {}).get(str(p)) or {}).get("verified_passes") != p]
+    if unverified:
+        return with_guard(decision, fixed(False, f"the replicas were not verified to serve {unverified} pass(es) when "
+                                                 "EVAL evaluated (no `serving` record with verified_passes)"))
     decision = with_guard(decision, teacher_pass_check(cand, parent, passes=passes, config=config))
     if "base" in res:
         decision = with_guard(decision, teacher_base_check(cand, res["base"], passes=passes, config=config))
@@ -1567,6 +1716,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "base_model": setup.run.base_model, "student_passes": tb.student_passes, "teacher_passes": tb.teacher_passes,
         "replica_groups": {str(g.passes): list(g.urls) for g in tb.replica_groups},
+        "serving_groups": {str(p): list(u) for p, u in serving_groups(setup.run, tb).items()},
         "teacher_weights": tb.teacher_weights, "more_passes": [s.model_dump() for s in tb.steps()],
         "loopcd": tb.teach.loopcd.enabled, "train": tb.train.model_dump(mode="json"),
         "standard": setup.run.inference.standard.model_dump(mode="json")}, indent=1))
