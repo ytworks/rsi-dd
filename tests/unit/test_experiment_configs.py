@@ -297,3 +297,20 @@ def test_experiment_files_are_strict(tmp_path):
         load_experiment(tmp_path / "X2.yaml")
     with pytest.raises(ConfigError):
         load_experiment("E99")
+
+
+def test_the_cost_comparison_computes_one_arm_again_with_sharing_off_and_names_its_file():
+    """Dev instruction 2/2, first cost comparisons: `fixed-shared` takes the control's ANALYZE..SELECT over,
+    `fixed-unshared` (share_pretrain: false) computes them again under the same conditions; the common
+    evaluation is given the experiment file, which is not under configs/experiments."""
+    path = str(Path(cli.__file__).resolve().parents[1] / "configs" / "experiments" / "cost" / "COST.yaml")
+    spec = load_experiment(path)
+    assert spec.id == "COST" and not spec.formal and spec.arms["fixed-unshared"].share_pretrain is False
+    plan = cli.experiment_commands(spec, seeds=1, ref=path)
+    gens = {c[5]: c for c in plan if c[:2] == ["host", "scripts/run_generation.sh"]}
+    forks = {run: (c[c.index("--fork-from") + 1] if "--fork-from" in c else None) for run, c in gens.items()}
+    assert forks == {"COST-fixed-s0": None, "COST-adaptive-s0": None, "COST-fixed-shared-s0": "COST-fixed-s0",
+                     "COST-fixed-unshared-s0": None}
+    assert [w for w in gens["COST-fixed-unshared-s0"] if w != "COST-fixed-unshared-s0"] == \
+        [w for w in gens["COST-fixed-s0"] if w != "COST-fixed-s0"]          # the same conditions, run again
+    assert plan[-1] == ["host", "scripts/experiments/common_eval.sh", path, "--seeds", "1"]

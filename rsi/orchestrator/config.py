@@ -726,6 +726,10 @@ class ExperimentArm(_Strict):
     # GPU-hours set aside for each seed's run of this arm in the experiment's ledger before anything
     # starts (rsi.orchestrator.ledger); None: an equal share of what the fixed reservations leave
     reserve_gpu_hours: float | None = Field(default=None, gt=0)
+    # whether a generation arm takes over ANALYZE..SELECT from an earlier arm of the same seed and the same
+    # pre-training conditions (rsi.orchestrator.fork; dev instruction 2/2 item 2); false computes them again,
+    # which the cost comparison of sharing needs (configs/experiments/COST.yaml)
+    share_pretrain: bool = True
 
     _check = field_validator("overrides")(classmethod(lambda cls, v: _overrides(v)))
 

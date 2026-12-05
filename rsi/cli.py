@@ -547,7 +547,8 @@ def common_eval_commands(spec: ExperimentSpec, seeds: int | None = None, ref: st
     return out
 
 
-def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int | None = None) -> list[list[str]]:
+def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int | None = None,
+                        ref: str | None = None) -> list[list[str]]:
     """The commands that launch an experiment: one list of words per command, the first word
     `host` (run on the host, in the repository), `dev` (run in the dev container) or `preflight`
     (a host script that must succeed before any other command is run; formal experiments, and before
@@ -603,7 +604,8 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
         if driver == "lineage":
             out.append(["host", "scripts/run_lineage.sh", "--run", f"{spec.id}-{name}", *args, *sets])
             continue
-        key = pretrain_signature(spec, name, args) if driver == "generation" and tb_arm is None else None
+        key = pretrain_signature(spec, name, args) if driver == "generation" and tb_arm is None \
+            and a.share_pretrain else None
         for s in range(seeds or a.seeds or spec.seeds):
             run = f"{spec.id}-{name}-s{s}"
             if driver == "generation":
@@ -619,7 +621,7 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
                                       + (" that starts with a script under scripts/" if driver == "host" else ""))
                 out.append([driver, *words, *sets])
     if arm is None and spec.common_eval is not None:  # last: it needs every arm's candidate
-        out.extend(common_eval_commands(spec, seeds))
+        out.extend(common_eval_commands(spec, seeds, ref))  # `ref`: the file when it is not under configs/experiments
     return out
 
 
@@ -718,7 +720,7 @@ def _experiment(args) -> int:
         for i, cmd in enumerate(cmds):
             print(shlex.join([entries[i], *cmd] if entries else cmd))
         return EXIT_OK
-    cmds = experiment_commands(spec, args.arm, args.seeds)
+    cmds = experiment_commands(spec, args.arm, args.seeds, args.id)
     entries = experiment_entries(spec, cmds, args.seeds) if args.entries else None
     for i, cmd in enumerate(cmds):
         print(shlex.join([entries[i], *cmd] if entries else cmd))
