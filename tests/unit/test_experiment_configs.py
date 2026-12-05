@@ -1,11 +1,19 @@
 """configs/experiments: every file loads, and every override key is accepted by the config loader."""
+import importlib
+import inspect
 import json
 from pathlib import Path
 
 import pytest
 
 from rsi import cli
-from rsi.orchestrator.config import ConfigError, ExperimentSpec, experiments_dir, load_config, load_experiment
+from rsi.orchestrator.config import (
+    ConfigError,
+    ExperimentSpec,
+    experiments_dir,
+    load_config,
+    load_experiment,
+)
 from rsi.pipeline import trackb
 from rsi.pipeline import train as train_stage
 from rsi.pipeline.runconfig import derive
@@ -15,7 +23,7 @@ REPO = Path(__file__).resolve().parents[2]
 BASE = REPO / "configs" / "base.yaml"
 IDS = [f"E{i}" for i in range(11)] + ["ablation"]
 # the arms today's pipeline cannot realise, and the file whose owner has to add the missing piece
-NEEDS = {("E2", "any-solution"): "rsi/pipeline/select.py", ("E3", "opsd-jsd"): "rsi.train.opsd"}
+NEEDS = {("E2", "any-solution"): "rsi/pipeline/select.py"}
 
 
 def base_config(*arg_lists) -> Path:
@@ -81,6 +89,26 @@ def test_runnable_generation_arms_are_understood_by_the_stages(exp_id, tmp_path)
             assert base == BASE and cfg.track_b is None
             settings = train_stage.TrainSettings.from_spec(strategy)  # StageFailure for an unknown loss or mode
             assert settings.loss in train_stage.LOSSES + train_stage.EXTRA_LOSSES
+            # train.params.opsd / grpo reach the trainer as keyword arguments: it must have them
+            for kind, trainer in (("opsd", "rsi.train.opsd:train_opsd"), ("grpo", "rsi.train.grpo:train_grpo")):
+                module, _, fn = trainer.partition(":")
+                known = inspect.signature(getattr(importlib.import_module(module), fn)).parameters
+                unknown = set(strategy.train.params.get(kind) or {}) - set(known)
+                assert not unknown, f"{exp_id}/{name}: {trainer} has no argument {sorted(unknown)}"
+
+
+def test_the_jsd_arm_of_e3_trains_with_the_jsd(tmp_path):
+    from rsi.train.opsd import check_divergence
+
+    spec = load_experiment("E3")
+    _, strategy = load_config(derive(BASE, tmp_path, list(spec.arm_overrides("opsd-jsd"))))
+    _, plain = load_config(derive(BASE, tmp_path / "opsd", list(spec.arm_overrides("opsd"))))
+    opsd = strategy.train.params["opsd"]
+    assert opsd == {"divergence": "jsd", "jsd_beta": 0.5}
+    check_divergence(opsd["divergence"], opsd["jsd_beta"], training=True)
+    # the arm differs from the reverse-KL opsd arm in the divergence only
+    rest = {k: v for k, v in strategy.train.params.items() if k != "opsd"}
+    assert rest == plain.train.params and "opsd" not in plain.train.params
 
 
 def test_track_b_arms_carry_their_settings():
@@ -151,7 +179,10 @@ def test_commands_of_an_experiment(monkeypatch):
     e10 = cli.experiment_commands(load_experiment("E10"), "edit-k8-r4", seeds=2)
     assert e10 == [["host", "scripts/run_selfwrite.sh", "--run", f"E10-edit-k8-r4-s{s}", "--urls", "http://h:1/v1",
                     "--candidates", "8", "--max-rank", "4"] for s in (0, 1)]
-    assert len(cli.experiment_commands(load_experiment("E3"), seeds=1)) == 6  # every arm but the JSD one
+    e3 = cli.experiment_commands(load_experiment("E3"), seeds=1)
+    assert len(e3) == 7  # every arm, the JSD one included
+    (jsd,) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
+    assert jsd in e3 and "strategy.train.params.opsd.divergence=jsd" in jsd
     with pytest.raises(ConfigError, match="no arm"):
         cli.experiment_commands(e2, "nope")
     e1 = cli.experiment_commands(load_experiment("E1"), "L2-k8", seeds=1)[0]

@@ -14,6 +14,16 @@ remaining probability mass (K=256 by default). That is the KL between the two
 coarsened distributions, so it never exceeds the exact KL and equals it when K is
 the vocabulary size; `top_k=None` computes the exact full-vocabulary KL.
 
+`divergence="jsd"` replaces the reverse KL by the generalized Jensen-Shannon
+divergence of the On-Policy Self-Distillation paper (as in GKD, Agarwal et al. 2024):
+
+    JSD_β(p_T, p_S) = β·KL(p_T ‖ M) + (1−β)·KL(p_S ‖ M),   M = β·p_T + (1−β)·p_S
+
+with β = `jsd_beta` (0.5 by default), on the same K+1 buckets (exact over the full
+vocabulary with `top_k=None`). It is bounded by the binary entropy of β (log 2 at
+β = 0.5); JSD_β/β tends to the forward KL(p_T ‖ p_S) as β → 0 and JSD_β/(1−β) to the
+reverse KL as β → 1. Gradients flow to the student only, also through M.
+
 Teacher targets can be kept on disk (`TeacherCache`, `teacher_cache_dir`; off by
 default; docs/PLAN.md §6.1 "Teacher Logit Cache"): the teacher is frozen, so its
 top-K targets for a rollout never change and later passes over the same rollouts
@@ -46,6 +56,22 @@ from rsi.train.data import (
 )
 
 DEFAULT_TOP_K = 256
+DIVERGENCES = ("reverse_kl", "jsd")  # the per-token loss of `train_opsd(divergence=...)`
+DEFAULT_JSD_BETA = 0.5
+
+
+def check_divergence(divergence: str, jsd_beta: float, *, training: bool = False) -> None:
+    """ValueError for an unknown divergence or a β outside [0, 1]. For training, β must be
+    strictly inside: at β = 0 and β = 1 the JSD is identically zero (M is one of the two
+    distributions and the other is weighted by 0), so nothing would be learnt."""
+    if divergence not in DIVERGENCES:
+        raise ValueError(f"divergence {divergence!r} is not one of {', '.join(DIVERGENCES)}")
+    if divergence == "jsd":
+        ok = isinstance(jsd_beta, (int, float)) and not isinstance(jsd_beta, bool)
+        if ok:
+            ok = 0.0 < jsd_beta < 1.0 if training else 0.0 <= jsd_beta <= 1.0
+        if not ok:
+            raise ValueError(f"jsd_beta must be in {'(0, 1)' if training else '[0, 1]'}, got {jsd_beta!r}")
 
 
 # ---------------------------------------------------------------- pure reference
@@ -72,6 +98,40 @@ def kl_topk_tail_reference(student_logits: Sequence[float], teacher_logits: Sequ
     if s_tail > 0.0:
         kl += s_tail * (math.log(s_tail) - math.log(t_tail))
     return kl
+
+
+def topk_tail_buckets_reference(student_logits: Sequence[float], teacher_logits: Sequence[float],
+                                top_k: int | None = DEFAULT_TOP_K) -> tuple[list[float], list[float]]:
+    """(student, teacher) probabilities on the buckets the loss compares them on: the
+    teacher's top-K tokens, then one tail bucket with the remaining mass of each
+    distribution; every token its own bucket when `top_k` is None or >= the vocabulary size."""
+    s, t = _log_softmax(student_logits), _log_softmax(teacher_logits)
+    ps, pt = [math.exp(x) for x in s], [math.exp(x) for x in t]
+    v = len(s)
+    if top_k is None or top_k >= v:
+        return ps, pt
+    order = sorted(range(v), key=lambda i: (-t[i], i))
+    top, rest = order[:top_k], order[top_k:]
+    return ([ps[i] for i in top] + [sum(ps[i] for i in rest)],
+            [pt[i] for i in top] + [sum(pt[i] for i in rest)])
+
+
+def _kl_probs(p: Sequence[float], q: Sequence[float]) -> float:
+    """KL(p ‖ q) of two probability vectors; a term with p = 0 is 0."""
+    return sum(a * math.log(a / b) for a, b in zip(p, q) if a > 0.0)
+
+
+def jsd_topk_tail_reference(student_logits: Sequence[float], teacher_logits: Sequence[float],
+                            top_k: int | None = DEFAULT_TOP_K, beta: float = DEFAULT_JSD_BETA) -> float:
+    """Pure-Python definition of the JSD loss for one position (used to test the torch
+    implementation): JSD_β(p_T, p_S) = β·KL(p_T ‖ M) + (1−β)·KL(p_S ‖ M), M = β·p_T + (1−β)·p_S,
+    on the buckets of `kl_topk_tail_reference`; exact when `top_k` is None or >= the
+    vocabulary size. β = 0 and β = 1 give 0 (a KL weighted by 0 counts as 0)."""
+    check_divergence("jsd", beta)
+    ps, pt = topk_tail_buckets_reference(student_logits, teacher_logits, top_k)
+    m = [beta * a + (1.0 - beta) * b for a, b in zip(pt, ps)]
+    return ((beta * _kl_probs(pt, m) if beta > 0.0 else 0.0)
+            + ((1.0 - beta) * _kl_probs(ps, m) if beta < 1.0 else 0.0))
 
 
 # ---------------------------------------------------------------- torch
@@ -110,6 +170,66 @@ def kl_topk_tail(student_logits: Any, teacher_logits: Any, top_k: int | None = D
     """Per-position KL(student ‖ teacher), shape (N,). Gradients flow to the student only."""
     idx, t_top, t_tail = teacher_topk(teacher_logits.detach(), top_k)
     return kl_from_teacher(student_logits, idx, t_top, t_tail)
+
+
+def _bucket_logps(student_logits: Any, idx: Any, t_top: Any, t_tail: Any):
+    """(student, teacher) log-probs on the buckets of `kl_from_teacher`: (N, K+1), the
+    teacher's top-K tokens then the tail; (N, V) when `idx` is None. Teacher detached."""
+    import torch
+
+    s_logp = torch.log_softmax(student_logits.float(), dim=-1)
+    if idx is None:
+        return s_logp, t_top.detach().float()
+    s_top = s_logp.gather(-1, idx)
+    s_tail = s_logp.scatter(-1, idx, float("-inf")).logsumexp(-1)
+    return (torch.cat([s_top, s_tail.unsqueeze(-1)], -1),
+            torch.cat([t_top, t_tail.unsqueeze(-1)], -1).detach().float())
+
+
+def _weighted_kl(logp: Any, log_w: float, log_m: Any) -> Any:
+    """Σ w·p·(log p − log M) over the last axis, a term being 0 where w·p = 0. Such terms
+    are masked before the arithmetic, so neither the value nor the gradient meets an inf."""
+    import torch
+
+    lwp = logp + log_w  # log(w·p)
+    keep = torch.isfinite(lwp)
+    zero = torch.zeros_like(lwp)
+    lwp, logp, log_m = (torch.where(keep, x, zero) for x in (lwp, logp, log_m))
+    return torch.where(keep, lwp.exp() * (logp - log_m), zero).sum(-1)
+
+
+def jsd_from_teacher(student_logits: Any, idx: Any, t_top: Any, t_tail: Any,
+                     beta: float = DEFAULT_JSD_BETA) -> Any:
+    """Per-position JSD_β(teacher, student), shape (N,), from `teacher_topk` output:
+    β·KL(p_T ‖ M) + (1−β)·KL(p_S ‖ M) with M = β·p_T + (1−β)·p_S on the same buckets as
+    `kl_from_teacher`. Gradients flow to the student only (through both p_S and M)."""
+    import torch
+
+    check_divergence("jsd", beta)
+    s, t = _bucket_logps(student_logits, idx, t_top, t_tail)
+    log_b = math.log(beta) if beta > 0.0 else float("-inf")
+    log_1mb = math.log1p(-beta) if beta < 1.0 else float("-inf")
+    log_m = torch.logaddexp(t + log_b, s + log_1mb)
+    return _weighted_kl(t, log_b, log_m) + _weighted_kl(s, log_1mb, log_m)
+
+
+def jsd_topk_tail(student_logits: Any, teacher_logits: Any, top_k: int | None = DEFAULT_TOP_K,
+                  beta: float = DEFAULT_JSD_BETA) -> Any:
+    """Per-position JSD_β(teacher, student), shape (N,). Gradients flow to the student only."""
+    idx, t_top, t_tail = teacher_topk(teacher_logits.detach(), top_k)
+    return jsd_from_teacher(student_logits, idx, t_top, t_tail, beta)
+
+
+def divergence_from_teacher(student_logits: Any, idx: Any, t_top: Any, t_tail: Any, *,
+                            divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA) -> Any:
+    """Per-position training divergence, shape (N,): `kl_from_teacher` (reverse_kl) or
+    `jsd_from_teacher` (jsd), from the same teacher targets."""
+    if divergence == "reverse_kl":
+        return kl_from_teacher(student_logits, idx, t_top, t_tail)
+    if divergence == "jsd":
+        return jsd_from_teacher(student_logits, idx, t_top, t_tail, jsd_beta)
+    check_divergence(divergence, jsd_beta)  # raises
+    raise AssertionError(divergence)
 
 
 class TeacherCache:
@@ -247,40 +367,57 @@ def teacher_targets(model: Any, batch: list[EncodedRollout], *, top_k: int | Non
 
 
 def opsd_batch_loss(model: Any, batch: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
-                    frozen_teacher: bool = False, cache: TeacherCache | None = None):
-    """Weighted token-mean KL over the rollout tokens of one batch:
-    Σ_i w_i Σ_t KL_it / Σ_i w_i T_i. Returns (loss, input tokens, extras)."""
+                    frozen_teacher: bool = False, cache: TeacherCache | None = None,
+                    divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA):
+    """Weighted token-mean divergence over the rollout tokens of one batch:
+    Σ_i w_i Σ_t D_it / Σ_i w_i T_i, D the reverse KL or the JSD_β (`divergence`).
+    Returns (loss, input tokens, extras)."""
     import torch
 
+    check_divergence(divergence, jsd_beta)
     idx, t_top, t_tail = teacher_targets(model, batch, top_k=top_k, frozen_teacher=frozen_teacher,
                                          cache=cache)
     rows, cols = _positions(batch, "student_pos", model.device)
     s_logits = _forward_at(model, [r.student_ids for r in batch], rows, cols)
-    kl = kl_from_teacher(s_logits, idx, t_top, t_tail)
+    kl = divergence_from_teacher(s_logits, idx, t_top, t_tail, divergence=divergence, jsd_beta=jsd_beta)
     w = torch.tensor([r.weight for r in batch], device=kl.device, dtype=torch.float32)[rows]
     loss = (kl * w).sum() / w.sum().clamp_min(1e-8)
     n_in = sum(len(r.student_ids) + len(r.teacher_ids) for r in batch)
     return loss, n_in, {}
 
 
-def evaluate_kl(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
-                frozen_teacher: bool = False, cache: TeacherCache | None = None) -> float:
-    """Token-mean KL over a whole rollout set, no gradients (unweighted)."""
+def evaluate_divergences(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
+                         frozen_teacher: bool = False, cache: TeacherCache | None = None,
+                         divergences: Sequence[str] = ("reverse_kl",),
+                         jsd_beta: float = DEFAULT_JSD_BETA) -> dict[str, float]:
+    """Token-mean of each divergence over a whole rollout set, no gradients (unweighted),
+    all from one teacher and one student pass per rollout."""
     import torch
 
+    for d in divergences:
+        check_divergence(d, jsd_beta)
     was_training = model.training
     model.eval()
-    total, n = 0.0, 0
+    total, n = dict.fromkeys(divergences, 0.0), 0
     with torch.no_grad():
         for r in rollouts:
             idx, t_top, t_tail = teacher_targets(model, [r], top_k=top_k, frozen_teacher=frozen_teacher,
                                                  cache=cache)
             rows, cols = _positions([r], "student_pos", model.device)
-            kl = kl_from_teacher(_forward_at(model, [r.student_ids], rows, cols), idx, t_top, t_tail)
-            total += float(kl.sum().item())
+            s_logits = _forward_at(model, [r.student_ids], rows, cols)
+            for d in divergences:
+                v = divergence_from_teacher(s_logits, idx, t_top, t_tail, divergence=d, jsd_beta=jsd_beta)
+                total[d] += float(v.sum().item())
             n += r.n_output
     model.train(was_training)
-    return total / max(1, n)
+    return {d: v / max(1, n) for d, v in total.items()}
+
+
+def evaluate_kl(model: Any, rollouts: list[EncodedRollout], *, top_k: int | None = DEFAULT_TOP_K,
+                frozen_teacher: bool = False, cache: TeacherCache | None = None) -> float:
+    """Token-mean reverse KL over a whole rollout set, no gradients (unweighted)."""
+    return evaluate_divergences(model, rollouts, top_k=top_k, frozen_teacher=frozen_teacher,
+                                cache=cache)["reverse_kl"]
 
 
 def _teacher_probe(model: Any, r: EncodedRollout, frozen_teacher: bool):
@@ -298,6 +435,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
                steps: int = 200, batch_size: int = 1, grad_accum: int = 1,
                max_batch_tokens: int | None = None, max_seq_len: int = 4096,
                max_output_tokens: int | None = None, top_k: int | None = DEFAULT_TOP_K,
+               divergence: str = "reverse_kl", jsd_beta: float = DEFAULT_JSD_BETA,
                warmup_steps: int = 5, schedule: str = "cosine", weight_decay: float = 0.0,
                max_grad_norm: float | None = 1.0, seed: int = 0, attention_only: bool = True,
                init_adapter: str | Path | None = None, teacher_adapter: str | Path | None = None,
@@ -316,11 +454,16 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     `train_sft` (0 = lowest VRAM; None = Unsloth's default, which fills free VRAM).
     `teacher_cache_dir` keeps the teacher targets of every rollout in that directory
     (`TeacherCache`) and reuses them, in this run and in later runs with the same
-    base name, teacher adapter and `top_k`; it needs a `top_k`.
+    base name, teacher adapter and `top_k`; it needs a `top_k`. The targets do not
+    depend on the divergence, so one cache serves both.
+    `divergence`: the per-token loss, "reverse_kl" (KL(student ‖ teacher)) or "jsd"
+    (JSD_β with β = `jsd_beta`, 0 < β < 1). `eval_kl_*` is the reverse KL either way, so
+    runs with different divergences stay comparable; a JSD run adds `eval_jsd_*`.
     Returns the metrics dict.
     """
     t_wall = time.perf_counter()
     config = {k: v for k, v in locals().items() if k not in ("log", "t_wall")}
+    check_divergence(divergence, jsd_beta, training=True)
     if teacher_cache_dir is not None and top_k is None:
         raise ValueError("teacher_cache_dir needs top_k: full-vocabulary targets are not cached")
     rollouts = load_rollouts(rollouts_path)
@@ -346,29 +489,39 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     micro = [[encoded[i] for i in b] for b in epoch_batches(
         lengths, batch_size, seed=seed, n_batches=steps * grad_accum,
         max_batch_tokens=max_batch_tokens)] if steps else []
+    jsd = divergence == "jsd"
     log(f"OPSD: {len(encoded)} rollouts ({n_dropped} dropped as too long), {len(micro)} micro-batches, "
         f"longest input {max(lengths)} tokens, teacher = "
-        f"{'frozen adapter' if frozen else 'base (adapter disabled)'}")
+        f"{'frozen adapter' if frozen else 'base (adapter disabled)'}, loss = "
+        f"{f'JSD (beta {jsd_beta})' if jsd else 'reverse KL'}")
+
+    def evaluate():
+        if not eval_kl:
+            return {}
+        return evaluate_divergences(model, encoded, top_k=top_k, frozen_teacher=frozen, cache=cache,
+                                    divergences=("reverse_kl", "jsd") if jsd else ("reverse_kl",),
+                                    jsd_beta=jsd_beta)
 
     probe_before = _teacher_probe(model, encoded[0], frozen)
-    kl_before = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen,
-                            cache=cache) if eval_kl else None
+    before = evaluate()
     rt.seed_everything(seed)
     loop = rt.run_loop(
-        model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen, cache=cache),
+        model, micro, lambda b: opsd_batch_loss(model, b, top_k=top_k, frozen_teacher=frozen, cache=cache,
+                                                divergence=divergence, jsd_beta=jsd_beta),
         lr=lr, grad_accum=grad_accum, warmup_steps=warmup_steps, schedule=schedule,
         weight_decay=weight_decay, max_grad_norm=max_grad_norm, log=log)
-    kl_after = evaluate_kl(model, encoded, top_k=top_k, frozen_teacher=frozen,
-                           cache=cache) if eval_kl else None
+    after = evaluate()
     drift = float((_teacher_probe(model, encoded[0], frozen) - probe_before).abs().max())
     saved = rt.save_adapter(model, out_dir)
     metrics = {
         "kind": "opsd", "config": config, "seed": seed, **info, **saved,
         "teacher": "frozen_adapter" if frozen else "base",
+        "divergence": divergence, "jsd_beta": jsd_beta if jsd else None,
         "n_rollouts": len(encoded), "n_dropped_too_long": n_dropped,
         "max_len_tokens": max(lengths), "rollout_tokens": sum(r.n_output for r in encoded),
         "template_check": check.n_checked,
-        "eval_kl_before": kl_before, "eval_kl_after": kl_after,
+        "eval_kl_before": before.get("reverse_kl"), "eval_kl_after": after.get("reverse_kl"),
+        **({"eval_jsd_before": before.get("jsd"), "eval_jsd_after": after.get("jsd")} if jsd else {}),
         "teacher_drift_max_abs_logit": drift,
         **{k: v for k, v in loop.items() if k != "curve"},
         "loss_first": loop["curve"][0]["loss"] if loop["curve"] else None,

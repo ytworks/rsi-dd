@@ -5,7 +5,7 @@ hypothesis: OPSD (reverse KL to the same model with the verified solution as pri
 control: E2 - SFT on the same selected experiences at the same budget.
 independent_variables:
   - {name: loss, values: [sft, opsd, sft_then_opsd], key: strategy.train.params.loss}
-  - {name: divergence, values: [reverse_kl, jsd]}
+  - {name: divergence, values: [reverse_kl, jsd], key: strategy.train.params.opsd.divergence}
   - {name: top-K teacher tokens, values: [64, 256], key: strategy.train.params.top_k}
   - {name: reasoning effort of rollouts, values: [0.0, 0.7], key: inference.standard.reasoning_effort}
 metrics: [paired gate difference against the SFT arm, self-correction rate]
@@ -29,9 +29,8 @@ arms:
     description: The same at the lowest reasoning effort (SD-Zero was validated on non-thinking models only, PLAN §11).
     overrides: [strategy.train.params.loss=opsd, strategy.train.params.top_k=256, inference.standard.reasoning_effort=0.0]
   opsd-jsd:
-    description: Jensen-Shannon divergence instead of reverse KL.
-    overrides: [strategy.train.params.loss=opsd, "strategy.train.params.opsd={divergence: jsd}"]
-    needs: ["a JSD option in rsi.train.opsd.train_opsd: its loss (kl_from_teacher) is the reverse KL on the teacher's top-K tokens plus a tail bucket, and the trainer has no `divergence` argument"]
+    description: The opsd arm with the generalized Jensen-Shannon divergence (beta 0.5, as in the OPSD paper) instead of reverse KL, on the same top-256 buckets.
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.top_k=256, strategy.train.params.opsd.divergence=jsd, strategy.train.params.opsd.jsd_beta=0.5]
   grpo:
     description: GRPO / DAPO at the same budget (comparison group of PLAN §8).
     overrides: [strategy.train.params.loss=grpo]

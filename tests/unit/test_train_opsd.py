@@ -1,16 +1,34 @@
+import hashlib
 import json
 import math
 import random
 import struct
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from rsi.train import _runtime as rt
-from rsi.train.opsd import kl_topk_tail_reference
+from rsi.train import data as D
+from rsi.train.opsd import (
+    check_divergence,
+    jsd_topk_tail_reference,
+    kl_topk_tail_reference,
+    topk_tail_buckets_reference,
+)
 
 
 def rand_logits(rng, v, scale=3.0):
     return [rng.gauss(0, scale) for _ in range(v)]
+
+
+def kl_probs(p, q):
+    return sum(a * math.log(a / b) for a, b in zip(p, q) if a > 0)
+
+
+def binary_entropy(b):
+    return -sum(x * math.log(x) for x in (b, 1 - b) if x > 0)
 
 
 def test_reference_exact_kl_properties():
@@ -43,6 +61,103 @@ def test_reference_tail_bucket_by_hand():
     s, t = [math.log(p) for p in (0.2, 0.3, 0.5)], [math.log(p) for p in (0.7, 0.2, 0.1)]
     want = 0.2 * math.log(0.2 / 0.7) + 0.8 * math.log(0.8 / 0.3)
     assert kl_topk_tail_reference(s, t, 1) == pytest.approx(want)
+
+
+# ---- the JSD loss: pure-Python reference ----
+
+def test_buckets_are_those_of_the_reverse_kl():
+    rng = random.Random(3)
+    for k in (None, 1, 4, 16, 40):
+        s, t = rand_logits(rng, 40), rand_logits(rng, 40)
+        ps, pt = topk_tail_buckets_reference(s, t, k)
+        assert len(ps) == len(pt) == (40 if k is None or k >= 40 else k + 1)
+        assert sum(ps) == pytest.approx(1.0) and sum(pt) == pytest.approx(1.0)
+        assert kl_probs(ps, pt) == pytest.approx(kl_topk_tail_reference(s, t, k), abs=1e-12)
+
+
+def test_reference_jsd_by_hand():
+    # full vocabulary, two tokens: p_T = [.9, .1], p_S = [.5, .5], beta = 0.5 -> M = [.7, .3]
+    s, t = [0.0, 0.0], [math.log(0.9), math.log(0.1)]
+    want = 0.5 * (0.9 * math.log(0.9 / 0.7) + 0.1 * math.log(0.1 / 0.3)) \
+        + 0.5 * (0.5 * math.log(0.5 / 0.7) + 0.5 * math.log(0.5 / 0.3))
+    assert jsd_topk_tail_reference(s, t, None) == pytest.approx(want)
+    assert jsd_topk_tail_reference(s, t, None, 0.5) == pytest.approx(want)  # 0.5 is the default
+    # tail bucket, beta = 0.25: teacher top-1 is token 0, tokens 1 and 2 form the tail
+    s, t = [math.log(p) for p in (0.2, 0.3, 0.5)], [math.log(p) for p in (0.7, 0.2, 0.1)]
+    pt, ps, b = (0.7, 0.3), (0.2, 0.8), 0.25
+    m = [b * x + (1 - b) * y for x, y in zip(pt, ps)]
+    want = b * kl_probs(pt, m) + (1 - b) * kl_probs(ps, m)
+    assert m == pytest.approx([0.325, 0.675])
+    assert jsd_topk_tail_reference(s, t, 1, b) == pytest.approx(want)
+
+
+def test_reference_jsd_properties():
+    rng = random.Random(4)
+    for _ in range(10):
+        s, t = rand_logits(rng, 30), rand_logits(rng, 30)
+        for k in (None, 1, 4):
+            for b in (0.0, 0.1, 0.5, 0.9, 1.0):  # zero when the distributions match
+                assert jsd_topk_tail_reference(s, s, k, b) == pytest.approx(0.0, abs=1e-12)
+            assert jsd_topk_tail_reference(s, t, k, 0.0) == 0.0 == jsd_topk_tail_reference(s, t, k, 1.0)
+            for b in (0.1, 0.5, 0.9):  # positive, and bounded by the binary entropy of beta
+                assert 0 < jsd_topk_tail_reference(s, t, k, b) <= binary_entropy(b) + 1e-12
+        exact = jsd_topk_tail_reference(s, t, None)
+        # beta = 0.5 is symmetric; in general JSD_b(T, S) = JSD_{1-b}(S, T)
+        assert jsd_topk_tail_reference(t, s, None) == pytest.approx(exact)
+        assert jsd_topk_tail_reference(t, s, None, 0.3) == pytest.approx(jsd_topk_tail_reference(s, t, None, 0.7))
+        # shifting logits by a constant changes nothing
+        assert jsd_topk_tail_reference([x + 5 for x in s], [x - 2 for x in t], None) == pytest.approx(exact)
+    # finite even for (numerically) disjoint distributions, where both KLs are huge: log 2 at beta = 0.5
+    s, t = [50.0, -50.0, -50.0], [-50.0, 50.0, -50.0]
+    assert kl_topk_tail_reference(s, t, None) > 90
+    assert jsd_topk_tail_reference(s, t, None) == pytest.approx(math.log(2))
+    assert jsd_topk_tail_reference(s, t, 1) == pytest.approx(math.log(2))
+
+
+def test_reference_jsd_limits_are_the_two_kls():
+    """JSD_b / b -> KL(p_T || p_S) as b -> 0, and JSD_b / (1 - b) -> KL(p_S || p_T) (the reverse
+    KL of `kl_topk_tail_reference`) as b -> 1, on the same buckets."""
+    rng = random.Random(5)
+    for _ in range(10):
+        s, t = rand_logits(rng, 30, scale=1.0), rand_logits(rng, 30, scale=1.0)
+        for k in (None, 1, 4, 16):
+            ps, pt = topk_tail_buckets_reference(s, t, k)
+            forward, reverse = kl_probs(pt, ps), kl_topk_tail_reference(s, t, k)
+            eps = 1e-6
+            assert jsd_topk_tail_reference(s, t, k, eps) / eps == pytest.approx(forward, rel=1e-3, abs=1e-9)
+            assert jsd_topk_tail_reference(s, t, k, 1 - eps) / eps == pytest.approx(reverse, rel=1e-3, abs=1e-9)
+            # and it goes to zero continuously at both ends
+            vals = [jsd_topk_tail_reference(s, t, k, b) for b in (1e-2, 1e-4, 1e-6)]
+            assert vals == sorted(vals, reverse=True) and vals[-1] < 1e-4
+
+
+def test_reference_jsd_topk_is_a_lower_bound_that_tightens_to_exact():
+    rng = random.Random(6)
+    for _ in range(20):
+        s, t = rand_logits(rng, 40), rand_logits(rng, 40)
+        for b in (0.2, 0.5, 0.8):
+            exact = jsd_topk_tail_reference(s, t, None, b)
+            vals = [jsd_topk_tail_reference(s, t, k, b) for k in (1, 4, 16, 38)]
+            assert all(-1e-12 <= v <= exact + 1e-9 for v in vals)
+            assert vals == sorted(vals)  # refining the partition never lowers a divergence
+            # a one-token tail is the exact value; K >= V is the full vocabulary
+            for k in (39, 40, 1000):
+                assert jsd_topk_tail_reference(s, t, k, b) == pytest.approx(exact)
+
+
+def test_check_divergence():
+    check_divergence("reverse_kl", 0.5)
+    check_divergence("reverse_kl", 7.0)  # beta is not used by the reverse KL
+    for b in (0, 0.0, 0.3, 1, 1.0):
+        check_divergence("jsd", b)
+    check_divergence("jsd", 0.3, training=True)
+    for div, b, training in (("forward_kl", 0.5, False), ("JSD", 0.5, False), ("jsd", -0.1, False),
+                             ("jsd", 1.5, False), ("jsd", "0.5", False), ("jsd", True, False),
+                             ("jsd", float("nan"), False), ("jsd", 0.0, True), ("jsd", 1.0, True)):
+        with pytest.raises(ValueError):
+            check_divergence(div, b, training=training)
+    with pytest.raises(ValueError):
+        jsd_topk_tail_reference([0.0], [0.0], None, 2.0)
 
 
 def test_lr_schedule():
@@ -133,3 +248,314 @@ def test_torch_kl_gradient_reaches_only_the_student_and_lowers_the_kl():
     S0 = torch.full((1, 50), float("-inf"))
     S0[0, T[0].argmax()] = 0.0
     assert torch.isfinite(kl_topk_tail(S0, T.detach()[:1], 8)).all()
+
+
+# ---- the JSD loss: torch implementation (CPU tensors only; skipped in the dev image) ----
+
+BETAS = (0.0, 0.1, 0.5, 0.9, 1.0)
+
+
+def _jsd_direct(torch, S, T, beta):
+    """Full-vocabulary JSD_beta(teacher, student) written out in probabilities (a second,
+    independent torch implementation), the teacher detached."""
+    ps, pt = torch.softmax(S.double(), -1), torch.softmax(T.detach().double(), -1)
+    m = beta * pt + (1 - beta) * ps
+    return beta * (pt * (pt.log() - m.log())).sum(-1) + (1 - beta) * (ps * (ps.log() - m.log())).sum(-1)
+
+
+def test_torch_jsd_matches_reference_on_tiny_inputs():
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import (
+        divergence_from_teacher,
+        jsd_from_teacher,
+        jsd_topk_tail,
+        kl_from_teacher,
+        teacher_topk,
+    )
+
+    rng = random.Random(7)
+    s = [rand_logits(rng, 30) for _ in range(6)]
+    t = [rand_logits(rng, 30) for _ in range(6)]
+    S, T = torch.tensor(s), torch.tensor(t)
+    for k in (None, 1, 5, 29, 30, 256):
+        for b in BETAS:
+            got = jsd_topk_tail(S, T, k, b)
+            want = [jsd_topk_tail_reference(x, y, k, b) for x, y in zip(s, t)]
+            assert got.shape == (6,) and got.dtype == torch.float32
+            assert got.tolist() == pytest.approx(want, rel=1e-4, abs=1e-5), (k, b)
+    assert torch.equal(jsd_topk_tail(S, T, 5), jsd_topk_tail(S, T, 5, 0.5))  # beta 0.5 is the default
+    assert torch.allclose(jsd_topk_tail(S, T, None, 0.3).double(), _jsd_direct(torch, S, T, 0.3), atol=1e-5)
+
+    # top_k=None is the bucketed form with K = V: every token its own bucket and an empty tail
+    order = T.argsort(-1, descending=True)
+    logp = torch.log_softmax(T, -1)
+    empty_tail = torch.full((6,), float("-inf"))
+    for b in BETAS:
+        full = jsd_topk_tail(S, T, None, b)
+        bucketed = jsd_from_teacher(S, order, logp.gather(-1, order), empty_tail, b)
+        assert torch.isfinite(bucketed).all() and torch.allclose(bucketed, full, atol=1e-6)
+        assert torch.allclose(jsd_topk_tail(S, T, 29, b), full, atol=1e-5)  # a one-token tail
+    # (the same holds for the reverse KL)
+    assert torch.allclose(kl_from_teacher(S, order, logp.gather(-1, order), empty_tail),
+                          kl_from_teacher(S, None, logp, None), atol=1e-6)
+
+    # cached teacher triple gives the same loss; bf16 inputs are handled in float32
+    idx, top, tail = teacher_topk(T, 5)
+    assert torch.equal(jsd_from_teacher(S, idx, top, tail, 0.3), jsd_topk_tail(S, T, 5, 0.3))
+    assert torch.isfinite(jsd_topk_tail(S.bfloat16(), T.bfloat16(), 5)).all()
+    # the dispatcher: the reverse KL is `kl_from_teacher` itself, the JSD `jsd_from_teacher`
+    assert torch.equal(divergence_from_teacher(S, idx, top, tail), kl_from_teacher(S, idx, top, tail))
+    assert torch.equal(divergence_from_teacher(S, idx, top, tail, divergence="reverse_kl", jsd_beta=0.1),
+                       kl_from_teacher(S, idx, top, tail))
+    assert torch.equal(divergence_from_teacher(S, idx, top, tail, divergence="jsd", jsd_beta=0.1),
+                       jsd_from_teacher(S, idx, top, tail, 0.1))
+    with pytest.raises(ValueError):
+        divergence_from_teacher(S, idx, top, tail, divergence="forward_kl")
+    with pytest.raises(ValueError):
+        jsd_from_teacher(S, idx, top, tail, 1.5)
+    # symmetric at beta = 0.5 (full vocabulary), and zero when the distributions match
+    assert torch.allclose(jsd_topk_tail(S, T, None), jsd_topk_tail(T, S, None), atol=1e-6)
+    for k in (None, 5):
+        assert jsd_topk_tail(S, S, k).abs().max() < 1e-6
+
+
+def test_torch_jsd_gradient_reaches_only_the_student_and_lowers_it():
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import jsd_topk_tail
+
+    torch.manual_seed(0)
+    # the gradient goes through M as well: equal to the one of the direct formula
+    S = torch.randn(4, 50, requires_grad=True)
+    T = torch.randn(4, 50, requires_grad=True)
+    for b in (0.1, 0.5, 0.9):
+        (g,) = torch.autograd.grad(jsd_topk_tail(S, T, None, b).sum(), S)
+        (want,) = torch.autograd.grad(_jsd_direct(torch, S, T, b).sum(), S)
+        assert torch.allclose(g, want, atol=1e-6)  # (the gradient of a float32 leaf is float32)
+        # and nothing reaches the teacher
+        assert torch.autograd.grad(jsd_topk_tail(S, T, 8, b).sum(), [S, T], allow_unused=True)[1] is None
+    assert T.grad is None
+
+    for b in (0.1, 0.5, 0.9):
+        Sb, first = S.detach().clone().requires_grad_(True), None
+        for _ in range(500):
+            loss = jsd_topk_tail(Sb, T, 8, b).sum()
+            first = first if first is not None else loss.item()
+            (g,) = torch.autograd.grad(loss, Sb)
+            assert torch.isfinite(g).all()
+            Sb = (Sb - 4.0 * g).detach().requires_grad_(True)
+        assert T.grad is None
+        assert loss.item() < 0.1 * first, b
+    # a student with zero tail mass gives a finite loss (bounded by log 2 per position)
+    S0 = torch.full((1, 50), float("-inf"))
+    S0[0, T[0].argmax()] = 0.0
+    got = jsd_topk_tail(S0, T.detach()[:1], 8)
+    assert torch.isfinite(got).all() and got.item() <= math.log(2) + 1e-6
+
+
+# ---- the JSD through opsd_batch_loss, the teacher cache and train_opsd (tiny CPU model) ----
+
+VOCAB = 64
+MSGS = [{"role": "user", "content": "What is 6 * 7?"}]
+
+
+@pytest.fixture
+def no_gpu(monkeypatch):
+    """CPU only, and no CUDA context ever (as in tests/unit/test_train_grpo.py)."""
+    torch = pytest.importorskip("torch")
+
+    def refuse(*a, **k):
+        raise AssertionError("a CPU test tried to initialise CUDA")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", refuse)
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda *a, **k: None)
+    for name in ("synchronize", "reset_peak_memory_stats", "manual_seed_all"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: None)
+    for name in ("max_memory_allocated", "max_memory_reserved"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: 0)
+    return torch
+
+
+def _adapter_lm(torch):
+    """Base table plus a trainable 'adapter' delta that `disable_adapter` switches off."""
+
+    class Fake(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            g = torch.Generator().manual_seed(0)
+            self.table = torch.nn.Parameter(torch.randn(VOCAB, 12, generator=g), requires_grad=False)
+            self.head = torch.nn.Parameter(torch.randn(12, VOCAB, generator=g), requires_grad=False)
+            self.lora_delta = torch.nn.ParameterDict(
+                {"default": torch.nn.Parameter(0.3 * torch.randn(VOCAB, 12, generator=g))})
+            self.enabled = True
+            self.calls = []
+
+        @property
+        def device(self):
+            return self.table.device
+
+        @contextmanager
+        def disable_adapter(self):
+            self.enabled = False
+            try:
+                yield
+            finally:
+                self.enabled = True
+
+        def forward(self, input_ids, attention_mask=None):
+            self.calls.append("student" if self.enabled else "teacher")
+            ids = input_ids % VOCAB
+            h = self.table[ids] + (self.lora_delta["default"][ids] if self.enabled else 0.0)
+            h = torch.tanh(h.cumsum(1) / torch.arange(1, h.shape[1] + 1).view(1, -1, 1))
+            return SimpleNamespace(logits=h @ self.head)
+
+    return Fake()
+
+
+def _rollout(sp, tp, out, rid, weight=1.0):
+    return D.EncodedRollout(tuple(sp + out[:-1]), tuple(tp + out[:-1]), len(sp), len(tp), tuple(out), weight, rid)
+
+
+def _batch():
+    return [_rollout([1, 2, 3], [1, 2, 3, 30, 31], [4, 5, 6, 7], "a"),
+            _rollout([8, 9], [8, 9, 40], [3, 2, 1], "b", weight=2.0)]
+
+
+def test_opsd_loss_with_both_divergences_and_the_teacher_cache(tmp_path):
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import (
+        TeacherCache,
+        evaluate_divergences,
+        evaluate_kl,
+        kl_from_teacher,
+        opsd_batch_loss,
+        teacher_targets,
+    )
+
+    model, batch = _adapter_lm(torch), _batch()
+    params = [model.lora_delta["default"]]
+
+    def loss_and_grad(batch, cache, **kw):
+        model.calls.clear()
+        loss, _, _ = opsd_batch_loss(model, batch, top_k=6, cache=cache, **kw)
+        (grad,) = torch.autograd.grad(loss, params)
+        return loss.detach(), grad, list(model.calls)
+
+    # the default is the reverse KL exactly as before: weighted token mean of kl_from_teacher
+    plain_kl, plain_kl_grad, _ = loss_and_grad(batch, None)
+    targets = teacher_targets(model, batch, top_k=6, frozen_teacher=False)
+    rows = torch.tensor([i for i, r in enumerate(batch) for _ in range(r.n_output)])
+    cols = torch.tensor([p for r in batch for p in r.student_pos])
+    ids = torch.tensor(D.pad_batch([r.student_ids for r in batch], D.PAD_TOKEN_ID))
+    mask = torch.tensor(D.pad_batch([[1] * len(r.student_ids) for r in batch], 0))
+    kl = kl_from_teacher(model(input_ids=ids, attention_mask=mask).logits[rows, cols], *targets)
+    w = torch.tensor([r.weight for r in batch])[rows]
+    assert torch.equal(plain_kl, ((kl * w).sum() / w.sum().clamp_min(1e-8)).detach())
+    explicit, explicit_grad, _ = loss_and_grad(batch, None, divergence="reverse_kl", jsd_beta=0.2)
+    assert torch.equal(explicit, plain_kl) and torch.equal(explicit_grad, plain_kl_grad)
+
+    plain_jsd, plain_jsd_grad, calls = loss_and_grad(batch, None, divergence="jsd")
+    assert calls == ["teacher", "student"] and 0 < plain_jsd < math.log(2) and plain_jsd != plain_kl
+    assert not torch.equal(plain_jsd_grad, plain_kl_grad)
+    assert loss_and_grad(batch, None, divergence="jsd", jsd_beta=0.2)[0] != plain_jsd
+    with pytest.raises(ValueError, match="divergence"):
+        opsd_batch_loss(model, batch, top_k=6, divergence="kl")
+
+    # the cache is unchanged by the divergence: miss then hit, bit-identical to no cache, for both
+    for div, want, want_grad in (("jsd", plain_jsd, plain_jsd_grad), ("reverse_kl", plain_kl, plain_kl_grad)):
+        cache = TeacherCache(tmp_path / div, teacher="t", top_k=6)
+        first, first_grad, calls = loss_and_grad(batch, cache, divergence=div)
+        assert calls == ["teacher", "student"] and (cache.hits, cache.misses, cache.written) == (0, 2, 2)
+        again, again_grad, calls = loss_and_grad(batch, cache, divergence=div)
+        assert calls == ["student"] and (cache.hits, cache.misses, cache.written) == (2, 2, 2)
+        for loss, grad in ((first, first_grad), (again, again_grad)):
+            assert torch.equal(loss, want) and torch.equal(grad, want_grad)
+    # targets stored by a reverse-KL run serve a JSD run: same file names, same values
+    later = TeacherCache(tmp_path / "reverse_kl", teacher="t", top_k=6)
+    loss, grad, calls = loss_and_grad(batch, later, divergence="jsd")
+    assert calls == ["student"] and torch.equal(loss, plain_jsd) and torch.equal(grad, plain_jsd_grad)
+    assert sorted(p.name for p in (tmp_path / "jsd").iterdir()) == sorted(p.name for p in (tmp_path / "reverse_kl").iterdir())
+
+    # evaluation: both divergences from one pass, the same with and without the cache
+    model.calls.clear()
+    both = evaluate_divergences(model, batch, top_k=6, divergences=("reverse_kl", "jsd"))
+    assert model.calls == ["teacher", "student"] * 2
+    assert both["reverse_kl"] == evaluate_kl(model, batch, top_k=6)
+    assert both["jsd"] == evaluate_divergences(model, batch, top_k=6, divergences=("jsd",))["jsd"]
+    assert 0 < both["jsd"] < math.log(2) and both["reverse_kl"] > 0
+    fresh = TeacherCache(tmp_path / "eval", teacher="t", top_k=6)
+    for _ in range(2):  # a miss that stores, then a hit
+        model.calls.clear()
+        assert evaluate_divergences(model, batch, top_k=6, cache=fresh, divergences=("reverse_kl", "jsd")) == both
+    assert model.calls == ["student"] * 2 and (fresh.hits, fresh.misses, fresh.written) == (2, 2, 2)
+
+
+def _fake_runtime(monkeypatch, torch, models):
+    """Model loading / saving replaced by the tiny CPU model and a character tokenizer."""
+
+    def tok(text, add_special_tokens=False):
+        return {"input_ids": [8 + ord(c) % (VOCAB - 8) for c in text]}
+
+    def load_model(base, **kw):
+        models.append(_adapter_lm(torch))
+        return models[-1], tok, {"base": base, "attention_only": kw["attention_only"], "servable": True,
+                                 "rank": kw["rank"], "init_adapter": kw["init_adapter"]}
+
+    def save_adapter(model, out_dir):
+        blob = b"".join(p.detach().numpy().tobytes() for p in model.parameters())
+        return {"adapter_dir": str(Path(out_dir) / "adapter"), "adapter_bytes": len(blob),
+                "adapter_sha256": hashlib.sha256(blob).hexdigest(), "servable": True}
+
+    monkeypatch.setattr(rt, "load_model", load_model)
+    monkeypatch.setattr(rt, "save_adapter", save_adapter)
+
+
+def test_train_opsd_with_the_jsd(no_gpu, monkeypatch, tmp_path):
+    torch = no_gpu
+    from rsi.train import opsd
+
+    models = []
+    _fake_runtime(monkeypatch, torch, models)
+    monkeypatch.setattr(opsd, "check_against_template", lambda tok, exs: D.TemplateCheck(n_checked=len(exs)))
+    rows = [{"id": f"r{i}", "messages": MSGS, "answer": ans, "reasoning": why, "reasoning_effort": "medium",
+             "teacher_messages": [{"role": "user", "content": "The answer is 42.\n\n" + MSGS[0]["content"]}]}
+            for i, (ans, why) in enumerate([("42", None), ("41", "6*7"), ("forty-two", "hm"), ("7", None)])]
+    f = tmp_path / "rollouts.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    kw = {"steps": 10, "lr": 0.02, "top_k": 8, "seed": 1, "warmup_steps": 2, "log": lambda s: None}
+
+    def curve(m):
+        return [{k: v for k, v in c.items() if k != "step_s"} for c in m["loss_curve"]]
+
+    rkl = opsd.train_opsd(f, tmp_path / "rkl", **kw)
+    assert rkl["divergence"] == "reverse_kl" and rkl["jsd_beta"] is None and "eval_jsd_after" not in rkl
+    assert rkl["config"]["divergence"] == "reverse_kl"
+
+    jsd = opsd.train_opsd(f, tmp_path / "jsd", divergence="jsd", **kw)
+    assert models[-1].calls.count("teacher") == 2 + 4 + 10 + 4  # drift probes, eval before, steps, eval after
+    assert (jsd["divergence"], jsd["jsd_beta"]) == ("jsd", 0.5)
+    assert (jsd["config"]["divergence"], jsd["config"]["jsd_beta"]) == ("jsd", 0.5)
+    assert jsd["eval_jsd_after"] < jsd["eval_jsd_before"] < math.log(2)
+    assert jsd["eval_kl_after"] < jsd["eval_kl_before"] and jsd["adapter_sha256"] != rkl["adapter_sha256"]
+    assert jsd["eval_kl_before"] == rkl["eval_kl_before"]  # the same untrained student, the same metric
+    assert all(c["loss"] < math.log(2) for c in jsd["loss_curve"])
+    stored = json.loads((tmp_path / "jsd" / "metrics.json").read_text())
+    assert (stored["divergence"], stored["jsd_beta"], stored["config"]["divergence"]) == ("jsd", 0.5, "jsd")
+    assert stored["eval_jsd_after"] == jsd["eval_jsd_after"]
+
+    # the teacher cache gives the same adapter with the JSD, and one cache serves both divergences
+    on = opsd.train_opsd(f, tmp_path / "on", divergence="jsd", teacher_cache_dir=tmp_path / "cache", **kw)
+    assert on["adapter_sha256"] == jsd["adapter_sha256"] and curve(on) == curve(jsd)
+    assert (on["eval_jsd_before"], on["eval_jsd_after"]) == (jsd["eval_jsd_before"], jsd["eval_jsd_after"])
+    assert (on["teacher_cache"]["misses"], on["teacher_cache"]["written"]) == (4, 4)
+    rerun = opsd.train_opsd(f, tmp_path / "rerun", teacher_cache_dir=tmp_path / "cache", **kw)  # reverse KL
+    assert rerun["adapter_sha256"] == rkl["adapter_sha256"] and rerun["teacher_cache"]["misses"] == 0
+    assert models[-1].calls.count("teacher") == 2
+
+    jsd2 = opsd.train_opsd(f, tmp_path / "jsd2", divergence="jsd", jsd_beta=0.9, **kw)
+    assert jsd2["jsd_beta"] == 0.9 and jsd2["adapter_sha256"] != jsd["adapter_sha256"]
+
+    monkeypatch.setattr(rt, "load_model", lambda *a, **k: pytest.fail("the model must not be loaded"))
+    for bad in ({"divergence": "forward_kl"}, {"divergence": "jsd", "jsd_beta": 0.0},
+                {"divergence": "jsd", "jsd_beta": 1.0}, {"divergence": "jsd", "jsd_beta": -0.5}):
+        with pytest.raises(ValueError):
+            opsd.train_opsd(f, tmp_path / "x", **(kw | bad))

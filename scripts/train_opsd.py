@@ -23,7 +23,11 @@ def main():
     ap.add_argument("--max-batch-tokens", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--max-output-tokens", type=int, default=None)
-    ap.add_argument("--top-k", type=int, default=256, help="0 = exact full-vocabulary KL")
+    ap.add_argument("--top-k", type=int, default=256, help="0 = exact full-vocabulary divergence")
+    ap.add_argument("--divergence", default="reverse_kl", choices=["reverse_kl", "jsd"],
+                    help="per-token loss: reverse KL(student || teacher), or the generalized Jensen-Shannon "
+                         "divergence JSD_beta = beta*KL(T||M) + (1-beta)*KL(S||M), M = beta*T + (1-beta)*S")
+    ap.add_argument("--jsd-beta", type=float, default=0.5, help="beta of --divergence jsd, in (0, 1)")
     ap.add_argument("--warmup-steps", type=int, default=5)
     ap.add_argument("--schedule", default="cosine", choices=["cosine", "linear", "constant"])
     ap.add_argument("--seed", type=int, default=0)
@@ -46,7 +50,7 @@ def main():
                    steps=a.steps, batch_size=a.batch_size, grad_accum=a.grad_accum,
                    max_batch_tokens=a.max_batch_tokens, max_seq_len=a.max_seq_len,
                    max_output_tokens=a.max_output_tokens, top_k=a.top_k or None,
-                   warmup_steps=a.warmup_steps, schedule=a.schedule, seed=a.seed,
+                   divergence=a.divergence, jsd_beta=a.jsd_beta, warmup_steps=a.warmup_steps, schedule=a.schedule, seed=a.seed,
                    attention_only=not a.with_experts, init_adapter=a.init_adapter,
                    teacher_adapter=a.teacher_adapter, teacher_cache_dir=a.teacher_cache_dir,
                    gc_keep_layers=None if a.gc_keep_layers == "unset" else a.gc_keep_layers)
