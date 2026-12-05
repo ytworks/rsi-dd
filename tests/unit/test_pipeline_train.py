@@ -712,6 +712,12 @@ def test_build_records_a_reference_that_the_served_candidate_reproduces(tmp_path
     other = rp.reproduce(w.rt, "cand:0", tolerance=0.0)
     assert not other["reproduced"] and other["agreement"] < 1.0
     assert len(summary["seeds"]) == rp.REFERENCE_SEEDS
+    # a replica that does not serve /reset_prefix_cache (vLLM outside dev mode): said so, nothing answered
+    import httpx
+
+    with monkeypatch.context() as m, pytest.raises(StageFailure, match="VLLM_SERVER_DEV_MODE=1"):
+        m.setattr(httpx, "post", lambda url, **k: httpx.Response(404, request=httpx.Request("POST", url)))
+        rp.reproduce(w.rt, "cand:0", reset_prefix_cache=True)
     # an adapter bound to another domain is refused before anything is loaded
     ck = w.rt.lineage.checkpoint(rep["ckpt"])
     p = w.rt.adapter_dir(ck.adapter_hash) / binding.BINDING_FILE

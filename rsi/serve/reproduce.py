@@ -193,7 +193,11 @@ def reproduce(rt: Runtime, ckpt_spec: str = "current", *, alpha: float = 0.05, t
         if reset_prefix_cache:
             import httpx
 
-            httpx.post(url.removesuffix("/v1") + "/reset_prefix_cache", timeout=30).raise_for_status()
+            r = httpx.post(url.removesuffix("/v1") + "/reset_prefix_cache", timeout=30)
+            if r.status_code == 404:
+                raise StageFailure(f"{url} does not serve POST /reset_prefix_cache: vLLM serves it only in dev mode "
+                                   "(start the replica with VLLM_SERVER_DEV_MODE=1), or leave out --reset-prefix-cache")
+            r.raise_for_status()
     rt.ensure_served(adapter_hashes=[ck.adapter_hash])
     again = answer(rt, None, model=name, ckpt=ck.adapter_hash, tasks=tasks, seeds=seeds)
     report = {"ckpt": ckpt, "gen": gen, "served_hash": ck.served_hash, "alpha": alpha, "tolerance": tolerance,
