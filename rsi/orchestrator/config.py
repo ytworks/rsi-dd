@@ -478,6 +478,11 @@ class MetaSection(_Strict):
     # with a target domain: proposal calls that write the domain's meta_dev set (rsi.pipeline.domain_dev),
     # besides the operator's meta_dev items; the procedural meta_dev split is not used then
     domain_dev_calls: int = Field(default=48, ge=0)
+    # successive halving (dev instruction 2/2 item 6): every trial first trains at 1 / eta^(rungs-1) of its size
+    # and budget; after each rung the best 1/eta of the model's proposals go on at eta times the size (the
+    # incumbent and the random-search strategy always do). 1 rung: every trial at full size, as before.
+    halving_rungs: int = Field(default=1, ge=1, le=4)
+    halving_eta: int = Field(default=2, ge=2, le=4)
     use_bandit: bool = False  # bias the random-search baseline with earlier generations' trials
 
     @model_validator(mode="after")

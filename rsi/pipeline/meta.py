@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import random
 import shutil
@@ -274,6 +275,68 @@ def _profile(rt: Runtime, gen: int) -> Any:
     return rt.get_json(read_envelope(rt.artifacts, refs[-1])["output"]["profile_ref"]) if refs else None
 
 
+def _scaled(b: Budget, factor: float) -> Budget:
+    return Budget(None if b.gpu_s is None else b.gpu_s * factor,
+                  None if b.tokens is None else int(b.tokens * factor))
+
+
+def _next_rung(plan: dict) -> int | None:
+    """The rung of successive halving still to plan (None: the last one is planned, or no halving)."""
+    h = plan.get("halving") or {}
+    if not plan.get("trials") or h.get("rungs", 1) <= 1:
+        return None
+    r = max(t.get("rung", 0) for t in plan["trials"]) + 1
+    return r if r < h["rungs"] else None
+
+
+def _spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    if len(xs) < 3:
+        return None
+
+    def ranks(v: Sequence[float]) -> list[float]:
+        order = sorted(range(len(v)), key=lambda i: v[i])
+        out = [0.0] * len(v)
+        i = 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and v[order[j + 1]] == v[order[i]]:
+                j += 1
+            for k in range(i, j + 1):
+                out[order[k]] = (i + j) / 2
+            i = j + 1
+        return out
+
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = sum(rx) / len(rx), sum(ry) / len(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    den = math.sqrt(sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry))
+    return round(num / den, 6) if den > 0 else None
+
+
+def halving_report(plan: dict, root: Path, gen: int) -> dict | None:
+    """Successive halving of a generation: the cuts, the GPU time of every rung's trials, and how well the short
+    trials ranked the strategies they had in common with the last rung (Spearman's rank correlation)."""
+    h = plan.get("halving")
+    if not h or h.get("rungs", 1) <= 1:
+        return None
+    last = max(t.get("rung", 0) for t in plan["trials"])
+    acc: dict[int, dict[str, float]] = {}
+    spent: dict[int, float] = {}
+    for t in plan["trials"]:
+        st = trial_status(root, gen, t["trial_id"])
+        if st is None:
+            continue
+        spent[t.get("rung", 0)] = spent.get(t.get("rung", 0), 0.0) + float(st["spent"]["gpu_s"])
+        if st["ok"]:
+            res = load_results((trial_dir(root, gen, t["trial_id"]) / "results.jsonl").read_bytes())
+            acc.setdefault(t.get("rung", 0), {})[t["strategy_id"]] = sum(x.correct for x in res) / max(len(res), 1)
+    common = sorted(set(acc.get(0, {})) & set(acc.get(last, {})))
+    return {"rungs": h["rungs"], "eta": h["eta"], "cuts": h.get("cuts", []),
+            "gpu_s_by_rung": {str(k): round(v, 3) for k, v in sorted(spent.items())},
+            "rank_correlation_first_vs_last": _spearman([acc[0][s] for s in common], [acc[last][s] for s in common])
+            if last > 0 else None}
+
+
 def _candidates(plan: dict, space: StrategySpace) -> list[Candidate]:
     return [Candidate(c["index"], MODEL, strategy=space.validate(c["values"]) if c["values"] is not None else None,
                       reason=c["reason"], raw=c["raw"], raw_hash=c["raw_hash"]) for c in plan["candidates"]]
@@ -318,6 +381,9 @@ class Meta:
                 raise LookupError(f"generation {ctx.gen}: no META plan for this execution to replay")
             plan = self._plan(ctx, inp, base, incumbent)
         state = meta_state(self.rt.root, ctx.gen)
+        if state["state"] == "ready" and _next_rung(plan) is not None and not ctx.replay:
+            plan = self._advance(ctx, inp, base, incumbent, plan)  # successive halving: the next rung's trials
+            state = meta_state(self.rt.root, ctx.gen)
         if state["state"] == "pending":
             todo = [t["trial_id"] for t in state["trials"] if t["status"] == "pending"]
             raise MetaTrialsPending(
@@ -372,12 +438,15 @@ class Meta:
         reserve = dev_reserve(rt, ctx.gen, dev, tp.per_trial)
         train_budget = Budget(None if tp.per_trial.gpu_s is None else tp.per_trial.gpu_s - reserve.gpu_s,
                               None if tp.per_trial.tokens is None else tp.per_trial.tokens - (reserve.tokens or 0))
+        rungs, eta = base.meta.halving_rungs, base.meta.halving_eta
+        shrink = float(eta ** (rungs - 1))  # rung 0 of successive halving trains at 1/shrink of the size
         trials = []
         for t in tp.trials if funded else ():
-            spec = trial_spec(spec_with(base, t.strategy, self.space), scale)
-            write_run_config(rt.config, spec, trial_dir(rt.root, ctx.gen, t.trial_id) / "config", budget=train_budget)
+            spec = trial_spec(spec_with(base, t.strategy, self.space), scale / shrink)
+            write_run_config(rt.config, spec, trial_dir(rt.root, ctx.gen, t.trial_id) / "config",
+                             budget=_scaled(train_budget, 1 / shrink))
             trials.append({"trial_id": t.trial_id, "source": t.source, "strategy_id": t.strategy.strategy_id,
-                           "spec_id": spec.strategy_id, "subrun": subrun_name(run, ctx.gen, t.trial_id)})
+                           "spec_id": spec.strategy_id, "subrun": subrun_name(run, ctx.gen, t.trial_id), "rung": 0})
         plan = {
             "v": 1, "gen": ctx.gen, "input_hash": ctx.input_hash, "seed": ctx.seed, "forced": inp.forced,
             "base_ckpt": rt.lineage.current(ctx.track), "proposer_ckpt": proposer,
@@ -388,6 +457,8 @@ class Meta:
             "dev_reserve": {"gpu_s": reserve.gpu_s, "tokens": reserve.tokens},
             "fraction": tp.fraction, "scale": scale,
             "dev": dev,
+            "halving": {"rungs": rungs, "eta": eta, "scale": scale,
+                        "train_budget": {"gpu_s": train_budget.gpu_s, "tokens": train_budget.tokens}, "cuts": []},
             "candidates": [{"index": c.index, "values": c.strategy.values if c.accepted else None,
                             "reason": c.reason, "raw": c.raw, "raw_hash": c.raw_hash} for c in candidates],
             "trials": trials,
@@ -397,15 +468,62 @@ class Meta:
 
     # ---------------------------------------------------------------- decide
 
+    def _advance(self, ctx: StageContext, inp: MetaInput, base: StrategySpec, incumbent: Strategy,
+                 plan: dict) -> dict:
+        """Successive halving: after rung r, the best 1/eta of the model's proposals (by their meta_dev accuracy
+        at rung r) and the incumbent and random-search strategy (always, for the same-budget comparison) are
+        planned again at eta times the size and budget; the cut is recorded in the plan."""
+        rt, gen = self.rt, ctx.gen
+        h = plan["halving"]
+        r = _next_rung(plan) - 1
+        cur = [t for t in plan["trials"] if t.get("rung", 0) == r]
+        acc = {}
+        for t in cur:
+            st = trial_status(rt.root, gen, t["trial_id"])
+            if st is not None and st["ok"]:
+                res = load_results((trial_dir(rt.root, gen, t["trial_id"]) / "results.jsonl").read_bytes())
+                acc[t["trial_id"]] = sum(x.correct for x in res) / len(res) if res else 0.0
+        proposals = sorted((t for t in cur if t["source"] == MODEL and t["trial_id"] in acc),
+                           key=lambda t: (-acc[t["trial_id"]], t["strategy_id"]))
+        n_keep = math.ceil(len([t for t in cur if t["source"] == MODEL]) / h["eta"])
+        kept = [t for t in cur if t["source"] != MODEL and t["trial_id"] in acc] + proposals[:n_keep]
+        kw = dict(gen=gen, seed=plan["seed"], incumbent=incumbent, candidates=_candidates(plan, self.space),
+                  generation=Budget(**plan["generation"]), available=Budget(**plan["available"]))
+        strategies = {t.strategy.strategy_id: t.strategy
+                      for t in self._controller(base, dry=True, replay=False)[0].run(runner=_never, **kw).plan.trials}
+        factor = float(h["eta"] ** (r + 1 - (h["rungs"] - 1)))  # size of rung r+1 relative to the full trial
+        tb = h["train_budget"]
+        budget = _scaled(Budget(tb["gpu_s"], tb["tokens"]), factor)
+        run = rt.root.name
+        for t in kept:
+            first = t["trial_id"].split(".r")[0]
+            tid = f"{first}.r{r + 1}"
+            spec = trial_spec(spec_with(base, strategies[t["strategy_id"]], self.space), h["scale"] * factor)
+            write_run_config(rt.config, spec, trial_dir(rt.root, gen, tid) / "config", budget=budget)
+            plan["trials"].append({"trial_id": tid, "source": t["source"], "strategy_id": t["strategy_id"],
+                                   "spec_id": spec.strategy_id, "rung": r + 1,
+                                   "subrun": f"{subrun_name(run, gen, first)}-r{r + 1}"})
+        h["cuts"].append({"rung": r, "accuracy": {t["strategy_id"]: round(acc[t["trial_id"]], 6)
+                                                  for t in cur if t["trial_id"] in acc},
+                          "kept": [t["strategy_id"] for t in kept],
+                          "cut": [t["strategy_id"] for t in cur if t not in kept]})
+        write_json_atomic(meta_dir(rt.root, gen) / "plan.json", plan)
+        return plan
+
     def _decide(self, ctx: StageContext, inp: MetaInput, base: StrategySpec, incumbent: Strategy,
                 plan: dict) -> MetaOutput:
         rt, gen = self.rt, ctx.gen
         mdir = meta_dir(rt.root, gen)
-        by_strategy = {t["strategy_id"]: t["trial_id"] for t in plan["trials"]}
+        last = max((t.get("rung", 0) for t in plan["trials"]), default=0)
+        # successive halving: the strategies of the last rung are judged on their last-rung trials; the others
+        # were cut and fail as trials here (their candidates are dropped)
+        by_strategy = {t["strategy_id"]: t["trial_id"] for t in plan["trials"] if t.get("rung", 0) == last}
         statuses = {t["trial_id"]: trial_status(rt.root, gen, t["trial_id"]) for t in plan["trials"]}
 
         def runner(strategy: Strategy, budget: Budget) -> Sequence[ItemResult]:
-            tid = by_strategy[strategy.strategy_id]  # KeyError: not a planned trial; the candidate is dropped
+            tid = by_strategy.get(strategy.strategy_id)
+            if tid is None:
+                raise RuntimeError("cut by successive halving at an earlier rung")
             if not statuses[tid]["ok"]:
                 raise RuntimeError(f"trial failed: {statuses[tid].get('error')}")
             return load_results((trial_dir(rt.root, gen, tid) / "results.jsonl").read_bytes())
@@ -425,11 +543,15 @@ class Meta:
         kw = dict(gen=gen, seed=plan["seed"], incumbent=incumbent, candidates=_candidates(plan, self.space),
                   generation=Budget(**plan["generation"]), available=Budget(**plan["available"]))
         again = self._controller(base, dry=True, replay=False)[0].run(runner=_never, **kw).plan
-        if plan["trials"] and [t.trial_id for t in again.trials] != [t["trial_id"] for t in plan["trials"]]:
+        rung0 = [t["trial_id"] for t in plan["trials"] if t.get("rung", 0) == 0]
+        if plan["trials"] and [t.trial_id for t in again.trials] != rung0:
             raise StageFailure(f"the META plan of generation {gen} no longer matches what the controller plans "
                                f"(nothing was decided); remove {mdir} to plan again")
         controller, bandit, bandit_path = self._controller(base, dry=False, replay=ctx.replay)
-        result = controller.run(runner=runner, **kw)
+        # the GPU time each strategy's judged trial actually used (training and its meta_dev evaluation)
+        costs = {sid: float(statuses[tid]["spent"]["gpu_s"]) for sid, tid in by_strategy.items()
+                 if statuses.get(tid) and statuses[tid].get("ok")}
+        result = controller.run(runner=runner, costs=costs, **kw)
         if bandit is not None and not ctx.replay:
             bandit.save(bandit_path)
 
@@ -450,7 +572,8 @@ class Meta:
                 "incumbent_score_pp": d.incumbent_score_pp, "best_score_pp": d.best_score_pp,
                 "best_source": d.best_source, "estimate_pp": d.estimate_pp, "lower_pp": d.lower_pp,
                 "n_challengers": d.n_challengers, "n_trials_ok": d.n_trials_ok, "queries_used": d.queries_used,
-                "changes": result.next_strategy.diff_from(incumbent) if result.adopted else {}})
+                "changes": result.next_strategy.diff_from(incumbent) if result.adopted else {},
+                "costs_gpu_s": costs, "halving": halving_report(plan, rt.root, gen)})
         return MetaOutput(next_strategy_id=next_id, n_candidates_tried=result.n_challengers_run)
 
 

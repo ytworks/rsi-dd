@@ -22,8 +22,11 @@ One generation, in order:
    bound of its paired improvement over the incumbent is above 0. The bound is taken at
    `alpha / number of challengers` (picking the best of several needs the correction) and on
    the guard's 0.5 pp grid, so the exact bound has to reach 0.25 pp: stricter than "> 0",
-   never looser. All trials have the same budget, so the best score is also the best gain
-   per GPU-second. Otherwise the incumbent stays.
+   never looser. Every trial starts from the same model with the same nominal budget; with the
+   GPU time each trial actually used (`costs`), the gain counts only at a comparable measured
+   budget, and a challenger at most as accurate (paired lower bound above -1 pp) for at least 20 %
+   less GPU time is adopted through the efficiency route (dev instruction 2/2 item 6). Otherwise
+   the incumbent stays.
 6. Proposals with their rejection reasons, the plan, the trial results and the decision
    (including whether the adopted strategy came from the model or from random search) are
    written to the registry as immutable, content-addressed records.
@@ -510,35 +513,70 @@ def plan_trials(*, gen: int, seed: int, incumbent: Strategy, challengers: Sequen
 
 # ------------------------------------------------------------------ decision
 
-def decide(plan: TrialPlan, scores: Mapping[str, AggregateScore], guard: MetaDevGuard, *, alpha: float = 0.05,
-           n_boot: int = 2000, seed: int = 0) -> Verdict:
-    """Adopt the best challenger iff the lower bound of its paired improvement is above 0.
+SAME_BUDGET_TOLERANCE = 0.25  # an accuracy gain counts at the same budget only up to this much more measured GPU time
+EFFICIENCY_SAVING = 0.2  # the efficiency route: at least this share less measured GPU time than the incumbent
+EFFICIENCY_MARGIN_PP = 1.0  # ... at an accuracy whose paired lower bound is above minus this
 
-    `scores` holds the trials that succeeded, by trial id. The challenger with the highest
-    score is compared with the incumbent once (one guard query), at level `alpha` divided by
-    the number of planned challengers. Ties in the score go to the smaller strategy id, which
-    does not depend on where a candidate came from."""
+
+def decide(plan: TrialPlan, scores: Mapping[str, AggregateScore], guard: MetaDevGuard, *, alpha: float = 0.05,
+           n_boot: int = 2000, seed: int = 0, costs: Mapping[str, float] | None = None) -> Verdict:
+    """Adopt a challenger by its measured gain at the same measured budget, or by the same accuracy for
+    clearly less GPU time (dev instruction 2/2 item 6; every trial starts from the same model).
+
+    `scores` holds the trials that succeeded, by trial id. Accuracy route: the challenger with the
+    highest score (ties: the cheaper by measured GPU seconds `costs`, then the smaller strategy id) is
+    compared with the incumbent (one guard query) at `alpha` divided by the number of planned
+    challengers, and adopted iff the lower bound of its paired improvement is above 0 - and, with
+    `costs`, its trial used at most `SAME_BUDGET_TOLERANCE` more GPU time than the incumbent's (a gain
+    bought with more compute is not a better way of improving). Efficiency route, with `costs` only, when
+    the first does not adopt: the best-scoring challenger that used at most 1 - `EFFICIENCY_SAVING` of the
+    incumbent's GPU time is adopted iff its paired lower bound is above -`EFFICIENCY_MARGIN_PP`."""
     inc = plan.incumbent
     if inc.trial_id not in scores:
         return Verdict(None, "kept: the incumbent's trial failed, nothing to compare with")
     ok = [t for t in plan.challengers if t.trial_id in scores]
     if not ok:
         return Verdict(None, "kept: no challenger trial succeeded")
-    best = min(ok, key=lambda t: (-scores[t.trial_id].score_pp, t.strategy.strategy_id))
+    cost = (lambda t: float(costs.get(t.trial_id, math.inf))) if costs is not None else (lambda t: 0.0)
+    best = min(ok, key=lambda t: (-scores[t.trial_id].score_pp, cost(t), t.strategy.strategy_id))
     b, i = scores[best.trial_id].score_pp, scores[inc.trial_id].score_pp
-    if b <= i:
-        return Verdict(None, f"kept: the best challenger scored {b:.1f}, the incumbent {i:.1f}", best)
     a = alpha / len(plan.challengers)
-    try:
-        cmp = guard.compare(best.trial_id, inc.trial_id, alpha=a, n_boot=n_boot, seed=seed)
-    except ValueError as e:  # not the same tasks and seeds as the incumbent's trial
-        return Verdict(None, f"kept: the best challenger's results are not paired with the incumbent's "
-                             f"({type(e).__name__})", best, None, a)
-    if cmp.lower_pp > 0:
-        return Verdict(best, f"adopted: improvement {cmp.estimate_pp:+.1f} pp, lower bound {cmp.lower_pp:+.1f} pp "
-                             f"at alpha {a:g}", best, cmp, a)
-    return Verdict(None, f"kept: improvement {cmp.estimate_pp:+.1f} pp, lower bound {cmp.lower_pp:+.1f} pp at "
-                         f"alpha {a:g} is not above 0", best, cmp, a)
+    inc_cost = cost(inc)
+    reason = f"kept: the best challenger scored {b:.1f}, the incumbent {i:.1f}"
+    verdict = Verdict(None, reason, best)
+    if b > i:
+        try:
+            cmp = guard.compare(best.trial_id, inc.trial_id, alpha=a, n_boot=n_boot, seed=seed)
+        except ValueError as e:  # not the same tasks and seeds as the incumbent's trial
+            return Verdict(None, f"kept: the best challenger's results are not paired with the incumbent's "
+                                 f"({type(e).__name__})", best, None, a)
+        same_budget = costs is None or cost(best) <= inc_cost * (1 + SAME_BUDGET_TOLERANCE)
+        if cmp.lower_pp > 0 and same_budget:
+            return Verdict(best, f"adopted: improvement {cmp.estimate_pp:+.1f} pp, lower bound {cmp.lower_pp:+.1f} "
+                                 f"pp at alpha {a:g}" + _cost_note(cost(best), inc_cost, costs), best, cmp, a)
+        why = (f"lower bound {cmp.lower_pp:+.1f} pp at alpha {a:g} is not above 0" if cmp.lower_pp <= 0 else
+               f"it used {cost(best) / inc_cost:.2f}x the incumbent's GPU time" if inc_cost > 0 else "no cost")
+        verdict = Verdict(None, f"kept: improvement {cmp.estimate_pp:+.1f} pp, {why}", best, cmp, a)
+    if costs is not None and inc_cost > 0:
+        cheap = [t for t in ok if cost(t) <= inc_cost * (1 - EFFICIENCY_SAVING)]
+        if cheap:
+            e = min(cheap, key=lambda t: (-scores[t.trial_id].score_pp, cost(t), t.strategy.strategy_id))
+            try:
+                cmp = guard.compare(e.trial_id, inc.trial_id, alpha=a, n_boot=n_boot, seed=seed)
+            except ValueError:
+                return verdict
+            if cmp.lower_pp > -EFFICIENCY_MARGIN_PP:
+                return Verdict(e, f"adopted (efficiency): {cost(e) / inc_cost:.2f}x the incumbent's GPU time at "
+                                  f"{cmp.estimate_pp:+.1f} pp, lower bound {cmp.lower_pp:+.1f} pp above "
+                                  f"-{EFFICIENCY_MARGIN_PP:g} at alpha {a:g}", e, cmp, a)
+            verdict = Verdict(None, verdict.reason + f"; the cheapest-route challenger's lower bound "
+                                                     f"{cmp.lower_pp:+.1f} pp is not above -{EFFICIENCY_MARGIN_PP:g}",
+                              verdict.best or e, verdict.comparison or cmp, a)
+    return verdict
+
+
+def _cost_note(cost: float, inc_cost: float, costs: Mapping[str, float] | None) -> str:
+    return "" if costs is None or inc_cost <= 0 else f", at {cost / inc_cost:.2f}x the incumbent's GPU time"
 
 
 # ------------------------------------------------------------------- history
@@ -611,7 +649,8 @@ class MetaController:
                                 max_chars=self.config.max_output_chars)
 
     def run(self, *, gen: int, seed: int, incumbent: Strategy, candidates: Sequence[Candidate],
-            runner: TrialRunner, generation: Budget, available: Budget | None = None) -> MetaResult:
+            runner: TrialRunner, generation: Budget, available: Budget | None = None,
+            costs: Mapping[str, float] | None = None) -> MetaResult:
         """Plan, run and judge the trials for `candidates` (the output of `propose`), and write
         the records. `available`: what the caller can still spend, if less than the plan's share.
         A failed trial drops its candidate; a failed incumbent trial, an exhausted meta_dev
@@ -651,8 +690,11 @@ class MetaController:
         guard = MetaDevGuard(self.guard_dir, gen, max_queries=cfg.max_queries, read_only=self.read_only)
         scores: dict[str, AggregateScore] = {}
         try:
+            by_trial = None if costs is None else {t.trial_id: costs[t.strategy.strategy_id] for t in plan.trials
+                                                   if t.strategy.strategy_id in costs}
             verdict = self._trials(plan, runner, guard, scores, run_id) or decide(
-                plan, scores, guard, alpha=cfg.alpha, n_boot=cfg.n_boot, seed=derive_seed(seed, "meta-bootstrap"))
+                plan, scores, guard, alpha=cfg.alpha, n_boot=cfg.n_boot, seed=derive_seed(seed, "meta-bootstrap"),
+                costs=by_trial)
         except QueryLimitExceeded as e:
             verdict = Verdict(None, f"kept: {e}")
         finally:

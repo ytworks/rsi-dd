@@ -708,3 +708,63 @@ def test_matched_control_is_trained_on_a_fixed_set_and_registered(tmp_path, caps
     assert env.rt.lineage.current(env.config.track) == env.base  # a candidate only; nothing was promoted
     with pytest.raises(LookupError):
         pm.build_fixed(env.rt, 1)
+
+
+# ------------------------------------------------- cheap trials first (dev instruction 2/2 item 6)
+
+def _set_spent(env, gen, trial_id, gpu_s):
+    p = pm.trial_dir(env.root, gen, trial_id) / "status.json"
+    st = json.loads(p.read_text())
+    st["spent"]["gpu_s"] = gpu_s
+    p.write_text(json.dumps(st))
+
+
+def test_a_gain_bought_with_more_gpu_time_is_not_adopted_and_a_cheaper_equal_strategy_is(tmp_path):
+    env = Env(tmp_path, META_ON)
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    a, b = [t for t in plan["trials"] if t["source"] == "model"]
+    finish_meta_trials(env.root, 1, lambda t: 0.85 if t["trial_id"] == a["trial_id"] else 0.5)
+    _set_spent(env, 1, a["trial_id"], 300.0)  # three times the incumbent's measured GPU time
+    _set_spent(env, 1, b["trial_id"], 50.0)  # half of it, at the incumbent's accuracy
+    out = env.meta()
+    dec = json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())
+    assert dec["adopted"] and out.next_strategy_id != env.sid
+    assert dec["reason"].startswith("adopted (efficiency): 0.50x the incumbent's GPU time")
+    assert dec["costs_gpu_s"][a["strategy_id"]] == 300.0 and dec["halving"] is None
+    adopted = env.sv.strategies.get(out.next_strategy_id)
+    assert pm.strategy_of(adopted).strategy_id == b["strategy_id"]
+
+
+def test_successive_halving_trains_every_strategy_small_and_the_best_at_full_size(tmp_path):
+    env = Env(tmp_path, [*META_ON, "strategy.meta.halving_rungs=2"])
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    assert [t["rung"] for t in plan["trials"]] == [0, 0, 0, 0] and plan["halving"]["rungs"] == 2
+    full_budget = plan["halving"]["train_budget"]["gpu_s"]
+    for t in plan["trials"]:  # rung 0: half the size and half the training budget
+        cfg, spec = load_config(pm.trial_dir(env.root, 1, t["trial_id"]) / "config" / "base.yaml")
+        assert cfg.budgets.generation.gpu_s == pytest.approx(full_budget / 2)
+    a, b = [t for t in plan["trials"] if t["source"] == "model"]
+    acc = {a["strategy_id"]: 0.85, b["strategy_id"]: 0.40}
+    finish_meta_trials(env.root, 1, lambda t: acc.get(t["strategy_id"], 0.5))
+    with pytest.raises(pm.MetaTrialsPending):  # rung 0 is in: the next rung is planned, nothing is decided yet
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    r1 = [t for t in plan["trials"] if t["rung"] == 1]
+    assert {t["source"] for t in r1} == {"incumbent", "model", "random"} and len(r1) == 3
+    assert [t["strategy_id"] for t in r1 if t["source"] == "model"] == [a["strategy_id"]]  # b was cut
+    assert plan["halving"]["cuts"][0]["cut"] == [b["strategy_id"]]
+    assert all(t["trial_id"].endswith(".r1") and t["subrun"].endswith("-r1") for t in r1)
+    cfg, _ = load_config(pm.trial_dir(env.root, 1, r1[0]["trial_id"]) / "config" / "base.yaml")
+    assert cfg.budgets.generation.gpu_s == pytest.approx(full_budget)
+    assert not (pm.meta_dir(env.root, 1) / "decision.json").exists()
+    finish_meta_trials(env.root, 1, lambda t: acc.get(t["strategy_id"], 0.5))
+    out = env.meta()
+    dec = json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())
+    assert dec["adopted"] and pm.strategy_of(env.sv.strategies.get(out.next_strategy_id)).strategy_id == a["strategy_id"]
+    h = dec["halving"]
+    assert h["rungs"] == 2 and set(h["gpu_s_by_rung"]) == {"0", "1"}
+    assert h["rank_correlation_first_vs_last"] is not None  # incumbent, random and a are in both rungs
