@@ -150,6 +150,11 @@ SHARED = ("base", "alpha", "max_seq_len", "gc_keep_layers")
 # checkpointing, where the LM head runs, keeping the base loaded between calls); checked by `trainer_options`
 TRAINER_OPTIONS = ("lora_modules", "lora_layers", "gradient_checkpointing", "head", "head_chunk", "reuse_base")
 N_LAYERS = 24  # decoder layers of Inkling 2 Mini (and the varloop checkpoint)
+# padded tokens per SFT micro-batch when the strategy sets no `max_batch_tokens`: the base takes ~49 GB of a
+# 96 GB card and each 1,000 padded tokens ~4.5 GB more with the full LM head (docs/compat.md: batch 1 x 2,037
+# tokens 58.4 GB, batch 4 85.6 GB); 4 x 3,792 tokens ran out of memory (COST experiment, 2026-12-05). A longer
+# example trains alone. The loss does not depend on the split (rsi.train.sft).
+SFT_MAX_BATCH_TOKENS = 8192
 
 
 def trainer_options(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -921,6 +926,8 @@ class _Execution:
             ctx.budget.check(gpu_s=float(self.params.get("est_gpu_s", 0.0)))
             kw = ({k: self.params[k] for k in PASS_THROUGH if k in self.params} | self._shared(current)
                   | trainer_options(self.params))
+            if kw.get("max_batch_tokens") is None:
+                kw["max_batch_tokens"] = SFT_MAX_BATCH_TOKENS
             lane = int(self.select_params.get("long_lane_max_seq_len", 0) or 0)
             if lane > int(kw.get("max_seq_len", 4096)):  # SELECT kept long examples for the long-sequence lane
                 kw["max_seq_len"] = lane

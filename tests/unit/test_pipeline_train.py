@@ -277,6 +277,8 @@ def test_rank_of_a_new_adapter_and_of_a_continued_one(tmp_path):
     w = World(tmp_path, "strategy.train.params={lora_rank: 8}")
     out = w.stage(w.ctx(), w.inp())
     assert w.sft.calls[0]["rank"] == 8
+    # padded tokens per micro-batch are capped by default (4 x 3,792 tokens ran out of memory on a 96 GB card)
+    assert w.sft.calls[0]["max_batch_tokens"] == tr.SFT_MAX_BATCH_TOKENS == 8192
     parent = Checkpoint(ckpt_id="g0000-p", parent_id=w.base, track=w.config.track, adapter_hash=out.adapter_hash,
                         master_hash="m", served_hash="s", strategy_id=w.sid, train_budget_gpu_s=1.0,
                         distill_kind="self")
