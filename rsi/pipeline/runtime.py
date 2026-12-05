@@ -74,6 +74,11 @@ def adapter_rel(adapter_hash: str) -> str:
     return f"adapters/{adapter_hash[:16]}"
 
 
+def role_ckpt(config: RunConfig, ctx: StageContext, role: Role | str) -> str:
+    """The configured checkpoint of a role (`roles:` in the run config), else `ctx.parent_ckpt`."""
+    return config.roles.get(getattr(role, "value", role)) or ctx.parent_ckpt
+
+
 def _http_models(url: str) -> list[str]:
     import httpx
 
@@ -213,6 +218,11 @@ class Runtime:
         """Model id to request for a checkpoint: the base model, or its adapter's served name."""
         h = self.lineage.checkpoint(ckpt_id).adapter_hash
         return self.config.base_model if h is None else adapter_name(h)
+
+    def role_ckpt(self, ctx: StageContext, role: Role | str) -> str:
+        """Checkpoint that plays `role` ("student", "teacher", "proposer") in this run: the
+        `roles.<role>` override of the run config, else the generation's parent."""
+        return role_ckpt(self.config, ctx, role)
 
     def adapter_dir(self, adapter_hash: str) -> Path:
         return self.ckpt_dir / adapter_rel(adapter_hash)
@@ -425,3 +435,146 @@ def write_json_atomic(path: Path, obj: Any) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------------------------------
+# Shared by the rollout stages (ANALYZE, PROPOSE, STUDENT, TEACH, VERIFY, SELECT).
+#
+# Task families: every answer is requested, verified and given feedback through the family that
+# owns the task's kind (`rsi.curriculum.registry`: `family.attempt`, `family.verify`,
+# `family.feedback`). The registry is imported when it is first needed, so this module loads
+# without it. A verifier put on `Runtime.verify` (tests, experiments) replaces every family's.
+#
+# State between generations: nothing mutable is shared by the stages. What one generation hands
+# to the next (difficulty per family, the teacher's cost policy, the unsolved pool) is computed
+# by ANALYZE from the previous generation's recorded stage outputs and stored in the profile
+# (`profile["state"]`); PROPOSE writes the profile's reference into the task set, where the
+# later stages of the round find it. A rerun or a replay of a stage sees what the first run saw.
+
+GENERATION_STATE_VERSION = 1
+
+
+def family_registry():
+    """`rsi.curriculum.registry`, imported on first use."""
+    try:
+        from rsi.curriculum import registry
+    except ImportError as e:  # a family module that cannot be loaded in this container
+        raise StageFailure(f"the task-family registry cannot be imported ({type(e).__name__}: {e})") from e
+    return registry
+
+
+def get_family(name: str):
+    try:
+        return family_registry().get(name)
+    except KeyError as e:
+        raise StageFailure(f"the strategy names a task family that is not registered: {e.args[0]}") from e
+
+
+def family_for(task: Task):
+    """The family that owns the task's kind."""
+    try:
+        return family_registry().family_for(task)
+    except KeyError as e:
+        raise StageFailure(str(e.args[0])) from e
+
+
+def family_name(task: Task, known: dict[str, str] | None = None) -> str:
+    """Family of a task: the name recorded for it (`known`, from a task set), else the registry's."""
+    if known and task.task_id in known:
+        return known[task.task_id]
+    return family_for(task).name
+
+
+def verify_text(rt: Runtime, task: Task, text: str, attempt_id: str = "",
+                tool_calls: Iterable[dict] | None = None) -> Verdict:
+    """Verdict of an answer text from the task's family. Blocking (may run the sandbox).
+
+    `tool_calls` is the trace of the attempt that produced the text; it is handed to a family
+    whose `verify` declares a `tool_calls` parameter (its verdict then covers the calls too).
+    """
+    if rt.verify is not azr_tasks.verify:  # an injected verifier stands in for all of them
+        return rt.verify(task, text, attempt_id=attempt_id)
+    family = family_for(task)
+    if tool_calls:
+        import inspect
+
+        if "tool_calls" in inspect.signature(family.verify).parameters:
+            return family.verify(task, text, attempt_id=attempt_id, tool_calls=tuple(tool_calls))
+    return family.verify(task, text, attempt_id=attempt_id)
+
+
+def is_truncated(att: Attempt) -> bool:
+    """A single request that reached its token cap. An attempt composed from several requests
+    (a tool loop) is not judged by its token sum; its family's verifier decides."""
+    return att.n_api_calls <= 1 and att.out_tokens >= att.config.max_tokens
+
+
+async def verify_answer(rt: Runtime, task: Task, att: Attempt, sem: asyncio.Semaphore) -> Verdict:
+    """`Runtime.verify_attempt` through the task's family: an answer cut off at the token cap
+    fails without being run, everything else gets its family's verdict."""
+    if is_truncated(att):
+        return Verdict(attempt_id=att.attempt_id, passed=False, verifier_id=TRUNCATION_VERIFIER,
+                       verifier_version=TRUNCATION_VERSION,
+                       evidence_hash=content_hash({"truncated": att.attempt_id}), flags=("truncated",))
+    async with sem:
+        v = await asyncio.to_thread(verify_text, rt, task, att.text, att.attempt_id, att.tool_calls)
+    return v if v.attempt_id == att.attempt_id else v.model_copy(update={"attempt_id": att.attempt_id})
+
+
+async def family_attempt(rt: Runtime, ctx: StageContext, client: RecordingClient, task: Task, *,
+                         config: InferenceConfig, seed: int, ckpt: str, role: Role, level: int,
+                         messages: list[dict] | None = None) -> Attempt:
+    """One sample of an answer through the task's family, recorded.
+
+    `RecordingClient` stores every request a family makes. An attempt a family composes from
+    several requests (a tool loop) is stored here; its id must not be the id of one of its own
+    requests, or a rerun would read the composed record back in place of that request.
+    """
+    family = family_for(task)
+    att = await family.attempt(client, task, config=config, seed=seed, ckpt=ckpt, role=role, level=level,
+                               messages=messages)
+    if client.store and not ctx.replay:
+        stored = rt.registry.get(Attempt, att.attempt_id)
+        if stored is None:
+            rt.registry.put(att, gen=ctx.gen)
+        elif stored != att:
+            raise StageFailure(f"task family {family.name!r} returned attempt {att.attempt_id} for task "
+                               f"{task.task_id} that differs from the record already stored under that id")
+    return att
+
+
+def stage_runs(rt: Runtime, gen: int, state: Any) -> list[tuple[dict, dict]]:
+    """(input, output) of every completed execution of `state` in a generation, in completion order."""
+    from rsi.orchestrator.state_machine import read_envelope
+
+    out = []
+    for name, _, ref in rt.registry.done_states(gen):
+        if name == state.value:
+            env = read_envelope(rt.artifacts, ref)
+            if env.get("status") == "ok" and env.get("output"):
+                out.append((env["input"], env["output"]))
+    return out
+
+
+def initial_generation_state() -> dict[str, Any]:
+    return {"v": GENERATION_STATE_VERSION, "difficulty": {}, "cost_policy": None, "unsolved_pool": []}
+
+
+def previous_generation_state(rt: Runtime, gen: int) -> dict[str, Any]:
+    """`profile["state"]` of the closest earlier generation that has one, else the initial state."""
+    from rsi.orchestrator.stages import State
+
+    for g in range(gen - 1, -1, -1):
+        runs = stage_runs(rt, g, State.ANALYZE)
+        if runs:
+            state = rt.get_json(runs[-1][1]["profile_ref"]).get("state")
+            if state:
+                return state
+    return initial_generation_state()
+
+
+def round_generation_state(rt: Runtime, task_set: dict) -> dict[str, Any]:
+    """The generation state a round works with: the one in the profile its task set names."""
+    ref = task_set.get("profile_ref")
+    state = rt.get_json(ref).get("state") if ref else None
+    return state or initial_generation_state()

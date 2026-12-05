@@ -149,6 +149,19 @@ class Lineage:
         if self.status(ckpt.ckpt_id) == CkptStatus.candidate:
             self.promote(ckpt.ckpt_id, gen, reason)
 
+    def import_chain(self, source: "Lineage", ckpt_id: str, *, make_current: bool = False,
+                     reason: str = "imported") -> list[str]:
+        """Copy a checkpoint of another run's lineage and its ancestors into this one (returned,
+        root first), so that a sub-run can train from it or use it in a role. The records are
+        the source's, unchanged. With `make_current` the checkpoint also becomes the current one
+        of its track, as `bootstrap` does for a root. Idempotent."""
+        chain = [ckpt_id, *source.ancestors(ckpt_id)][::-1]
+        for cid in chain:
+            self.register_candidate(source.checkpoint(cid), 0, reason)
+        if make_current and self.current(self.checkpoint(ckpt_id).track) != ckpt_id:
+            self.promote(ckpt_id, 0, reason)
+        return chain
+
     def promote(self, ckpt_id: str, gen: int, reason: str, branch: str = "main") -> None:
         ck = self.checkpoint(ckpt_id)
         with self._locked():

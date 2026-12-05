@@ -1,0 +1,32 @@
+id: E6
+title: Frontier curriculum against a uniform one
+phase: 4
+hypothesis: Tasks at the capability frontier (some but not all student samples pass) teach more per GPU-hour than uniformly proposed tasks.
+control: A uniform curriculum - fixed difficulty, no adaptation to the student's pass rate.
+independent_variables:
+  - {name: lower edge of the target pass-rate band, values: [0.05, 0.2, 0.4], key: strategy.curriculum.params.pass_rate_low}
+  - {name: upper edge of the target pass-rate band, values: [0.3, 0.6, 0.8], key: strategy.curriculum.params.pass_rate_high}
+  - {name: proposer training, values: [false, true], key: strategy.train.params.train_proposer}
+metrics: [paired gate difference against the uniform arm at the same budget, share of proposed tasks with 0 < p_S < 1]
+budget_gpu_hours: 200
+seeds: 3
+success: The lower bound of the difference to the uniform arm is above 0 at the same budget.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+arms:
+  uniform:
+    control: true
+    overrides: [strategy.curriculum.params.adaptive_difficulty=false]
+  band-0.2-0.6:
+    description: The default band.
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.2,
+                strategy.curriculum.params.pass_rate_high=0.6]
+  band-0.05-0.3:
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.05,
+                strategy.curriculum.params.pass_rate_high=0.3]
+  band-0.4-0.8:
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.4,
+                strategy.curriculum.params.pass_rate_high=0.8]
+  proposer-trained:
+    description: The proposer is trained too, on the proposals whose reward r_prop passed the threshold (PLAN §4.3).
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.train.params.train_proposer=true]

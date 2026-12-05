@@ -44,3 +44,29 @@ budgets:                   # null or absent = unlimited. Placeholders until Phas
     META:    {gpu_s: 144000}                     # 10% of the generation budget (PLAN §4.8)
 
 strategy: strategy/default.yaml   # initial strategy, relative to this file
+
+eval:                      # all defaults = the behaviour before this section existed
+  isolation:               # PLAN §4.9 "評価への漏洩対策": rsi/eval/isolation.py, scripts/eval_isolation.sh
+    enabled: false         # true: the gate is drawn and evaluated in the eval box only (separate uid,
+                           # protected store); EVAL / PROMOTE take the box's aggregate report
+    home: null             # eval home as the containers see it; null: $RSI_EVAL_HOME, else /data/evalbox
+    replica_urls: null     # servers used for evaluation only; null: replicas.urls
+  adapter:                 # what the box accepts as a candidate (rsi/eval/adapter_check.py)
+    rank: 16
+    lora_alpha: null       # null: equal to the rank (the trainer's default)
+    max_bytes: 268435456
+  public_veto:             # PLAN §4.9 condition 5 (rsi/eval/public_veto.py); a veto only
+    enabled: false
+    max_requests: 4000     # per generation, candidate and best ancestor together
+    seeds_per_item: 1
+    benchmarks: null       # null: every fetched benchmark (gate halves)
+
+roles:                     # which checkpoint plays a role; null = the generation's parent (the normal case).
+  student: null            # A checkpoint id here is for the Level 2 measurements (PLAN §4.9 L2b: M_g proposes
+  teacher: null            # and teaches, a fresh M_0 is trained); scripts/experiments/l2_improver.sh sets them.
+  proposer: null           # An override is part of the pinned result configuration of a generation.
+
+lineage:                   # the multi-generation loop, scripts/run_lineage.sh (PLAN §5, §9 Phase 5)
+  sealed_generations: []   # numbers of finished generations after which the sealed evaluation runs once
+                           # (0 = the base model); at most 4 entries, e.g. [0, 3, 6]
+  max_no_candidate: 2      # consecutive generations without a candidate before the loop asks for attention

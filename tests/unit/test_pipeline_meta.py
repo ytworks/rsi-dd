@@ -1,0 +1,416 @@
+"""Role overrides, strategy files <-> rsi.meta strategies, and the host-driven META stage."""
+import dataclasses
+import json
+import random
+from pathlib import Path
+
+import pytest
+import yaml
+
+from rsi.eval.holdout_gen import generate
+from rsi.meta.controller import MetaDecision, MetaTrialResult
+from rsi.meta.guard import MetaDevGuard
+from rsi.meta.stage import MetaInheritance
+from rsi.meta.strategy_schema import SPACE, WHITELIST, SchemaError
+from rsi.orchestrator.budget import Allotment
+from rsi.orchestrator.config import (
+    ConfigError, RolesConfig, StrategySpec, StrategyStore, load_config, load_strategy,
+)
+from rsi.orchestrator.factories import Services
+from rsi.orchestrator.generation import Lineage
+from rsi.orchestrator.promoter import load_results
+from rsi.orchestrator.stages import MetaInput, MetaOutput, State
+from rsi.orchestrator.state_machine import GenerationRunner, GenStatus
+from rsi.pipeline import build_stages
+from rsi.pipeline import meta as pm
+from rsi.pipeline.runconfig import derive
+from rsi.pipeline.runtime import Runtime, role_ckpt
+from rsi.pipeline.testing import (
+    META_PROPOSAL, FakeTrainer, ModelPool, finish_meta_trials, make_ctx, scripted,
+)
+from rsi.store.artifacts import ArtifactStore
+from rsi.store.registry import Registry
+from rsi.store.schemas import Role, Task
+
+REPO = Path(__file__).resolve().parents[2]
+BASE = REPO / "configs" / "base.yaml"
+META_ON = ["strategy.meta.enabled=true", "budgets.generation.gpu_s=36000", "budgets.stages={}",
+           "inference.standard.max_tokens=1000"]
+
+
+# ------------------------------------------------------------------ roles (run config)
+
+def test_roles_default_to_the_parent_and_do_not_change_the_result_hash(tmp_path):
+    cfg, _ = load_config(BASE)
+    ctx = make_ctx(tmp_path, State.TEACH, parent="P", strategy_id="s")
+    assert cfg.roles == RolesConfig() and all(role_ckpt(cfg, ctx, r) == "P" for r in ("student", "teacher", "proposer"))
+    over, _ = load_config(derive(BASE, tmp_path / "c", ["roles.teacher=g0003-abc", "roles.proposer=g0003-abc"]))
+    assert role_ckpt(over, ctx, "teacher") == role_ckpt(over, ctx, Role.teacher) == "g0003-abc"
+    assert role_ckpt(over, ctx, "student") == "P" and over.roles.overridden() == {
+        "teacher": "g0003-abc", "proposer": "g0003-abc"}
+    assert over.result_hash() != cfg.result_hash()  # a role override changes what the stages compute
+    assert cfg.result_hash() == cfg.model_copy(update={"roles": RolesConfig()}).result_hash()
+    with pytest.raises(KeyError, match="unknown role"):
+        role_ckpt(cfg, ctx, "selector")
+    for bad in ("roles.judge=x", "roles.teacher=two words", "roles.teacher=''"):
+        with pytest.raises(ConfigError):
+            derive(BASE, tmp_path / "bad", [bad])
+
+
+# ----------------------------------------------------- strategy file <-> meta Strategy
+
+def test_default_strategy_id_is_unchanged_by_the_meta_section(tmp_path):
+    spec = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    d = spec.model_dump(mode="json")
+    assert d.pop("meta")["enabled"] is False
+    from rsi.store.schemas import content_hash
+    assert spec.strategy_id == content_hash(d)  # what the id was before the section existed
+    on = StrategySpec.model_validate(spec.model_dump(mode="json") | {"meta": {"enabled": True}})
+    assert on.strategy_id != spec.strategy_id
+    store = StrategyStore(tmp_path)
+    assert store.get(store.put(on)) == on and store.get(store.put(spec)) == spec
+
+
+def test_every_whitelisted_field_round_trips_through_a_strategy_file(tmp_path):
+    base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    assert pm.strategy_of(base) == SPACE.default()
+    rng = random.Random(1)
+    for i in range(40):
+        s = SPACE.sample(rng)
+        path = tmp_path / f"s{i}.yaml"
+        spec = pm.strategy_to_file(base, s, path)
+        assert load_strategy(path) == spec and load_strategy(path).strategy_id == spec.strategy_id
+        assert pm.strategy_from_file(path) == s
+        assert spec.parent_id == base.strategy_id and spec.meta == base.meta
+        # every whitelisted field has a place in the file: a typed field or params
+        d = yaml.safe_load(path.read_text())
+        assert d["curriculum"]["n_tasks"] == s["curriculum.n_proposals"]
+        assert d["teacher"]["b_max_tokens"] == s["teacher.max_tokens_per_task"]
+        assert d["train"]["learning_rate"] == s["train.learning_rate"]
+        for name in WHITELIST:
+            section, key = name.split(".", 1)
+            if name not in ("curriculum.n_proposals", "teacher.max_tokens_per_task", "train.learning_rate"):
+                assert d[section]["params"].get(key, WHITELIST[name].default) == s[name], name
+    assert pm.spec_with(base, SPACE.default()) is base
+
+
+def test_names_the_stages_read_are_kept_in_step(tmp_path):
+    base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    s = SPACE.apply(SPACE.default(), {"teacher.l2_samples": 8, "teacher.l3_revisions": 2, "train.lora_rank": 32,
+                                      "curriculum.mix_induction": 0})
+    spec = pm.spec_with(base, s)
+    assert spec.teacher.params["k_schedule"] == [4, 8] and spec.teacher.params["max_revisions"] == 2
+    assert spec.train.params["rank"] == 32 and spec.curriculum.params["kinds"] == ["deduction", "abduction"]
+    # and they are read back when a hand-written file has only those names (as run g0a's does)
+    hand = StrategySpec.model_validate(base.model_dump(mode="json") | {
+        "teacher": {"b_max_tokens": 200000, "params": {"k_schedule": [4, 8], "max_revisions": 1}},
+        "train": {"learning_rate": 1e-4, "params": {"rank": 8, "epochs": 2}},
+        "curriculum": base.curriculum.model_dump(mode="json") | {"params": {"kinds": ["deduction"]}}})
+    got = pm.strategy_of(hand)
+    assert (got["teacher.l2_samples"], got["teacher.l3_revisions"], got["train.lora_rank"]) == (8, 1, 8)
+    assert (got["curriculum.mix_deduction"], got["curriculum.mix_abduction"]) == (1, 0)
+    changed = pm.spec_with(hand, SPACE.apply(got, {"train.lora_rank": 16}))
+    assert changed.train.params == {"rank": 16, "epochs": 2, "lora_rank": 16} and pm.strategy_of(changed)["train.lora_rank"] == 16
+    with pytest.raises(SchemaError):  # a schedule the space cannot hold: no search from it
+        pm.strategy_of(StrategySpec.model_validate(base.model_dump(mode="json") | {
+            "teacher": {"b_max_tokens": 200000, "params": {"k_schedule": [2, 3]}}}))
+
+
+def test_strategy_file_loader_type_checks_whitelisted_params(tmp_path):
+    for ok in ("strategy.train.params.lora_rank=32", "strategy.select.params.w_align=1",
+               "strategy.train.params.loss=grpo", "strategy.train.params.epochs=two"):  # the last is no whitelist name
+        derive(BASE, tmp_path / "ok", [ok])
+    for bad in ("strategy.train.params.lora_rank=big", "strategy.select.params.w_align=high",
+                "strategy.teacher.params.start_level=2.5", "strategy.train.params.loss=3",
+                "strategy.meta.budget_fraction=0.2", "strategy.meta.k=40", "strategy.meta.speed=1"):
+        with pytest.raises(ConfigError):
+            derive(BASE, tmp_path / "bad", [bad])
+
+
+def test_trial_spec_is_the_strategy_at_trial_size():
+    base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
+    t = pm.trial_spec(base.model_copy(update={"meta": base.meta.model_copy(update={"enabled": True})}), 0.025)
+    assert (t.curriculum.n_tasks, t.select.min_experiences, t.meta.enabled) == (100, 12, False)
+    assert t.train == base.train and t.teacher == base.teacher
+    assert pm.trial_spec(base, 1e-9).curriculum.n_tasks == 1
+
+
+# ------------------------------------------------------------------------- META stage
+
+class Env:
+    """A run in the layout of scripts/run_generation.sh (<tmp>/pipeline/<run>, <tmp>/ckpt/pipeline/<run>)
+    with a fake model pool. `answer(call)` handles what is neither a proposal nor an AZR task."""
+
+    def __init__(self, tmp_path, overrides=(), run="main", correct=lambda call: True):
+        self.tmp = tmp_path
+        self.root = tmp_path / "pipeline" / run
+        conf = derive(BASE, tmp_path / "conf" / run, list(overrides))
+        self.config, self.strategy = load_config(conf, str(self.root))
+        reg, art = Registry(self.root), ArtifactStore(self.root)
+        self.sv = Services(self.config, reg, art, StrategyStore(self.root), Lineage(reg))
+        self.meta_answer = META_PROPOSAL
+        self.dev = {}
+        self.wrong = lambda call: False
+        self.pool = ModelPool(scripted(correct=correct, gate=self._other))
+        self.served = {self.config.base_model}
+        self.rt = Runtime.from_services(
+            self.sv, urls=("http://fake/v1",), ckpt_dir=tmp_path / "ckpt" / "pipeline" / run,
+            serve_prefix=f"/ckpt/pipeline/{run}", client_factory=self.pool,
+            list_models=lambda url: sorted(self.served), load_adapter=lambda url, name, path: self.served.add(name),
+            unload_adapter=lambda url, name: self.served.discard(name), train_fn=FakeTrainer())
+        self.stages = build_stages(self.rt)
+        self.runner = GenerationRunner(config=self.config, strategy=self.strategy, stages=self.stages,
+                                       registry=reg, artifacts=art, version="test")
+        self.base = self.runner.bootstrap_base()
+        self.sid = self.sv.strategies.put(self.strategy)
+
+    def _other(self, call):
+        if call["task_id"].startswith("meta-propose-"):
+            return self.meta_answer
+        if not self.dev:
+            raise AssertionError(f"unexpected request {call['task_id']}")
+        a = self.dev[call["task_id"]]
+        return f"work...\n{a + 1 if self.wrong(call) else a}"
+
+    def ctx(self, gen=1, input_hash="m1", replay=False, **kw):
+        return make_ctx(self.root, State.META, gen=gen, parent=self.base, strategy_id=self.sid,
+                        input_hash=input_hash, stage=Allotment(gpu_s=3600.0), generation=self.config.budgets.generation,
+                        replay=replay, **kw)
+
+    def meta(self, ctx=None, **kw):
+        inp = MetaInput(current_strategy_id=self.sid, promoted=True, consecutive_rejections=0, forced=False)
+        return pm.Meta(self.rt)(ctx or self.ctx(**kw), inp)
+
+
+def test_meta_disabled_carries_the_strategy_forward(tmp_path):
+    env = Env(tmp_path)
+    assert pm.NoOpMeta is pm.Meta
+    assert env.meta() == MetaOutput(next_strategy_id=env.sid, n_candidates_tried=0)
+    assert not env.pool.calls and pm.meta_state(env.root, 1)["state"] == "none"
+    assert not list(env.rt.registry.iter_records(MetaInheritance))
+
+
+def test_meta_plans_trials_then_decides_from_their_results(tmp_path):
+    env = Env(tmp_path, META_ON)
+    with pytest.raises(pm.MetaTrialsPending, match=pm.PENDING_MARK):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    # incumbent, two valid model candidates (the third is out of range) and the random-search baseline
+    assert [t["source"] for t in plan["trials"]] == ["incumbent", "model", "model", "random"]
+    assert [c["values"] is not None for c in plan["candidates"]] == [True, True, False]
+    # 10% of the generation budget, less what the proposal request already took from META's allotment
+    per_trial = (0.10 * 36000 - 0.25) / 4
+    assert plan["fraction"] == 0.10 and plan["per_trial"]["gpu_s"] == pytest.approx(per_trial)
+    assert plan["base_ckpt"] == env.base and plan["dev"]["split"] == "meta_dev"
+    state = pm.meta_state(env.root, 1)
+    assert state["state"] == "pending" and {t["status"] for t in state["trials"]} == {"pending"}
+    # each trial has a run configuration of its own: the candidate at trial size under the trial's budget
+    lrs = set()
+    for t in plan["trials"]:
+        cfg, spec = load_config(pm.trial_dir(env.root, 1, t["trial_id"]) / "config" / "base.yaml")
+        assert cfg.budgets.generation.gpu_s == pytest.approx(per_trial) and cfg.budgets.stages == {}
+        assert spec.strategy_id == t["spec_id"] and not spec.meta.enabled and cfg.result_hash() == env.config.result_hash()
+        assert spec.select.min_experiences == round(500 * 0.025) and spec.curriculum.n_tasks <= 16000 * 0.025
+        assert t["subrun"] == f"main.meta-g0001-{t['trial_id'][:12]}"
+        lrs.add(spec.train.learning_rate)
+    assert {1e-4, 2e-4} <= lrs
+    n_calls = len(env.pool.calls)
+    with pytest.raises(pm.MetaTrialsPending):  # nothing new is asked while the trials are pending
+        env.meta()
+    assert len(env.pool.calls) == n_calls == 1 and pm.load_plan(env.root, 1) == plan
+    with pytest.raises(LookupError):  # a replay needs a finished META
+        env.meta(input_hash="other", replay=True)
+
+    best = next(t for t in plan["trials"] if t["source"] == "model")
+    finish_meta_trials(env.root, 1, lambda t: 0.85 if t["trial_id"] == best["trial_id"] else 0.5)
+    assert pm.meta_state(env.root, 1)["state"] == "ready"
+    ctx = env.ctx()
+    out = env.meta(ctx)
+    assert out.n_candidates_tried == 3 and out.next_strategy_id != env.sid
+    adopted = env.sv.strategies.get(out.next_strategy_id)
+    assert adopted.parent_id == env.sid and adopted.meta.enabled  # META stays on in the inherited strategy
+    mdir = pm.meta_dir(env.root, 1)
+    assert load_strategy(mdir / "next_strategy.yaml").strategy_id == out.next_strategy_id
+    dec = json.loads((mdir / "decision.json").read_text())
+    assert dec["adopted"] and dec["adopted_source"] == "model" and dec["lower_pp"] > 0 and dec["changes"]
+    assert pm.strategy_of(adopted).diff_from(pm.strategy_of(env.strategy)) == dec["changes"]
+    assert pm.meta_state(env.root, 1)["state"] == "decided"
+    (inh,) = env.rt.registry.iter_records(MetaInheritance)
+    assert inh.adopted and inh.next_spec_id == out.next_strategy_id
+    assert len(list(env.rt.registry.iter_records(MetaTrialResult))) == 4
+    # what the trials spent is charged to the generation once; the controller saw aggregates through the guard
+    assert ctx.budget.spent.gpu_s == pytest.approx(400.0) and len(env.pool.calls) == 1  # 4 trials; no new request
+    guard = MetaDevGuard(env.root / "meta" / "meta_dev_queries", 1)
+    assert guard.n_queries == 5 <= guard.cap == 16
+    again = env.ctx()
+    assert env.meta(again) == out and again.budget.spent.gpu_s == 0 and guard.n_queries == 5
+    replay = env.ctx(replay=True)
+    assert env.meta(replay) == out and len(list(env.rt.registry.iter_records(MetaDecision))) == 1
+
+
+def test_meta_keeps_the_strategy_when_no_trial_is_clearly_better(tmp_path):
+    env = Env(tmp_path, META_ON)
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    model = [t["trial_id"] for t in plan["trials"] if t["source"] == "model"]
+    finish_meta_trials(env.root, 1, lambda t: 0.5 if t["source"] != "random" else 0.52, failed=tuple(model[:1]))
+    out = env.meta()
+    assert out == MetaOutput(next_strategy_id=env.sid, n_candidates_tried=2)  # the failed trial's candidate is dropped
+    dec = json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())
+    assert not dec["adopted"] and dec["n_trials_ok"] == 3 and not (pm.meta_dir(env.root, 1) / "next_strategy.yaml").exists()
+
+
+def test_meta_without_budget_or_outside_the_space_runs_no_trial(tmp_path):
+    env = Env(tmp_path / "a", [*META_ON, "strategy.curriculum.n_tasks=6"])  # below the whitelist's range
+    assert env.meta() == MetaOutput(next_strategy_id=env.sid, n_candidates_tried=0)
+    (inh,) = env.rt.registry.iter_records(MetaInheritance)
+    assert "outside the strategy space" in inh.reason and pm.load_plan(env.root, 1) is None
+    env = Env(tmp_path / "b", [*META_ON, "budgets.generation.gpu_s=0"])
+    assert env.meta() == MetaOutput(next_strategy_id=env.sid, n_candidates_tried=0)
+    assert pm.load_plan(env.root, 1)["trials"] == []
+    assert "no budget" in json.loads((pm.meta_dir(env.root, 1) / "decision.json").read_text())["reason"]
+
+
+# ---------------------------------------------------------------------------- sub-runs
+
+def test_a_trial_runs_as_a_sub_run_and_is_collected_on_meta_dev(tmp_path):
+    """prepare -> the generation until BUILD in the sub-run -> collect, as scripts/run_meta_trials.sh does it."""
+    student_fails = lambda call: call["role"] != Role.student  # noqa: E731 - only the teacher is right
+    env = Env(tmp_path, [*META_ON, "strategy.curriculum.n_tasks=250", "strategy.select.min_experiences=50",
+                         "strategy.meta.trial_scale=0.02", "strategy.meta.dev_items_per_template=1",
+                         "strategy.student.n_attempts=2", "strategy.teacher.params={k_schedule: [4], max_revisions: 1}"])
+    env.pool.answer = scripted(correct=student_fails, gate=env._other)
+    with pytest.raises(pm.MetaTrialsPending):
+        env.meta()
+    plan = pm.load_plan(env.root, 1)
+    t = plan["trials"][0]
+    with pytest.raises(LookupError, match="no finished run"):
+        pm.collect_trial(env.rt, 1, t["trial_id"])
+    name, conf = pm.prepare_trial(env.rt, 1, t["trial_id"])
+    assert name == t["subrun"] and pm.prepare_trial(env.rt, 1, t["trial_id"]) == (name, conf)  # idempotent
+    srt = pm.sub_runtime(env.rt, name, conf)
+    try:
+        assert srt.root == tmp_path / "pipeline" / name and srt.ckpt_dir == tmp_path / "ckpt" / "pipeline" / name
+        assert srt.serve_prefix == f"/ckpt/pipeline/{name}" and srt.lineage.current(srt.config.track) == env.base
+        cfg, spec = load_config(conf, str(srt.root))
+        runner = GenerationRunner(config=cfg, strategy=spec, stages=build_stages(srt), registry=srt.registry,
+                                  artifacts=srt.artifacts, version="test")
+        res = runner.run(0, until=State.BUILD)
+        assert res.status == GenStatus.paused and res.candidate_ckpt and spec.curriculum.n_tasks == 5
+        assert pm.built_ckpt(srt, 0) == res.candidate_ckpt and pm.resolve_ckpt(srt, "candidate") == res.candidate_ckpt
+        assert pm.resolve_ckpt(srt, "current") == pm.resolve_ckpt(srt, "base") == pm.resolve_ckpt(srt, "gen:0") == env.base
+    finally:
+        srt.registry.close()
+    tasks = generate("meta_dev", plan["dev"]["seed"], 1)
+    env.dev = {task.task_id: task.verifier_spec["answer"] for task in tasks}
+    env.wrong = lambda call: int(call["task_id"][-1], 16) % 4 == 0
+    status = pm.collect_trial(env.rt, 1, t["trial_id"])
+    assert status["ok"] and status["ckpt"] == res.candidate_ckpt and status["n_items"] == len(tasks)
+    assert status["spent"]["tokens"] > 0 and status["run_status"] == "paused"
+    results = load_results((pm.trial_dir(env.root, 1, t["trial_id"]) / "results.jsonl").read_bytes())
+    assert {r.task_id for r in results} == set(env.dev) and 0 < sum(r.correct for r in results) < len(results)
+    assert pm.meta_state(env.root, 1)["trials"][0]["status"] == "ok"
+    n = len(env.pool.calls)
+    assert pm.collect_trial(env.rt, 1, t["trial_id"]) == status and len(env.pool.calls) == n  # results are kept
+    # nothing of the trial reached the main run's lineage
+    assert env.rt.lineage.current(env.config.track) == env.base and len(env.rt.lineage.events()) == 2
+
+    # a sub-run that ends without a candidate for a final reason is a failed trial
+    t2 = plan["trials"][1]
+    name2, conf2 = pm.prepare_trial(env.rt, 1, t2["trial_id"])
+    srt = pm.sub_runtime(env.rt, name2, conf2)
+    try:
+        env.pool.answer = scripted(proposals=["no idea"], gate=env._other)
+        cfg, spec = load_config(conf2, str(srt.root))
+        res = GenerationRunner(config=cfg, strategy=spec, stages=build_stages(srt), registry=srt.registry,
+                               artifacts=srt.artifacts, version="test").run(0, until=State.BUILD)
+        assert res.status == GenStatus.insufficient_experiences
+    finally:
+        srt.registry.close()
+    status = pm.collect_trial(env.rt, 1, t2["trial_id"])
+    assert not status["ok"] and status["error"] == "insufficient_experiences"
+
+
+def test_branch_makes_a_sub_run_with_roles_strategy_and_budget(tmp_path, capsys):
+    env = Env(tmp_path, ["strategy.curriculum.n_tasks=300"])
+    conf = tmp_path / "conf" / "main" / "base.yaml"
+    args = ["--config", str(conf), "--data-root", str(env.root)]
+    import os
+    os.environ["RSI_CKPT_DIR"] = str(env.rt.ckpt_dir)
+    try:
+        assert pm.main([*args, "branch", "--to-run", "main.l2b-g0-s0-imp", "--current", "base", "--role",
+                        "teacher=current", "--strategy", "random:3", "--budget-gpu-s", "500", "--search-mult", "2",
+                        "--set", "gate.items_per_domain=7"]) == 0
+        out = Path(capsys.readouterr().out.strip())
+        assert out == tmp_path / "pipeline" / "main.l2b-g0-s0-imp" / "branch" / "base.yaml"
+        cfg, spec = load_config(out)
+        assert cfg.roles.teacher == env.base and cfg.budgets.generation.gpu_s == 500 and cfg.gate.items_per_domain == 7
+        rand = pm.resolve_strategy(env.rt, "random:3", env.strategy)
+        assert spec.curriculum.n_tasks == 2 * rand.curriculum.n_tasks and pm.strategy_of(rand) != pm.strategy_of(env.strategy)
+        assert pm.resolve_strategy(env.rt, "config", env.strategy) is env.strategy
+        assert pm.main([*args, "adapter"]) == 0 and capsys.readouterr().out.strip() == "base"
+        assert pm.main([*args, "branch", "--to-run", "x", "--current", "gen:9"]) == 1
+        assert "never started" in capsys.readouterr().err
+        assert pm.main([*args, "state", "--gen", "0"]) == 0 and json.loads(capsys.readouterr().out)["state"] == "none"
+    finally:
+        del os.environ["RSI_CKPT_DIR"]
+    sub = Registry(tmp_path / "pipeline" / "main.l2b-g0-s0-imp")
+    try:
+        assert Lineage(sub).current(env.config.track) == env.base
+    finally:
+        sub.close()
+
+
+def test_evaluate_ckpts_pairs_models_on_the_same_items(tmp_path):
+    env = Env(tmp_path)
+    tasks = generate("gate", 77, 1)
+    env.dev = {t.task_id: t.verifier_spec["answer"] for t in tasks}
+    out = pm.evaluate_ckpts(env.rt, [("before", env.base), ("after", env.base)], split="gate", seed=77,
+                            n_per_template=1, n_seeds=2, out_dir=tmp_path / "l2")
+    assert out["before"]["n"] == out["after"]["n"] == 2 * len(tasks) and out["before"]["correct"] == 2 * len(tasks)
+    a, b = (load_results((tmp_path / "l2" / f"{x}.jsonl").read_bytes()) for x in ("before", "after"))
+    assert [(r.task_id, r.seed) for r in a] == [(r.task_id, r.seed) for r in b]
+    env.wrong = lambda call: True
+    env.pool.answer = lambda call: ConnectionError("down")
+    assert pm.evaluate_ckpts(env.rt, [("before", env.base)], split="gate", seed=77, n_per_template=1, n_seeds=2,
+                             out_dir=tmp_path / "l2") == {"before": out["before"]}  # kept files are not redone
+    with pytest.raises(pm.StageFailure, match="nothing was kept"):
+        pm.evaluate_ckpts(env.rt, [("x", env.base)], split="gate", seed=77, n_per_template=1, n_seeds=2,
+                          out_dir=tmp_path / "l2")
+    assert not (tmp_path / "l2" / "x.jsonl").exists()
+    assert dataclasses.is_dataclass(a[0]) and isinstance(env.rt.registry.get(Task, tasks[0].task_id), type(None))
+
+
+def test_matched_control_is_trained_on_a_fixed_set_and_registered(tmp_path, capsys):
+    """The control arm of L2b: SELECT's data, cut to match a target, trained with the TRAIN stage."""
+    from rsi.eval.l2 import ExampleStat, match_control
+
+    student_fails = lambda call: call["role"] != Role.student  # noqa: E731
+    env = Env(tmp_path, ["strategy.curriculum.n_tasks=4", "strategy.select.min_experiences=1",
+                         "strategy.student.n_attempts=2", "strategy.teacher.params={k_schedule: [4], max_revisions: 1}"],
+              correct=student_fails)
+    res = env.runner.run(0, until=State.SELECT)
+    assert res.status == GenStatus.paused
+    stats = pm.example_stats(env.root, 0)
+    assert stats and all(e["p_s"] == 0.0 and e["tokens"] > 0 and e["example"]["id"] == e["id"] for e in stats)
+    target = [ExampleStat(e["id"], e["tokens"], e["p_s"]) for e in stats[: max(1, len(stats) // 2)]]
+    out = tmp_path / "matched.jsonl"
+    assert pm.main(["match", "--target-root", str(env.root), "--pool-root", str(env.root), "--out", str(out)]) == 0
+    report = json.loads(out.with_suffix(".report.json").read_text())
+    assert report["ok"] and report["n_selected"] == len(stats) == len(out.read_text().splitlines())  # a run matches itself
+    keep = set(match_control(target, [ExampleStat(e["id"], e["tokens"], e["p_s"]) for e in stats], seed=0).selected)
+    out.write_text("".join(json.dumps(e["example"]) + "\n" for e in stats if e["id"] in keep))
+    capsys.readouterr()
+
+    rec = pm.train_fixed(env.rt, env.strategy, out, 0)
+    assert rec["parent_ckpt"] == env.base and rec["adapter_hash"] and env.rt.train_fn.calls[-1]["n_examples"] == len(keep)
+    assert pm.built_ckpt(env.rt, 0) is None
+    ckpt = pm.build_fixed(env.rt, 0)
+    assert pm.built_ckpt(env.rt, 0) == pm.resolve_ckpt(env.rt, "cand:0") == ckpt and pm.build_fixed(env.rt, 0) == ckpt
+    ck = env.rt.lineage.checkpoint(ckpt)
+    assert ck.parent_id == env.base and ck.adapter_hash == rec["adapter_hash"]
+    assert (env.rt.adapter_dir(ck.adapter_hash) / "vllm" / "adapter_model.safetensors").is_file()
+    assert env.rt.lineage.current(env.config.track) == env.base  # a candidate only; nothing was promoted
+    with pytest.raises(LookupError):
+        pm.build_fixed(env.rt, 1)

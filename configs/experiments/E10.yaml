@@ -1,0 +1,31 @@
+id: E10
+title: Gradient-free weight edits written by the model
+phase: 7
+hypothesis: Low-rank edits that the model writes as programs (after SELFWRITE) raise the hidden gate without gradient training.
+control: The unedited parent, graded on the same hidden items and seeds.
+independent_variables:
+  - {name: candidates per generation, values: [4, 8]}
+  - {name: rank cap, values: [4, 16]}
+metrics: [paired difference on the hidden procedural set, sealed non-inferiority, share of programs that pass validation]
+budget_gpu_hours: 100
+seeds: 3
+success: The lower bound on the hidden gate is above 0 and the sealed set is non-inferior.
+stop: [budget spent, three generations in a row without a positive candidate]
+driver: host
+arms:
+  unedited:
+    control: true
+    driver: dev
+    description: The parent on the dev split (the edit loop grades every candidate against it on hidden items of its own).
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "{seed}", --n-per-template, "30",
+           --effort, "0.7", --out, "/data/runs/{run}.jsonl"]
+  edit-k4-r4:
+    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "4", --max-rank, "4"]
+    needs: &edit ["a host driver for rsi.edit (review and grade on the replicas, extract and build in the training image): scripts/run_edit.sh does not exist"]
+  edit-k8-r4:
+    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "8", --max-rank, "4"]
+    needs: *edit
+  edit-k4-r16:
+    args: [scripts/run_edit.sh, --run, "{run}", --candidates, "4", --max-rank, "16"]
+    needs: *edit
+notes: rsi.edit is isolated from the pipeline by design (PLAN §2); it keeps its own run directory and never enters the main lineage.

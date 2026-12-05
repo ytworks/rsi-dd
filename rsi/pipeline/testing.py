@@ -7,6 +7,7 @@ or wrongly on demand) and gate tasks. `fake_train_sft` has the signature of
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import struct
 from collections.abc import Callable
@@ -162,7 +163,8 @@ class ModelPool:
 
 def make_ctx(root: Path, state: State, *, gen: int = 0, key: str = "", parent: str, best: str | None = None,
              strategy_id: str, input_hash: str = "h0", stage: Allotment = Allotment(),
-             generation: Allotment = Allotment(), replay: bool = False) -> StageContext:
+             generation: Allotment = Allotment(), replay: bool = False,
+             container: str | None = None) -> StageContext:
     """A `StageContext` like the state machine builds, with a real ledger under `root`."""
     work = Path(root) / "work" / f"gen_{gen:04d}" / f"{state.value}-{input_hash}"
     work.mkdir(parents=True, exist_ok=True)
@@ -170,7 +172,7 @@ def make_ctx(root: Path, state: State, *, gen: int = 0, key: str = "", parent: s
     budget = GenerationBudget(generation, {state.value: stage}, ledger).open(state.value, input_hash)
     return StageContext(gen=gen, state=state, track=Track.a, parent_ckpt=parent, best_ancestor_ckpt=best or parent,
                         strategy_id=strategy_id, seed=derive_seed(gen, state.value, key), code_version="test",
-                        input_hash=input_hash, work_dir=work, budget=budget, replay=replay)
+                        input_hash=input_hash, work_dir=work, budget=budget, replay=replay, container=container)
 
 
 # ----------------------------------------------------------------- fake trainer
@@ -239,3 +241,220 @@ class ExistingAdapterTrainer:
         return {"kind": "copied-existing-adapter", "source": str(self.adapter_dir), "adapter_dir": str(adapter),
                 "adapter_sha256": rt.tensors_sha256(adapter), "servable": rt.is_servable(adapter), "steps": 0,
                 "loss_last": None, "wall_s": 0.0, "n_examples": len(load_examples(examples_path))}
+
+
+# ------------------------------------------------- isolated evaluation (eval box)
+
+class FakeReplica:
+    """One fake vLLM server for `Runtime` and `rsi.eval.isolation.BoxServing`: it lists, loads and unloads."""
+
+    def __init__(self, base_model: str):
+        self.served: set[str] = {base_model}
+        self.calls: list[tuple] = []
+
+    def list_models(self, url: str) -> list[str]:
+        return sorted(self.served)
+
+    def load(self, url: str, name: str, path: str) -> None:
+        self.calls.append(("load", name, path))
+        self.served.add(name)
+
+    def unload(self, url: str, name: str) -> None:
+        self.calls.append(("unload", name))
+        self.served.discard(name)
+
+
+class BoxHarness:
+    """A run's data root, an eval home and fake servers, for GPU-free tests of the isolated EVAL.
+
+    The stages before TRAIN are `rsi.orchestrator.fakes`; TRAIN writes a small well-formed
+    attention-only adapter (`spec`), BUILD is the real one, EVAL / PROMOTE are the box's.
+    The fake model knows the answers of the gate items that are in the protected store (it
+    is the test's oracle) and of whatever a test puts into `answers`; `wrong(call)` makes an
+    answer wrong.
+    """
+
+    def __init__(self, tmp_path: Path, *, overrides: tuple[str, ...] = (), isolated: bool = True,
+                 wrong: Callable[[dict], bool] = lambda call: False, max_loras: int = 2):
+        from rsi.eval.adapter_check import AdapterSpec
+        from rsi.eval.isolation import BoxServing, ProtectedStore
+        from rsi.orchestrator.config import StrategyStore, load_config
+        from rsi.orchestrator.factories import Services
+        from rsi.orchestrator.fakes import FakeStages
+        from rsi.orchestrator.generation import Lineage
+        from rsi.orchestrator.state_machine import GenerationRunner
+        from rsi.pipeline.build import Build
+        from rsi.pipeline.evaluate import BoxEvaluate, BoxPromoter, Evaluate, promoter_for
+        from rsi.pipeline.runconfig import derive
+        from rsi.pipeline.runtime import Runtime
+        from rsi.store.artifacts import ArtifactStore
+        from rsi.store.registry import Registry
+
+        self.tmp, self.root, self.home = Path(tmp_path), Path(tmp_path) / "data", Path(tmp_path) / "evalbox"
+        repo = Path(__file__).resolve().parents[2]
+        conf = derive(repo / "configs" / "base.yaml", self.tmp / "conf", [
+            "inference.standard.max_tokens=1000", "gate.items_per_domain=4", "gate.seeds_per_item=2",
+            "strategy.select.min_experiences=1", "eval.adapter.rank=2", f"eval.isolation.home={self.home}",
+            f"eval.isolation.enabled={'true' if isolated else 'false'}", *overrides])
+        self.config, self.strategy = load_config(conf, str(self.root))
+        reg, art = Registry(self.root), ArtifactStore(self.root)
+        self.sv = Services(self.config, reg, art, StrategyStore(self.root), Lineage(reg))
+        self.spec = AdapterSpec(rank=2, layers=2, modules=(("wk_dv", 4, 2), ("wq_du", 4, 6)))
+        self.replica = FakeReplica(self.config.base_model)
+        self.wrong, self.answers = wrong, {}
+        self.pool = ModelPool(self._answer)
+        self.rt = Runtime.from_services(
+            self.sv, urls=("http://fake/v1",), ckpt_dir=self.tmp / "ckpt", client_factory=self.pool,
+            list_models=self.replica.list_models, load_adapter=self.replica.load,
+            unload_adapter=self.replica.unload, max_loras=max_loras)
+        self.store = ProtectedStore(self.home, create=True)
+        self.serving = BoxServing(("http://fake/v1",), self.tmp / "ckpt" / "evalbox", "/ckpt/evalbox",
+                                  max_loras=max_loras, list_models=self.replica.list_models,
+                                  load_adapter=self.replica.load, unload_adapter=self.replica.unload)
+        fake = FakeStages(art, self.sv.strategies).bundle()
+        self.stages = dataclasses.replace(
+            fake, train=self._train, build=Build(self.rt),
+            eval=BoxEvaluate(self.rt) if isolated else Evaluate(self.rt), promote=promoter_for(self.rt))
+        self.runner = GenerationRunner(config=self.config, strategy=self.strategy, stages=self.stages,
+                                       registry=reg, artifacts=art, version="test")
+        self.base = self.runner.bootstrap_base()
+
+    # the fake model
+    def _answer(self, call: dict):
+        tid = call["task_id"]
+        if tid not in self.answers:
+            for p in (self.store.root / "gates").glob("*/gen_*/items.jsonl"):
+                for line in p.read_text().splitlines():
+                    t = json.loads(line)
+                    self.answers[t["task_id"]] = t["verifier_spec"]["answer"]
+        a = self.answers[tid]
+        if isinstance(a, int):
+            return f"work...\n{a + 1 if self.wrong(call) else a}"
+        return "no idea" if self.wrong(call) else a
+
+    # TRAIN stand-in: an adapter that is a function of the generation
+    def _train(self, ctx: StageContext, inp):
+        return self.install_adapter(float(ctx.gen + 1))
+
+    def install_adapter(self, fill: float):
+        """Write a PEFT-named adapter of `spec` to its content-addressed place; returns a `TrainOutput`."""
+        import shutil
+
+        from rsi.eval.adapter_check import synthesize
+        from rsi.orchestrator.stages import TrainOutput
+        from rsi.pipeline.runtime import adapter_rel
+        from rsi.train import _runtime as trt
+
+        tmp = self.tmp / f"train-{fill}"
+        synthesize(tmp, self.spec, fill=fill, naming="peft")
+        sha = trt.tensors_sha256(tmp)
+        dst = self.rt.ckpt_dir / adapter_rel(sha) / "peft"
+        if not dst.is_dir():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(tmp, dst)
+        return TrainOutput(adapter_hash=sha, adapter_path=f"{adapter_rel(sha)}/peft", n_steps=1, final_loss=0.5)
+
+    def served_adapter(self, fill: float) -> Path:
+        """A vLLM-named adapter of `spec` somewhere a request can point to (not via the state machine)."""
+        from rsi.eval.adapter_check import synthesize
+
+        return synthesize(self.tmp / "cands" / f"fill-{fill}", self.spec, fill=fill)
+
+    def box(self, request: dict, **kw) -> dict:
+        from rsi.pipeline.evaluate import box_run
+
+        return box_run(self.store, request, serving=self.serving, client_factory=self.pool, spec=self.spec, **kw)
+
+
+# ------------------------------------------- fake round trainers and gradient selection (TRAIN)
+
+class FakeRoundTrainer:
+    """Stands in for `rsi.train.opsd.train_opsd` and `rsi.train.grpo.train_grpo` (pass it to
+    `rsi.pipeline.train.Train(rt, trainers={"opsd": ..., "grpo": ...})`). Reads the rollouts file
+    and writes an adapter that depends on it and on the adapter it continues. `fail_at` maps
+    a 1-based call number to an exception raised by that call, after the call was recorded."""
+
+    def __init__(self, kind: str = "opsd", fail_at: dict[int, BaseException] | None = None):
+        self.kind, self.fail_at = kind, dict(fail_at or {})
+        self.calls: list[dict] = []
+
+    def __call__(self, rollouts_path, out_dir, *, steps, lr, seed, init_adapter=None, rank=16, **kw) -> dict:
+        from rsi.train import _runtime as rt
+
+        lines = [json.loads(x) for x in Path(rollouts_path).read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.calls.append(dict(rollouts_path=str(rollouts_path), out_dir=str(out_dir), steps=steps, lr=lr, seed=seed,
+                               init_adapter=init_adapter, rank=rank, rollouts=lines, **kw))
+        fail = self.fail_at.get(len(self.calls))
+        if fail is not None:
+            raise fail
+        adapter = Path(out_dir) / "adapter"
+        fill = (len(lines) * 31 + seed + (int(rt.tensors_sha256(init_adapter)[:8], 16) if init_adapter else 0)) % 9973
+        write_adapter(adapter, fill=fill, rank=rank)
+        return {"kind": self.kind, "adapter_dir": str(adapter), "adapter_sha256": rt.tensors_sha256(adapter),
+                "servable": rt.is_servable(adapter), "steps": steps, "loss_first": 1.0, "loss_last": 0.25,
+                "wall_s": 1.0, "n_rollouts": len(lines), "loss_curve": [{"step": 1}]}
+
+
+class FakeGradSelect:
+    """Stands in for `rsi.pipeline.train.gradient_select`: `align` is 1 for the candidates whose
+    id is in the reference file, else 0, and the best `top_fraction` of the candidates is selected."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def __call__(self, candidates_path, reference_path, retain_path, *, select_params, train_gpu_s, **kw) -> dict:
+        def ids(path):
+            return [json.loads(x)["id"] for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
+
+        cands, reference = ids(candidates_path), set(ids(reference_path))
+        self.calls.append(dict(candidates=cands, reference=sorted(reference), retain=ids(retain_path),
+                               select_params=dict(select_params), train_gpu_s=train_gpu_s, **kw))
+        align = [float(c in reference) for c in cands]
+        order = sorted(range(len(cands)), key=lambda i: (-align[i], i))
+        order = order[:max(1, round(select_params["top_fraction"] * len(cands)))]
+        rank = [order.index(i) if i in order else None for i in range(len(cands))]
+        return {"ids": cands, "scores": [{"align": a, "harm": 0.0, "select": a} for a in align],
+                "selected": [r is not None for r in rank], "rank": rank, "order": order,
+                "report": {"used_mode": select_params["mode"], "fallback": "none",
+                           "budget_gpu_s": select_params["max_train_fraction"] * train_gpu_s}}
+
+
+# ------------------------------------------------------------------- META trials
+
+META_PROPOSAL = json.dumps({"candidates": [{"changes": {"train.learning_rate": 0.0002}},
+                                           {"changes": {"teacher.l2_samples": 8, "train.lora_rank": 32}},
+                                           {"changes": {"train.learning_rate": 5}}]})
+"""A model's answer to the META proposal prompt: two valid candidates and one out of range."""
+
+
+def synthetic_results(accuracy: float, n: int = 120) -> list:
+    """Per-item results on a fixed synthetic task set: item i is solved iff its fixed
+    difficulty is below `accuracy`, so a better model solves a superset (a clean paired signal)."""
+    import random
+
+    from rsi.eval.harness import ItemResult
+
+    rng = random.Random(0)
+    return [ItemResult(task_id=f"d-{dom}-{i}", domain=dom, cluster=f"{dom}.t{i % 12}", difficulty=i % 3, ckpt="t",
+                       seed=1, correct=rng.random() < accuracy, out_tokens=50, wall_s=1.0)
+            for dom in ("alpha", "beta") for i in range(n // 2)]
+
+
+def finish_meta_trials(root: Path, gen: int, accuracy_of: Callable[[dict], float], failed: tuple = ()) -> dict:
+    """Stands in for scripts/run_meta_trials.sh: writes, for every planned trial, the files
+    `rsi.pipeline.meta.collect_trial` leaves, with synthetic results of accuracy
+    `accuracy_of(trial)`; trials listed in `failed` are recorded as failed. Returns the plan."""
+    from rsi.orchestrator.promoter import dump_results
+    from rsi.pipeline.meta import load_plan, trial_dir
+
+    plan = load_plan(root, gen)
+    for t in plan["trials"]:
+        d = trial_dir(root, gen, t["trial_id"])
+        status = {"trial_id": t["trial_id"], "subrun": t["subrun"], "spent": {"gpu_s": 100.0, "tokens": 1000}}
+        if t["trial_id"] in failed:
+            status |= {"ok": False, "error": "budget_exceeded"}
+        else:
+            (d / "results.jsonl").write_bytes(dump_results(synthetic_results(accuracy_of(t))))
+            status |= {"ok": True, "ckpt": "c"}
+        (d / "status.json").write_text(json.dumps(status))
+    return plan

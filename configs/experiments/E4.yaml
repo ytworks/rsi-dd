@@ -1,0 +1,33 @@
+id: E4
+title: Training the reviser (SD-Zero, two phases)
+phase: 3
+hypothesis: Training the revision role first (Revision-SD), then distilling on-policy, beats OPSD alone.
+control: E3 - OPSD without the revision phase.
+independent_variables:
+  - {name: what is trained, values: [opsd, srt], key: strategy.train.params.loss}
+  - {name: steps between teacher syncs, values: [100, 200, 400], key: strategy.train.params.steps_per_round}
+metrics: [paired gate difference against E3, self-correction success rate of the teacher ladder level 3]
+budget_gpu_hours: 200
+seeds: 3
+success: The lower bound of the difference to E3 is above 0 and the self-correction rate rises.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+arms:
+  opsd:
+    control: true
+    description: E3's OPSD, 200 steps per round.
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.steps_per_round=200]
+  srt:
+    description: SD-Zero phase 1 alone - generation and revision examples from the student's failed answers, the verifier's feedback and the verified solution.
+    overrides: [strategy.train.params.loss=srt]
+  two-phase:
+    description: Phase 1 (srt), then the OPSD rounds from its result.
+    overrides: [strategy.train.params.loss=srt_then_opsd, strategy.train.params.steps_per_round=200]
+    needs: ["train.params.loss=srt_then_opsd in rsi/pipeline/train.py (it has sft_then_opsd and srt, not their combination)"]
+  opsd-sync100:
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.steps_per_round=100, strategy.train.params.rounds=6]
+  opsd-sync400:
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.steps_per_round=400, strategy.train.params.rounds=2]
+  grpo:
+    description: GRPO / DAPO at the same budget.
+    overrides: [strategy.train.params.loss=grpo]

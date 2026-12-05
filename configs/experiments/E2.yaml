@@ -1,0 +1,28 @@
+id: E2
+title: SFT on self-generated, verified data
+phase: 2
+hypothesis: Fine-tuning on the shortest verified solutions of self-proposed frontier tasks raises accuracy at C_std.
+control: E0 - the untrained parent, measured on the same fresh gate inside every run (EVAL compares candidate and parent).
+independent_variables:
+  - {name: proposal calls, values: [1000, 4000, 8000], key: strategy.curriculum.n_tasks}
+  - {name: shortest verified solution as target, values: [true, false]}
+metrics: [paired gate difference candidate - parent (macro over domains) and its lower bound, per-domain non-inferiority, tokens on jointly solved items]
+budget_gpu_hours: 120
+seeds: 3
+success: The lower bound of the gate difference is above 0.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+arms:
+  n4000:
+    control: true
+    description: The default strategy (4000 proposal calls); the reference the other arms and E3 are compared with.
+  n1000:
+    overrides: [strategy.curriculum.n_tasks=1000, strategy.select.min_experiences=125]
+  n8000:
+    overrides: [strategy.curriculum.n_tasks=8000]
+  any-solution:
+    description: A random verified solution as the target instead of the shortest one.
+    overrides: [strategy.select.params.target=random]
+    needs: ["SELECT honouring select.params.target (rsi/pipeline/select.py always takes the shortest verified answer)"]
+analysis:
+  - "rsi status on each run: the gate line (candidate, parent, self-gain) and the PROMOTE decision with its reasons"

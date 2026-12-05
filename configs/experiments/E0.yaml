@@ -1,0 +1,39 @@
+id: E0
+title: Baseline and noise floor
+phase: 1
+hypothesis: The published baseline can be reproduced here and the run-to-run noise can be measured.
+control: The model card's values for Inkling 2 Mini.
+independent_variables:
+  - {name: reasoning_effort, values: [0.0, 0.2, 0.7, 0.9, 0.99]}
+  - {name: rerun, values: [0, 1, 2]}
+metrics: [accuracy per domain on the procedural dev split, output tokens, public benchmark scores, variance between identical reruns]
+budget_gpu_hours: 80
+seeds: 3
+success: Scores agree with the model card, and the variance of identical reruns is recorded (it becomes the noise floor of the promotion gate).
+stop: [budget spent]
+driver: dev
+arms:
+  effort-0.7:
+    control: true
+    description: The standard configuration C_std on the dev split; the three seeds are identical reruns.
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "0", --n-per-template, "30",
+           --effort, "0.7", --out, "/data/runs/{run}.jsonl"]
+  effort-0.0:
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "0", --n-per-template, "30",
+           --effort, "0.0", --out, "/data/runs/{run}.jsonl"]
+  effort-0.2:
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "0", --n-per-template, "30",
+           --effort, "0.2", --out, "/data/runs/{run}.jsonl"]
+  effort-0.9:
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "0", --n-per-template, "30",
+           --effort, "0.9", --out, "/data/runs/{run}.jsonl"]
+  effort-0.99:
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "0", --n-per-template, "30",
+           --effort, "0.99", --out, "/data/runs/{run}.jsonl"]
+  public:
+    description: The gate halves of the fetched public benchmarks at C_std, for the comparison with the model card.
+    seeds: 1
+    args: [python, scripts/run_public_bench.py, --base, "{urls}", --half, gate, --effort, "0.7",
+           --out, "/data/runs/{run}"]
+analysis:
+  - "per-item results: /data/runs/E0-<arm>-s<seed>.jsonl; variance between s0, s1, s2 of one arm is the rerun noise"

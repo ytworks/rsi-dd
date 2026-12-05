@@ -1,0 +1,30 @@
+id: E9
+title: An evolving strategy against a fixed one
+phase: 6
+hypothesis: Letting the model propose strategy changes that are inherited only when a small-budget trial shows they help improves training more than the generation-0 strategy, and more than random search.
+control: The generation-0 strategy and a random-search strategy, from the same checkpoints at the same budget (branch-point trials, L2c).
+independent_variables:
+  - {name: source of the strategy, values: [evolved, generation 0, random search]}
+metrics: [L2c - paired difference evolved - gen0 and evolved - random at each of the six branch points, share of adopted strategies that came from the model]
+budget_gpu_hours: 2400
+seeds: 1
+success: The lower bound of evolved - gen0 is above 0 at the six branch points, and evolved beats random search.
+stop: [budget spent, four consecutive rejected generations]
+driver: lineage
+arms:
+  evolving:
+    description: Six generations with META on - model proposals, the incumbent and a random-search strategy at equal trial budgets, 10% of the generation in total.
+    args: [--gens, "6"]
+    overrides: [strategy.meta.enabled=true, "lineage.sealed_generations=[0, 3, 6]", budgets.generation.gpu_s=900000]
+  fixed:
+    control: true
+    description: The same lineage with META off (the lineage of E8).
+    args: [--gens, "6"]
+    overrides: [strategy.meta.enabled=false, budgets.generation.gpu_s=900000]
+  branch-points:
+    driver: host
+    description: L2c - from each M_g of the evolving lineage, train with the evolved, the generation-0 and a random strategy; 2 seeds, 25 GPU-hours each.
+    args: [scripts/experiments/l2_branch.sh, --run, "{id}-evolving", --gens, "0 1 2 3 4 5", --seeds, "2", --budget-gpu-s, "90000"]
+analysis:
+  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E9-evolving   (l2c.supported is the success condition)"
+  - "rsi status on run E9-evolving: per generation, what META adopted and from which source"

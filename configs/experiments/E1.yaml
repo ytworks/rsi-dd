@@ -1,0 +1,48 @@
+id: E1
+title: Does extra compute raise the verified solve rate?
+phase: 2
+hypothesis: A higher-compute configuration of the same weights solves, with verification, tasks the standard configuration fails.
+control: The student at C_std on the same tasks (measured in every arm by the STUDENT stage).
+independent_variables:
+  - {name: last ladder level, values: [1, 2, 3], key: strategy.teacher.params.max_level}
+  - {name: L2 samples k, values: [4, 8, 16], key: strategy.teacher.params.l2_samples}
+  - {name: LoopCD omega, values: [0.5, 1.0, 2.0]}
+  - {name: loop passes, values: [1, 3, 5]}
+metrics: [teacher solve rate on tasks with p_S < 1, tokens per verified solution by ladder level]
+budget_gpu_hours: 150
+seeds: 3
+success: Teacher above student (95% lower bound of the paired difference), with a cost-per-solution table by level; only levels that pass are enabled.
+stop: [budget spent]
+driver: generation
+args: [--until, VERIFY]
+overrides:
+  - strategy.teacher.params.adaptive_start=false
+arms:
+  student-only:
+    control: true
+    description: PROPOSE and STUDENT only - the pass rates the teacher arms are compared with.
+    args: [--until, STUDENT]
+  L1:
+    description: One sample at the highest effort.
+    overrides: [strategy.teacher.params.start_level=1, strategy.teacher.params.max_level=1,
+                strategy.teacher.params.reasoning_effort=0.99]
+  L2-k4:
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2, strategy.teacher.params.l2_samples=4]
+  L2-k8:
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2, strategy.teacher.params.l2_samples=8]
+  L2-k16:
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=2, strategy.teacher.params.l2_samples=16]
+  L2-L3:
+    description: Samples, then revision with the verifier's failure flags (the default ladder).
+    overrides: [strategy.teacher.params.start_level=2, strategy.teacher.params.max_level=3,
+                strategy.teacher.params.l2_samples=16, strategy.teacher.params.l3_revisions=3]
+  loopcd:
+    description: LoopCD logit extrapolation between the first and the last loop pass (Track B, PLAN §4.4 L5).
+    overrides: [track=B, base_model=thinkingmachines/TML-d24-varloop-research]
+    needs: ["a Track B teacher: rsi/serve/loop_runner.py (pass-wise logits) and ladder level 5 in rsi.teacher.ladder"]
+  passes:
+    description: More loop passes as the teacher (1 -> 3 -> 5).
+    overrides: [track=B, base_model=thinkingmachines/TML-d24-varloop-research]
+    needs: ["a Track B server that accepts loop_num_passes, and ladder level 5 in rsi.teacher.ladder"]
+analysis:
+  - "python -m rsi.pipeline.report --gen <seed> on each run: TEACH n_solved / n_attempted and solved_at_level against STUDENT p_s"

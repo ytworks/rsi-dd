@@ -1,0 +1,39 @@
+id: E8
+title: Improvement that lasts over generations
+phase: 5
+hypothesis: Six generations, each promoted only through the gate, improve more than one generation given the whole budget.
+control: One generation with six times the budget and data.
+independent_variables:
+  - {name: generations, values: [1, 6]}
+metrics:
+  - "sealed evaluation at G0, G3 and G6"
+  - gate decisions per generation
+  - L2a self-gain per generation and its slope
+  - "L2b improver ability I(g) at g = 0, 3, 6"
+budget_gpu_hours: 1500
+seeds: 1
+success: On the sealed set G3 is above G0 and G6 above G3; I(g) is recorded.
+stop: [budget spent, four consecutive rejected generations (the forced META after three did not help)]
+driver: lineage
+arms:
+  lineage:
+    description: Six generations at 250 GPU-hours each, with the sealed evaluation at G0, G3 and G6.
+    args: [--gens, "6"]
+    overrides: ["lineage.sealed_generations=[0, 3, 6]", budgets.generation.gpu_s=900000]
+  single-generation:
+    control: true
+    driver: generation
+    description: One generation with the whole budget - six times the proposal calls and GPU time.
+    overrides: [budgets.generation.gpu_s=5400000, "budgets.stages={}", strategy.curriculum.n_tasks=24000]
+  improver-ability:
+    driver: host
+    description: L2b on the lineage's checkpoints - I(g) with the matched-data control at g = 0, 3, 6.
+    args: [scripts/experiments/l2_improver.sh, --run, "{id}-lineage", --gens, "0 3 6", --seeds, "3"]
+  self-gain:
+    driver: host
+    description: L2a at a fixed budget from every generation's starting checkpoint.
+    args: [scripts/experiments/l2_self_gain.sh, --run, "{id}-lineage", --gens, "0 1 2 3 4 5"]
+analysis:
+  - "rsi status on run E8-lineage: lineage, decisions, level 2 measures"
+  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E8-lineage"
+notes: The rollback drill of Phase 5 is `rsi rollback --reason ...` on run E8-lineage followed by the same run_lineage.sh command.

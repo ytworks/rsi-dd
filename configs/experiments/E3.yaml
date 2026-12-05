@@ -1,0 +1,39 @@
+id: E3
+title: On-policy self-distillation against SFT
+phase: 3
+hypothesis: OPSD (reverse KL to the same model with the verified solution as privileged context) beats SFT at the same budget.
+control: E2 - SFT on the same selected experiences at the same budget.
+independent_variables:
+  - {name: loss, values: [sft, opsd, sft_then_opsd], key: strategy.train.params.loss}
+  - {name: divergence, values: [reverse_kl, jsd]}
+  - {name: top-K teacher tokens, values: [64, 256], key: strategy.train.params.top_k}
+  - {name: reasoning effort of rollouts, values: [0.0, 0.7], key: inference.standard.reasoning_effort}
+metrics: [paired gate difference against the SFT arm, self-correction rate]
+budget_gpu_hours: 150
+seeds: 3
+success: The lower bound of the difference to E2 is above 0.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+arms:
+  sft:
+    control: true
+    overrides: [strategy.train.params.loss=sft]
+  opsd:
+    description: On-policy rounds with reverse KL to the adapter the generation started from, top-256 teacher tokens.
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.top_k=256]
+  opsd-top64:
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.top_k=64]
+  sft-then-opsd:
+    overrides: [strategy.train.params.loss=sft_then_opsd, strategy.train.params.top_k=256]
+  opsd-effort0:
+    description: The same at the lowest reasoning effort (SD-Zero was validated on non-thinking models only, PLAN §11).
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.top_k=256, inference.standard.reasoning_effort=0.0]
+  opsd-jsd:
+    description: Jensen-Shannon divergence instead of reverse KL.
+    overrides: [strategy.train.params.loss=opsd, "strategy.train.params.opsd={divergence: jsd}"]
+    needs: ["a JSD loss in rsi.train.opsd (it implements reverse KL only)"]
+  grpo:
+    description: GRPO / DAPO at the same budget (comparison group of PLAN §8).
+    overrides: [strategy.train.params.loss=grpo]
+analysis:
+  - "compare the gate results of each arm with the sft arm of the same seed: scripts/experiments/compare_runs.py"
