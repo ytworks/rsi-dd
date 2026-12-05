@@ -245,6 +245,16 @@ def test_select_loops_back_to_propose(tmp_path):
     assert [x["round"] for x in log(runner) if x["event"] == "loop"] == [1, 2]
 
 
+def test_until_select_repeated_goes_through_the_loops_back_to_propose(tmp_path):
+    # run_generation.sh step 1: `rsi run --until SELECT` again after every short SELECT
+    runner, fake = make(tmp_path, FakeScript(selected_per_round=(3, 9, 10)))
+    statuses = [runner.run(0, until=State.SELECT).status for _ in range(3)]
+    assert statuses == [GenStatus.paused] * 3 and fake.calls["SELECT"] == fake.calls["PROPOSE"] == 3
+    res = runner.run(0, until=State.SELECT)  # the sufficient SELECT is where it stops, done or not
+    assert res.status == GenStatus.paused and fake.calls["SELECT"] == 3 and fake.calls["TRAIN"] == 0
+    assert runner.run(0).status == GenStatus.promoted and fake.calls["TRAIN"] == 1
+
+
 def test_select_gives_up_after_two_loops(tmp_path):
     runner, fake = make(tmp_path, FakeScript(selected_per_round=(9,)))
     base = runner.lineage.current(Track.a)

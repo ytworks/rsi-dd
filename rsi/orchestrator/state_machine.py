@@ -464,8 +464,13 @@ class GenerationRunner:
             up_loop[f"VERIFY.{rnd}"] = v.ref
             sel = self._step(run, State.SELECT, f"round={rnd}", SelectInput(
                 candidate_refs=tuple(cand_refs), min_experiences=st.select.min_experiences),
-                {k: r for k, r in up_loop.items() if k.startswith("VERIFY.")})
-            if sel.out.n_selected >= st.select.min_experiences:
+                {k: r for k, r in up_loop.items() if k.startswith("VERIFY.")}, pause=False)
+            enough = sel.out.n_selected >= st.select.min_experiences
+            # `--until SELECT` stops after the SELECT this invocation ran, or at the one that selected enough;
+            # a short SELECT that an earlier invocation already completed goes on to the next round
+            if enough or run.executions[-1].ran:
+                self._pause(run, State.SELECT)
+            if enough:
                 break
             detail = f"{sel.out.n_selected} experiences selected, {st.select.min_experiences} required"
             if rnd == MAX_PROPOSE_LOOPS:
