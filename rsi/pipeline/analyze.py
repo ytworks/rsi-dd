@@ -289,10 +289,30 @@ def build_profile(rt: Runtime, gen: int, prev_gen: int | None, strategy: Strateg
         profile["state"] = next_state(rt, gen, strategy, rec, prev_gen)
         dom = rt.domain()
         if dom is not None:
+            check_evidence(rt, dom[1], profile)
             skills = domain_skill_table(rt, dom[0], rec, prev_gen)
             profile["domain_skills"] = skills
             profile["skill_quotas"] = skill_quotas(dom[0], skills, strategy)
     return profile
+
+
+def check_evidence(rt: Runtime, manifest: Any, profile: dict) -> None:
+    """Before anything of a generation is spent: a domain whose imported gate cannot meet its required
+    evidence (`evidence_shortfalls` of the manifest: skills below `min_eval_items` or their groups, all
+    items below `required.min_clusters` groups) can only end as insufficient_evidence. With
+    `benchmark_eval.gate.insufficient: stop` (default) the generation does not start; with `continue` the
+    shortfall goes into the profile (`evidence_shortfalls`) and the generation runs."""
+    short = manifest.data.get("evidence_shortfalls") or {}
+    if not short:
+        return
+    if rt.config.benchmark_eval.gate.insufficient == "stop":
+        listed = "; ".join(f"{k}: {v}" for k, v in sorted(short.items()))
+        raise StageFailure(
+            f"domain {manifest.profile_id} (data {manifest.data_version}): the gate cannot meet the required "
+            f"evidence ({listed}); the generation could only end as insufficient_evidence. Add evaluation items "
+            "and import again, or set benchmark_eval.gate.insufficient: continue to run it anyway (the shortfall "
+            "is recorded and the decision is insufficient_evidence)")
+    profile["evidence_shortfalls"] = dict(sorted(short.items()))
 
 
 # ------------------------------------------------- the target domain's skills

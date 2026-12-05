@@ -717,6 +717,41 @@ def _source_files(profile: DomainProfile, src: SourceSpec) -> list[dict[str, Any
     return out
 
 
+MIN_SKILL_CLUSTERS = 2  # an important skill's evidence needs at least this many groups (rsi.domain.bench)
+
+
+def gate_evidence(profile: DomainProfile, items: Sequence[_Item], role_of: Mapping[str, str]
+                  ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the gate role holds as promotion evidence - the operator's evaluation items (sources of kind
+    ``benchmark``; ``rsi.domain.bench`` turns them into gate tasks), per skill (an item counts for its first
+    skill, as the required suite counts it) and in all, items and groups (the bootstrap clusters) - and the
+    shortfalls against the profile: a skill below its ``min_eval_items`` (an important one also below
+    ``MIN_SKILL_CLUSTERS`` groups), all items below ``required.min_clusters`` groups. Counts only."""
+    gate = [it for it in items if role_of.get(it.key) == "gate" and it.source.kind == "benchmark"]
+
+    def group(it: _Item) -> str:
+        return f"{it.source.id}:{'|'.join(v for _, v in it.groups) or it.key}"
+
+    per: dict[str, dict[str, set]] = {sk.id: {"items": set(), "groups": set()} for sk in profile.skills}
+    for it in gate:
+        first = it.material.skill_ids[0] if it.material.skill_ids else None
+        if first in per:
+            per[first]["items"].add(it.key)
+            per[first]["groups"].add(group(it))
+    evidence = {"items": len(gate), "groups": len({group(it) for it in gate}),
+                "by_skill": {k: {"items": len(v["items"]), "groups": len(v["groups"])} for k, v in per.items()}}
+    shortfalls: dict[str, Any] = {}
+    for sk in profile.skills:
+        have = evidence["by_skill"][sk.id]
+        need_groups = min(MIN_SKILL_CLUSTERS, sk.min_eval_items) if sk.important else 0
+        if have["items"] < sk.min_eval_items or have["groups"] < need_groups:
+            shortfalls[sk.id] = {"gate_items": have["items"], "min_eval_items": sk.min_eval_items,
+                                 "gate_groups": have["groups"], "min_groups": need_groups}
+    if evidence["groups"] < profile.required.min_clusters:
+        shortfalls["(all)"] = {"gate_groups": evidence["groups"], "min_clusters": profile.required.min_clusters}
+    return evidence, shortfalls
+
+
 def _counts(items: Sequence[_Item], role_of: Mapping[str, str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for role in (*ROLES, SHARED):
@@ -806,12 +841,7 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
                        "sources": [{k: s[k] for k in ("id", "version", "license", "purpose")}
                                    for s in sources if s["id"] in used]}
     counts = _counts(items, role_of)
-    shortfalls = {}
-    for sk in profile.skills:  # evidence that can become a gate task: operator items and task templates
-        have = sum(1 for it in items if role_of.get(it.key) == "gate" and sk.id in it.material.skill_ids
-                   and it.source.kind in ("benchmark", "task_template"))
-        if have < sk.min_eval_items:
-            shortfalls[sk.id] = {"gate_items": have, "min_eval_items": sk.min_eval_items}
+    evidence, shortfalls = gate_evidence(profile, items, role_of)
     core = {
         "format": IMPORT_FORMAT,
         "profile": profile.identity(),
@@ -828,6 +858,7 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
         "eval_package": {"location": sink.location, "roles": list(box_roles),
                          "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(package.items())},
                          "items": {r: counts[r]["items"] for r in box_roles}},
+        "gate_evidence": evidence,
         "evidence_shortfalls": shortfalls,
     }
     data_version = _sha(_dumps(core))[:16]
@@ -921,4 +952,5 @@ def summary(manifest: DomainManifest) -> dict[str, Any]:
     return {"profile": d["profile"], "data_version": d["data_version"],
             "items": {r: c["items"] for r, c in d["counts"].items()}, "dropped": d["dropped"],
             "grouping": d["grouping"], "eval_package": {k: d["eval_package"][k] for k in ("location", "items")},
-            "evidence_shortfalls": d["evidence_shortfalls"], "dir": str(manifest.dir)}
+            "gate_evidence": d.get("gate_evidence"), "evidence_shortfalls": d["evidence_shortfalls"],
+            "dir": str(manifest.dir)}

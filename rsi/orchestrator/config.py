@@ -271,6 +271,11 @@ class GateBenchConfig(_Strict):
     # (Level 1, "beats the base": reported, never decided on). Counted in max_requests; dropped when only
     # the decision's minimum fits.
     base_reference: bool = True
+    # A target domain whose imported gate cannot meet its required evidence (the manifest's
+    # evidence_shortfalls) can only end as insufficient_evidence. "stop": ANALYZE refuses to start the
+    # generation (nothing is spent); "continue": the generation runs (e.g. a small acceptance test), the
+    # shortfall is recorded in the profile and the decision says insufficient_evidence.
+    insufficient: Literal["stop", "continue"] = "stop"
 
 
 class BenchmarkEvalConfig(_Strict):

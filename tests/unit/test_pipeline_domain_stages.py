@@ -130,6 +130,7 @@ class Env:
         conf = derive(REPO / "configs" / "base.yaml", tmp_path / "conf", [
             "inference.standard.max_tokens=1000", "gate.items_per_domain=4", "gate.seeds_per_item=2",
             "strategy.curriculum.n_tasks=6", "strategy.curriculum.params={n_proposals: 6}",
+            "benchmark_eval.gate.insufficient=continue",  # the sample data is far below the required evidence
             f"domain={src / 'struct_convert.yaml'}"])
         self.config, self.strategy = load_config(conf, str(self.root))
         self.profile = self.config.domain_profile()
@@ -204,6 +205,20 @@ def test_propose_hands_the_domain_family_its_profile_manifest_train_materials_an
     assert fam["excluded"] == {"ambiguous:float_precision": 1}
     assert task_set["domain"]["data_version"] == env.manifest.data_version
     assert task_set["domain"]["id"] == "struct_convert"
+
+
+def test_a_gate_below_the_required_evidence_stops_the_generation_before_anything_is_spent(env):
+    short = env.manifest.data["evidence_shortfalls"]
+    assert short["(all)"] == {"gate_groups": 2, "min_clusters": 20} and short["tool_procedure"]["min_eval_items"] == 30
+    assert env.manifest.data["gate_evidence"]["items"] == 2
+    prof = env.rt.get_json(env.analyze().profile_ref)
+    assert prof["evidence_shortfalls"] == dict(sorted(short.items()))  # continue: recorded, the generation runs
+    stop = env.config.model_copy(update={"benchmark_eval": env.config.benchmark_eval.model_copy(update={
+        "gate": env.config.benchmark_eval.gate.model_copy(update={"insufficient": "stop"})})})
+    env.rt.config = stop
+    with pytest.raises(StageFailure, match="could only end as insufficient_evidence"):
+        env.analyze(gen=0)
+    assert env.pool.calls == []
 
 
 def test_analyze_reads_the_previous_generation_per_skill(env):
@@ -361,3 +376,19 @@ def test_held_out_proposals_never_use_gate_sealed_or_steer_material(env):
     with pytest.raises(ValueError, match="must be one of"):
         domain_dev.build_tasks(env.rt, env.ctx(State.TRAIN), "sealed", n_calls=0, proposer_ckpt=env.base,
                                path=env.root / "x.jsonl", seed=1)
+
+
+def test_trainer_options_reach_the_trainers_only_when_servable():
+    from rsi.pipeline import train as tr
+
+    ok = tr.trainer_options({"lora_modules": ["self_attn.q_proj.linear", "self_attn.v_proj.linear"],
+                             "lora_layers": [0, 5, 23], "head": "positions", "head_chunk": 4096,
+                             "gradient_checkpointing": True, "reuse_base": True, "epochs": 2})
+    assert set(ok) == set(tr.TRAINER_OPTIONS) and "epochs" not in ok
+    for bad, match in (({"lora_modules": ["gate_proj"]}, "servable LoRA targets"),
+                       ({"lora_layers": [24]}, "layer indices"), ({"lora_layers": [1, 1]}, "layer indices"),
+                       ({"head": "last"}, "full or positions"), ({"head_chunk": 0}, "positive integer"),
+                       ({"gradient_checkpointing": "always"}, "unsloth, true or false"),
+                       ({"reuse_base": "yes"}, "true or false")):
+        with pytest.raises(StageFailure, match=match):
+            tr.trainer_options(bad)

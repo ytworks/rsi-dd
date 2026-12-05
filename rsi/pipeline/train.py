@@ -23,6 +23,11 @@ the unchanged base. What is trained is chosen by the strategy:
                        a group, R = 1[verified] * (1 - lambda_len * tokens / B_std)
     train.params.rank | lora_rank  LoRA rank of a new adapter (an adapter that is continued keeps its rank)
     train.params.<train_sft args>  `PASS_THROUGH`, for the sft / srt phase
+    train.params.lora_modules, lora_layers, gradient_checkpointing, head, head_chunk, reuse_base
+                                   `TRAINER_OPTIONS`, for the sft / srt phase and every round (rsi.train:
+                                   attention projections and layers adapted, checkpointing, LM head only at
+                                   the positions a loss reads, base kept loaded between calls); checked
+                                   before training (`trainer_options`)
     train.params.rounds (3), steps_per_round (200), top_k (256)     the on-policy rounds
     train.params.teacher_sync_steps (none)  OPSD rounds only: every this many optimiser updates the
                                    teacher becomes the student as it is then (SD-Zero's teacher sync;
@@ -140,6 +145,40 @@ PASS_THROUGH = ("base", "rank", "alpha", "epochs", "max_steps", "batch_size", "g
                 "max_seq_len", "warmup_steps", "schedule", "weight_decay", "max_grad_norm", "gc_keep_layers")
 # of those, the ones every trainer and the gradient selection of a generation share (model and memory)
 SHARED = ("base", "alpha", "max_seq_len", "gc_keep_layers")
+# what the sft / srt phase and every round's trainer take besides (rsi.train: the LoRA targets and layers,
+# checkpointing, where the LM head runs, keeping the base loaded between calls); checked by `trainer_options`
+TRAINER_OPTIONS = ("lora_modules", "lora_layers", "gradient_checkpointing", "head", "head_chunk", "reuse_base")
+N_LAYERS = 24  # decoder layers of Inkling 2 Mini (and the varloop checkpoint)
+
+
+def trainer_options(params: Mapping[str, Any]) -> dict[str, Any]:
+    """`TRAINER_OPTIONS` of `train.params`, checked before anything trains. `lora_modules` may name only
+    attention projections the server can load (`rsi.train.adapter_convert.ATTN_MODULES`, by their full
+    suffix such as "self_attn.q_proj.linear": a short name like "gate_proj" would also adapt the experts)."""
+    from rsi.train.adapter_convert import ATTN_MODULES
+
+    out = {k: params[k] for k in TRAINER_OPTIONS if k in params and params[k] is not None}
+    mods = out.get("lora_modules")
+    if mods is not None:
+        if not isinstance(mods, (list, tuple)) or not mods or any(m not in ATTN_MODULES for m in mods):
+            raise StageFailure(f"strategy train.params.lora_modules: {mods!r}; the servable LoRA targets are "
+                               f"{sorted(ATTN_MODULES)} (a non-empty list of them)")
+    layers = out.get("lora_layers")
+    if layers is not None:
+        if not isinstance(layers, (list, tuple)) or not layers or any(
+                type(x) is not int or not 0 <= x < N_LAYERS for x in layers) or len(set(layers)) != len(layers):
+            raise StageFailure(f"strategy train.params.lora_layers: {layers!r}; distinct layer indices in "
+                               f"[0, {N_LAYERS})")
+    if out.get("head", "full") not in ("full", "positions"):
+        raise StageFailure(f"strategy train.params.head: {out['head']!r} is not full or positions")
+    if "head_chunk" in out and (type(out["head_chunk"]) is not int or out["head_chunk"] < 1):
+        raise StageFailure(f"strategy train.params.head_chunk: {out['head_chunk']!r} is not a positive integer")
+    if out.get("gradient_checkpointing", "unsloth") not in ("unsloth", True, False):
+        raise StageFailure(f"strategy train.params.gradient_checkpointing: {out['gradient_checkpointing']!r} "
+                           "is not unsloth, true or false")
+    if "reuse_base" in out and not isinstance(out["reuse_base"], bool):
+        raise StageFailure(f"strategy train.params.reuse_base: {out['reuse_base']!r} is not true or false")
+    return out
 
 LOSSES = ("sft", "opsd", "sft_then_opsd", "srt", "grpo")  # what the meta-controller may choose (its whitelist)
 EXTRA_LOSSES = ("srt_then_opsd",)  # compositions a strategy file may name as well
@@ -225,6 +264,7 @@ class TrainSettings:
         for name in ("opsd", "grpo"):
             if not isinstance(t.get(name, {}), dict):
                 raise StageFailure(f"strategy train.params.{name}: expected a mapping of trainer arguments")
+        trainer_options(t)  # refused before anything trains
         top_k = t.get("top_k", WHITELIST["train.top_k"].default)
         if top_k is not None:
             top_k = _param("train", t, "top_k", int, top_k, 1)
@@ -867,7 +907,8 @@ class _Execution:
         def fn() -> dict:
             path, info = self._sft_examples(selected, items, changed)
             ctx.budget.check(gpu_s=float(self.params.get("est_gpu_s", 0.0)))
-            kw = {k: self.params[k] for k in PASS_THROUGH if k in self.params} | self._shared(current)
+            kw = ({k: self.params[k] for k in PASS_THROUGH if k in self.params} | self._shared(current)
+                  | trainer_options(self.params))
             m = self._call("sft", path, out_dir, lr=self.inp.learning_rate, seed=ctx.seed, attention_only=True,
                            init_adapter=None if current is None else current.peft, **kw)
             return {**m, "data": info}
@@ -958,7 +999,7 @@ class _Execution:
         cfg, ctx = self.cfg, self.ctx
 
         def fn() -> dict:
-            kw = self._shared(current) | dict(self.params.get(kind) or {})
+            kw = self._shared(current) | trainer_options(self.params) | dict(self.params.get(kind) or {})
             lr = float(kw.pop("lr")) * self.inp.lr_scale if "lr" in kw else self.inp.learning_rate
             if kind == "opsd":
                 kw.setdefault("top_k", cfg.top_k)
