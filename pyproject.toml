@@ -16,6 +16,9 @@ dependencies = [
     "z3-solver",
 ]
 
+[project.scripts]
+rsi = "rsi.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "hypothesis", "ruff"]
 

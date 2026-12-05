@@ -1,0 +1,570 @@
+"""Runs one generation through ANALYZE .. META (docs/PLAN.md §5).
+
+Every stage execution is keyed by an input hash over
+
+    (generation, state, refs of the upstream outputs it depends on, the stage
+     input, strategy id, parent checkpoint id, code version, result-config hash)
+
+and completed executions are recorded with `Registry.mark_done`; the output
+ref is the digest of a small JSON envelope in the artifact store that holds the
+stage input, output and usage. Rerunning the same generation therefore skips
+every completed execution (its output is read back from the envelope) and
+calls an interrupted one again from its start. The parent checkpoint, strategy
+and code version are pinned in a manifest when the generation first starts, so
+that a resume after PROMOTE changed the lineage still computes the same hashes.
+
+Rules of §5 implemented here (constants below, deliberately not configurable
+by a strategy): PROPOSE retry with the fallback difficulty when the valid rate
+is under 20%; SELECT looping back to PROPOSE at most twice; TRAIN retry with a
+halved learning rate after `TrainDiverged`; a rejected candidate leaves the
+parent current; META is forced after three consecutive rejected generations
+and the run stops after a fourth.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+from rsi.orchestrator.budget import BudgetExceeded, BudgetLedger, GenerationBudget, Usage
+from rsi.orchestrator.config import RunConfig, StrategySpec, StrategyStore
+from rsi.orchestrator.generation import Lineage
+from rsi.orchestrator.stages import (
+    IO_TYPES, STATE_ORDER, AnalyzeInput, BuildInput, EvalInput, MetaInput, PromoteInput, ProposeInput,
+    SelectInput, StageContext, StageFailure, Stages, State, StudentInput, TeachInput, TrainDiverged,
+    TrainInput, VerifyInput,
+)
+from rsi.store.artifacts import ArtifactStore
+from rsi.store.registry import Registry
+from rsi.store.schemas import Checkpoint, Track, content_hash, derive_seed
+
+MIN_VALID_RATE = 0.20  # PROPOSE: below this, retry once with the fallback difficulty
+MAX_PROPOSE_LOOPS = 2  # SELECT: loops back to PROPOSE at most this many times
+DIVERGENCE_LR_FACTOR = 0.5  # TRAIN: learning-rate factor of the single retry
+FORCE_META_AFTER = 3  # consecutive rejected generations that force META
+HALT_AFTER = 4  # consecutive rejected generations that stop the run
+
+
+class GenStatus(str, Enum):
+    promoted = "promoted"
+    rejected = "rejected"
+    paused = "paused"  # stopped at --until
+    stopped = "stopped"  # HALT_AFTER consecutive rejected generations
+    insufficient_experiences = "insufficient_experiences"
+    train_diverged = "train_diverged"
+    budget_exceeded = "budget_exceeded"
+    failed = "failed"  # a stage raised StageFailure
+
+
+OK_STATUSES = (GenStatus.promoted, GenStatus.rejected, GenStatus.paused)
+
+
+class DriftError(Exception):
+    """The code or configuration changed since this generation was started."""
+
+
+class BusyError(Exception):
+    """Another process is running this generation."""
+
+
+class GenManifest(BaseModel):
+    """What a generation was started with; fixed for all its runs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    gen: int
+    track: Track
+    parent_ckpt: str
+    best_ancestor_ckpt: str
+    strategy_id: str
+    strategy_source: str  # "config" or "meta:gen<N>"
+    result_config_hash: str
+    code_version: str
+    rejections_before: int
+
+
+@dataclass(frozen=True)
+class Execution:
+    label: str  # e.g. "PROPOSE[round=0,relaxed]"
+    state: State
+    input_hash: str
+    output_ref: str
+    status: str  # "ok" or "diverged"
+    ran: bool  # False: skipped because it was already done
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    gen: int
+    status: GenStatus
+    detail: str
+    parent_ckpt: str
+    candidate_ckpt: str | None
+    current_ckpt: str | None
+    executions: tuple[Execution, ...]
+
+    @property
+    def outputs(self) -> dict[str, str]:
+        """label -> output ref of every execution, in order."""
+        return {e.label: e.output_ref for e in self.executions}
+
+
+class _Halt(Exception):
+    def __init__(self, status: GenStatus, detail: str):
+        self.status, self.detail = status, detail
+
+
+@dataclass
+class _Step:
+    ref: str
+    status: str
+    out: BaseModel | None
+    usage: Usage
+
+
+@dataclass
+class _Run:
+    manifest: GenManifest
+    strategy: StrategySpec
+    budget: GenerationBudget
+    until: State | None
+    executions: list[Execution] = field(default_factory=list)
+    candidate: str | None = None
+
+
+def code_version(repo: Path | None = None) -> str:
+    """$RSI_CODE_VERSION, else the git commit of the checkout this package lives in, else "unknown".
+
+    The commit does not reflect uncommitted edits; set RSI_CODE_VERSION to be exact.
+    """
+    env = os.environ.get("RSI_CODE_VERSION")
+    if env:
+        return env
+    git = (repo or Path(__file__).resolve().parents[2]) / ".git"
+    try:
+        if git.is_file():  # worktree: "gitdir: <path>"
+            git = Path(git.read_text().split(":", 1)[1].strip())
+        head = (git / "HEAD").read_text().strip()
+        if not head.startswith("ref:"):
+            return head
+        ref = head.split(None, 1)[1]
+        common = git / (git / "commondir").read_text().strip() if (git / "commondir").exists() else git
+        for base in (git, common):
+            if (base / ref).is_file():
+                return (base / ref).read_text().strip()
+        for line in (common / "packed-refs").read_text().splitlines():
+            if line.endswith(" " + ref):
+                return line.split()[0]
+    except (OSError, IndexError):
+        pass
+    return "unknown"
+
+
+def gen_dir(root: Path, gen: int) -> Path:
+    """Orchestrator files of one generation: manifest.json, run_log.jsonl, budget.jsonl."""
+    return Path(root) / "orchestrator" / f"gen_{gen:04d}"
+
+
+def read_manifest(root: Path, gen: int) -> GenManifest | None:
+    p = gen_dir(root, gen) / "manifest.json"
+    return GenManifest.model_validate_json(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+
+def read_envelope(artifacts: ArtifactStore, ref: str) -> dict:
+    return json.loads(artifacts.get_bytes(ref))
+
+
+def compute_input_hash(manifest: GenManifest, state: State, upstream: dict[str, str], inp: BaseModel) -> str:
+    return content_hash({
+        "v": 1, "gen": manifest.gen, "state": state.value, "upstream": upstream,
+        "input": inp.model_dump(mode="json"), "strategy": manifest.strategy_id, "parent": manifest.parent_ckpt,
+        "code": manifest.code_version, "config": manifest.result_config_hash,
+    })
+
+
+class RunLog:
+    """Human-readable JSONL: one line per transition."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, event: str, **fields) -> None:
+        rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "event": event,
+               **{k: v for k, v in fields.items() if v is not None}}
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+
+
+class GenerationRunner:
+    def __init__(self, *, config: RunConfig, strategy: StrategySpec, stages: Stages, registry: Registry,
+                 artifacts: ArtifactStore, version: str | None = None):
+        self.config, self.default_strategy, self.stages = config, strategy, stages
+        self.registry, self.artifacts = registry, artifacts
+        self.root = registry.root
+        self.lineage = Lineage(registry)
+        self.strategies = StrategyStore(self.root)
+        self.version = version or code_version()
+
+    # ------------------------------------------------------------------ public
+
+    def bootstrap_base(self) -> str:
+        """Make the base model the current checkpoint of the track if the lineage is empty."""
+        track = self.config.track
+        cur = self.lineage.current(track)
+        if cur is not None:
+            return cur
+        h = content_hash(["base", track.value, self.config.base_model])
+        ck = Checkpoint(ckpt_id=f"base-{h}", parent_id=None, track=track, adapter_hash=None, master_hash=h,
+                        served_hash=h, strategy_id="base", train_budget_gpu_s=0.0, distill_kind="self")
+        self.lineage.bootstrap(ck, reason=f"base model {self.config.base_model}")
+        return ck.ckpt_id
+
+    def run(self, gen: int, until: State | None = None, allow_drift: bool = False) -> GenerationResult:
+        """Run generation `gen`, or continue it. Completed stage executions are never repeated."""
+        gdir = gen_dir(self.root, gen)
+        gdir.mkdir(parents=True, exist_ok=True)
+        lock = os.open(gdir / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise BusyError(f"generation {gen} is being run by another process") from e
+            self.log = RunLog(gdir / "run_log.jsonl")
+            manifest = self._manifest(gen, allow_drift)
+            run = _Run(manifest, self.strategies.get(manifest.strategy_id),
+                       GenerationBudget(self.config.budgets.generation,
+                                        {s.value: a for s, a in self.config.budgets.stages.items()},
+                                        BudgetLedger(gdir / "budget.jsonl")), until)
+            self.log.write("generation_start", gen=gen, parent=manifest.parent_ckpt, strategy=manifest.strategy_id,
+                           code=manifest.code_version, until=until.value if until else None)
+            t0 = time.monotonic()
+            try:
+                status, detail = self._flow(run)
+            except _Halt as h:
+                status, detail = h.status, h.detail
+            result = GenerationResult(gen, status, detail, manifest.parent_ckpt, run.candidate,
+                                      self.lineage.current(manifest.track), tuple(run.executions))
+            self.log.write("generation_end", gen=gen, status=status.value, detail=detail,
+                           candidate=run.candidate, current=result.current_ckpt,
+                           duration_s=round(time.monotonic() - t0, 3))
+            return result
+        finally:
+            os.close(lock)
+
+    # ---------------------------------------------------------------- manifest
+
+    def _next_strategy(self, gen: int) -> tuple[str, str]:
+        """Strategy for `gen`: the output of the latest earlier META, else the configured one."""
+        for g in range(gen - 1, -1, -1):
+            m = read_manifest(self.root, g)
+            if m is None:
+                continue
+            metas = [ref for state, _, ref in self.registry.done_states(g) if state == State.META.value]
+            if metas:
+                return read_envelope(self.artifacts, metas[-1])["output"]["next_strategy_id"], f"meta:gen{g}"
+            return m.strategy_id, m.strategy_source
+        return self.strategies.put(self.default_strategy), "config"
+
+    def _manifest(self, gen: int, allow_drift: bool) -> GenManifest:
+        cfg_hash = self.config.result_hash()
+        m = read_manifest(self.root, gen)
+        if m is None:
+            track = self.config.track
+            parent = self.lineage.current(track)
+            if parent is None:
+                raise RuntimeError(f"track {track.value} has no promoted checkpoint; bootstrap a base first")
+            sid, source = self._next_strategy(gen)
+            m = GenManifest(gen=gen, track=track, parent_ckpt=parent,
+                            best_ancestor_ckpt=self.lineage.best_ancestor(parent), strategy_id=sid,
+                            strategy_source=source, result_config_hash=cfg_hash, code_version=self.version,
+                            rejections_before=self.lineage.consecutive_rejections(track, before_gen=gen))
+            path = gen_dir(self.root, gen) / "manifest.json"
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(m.model_dump_json(indent=1))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            return m
+        drift = []
+        if m.code_version != self.version:
+            drift.append(f"code version {m.code_version} -> {self.version}")
+        if m.result_config_hash != cfg_hash or m.track != self.config.track:
+            drift.append("track / base model / inference / gate / promotion settings changed")
+        if m.strategy_source == "config" and m.strategy_id != self.default_strategy.strategy_id:
+            drift.append("strategy file changed")
+        if drift:
+            msg = f"generation {gen} was started with different inputs: " + "; ".join(drift)
+            if not allow_drift:
+                raise DriftError(msg + ". Revert the change, or pass --allow-drift to continue with the "
+                                 "completed stages kept as they are (their hashes stay pinned to the manifest).")
+            self.log.write("drift_accepted", gen=gen, detail=msg)
+        return m
+
+    # -------------------------------------------------------------------- flow
+
+    def _flow(self, run: _Run) -> tuple[GenStatus, str]:
+        m, st, gen = run.manifest, run.strategy, run.manifest.gen
+        if m.rejections_before >= HALT_AFTER:
+            raise _Halt(GenStatus.stopped, f"{m.rejections_before} consecutive rejected generations; "
+                        "the forced META did not help. Nothing was run.")
+        std = self.config.inference.standard.to_inference_config()
+
+        a = self._step(run, State.ANALYZE, "", AnalyzeInput(prev_gen=gen - 1 if gen > 0 else None), {})
+        up_loop = {"ANALYZE": a.ref}
+        task_refs: list[str] = []
+        cand_refs: list[str] = []
+        for rnd in range(MAX_PROPOSE_LOOPS + 1):
+            def propose(relaxed: bool, extra: dict[str, str]) -> _Step:
+                c = st.curriculum
+                inp = ProposeInput(profile_ref=a.out.profile_ref, n_tasks=c.n_tasks, relaxed=relaxed, round=rnd,
+                                   difficulty=c.fallback_difficulty if relaxed else c.difficulty,
+                                   prior_task_set_refs=tuple(task_refs))
+                return self._step(run, State.PROPOSE, f"round={rnd}" + (",relaxed" if relaxed else ""), inp,
+                                  {**up_loop, **extra}, pause=False)
+
+            p = propose(False, {})
+            if p.out.valid_rate < MIN_VALID_RATE:
+                self.log.write("retry", gen=gen, state="PROPOSE", round=rnd,
+                               detail=f"valid rate {p.out.valid_rate:.3f} < {MIN_VALID_RATE}; "
+                                      "retrying once with the fallback difficulty")
+                p = propose(True, {"PROPOSE.low_valid": p.ref})
+                if p.out.valid_rate < MIN_VALID_RATE:
+                    self.log.write("warning", gen=gen, state="PROPOSE", round=rnd,
+                                   detail=f"valid rate still {p.out.valid_rate:.3f} after the retry; continuing")
+            self._pause(run, State.PROPOSE)
+            task_refs.append(p.out.task_set_ref)
+            s = self._step(run, State.STUDENT, f"round={rnd}", StudentInput(
+                task_set_ref=p.out.task_set_ref, n_attempts=st.student.n_attempts, inference=std),
+                {"PROPOSE": p.ref})
+            t = self._step(run, State.TEACH, f"round={rnd}", TeachInput(
+                task_set_ref=p.out.task_set_ref, student_attempt_set_ref=s.out.attempt_set_ref,
+                b_max_tokens=st.teacher.b_max_tokens), {"PROPOSE": p.ref, "STUDENT": s.ref})
+            v = self._step(run, State.VERIFY, f"round={rnd}", VerifyInput(
+                task_set_ref=p.out.task_set_ref, student_attempt_set_ref=s.out.attempt_set_ref,
+                teacher_attempt_set_ref=t.out.attempt_set_ref), {"STUDENT": s.ref, "TEACH": t.ref})
+            cand_refs.append(v.out.experience_candidates_ref)
+            up_loop[f"VERIFY.{rnd}"] = v.ref
+            sel = self._step(run, State.SELECT, f"round={rnd}", SelectInput(
+                candidate_refs=tuple(cand_refs), min_experiences=st.select.min_experiences),
+                {k: r for k, r in up_loop.items() if k.startswith("VERIFY.")})
+            if sel.out.n_selected >= st.select.min_experiences:
+                break
+            detail = f"{sel.out.n_selected} experiences selected, {st.select.min_experiences} required"
+            if rnd == MAX_PROPOSE_LOOPS:
+                raise _Halt(GenStatus.insufficient_experiences,
+                            f"{detail} after {MAX_PROPOSE_LOOPS} loops back to PROPOSE; no candidate was trained")
+            self.log.write("loop", gen=gen, state="SELECT", to="PROPOSE", round=rnd + 1, detail=detail)
+            up_loop[f"SELECT.{rnd}"] = sel.ref
+
+        def train(scale: float, extra: dict[str, str]) -> _Step:
+            inp = TrainInput(selected_set_ref=sel.out.selected_set_ref, parent_ckpt=m.parent_ckpt,
+                             learning_rate=st.train.learning_rate * scale, lr_scale=scale)
+            return self._step(run, State.TRAIN, f"lr_scale={scale:g}", inp, {"SELECT": sel.ref, **extra},
+                              pause=False)
+
+        tr = train(1.0, {})
+        train_usage = tr.usage
+        if tr.status == "diverged":
+            self.log.write("retry", gen=gen, state="TRAIN",
+                           detail=f"diverged; retrying once with the learning rate x{DIVERGENCE_LR_FACTOR}")
+            tr = train(DIVERGENCE_LR_FACTOR, {"TRAIN.diverged": tr.ref})
+            train_usage = train_usage + tr.usage
+            if tr.status == "diverged":
+                raise _Halt(GenStatus.train_diverged, "training diverged again with the halved learning rate; "
+                            "no candidate was built")
+        self._pause(run, State.TRAIN)
+
+        b = self._step(run, State.BUILD, "", BuildInput(
+            parent_ckpt=m.parent_ckpt, adapter_hash=tr.out.adapter_hash, adapter_path=tr.out.adapter_path),
+            {"TRAIN": tr.ref}, pause=False)
+        ident = content_hash([m.parent_ckpt, tr.out.adapter_hash, b.out.master_hash, b.out.served_hash,
+                              m.strategy_id])
+        ckpt = Checkpoint(ckpt_id=f"g{gen:04d}-{ident}", parent_id=m.parent_ckpt, track=m.track,
+                          adapter_hash=tr.out.adapter_hash, master_hash=b.out.master_hash,
+                          served_hash=b.out.served_hash, strategy_id=m.strategy_id,
+                          train_budget_gpu_s=train_usage.gpu_s, distill_kind=tr.out.distill_kind)
+        if self.lineage.register_candidate(ckpt, gen, reason=f"built in generation {gen}"):
+            self.log.write("candidate_registered", gen=gen, ckpt=ckpt.ckpt_id, parent=m.parent_ckpt)
+        run.candidate = ckpt.ckpt_id
+        self._pause(run, State.BUILD)
+
+        anc = None if m.best_ancestor_ckpt == m.parent_ckpt else m.best_ancestor_ckpt
+        n_seeds = self.config.gate.seeds_per_item
+        e = self._step(run, State.EVAL, "", EvalInput(
+            ckpt_id=ckpt.ckpt_id, served_hash=b.out.served_hash, served_path=b.out.served_path,
+            parent_ckpt=m.parent_ckpt, best_ancestor_ckpt=anc,
+            gate_seed=derive_seed(gen, "EVAL", "gate", b.out.served_hash),
+            inference_seeds=tuple(derive_seed(gen, "EVAL", "infer", i) for i in range(n_seeds)),
+            items_per_domain=self.config.gate.items_per_domain, inference=std), {"BUILD": b.ref})
+
+        pr = self._step(run, State.PROMOTE, "", PromoteInput(
+            ckpt_id=ckpt.ckpt_id, parent_ckpt=m.parent_ckpt, cand_results_ref=e.out.cand_results_ref,
+            parent_results_ref=e.out.parent_results_ref, ancestor_results_ref=e.out.ancestor_results_ref,
+            public_bench_ref=e.out.public_bench_ref, promotion_config=self.config.promotion.config),
+            {"EVAL": e.ref}, pause=False)
+        reason = "; ".join(pr.out.reasons) or ("promoted" if pr.out.promote else "rejected")
+        # Applied after the stage is marked done and again on every resume; both calls are idempotent,
+        # so a crash between the marker and the lineage event cannot lose or flip the decision.
+        if pr.out.promote:
+            self.lineage.promote(ckpt.ckpt_id, gen, reason, branch=pr.out.branch)
+            rejections = 0
+        else:
+            self.lineage.reject(ckpt.ckpt_id, gen, reason)
+            rejections = m.rejections_before + 1
+        self.log.write("promoted" if pr.out.promote else "rejected", gen=gen, ckpt=ckpt.ckpt_id,
+                       current=self.lineage.current(m.track), consecutive_rejections=rejections, detail=reason)
+        self._pause(run, State.PROMOTE)
+        outcome = GenStatus.promoted if pr.out.promote else GenStatus.rejected
+
+        if rejections >= HALT_AFTER:
+            raise _Halt(GenStatus.stopped, f"{rejections} consecutive rejected generations, the last one after "
+                        f"a forced META; the run stops. Current checkpoint stays {m.parent_ckpt}.")
+        forced = rejections >= FORCE_META_AFTER
+        if forced:
+            self.log.write("meta_forced", gen=gen, detail=f"{rejections} consecutive rejected generations")
+        mo = self._step(run, State.META, "forced" if forced else "", MetaInput(
+            current_strategy_id=m.strategy_id, promoted=pr.out.promote, consecutive_rejections=rejections,
+            forced=forced), {"PROMOTE": pr.ref}, pause=False)
+        if not self.strategies.has(mo.out.next_strategy_id):
+            raise RuntimeError(f"META returned strategy {mo.out.next_strategy_id!r} that is not in the store")
+        detail = reason + (" | META was forced" if forced else "")
+        return outcome, detail
+
+    # ------------------------------------------------------------------- steps
+
+    def _pause(self, run: _Run, state: State) -> None:
+        if run.until == state:
+            raise _Halt(GenStatus.paused, f"stopped after {state.value} as requested")
+
+    def _step(self, run: _Run, state: State, key: str, inp: BaseModel, upstream: dict[str, str],
+              pause: bool = True) -> _Step:
+        """Run one stage execution unless it is already done. `key` distinguishes rounds and retries."""
+        m, gen = run.manifest, run.manifest.gen
+        label = f"{state.value}[{key}]" if key else state.value
+        ihash = compute_input_hash(m, state, upstream, inp)
+        ref = self.registry.done_ref(gen, state.value, ihash)
+        ran = ref is None
+        if ref is None:
+            ref = self._execute(run, state, label, key, inp, ihash)
+        else:
+            self.log.write("skip", gen=gen, state=state.value, label=label, input_hash=ihash, output_ref=ref,
+                           detail="already done")
+        env = read_envelope(self.artifacts, ref)
+        out = IO_TYPES[state][1].model_validate(env["output"]) if env["status"] == "ok" else None
+        run.executions.append(Execution(label, state, ihash, ref, env["status"], ran))
+        if pause:
+            self._pause(run, state)
+        return _Step(ref, env["status"], out, Usage(**env["usage"]))
+
+    def _context(self, m: GenManifest, state: State, key: str, ihash: str, work_dir: Path, budget,
+                 replay: bool = False) -> StageContext:
+        return StageContext(gen=m.gen, state=state, track=m.track, parent_ckpt=m.parent_ckpt,
+                            best_ancestor_ckpt=m.best_ancestor_ckpt, strategy_id=m.strategy_id,
+                            seed=derive_seed(m.gen, state.value, key), code_version=m.code_version,
+                            input_hash=ihash, work_dir=work_dir, budget=budget, replay=replay)
+
+    def _call(self, state: State, ctx: StageContext, inp: BaseModel) -> tuple[str, dict | None, str | None]:
+        """(status, output, error). Only a diverged TRAIN is a recorded non-ok result."""
+        try:
+            out = self.stages.get(state)(ctx, inp)
+        except TrainDiverged as e:
+            if state != State.TRAIN:
+                raise
+            return "diverged", None, str(e)
+        if not isinstance(out, IO_TYPES[state][1]):
+            raise TypeError(f"{state.value} stage returned {type(out).__name__}, "
+                            f"expected {IO_TYPES[state][1].__name__}")
+        return "ok", out.model_dump(mode="json"), None
+
+    def _execute(self, run: _Run, state: State, label: str, key: str, inp: BaseModel, ihash: str) -> str:
+        m, gen = run.manifest, run.manifest.gen
+        common = dict(gen=gen, state=state.value, label=label, input_hash=ihash)
+        try:
+            budget = run.budget.open(state.value, ihash)
+        except BudgetExceeded as e:
+            self.log.write("budget_exceeded", **common, detail=str(e))
+            raise _Halt(GenStatus.budget_exceeded, f"{label} not started: {e}") from e
+        work = self.root / "work" / f"gen_{gen:04d}" / f"{state.value}-{ihash}"
+        work.mkdir(parents=True, exist_ok=True)
+        ctx = self._context(m, state, key, ihash, work, budget)
+        self.log.write("start", **common, seed=ctx.seed)
+        t0 = time.monotonic()
+
+        def spent() -> dict:
+            return {"duration_s": round(time.monotonic() - t0, 3), "gpu_s": budget.spent.gpu_s,
+                    "tokens": budget.spent.tokens}
+
+        try:
+            status, output, error = self._call(state, ctx, inp)
+        except BudgetExceeded as e:
+            self.log.write("budget_exceeded", **common, **spent(), detail=str(e))
+            raise _Halt(GenStatus.budget_exceeded, f"{label} stopped: {e}. Raise the budget and rerun; "
+                        "the stage restarts from its beginning.") from e
+        except StageFailure as e:
+            self.log.write("stage_failed", **common, **spent(), detail=str(e))
+            raise _Halt(GenStatus.failed, f"{label} failed: {e}") from e
+        except BaseException as e:
+            self.log.write("error", **common, **spent(), detail=f"{type(e).__name__}: {e}"[:500])
+            raise
+        env = {"v": 1, "gen": gen, "state": state.value, "label": label, "key": key, "input_hash": ihash,
+               "seed": ctx.seed, "status": status, "input": inp.model_dump(mode="json"), "output": output,
+               "error": error, "usage": {"gpu_s": budget.spent.gpu_s, "tokens": budget.spent.tokens}}
+        ref = self.artifacts.put_bytes(json.dumps(env, sort_keys=True, ensure_ascii=False).encode())
+        self.registry.mark_done(gen, state.value, ihash, ref)
+        self.log.write("done" if status == "ok" else "diverged", **common, output_ref=ref, **spent(),
+                       detail=error)
+        return ref
+
+    # ------------------------------------------------------------------ replay
+
+    def replay(self, gen: int, state: State, scratch: Path) -> list[dict]:
+        """Recompute every completed execution of `state` into `scratch` and compare with the stored result.
+
+        Nothing is written to the registry, the artifact store, the budget ledger or the run log.
+        Returns one dict per execution: label, input_hash, match, differences.
+        """
+        m = read_manifest(self.root, gen)
+        if m is None:
+            raise LookupError(f"generation {gen} was never started")
+        refs = [(h, ref) for s, h, ref in self.registry.done_states(gen) if s == state.value]
+        if not refs:
+            raise LookupError(f"generation {gen} has no completed {state.value}")
+        budgets = GenerationBudget(self.config.budgets.generation, {}, None)
+        reports = []
+        for ihash, ref in refs:
+            env = read_envelope(self.artifacts, ref)
+            inp = IO_TYPES[state][0].model_validate(env["input"])
+            work = Path(scratch) / f"gen_{gen:04d}" / f"{state.value}-{ihash}"
+            work.mkdir(parents=True, exist_ok=True)
+            ctx = self._context(m, state, env["key"], ihash, work, budgets.open(state.value, ihash), replay=True)
+            status, output, _ = self._call(state, ctx, inp)
+            diffs = []
+            if status != env["status"]:
+                diffs.append(f"status: stored {env['status']!r}, replayed {status!r}")
+            old, new = env["output"] or {}, output or {}
+            diffs += [f"{k}: stored {old.get(k)!r}, replayed {new.get(k)!r}"
+                      for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
+            (work / "replay.json").write_text(json.dumps(
+                {"stored": env["output"], "replayed": output, "differences": diffs}, indent=1, sort_keys=True))
+            reports.append({"label": env["label"], "input_hash": ihash, "match": not diffs, "differences": diffs,
+                            "scratch": str(work)})
+        return reports
+
+
+def state_table(registry: Registry, artifacts: ArtifactStore, gen: int) -> list[dict]:
+    """Per-state completion of a generation: executions done and the last output ref."""
+    done: dict[str, list[tuple[str, str]]] = {}
+    for state, _, ref in registry.done_states(gen):
+        done.setdefault(state, []).append((read_envelope(artifacts, ref)["label"], ref))
+    return [{"state": s.value, "done": len(done.get(s.value, [])),
+             "executions": [lab for lab, _ in done.get(s.value, [])],
+             "last_output_ref": done[s.value][-1][1] if s.value in done else None} for s in STATE_ORDER]

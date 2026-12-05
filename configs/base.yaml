@@ -1,0 +1,46 @@
+# Base configuration of the orchestrator (loader: rsi/orchestrator/config.py).
+# Unknown keys are errors. Budgets, replica URLs and paths can be changed between
+# runs of a generation; track / base_model / inference / gate / promotion cannot
+# (they are pinned when a generation starts).
+
+data_root: null            # null: $RSI_DATA_ROOT, else ./data
+track: A                   # A = Inkling 2 Mini (fixed 3 passes), B = varloop research checkpoint
+base_model: thinkingmachines/Inkling-2-Mini
+stage_set: real            # "fake" = GPU-free stand-ins (rsi/orchestrator/fakes.py)
+
+replicas:
+  urls:
+    - http://127.0.0.1:8000/v1
+    - http://127.0.0.1:8001/v1
+    - http://127.0.0.1:8002/v1
+    - http://127.0.0.1:8003/v1
+
+inference:
+  standard:                # C_std (PLAN §1.2): single sample
+    reasoning_effort: medium   # "medium" = 0.7; a number in [0, 0.99] is also accepted
+    max_tokens: 8192           # placeholder until Phase 0 fixes the output cap
+    max_tool_calls: 0
+
+gate:
+  items_per_domain: 6000   # PLAN §4.9 guide value; to be confirmed in Phase 0
+  seeds_per_item: 3
+
+promotion:
+  # Pointer only. The thresholds live in rsi.eval.promote and are not configurable here.
+  config: rsi.eval.promote:DEFAULT_CONFIG
+
+budgets:                   # null or absent = unlimited. Placeholders until Phase 0 measures throughput.
+  generation: {gpu_s: 1440000, tokens: null}     # 400 GPU-hours
+  stages:
+    ANALYZE: {gpu_s: 14400}
+    PROPOSE: {gpu_s: 57600}
+    STUDENT: {gpu_s: 115200}
+    TEACH:   {gpu_s: 432000}
+    VERIFY:  {gpu_s: 14400}
+    SELECT:  {gpu_s: 28800}
+    TRAIN:   {gpu_s: 360000}
+    BUILD:   {gpu_s: 14400}
+    EVAL:    {gpu_s: 216000}
+    META:    {gpu_s: 144000}                     # 10% of the generation budget (PLAN §4.8)
+
+strategy: strategy/default.yaml   # initial strategy, relative to this file
