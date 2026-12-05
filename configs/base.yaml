@@ -74,3 +74,31 @@ lineage:                   # the multi-generation loop, scripts/run_lineage.sh (
   sealed_generations: []   # numbers of finished generations after which the sealed evaluation runs once
                            # (0 = the base model); at most 4 entries, e.g. [0, 3, 6]
   max_no_candidate: 2      # consecutive generations without a candidate before the loop asks for attention
+
+# The owner's benchmarks (docs/BENCHMARKS.md). Each entry: name (installed by scripts/add_benchmark.py,
+# registered by a plug-in, or bundled), and optionally spec (a spec file read in place; relative to this
+# file), use (main | veto | report), roles ({steer, gate, sealed, after, after_role}; frozen once installed)
+# and allow_style_references (true | false). Steer role: ANALYZE's capability hint. Gate role: EVAL, by
+# `use`. Sealed role: the milestone report (one usage ledger with the box's). Empty = no effect at all.
+# These five sections are part of the pinned result configuration only when they differ from the defaults.
+benchmarks: []
+benchmark_plugins: []      # .py files / dotted modules / spec files that call register; relative to this file
+benchmark_eval:            # read only when `benchmarks` is not empty
+  steer:                   # ANALYZE: the current checkpoint on a sample of every benchmark's steer role
+    items: 200             # per benchmark, drawn anew every generation (a stable sample); 0: none
+    seeds_per_item: 1
+    max_requests: 2000     # per generation, all benchmarks together; thins every sample alike
+  gate:                    # EVAL: candidate, parent and best ancestor on every benchmark's gate role
+    seeds_per_item: null   # null: gate.seeds_per_item
+    max_requests: 20000    # per generation, all models together; the same stable subset every generation
+    main_by: benchmark     # domain of `use: main` evidence: benchmark | category
+  style_references: 3      # PROPOSE: steer items shown per benchmark that has allow_style_references: true
+
+diagnostic:                # ANALYZE's diagnostic set (PLAN §4.2): a fresh `diag`-split procedural sample
+  enabled: false
+  items_per_template: 2
+  seeds_per_item: 1
+
+tool_use:                  # the tool_use task family
+  max_tool_calls: null     # per attempt at a tool_use task; null: inference.standard.max_tool_calls if > 0,
+                           # else 16. Tasks of other families keep inference.standard unchanged.

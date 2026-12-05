@@ -24,6 +24,17 @@ checkpoint's SERVED adapter directory (`.../adapters/<hash16>/vllm`): the adapte
 like a gate candidate (`rsi.eval.adapter_check`), so trainer-side (PEFT) names are refused.
 
 Per-item results and model outputs stay in the protected store; the outbox gets aggregates.
+
+The owner's benchmarks (`benchmarks` of the pinned configuration, docs/BENCHMARKS.md): their
+SEALED role is part of the sealed set (`run_sealed(benchmarks=...)`), under the same usage
+counter. ONE ledger counts every look at those items: the plug-in side keeps its own
+(`<bench root>/sealed_uses.jsonl`, written by `rsi.eval.benchmarks.target.sealed_items` and
+`scripts/run_public_bench.py --allow-sealed`), and every milestone found there for one of the
+lineage's benchmarks that this box did not enter itself counts as a use of the lineage
+(`claim_use(..., outside=...)`), so going around the box does not buy a fifth look. Conversely
+a use of the box is entered in that ledger too (label `evalbox:<lineage>:<milestone>`) wherever
+the box can write it, so `target.sealed_items` sees it; where it cannot (the data root is
+read-only in the box) the report says so.
 """
 from __future__ import annotations
 
@@ -35,7 +46,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +72,8 @@ from rsi.store.schemas import InferenceConfig, Task
 
 MAX_SEALED_USES = 4  # PLAN §4.9: G0, G3, G6 and the final model
 SPLIT = "sealed"
+BENCH_LEDGER = "sealed_uses.jsonl"  # rsi.eval.benchmarks.target.SEALED_LEDGER, under a bench root
+BOX_LABEL = "evalbox"  # milestone labels this module enters in a bench ledger: evalbox:<lineage>:<milestone>
 
 
 class SealedExhausted(IsolationError):
@@ -92,9 +105,12 @@ def use_key(milestone: str, model_id: str) -> str:
     return hashlib.sha256(f"{milestone}\0{model_id}".encode()).hexdigest()[:16]
 
 
-def claim_use(store: ProtectedStore, lineage: str, *, milestone: str, model_id: str) -> dict:
+def claim_use(store: ProtectedStore, lineage: str, *, milestone: str, model_id: str,
+              outside: Collection[str] = ()) -> dict:
     """Enter a sealed use, or return the entry of the same (milestone, model) to continue it.
 
+    `outside` are the milestone labels under which the sealed role of one of the lineage's
+    benchmarks was looked at without this ledger (`outside_uses`); each counts as a use.
     Raises `SealedExhausted` when the lineage has no use left.
     """
     check_name(milestone, "milestone")
@@ -105,13 +121,72 @@ def claim_use(store: ProtectedStore, lineage: str, *, milestone: str, model_id: 
         for r in rows:
             if r["key"] == key:
                 return r
-        if used >= MAX_SEALED_USES:
-            raise SealedExhausted(f"lineage {lineage} has used its sealed set {used} times; the limit is "
+        if used + len(set(outside)) >= MAX_SEALED_USES:
+            extra = f" and {len(set(outside))} outside the box" if outside else ""
+            raise SealedExhausted(f"lineage {lineage} has used its sealed set {used} times{extra}; the limit is "
                                   f"{MAX_SEALED_USES} (PLAN §4.9) and there is no way to raise it")
         row = {"n": used + 1, "key": key, "milestone": milestone, "model": model_id, "at": time.time()}
+        if outside:
+            row["outside"] = len(set(outside))
         store.append_jsonl(ledger, row)
         store.write_bytes(counter, str(used + 1).encode())
     return row
+
+
+def box_label(lineage: str, milestone: str) -> str:
+    return f"{BOX_LABEL}:{lineage}:{milestone}"
+
+
+def _bench_ledger_rows(root: str) -> list[dict]:
+    path = os.path.join(root, BENCH_LEDGER)
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                raise IsolationError(f"{path}: line {i + 1} is damaged; refusing to guess how often the sealed "
+                                     "items were used") from None
+    return out
+
+
+def outside_uses(names: Sequence[str], roots: Sequence[str]) -> set[str]:
+    """Milestone labels under which the sealed role of one of `names` was used without the box: the bench
+    ledgers of `roots` (as `rsi.eval.benchmarks.target.sealed_milestones` reads them), minus the
+    labels entered by the box itself (`box_label`), which its lineages' counters already hold."""
+    out: set[str] = set()
+    wanted = set(names)
+    for root in dict.fromkeys(roots):
+        for rec in _bench_ledger_rows(root):
+            if wanted & set(rec.get("benchmarks", ())) and rec.get("half") in ("sealed", "all"):
+                label = rec.get("milestone") or f"{rec.get('ckpt', '')}@{rec.get('at', '')}"
+                if not str(label).startswith(f"{BOX_LABEL}:"):
+                    out.add(str(label))
+    return out
+
+
+def mirror_use(names: Sequence[str], roots: Sequence[str], *, lineage: str, milestone: str, n: int) -> dict:
+    """Enter the box's use in the bench ledger of every root (so `target.sealed_items` counts it), once.
+    Returns {"written": [...roots], "not_writable": {root: why}}."""
+    label = box_label(lineage, milestone)
+    done: dict[str, Any] = {"written": [], "not_writable": {}}
+    for root in dict.fromkeys(roots):
+        try:
+            if any(r.get("milestone") == label for r in _bench_ledger_rows(root)):
+                done["written"].append(root)
+                continue
+            rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "milestone": label, "half": "sealed",
+                   "benchmarks": list(names), "by": "rsi.eval.sealed", "use": n}
+            with open(os.path.join(root, BENCH_LEDGER), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            done["written"].append(root)
+        except OSError as e:
+            done["not_writable"][root] = f"{type(e).__name__}: {e.strerror or e}"
+    return done
 
 
 # ------------------------------------------------------------------ the run
@@ -144,10 +219,25 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                serving: BoxServing, client_factory: Callable[[str], Any], public: bool = True,
                max_public_requests: int = 4000, public_benchmarks: Sequence[str] | None = None,
                budget: BoxBudget | None = None, limit: int | None = None, concurrency: int = 256,
-               bench_root: str | None = None, sandbox_ok: bool | None = None) -> dict:
-    """One sealed use for one model (`adapter=None`: the base model). Returns the exported report."""
+               bench_root: str | None = None, sandbox_ok: bool | None = None,
+               benchmarks: Sequence[str] = ()) -> dict:
+    """One sealed use for one model (`adapter=None`: the base model). Returns the exported report.
+
+    `benchmarks`: registered user benchmarks whose sealed role is part of this use (see the module
+    docstring for the one ledger that counts their uses)."""
     model_id = f"base:{base_model}" if adapter is None else adapter.sha256
-    use = claim_use(store, lineage, milestone=milestone, model_id=model_id)  # before anything sealed exists
+    names = list(benchmarks)
+    outside: set[str] = set()
+    roots: list[str] = []
+    if names:
+        from rsi.eval.benchmarks.base import bench_root as default_root
+
+        roots = list(dict.fromkeys(r for r in (bench_root or bench_root_for_box(store) or default_root(),
+                                               default_root()) if r))
+        outside = outside_uses(names, roots)
+    # before anything sealed exists
+    use = claim_use(store, lineage, milestone=milestone, model_id=model_id, outside=outside)
+    mirrored = mirror_use(names, roots, lineage=lineage, milestone=milestone, n=use["n"]) if names else None
     out_dir = store.dir("sealed", lineage, f"use{use['n']}-{use['key']}")
     tasks = _thin(sealed_tasks(sealed_seed(store, lineage), items_per_domain), limit)
     items_file = out_dir / "items.jsonl"
@@ -159,15 +249,34 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                               requests=limits.requests)
     solver = RecordingSolver(client_factory(name), budget)
     bench_root = bench_root or bench_root_for_box(store)
+    if public and public_benchmarks is None and _user_benchmarks_registered():
+        from rsi.eval.benchmarks import BUNDLED
+
+        public_benchmarks = sorted(BUNDLED)  # the sealed role of a user benchmark is counted below, not here
     plan = public_veto.plan(bench_root, names=public_benchmarks, seeds_per_item=len(seeds),
                             max_requests=max_public_requests, half=SPLIT, sandbox_ok=sandbox_ok, n_models=1) \
         if public else None
     public_file = out_dir / "public.jsonl"
+    bench_items = _user_sealed_items(names, bench_root)
+    bench_file = out_dir / "benchmarks.jsonl"
 
-    async def main() -> tuple[list, list]:
+    async def main() -> tuple[list, list, list]:
         try:
             got = await run_chunks(store, out_dir, {"model": solver}, {"model": ckpt}, tasks, inference, seeds,
                                    concurrency=concurrency, after_chunk=lambda: budget.save(store, out_dir / "usage.json"))
+            own: list = []
+            if bench_items:
+                want = {(it.item_id, s) for it in bench_items for s in seeds}
+                if bench_file.is_file():
+                    own = load_results(bench_file.read_bytes())
+                if {(r.task_id, r.seed) for r in own} != want:
+                    from rsi.eval.benchmarks import runner
+
+                    own = await runner.evaluate_bench(solver, bench_items, inference, list(seeds), ckpt,
+                                                      concurrency=min(concurrency, 64))
+                    solver.drain()  # outputs on the owner's sealed items are not kept
+                    solver.raise_if_exceeded()
+                    store.write_bytes(bench_file, dump_results(own))
             pub: list = []
             if plan is not None and plan.all_items:
                 want = {(it.item_id, s) for it in plan.all_items for s in seeds}
@@ -181,13 +290,13 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                     solver.drain()  # outputs on public items are not kept (GPQA text must not be stored)
                     solver.raise_if_exceeded()
                     store.write_bytes(public_file, dump_results(pub))
-            return got["model"], pub
+            return got["model"], pub, own
         finally:
             await solver.aclose()
 
     try:
         serving.ensure([] if adapter is None else [adapter], base_model if adapter is None else None)
-        results, pub = asyncio.run(main())
+        results, pub, own = asyncio.run(main())
     finally:
         budget.save(store, out_dir / "usage.json")
         serving.release()
@@ -205,6 +314,7 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
     for r in pub:
         by_bench.setdefault(r.domain, []).append(r)
     _, used = uses(store, lineage)
+    used += len(outside)
     report = {
         "v": 1, "kind": "sealed", "report_only": True,
         "note": "Sealed results are for reporting. They are not an input of any promotion decision.",
@@ -220,9 +330,44 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                            for k, v in sorted(by_bench.items())}},
         "usage": budget.usage(),
     }
+    if names:  # the owner's benchmarks: aggregates per benchmark, and the one ledger's view
+        own_by: dict[str, list] = {}
+        for r in own:
+            own_by.setdefault(r.domain, []).append(r)
+        report["benchmarks"] = {
+            "role": SPLIT, "items": {n: sum(it.benchmark == n for it in bench_items) for n in names},
+            "results": {k: {kk: vv for kk, vv in rates(v).items() if kk != "accuracy_by_domain"}
+                        for k, v in sorted(own_by.items())},
+            "outside_uses": len(outside), "ledger": mirrored}
     store.write_json(out_dir / "report.json", report)
     store.export(f"{lineage}/sealed-use{use['n']}.json", report)
     return report
+
+
+def _user_benchmarks_registered() -> bool:
+    mod = sys.modules.get("rsi.eval.benchmarks.plugins")  # nothing to restrict if the registry was never loaded
+    return bool(mod is not None and mod.user_benchmarks())
+
+
+def _user_sealed_items(names: Sequence[str], root: str | None) -> list:
+    """The sealed-role items of the registered user benchmarks `names`, read where this process reads them."""
+    if not names:
+        return []
+    from rsi.eval.benchmarks import plugins
+
+    items: list = []
+    for n in names:
+        if not plugins.is_user(n):
+            raise ValueError(f"{n!r} is not a registered user benchmark; a bundled benchmark's sealed half is part "
+                             "of the public part")
+        try:
+            items += plugins.load_items(n, root, role=SPLIT)
+        except PermissionError as e:
+            raise NotImplementedError(
+                f"benchmark {n!r}: the eval uid cannot read its data ({e}); a benchmark installed with --private "
+                "for another uid cannot be part of the sealed set, since nothing copies it into the protected "
+                "store") from e
+    return items
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -265,6 +410,13 @@ def main(argv: list[str] | None = None) -> int:
             ad = cfg.eval.adapter
             adapter = serving.admit(a.adapter, AdapterSpec(rank=ad.rank, lora_alpha=ad.lora_alpha,
                                                            max_bytes=ad.max_bytes), cfg.base_model)
+        own: list[str] = []
+        if cfg.benchmarks or cfg.benchmark_plugins:  # the owner's benchmarks, from the PINNED configuration
+            from rsi.eval.benchmarks import plugins
+
+            configured = plugins.load_configured(cfg.benchmark_entries(), plugin_modules=cfg.benchmark_plugins,
+                                                 root=bench_root_for_box(store))
+            own = [n for n in configured if plugins.is_user(n)]
         stage = run_cfg.budgets.stages.get("EVAL")
         report = run_sealed(
             store, lineage=a.lineage, milestone=a.milestone,
@@ -274,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             serving=serving, client_factory=lambda model: Client(list(urls), max_concurrency=conc, model=model),
             public=not a.no_public, max_public_requests=a.max_public_requests,
             budget=BoxBudget(tokens=stage.tokens if stage else None, gpu_s=stage.gpu_s if stage else None),
-            limit=a.limit, concurrency=conc)
+            limit=a.limit, concurrency=conc, benchmarks=own)
     except (IsolationError, ValueError, OSError) as e:
         print(f"sealed: {e}", file=sys.stderr)
         return 1

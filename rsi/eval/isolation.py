@@ -424,6 +424,9 @@ def result_config(config: Any) -> dict:
     server URLs and where the box lives may change between runs and are not part of it."""
     d = config.model_dump(mode="json", include={*RESULT_KEYS, "eval"})
     d["eval"] = {k: v for k, v in d.get("eval", {}).items() if k != "isolation"}
+    optional = getattr(config, "optional_result_fields", None)  # benchmarks & co., only when set
+    if optional is not None:
+        d.update(optional())
     return d
 
 

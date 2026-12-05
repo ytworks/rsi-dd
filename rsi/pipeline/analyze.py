@@ -23,13 +23,32 @@ adaptive_difficulty (true), difficulty_gain (0.5), difficulty_min_step (0.02),
 difficulty_min_tasks (4), pool_max (256), pool_max_tries (3); `teacher.params` start_level and
 max_level (the levels of the cost policy); `curriculum.difficulty` (where a knob starts).
 
-Not used: the separate diagnostic set of PLAN §4.2 (a procedurally generated split); the
-profile describes the model on its own curriculum only.
+Two measurements of the CURRENT checkpoint (the student role's) join the profile when the run
+configuration asks for them; without either, ANALYZE asks no model anything, as before.
+
+* The owner's benchmarks (`benchmarks`, docs/BENCHMARKS.md): a sample of each one's STEER role
+  (`benchmark_eval.steer`: items per benchmark, a stable sample drawn anew every generation;
+  inference seeds; a request budget per generation that thins the samples) is evaluated with
+  `rsi.eval.benchmarks.runner.run_bench`, and `target.capability_profile` of the results is
+  merged in (`target.merge_profile`): `profile["target"]`, and its hint appended to `hint` and to
+  every per-family hint, so the proposer of every family hears where the solver is weak on the
+  owner's benchmark - labels and rates only, never an item. Gate and sealed items are never
+  asked here (`target.steer_items`; `capability_profile` refuses any other role).
+* The diagnostic set (`diagnostic`, PLAN §4.2; off by default): `items_per_template` problems of
+  every template of the generator's `diag` split, with a seed of this generation, evaluated the
+  same way; `rsi.analyze.diagnostic` makes `profile["diagnostic"]` and appends its hint.
+
+These requests go through a client that does not write attempts into the registry (they are
+not training material and the next ANALYZE must not count them as the student's rows); the
+per-item results are kept in the stage's work directory so that a rerun asks nothing again.
 """
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from rsi.analyze import capability as cap
@@ -53,17 +72,20 @@ from rsi.orchestrator.stages import (
 )
 from rsi.pipeline.runtime import (
     GENERATION_STATE_VERSION,
+    RecordingClient,
     Runtime,
     family_name,
     previous_generation_state,
     stage_runs,
 )
 from rsi.pipeline.teach import ladder_policy
-from rsi.store.schemas import Attempt, Task, Verdict
+from rsi.store.schemas import Attempt, Task, Verdict, derive_seed
 from rsi.teacher.cost_policy import CostPolicy
 from rsi.teacher.ladder import infer_revision_of
 
 UNKNOWN_FAMILY = "unknown"
+STEER_SALT = "analyze-steer"
+MAX_FAILED_FRACTION = 0.1  # of the measurement requests; above it the stage fails and a rerun retries them
 
 
 @dataclass
@@ -256,10 +278,189 @@ def build_profile(rt: Runtime, gen: int, prev_gen: int | None, strategy: Strateg
     return profile
 
 
+# ------------------------------------------------- the current checkpoint on held-out problems
+
+@dataclass
+class SteerPlan:
+    """The steer items one ANALYZE evaluates, per benchmark, and why a configured benchmark has none."""
+    items: dict[str, list] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
+    seeds: tuple[int, ...] = ()
+
+    @property
+    def all_items(self) -> list:
+        return [it for name in self.items for it in self.items[name]]
+
+
+def steer_plan(rt: Runtime, gen: int) -> SteerPlan:
+    """Per configured benchmark with a steer role: a stable sample of `benchmark_eval.steer.items` steer
+    items (a new sample every generation), all samples thinned alike to fit `max_requests`."""
+    sc = rt.config.benchmark_eval.steer
+    plan = SteerPlan(seeds=tuple(derive_seed(gen, "ANALYZE", "steer", i) for i in range(sc.seeds_per_item)))
+    if not rt.benchmark_names or sc.items <= 0:
+        return plan
+    from rsi.eval.benchmarks import base, plugins, target
+
+    for name in rt.benchmark_names:
+        if plugins.policy(name).roles is None:
+            plan.skipped[name] = "a bundled benchmark has no steer role"
+            continue
+        try:
+            items = target.steer_items(name)
+        except PermissionError as e:
+            raise NotImplementedError(
+                f"benchmark {name!r}: this process cannot read its data ({e}), so its steer role cannot be "
+                "evaluated here. Steering from a benchmark installed with --private for another uid would need the "
+                "steer evaluation inside the eval box, which is not implemented; install it readable by the dev "
+                "container (its gate and sealed roles stay out of training either way)") from e
+        except (OSError, plugins.PluginError) as e:
+            raise StageFailure(f"benchmark {name!r}: its steer items cannot be loaded: {e}") from e
+        sample = base.stable_sample(items, sc.items, salt=f"{STEER_SALT}:{gen}")
+        if sample:
+            plan.items[name] = sample
+        else:
+            plan.skipped[name] = "no steer items"
+    cost = sum(it.n_attempts for it in plan.all_items) * len(plan.seeds)
+    if cost > sc.max_requests:
+        share = sc.max_requests / cost
+        for name in list(plan.items):
+            keep = base.stable_sample(plan.items[name], int(share * len(plan.items[name])),
+                                      salt=f"{STEER_SALT}:{gen}:budget")
+            if keep:
+                plan.items[name] = keep
+            else:
+                del plan.items[name]
+                plan.skipped[name] = "the request budget leaves no item for it"
+    return plan
+
+
+def diagnostic_tasks(rt: Runtime, gen: int) -> list[Task]:
+    """This generation's diagnostic problems: `diagnostic.items_per_template` of every `diag` template."""
+    dc = rt.config.diagnostic
+    if not dc.enabled:
+        return []
+    from rsi.eval.holdout_gen import generate
+
+    try:
+        return generate("diag", derive_seed(gen, "ANALYZE", "diag"), dc.items_per_template)
+    except RuntimeError as e:
+        raise StageFailure(f"the diagnostic set cannot be drawn: {e}") from e
+
+
+def _dump_scored(scored: list) -> bytes:
+    return "".join(json.dumps({"result": dataclasses.asdict(s.result), "half": s.half, "flags": list(s.flags)},
+                              sort_keys=True) + "\n" for s in scored).encode()
+
+
+def _load_scored(data: bytes) -> list:
+    from rsi.eval.benchmarks.runner import Scored
+    from rsi.eval.harness import ItemResult
+
+    out = []
+    for line in data.decode().splitlines():
+        if line.strip():
+            d = json.loads(line)
+            out.append(Scored(ItemResult(**d["result"]), d["half"], tuple(d["flags"])))
+    return out
+
+
+def _write(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def _check_failed(results: list, what: str) -> None:
+    n_failed = sum(r.failed for r in results)
+    if results and n_failed > MAX_FAILED_FRACTION * len(results):
+        raise StageFailure(f"{n_failed} of {len(results)} {what} requests failed, e.g. "
+                           f"{next(r.error for r in results if r.failed)!r}; rerun to retry them")
+
+
+def measure(rt: Runtime, ctx: StageContext, profile: dict) -> dict:
+    """`profile` with the configured measurements of the current checkpoint merged in (see the module
+    docstring); `profile` itself when the configuration asks for none."""
+    plan = steer_plan(rt, ctx.gen)
+    diag = diagnostic_tasks(rt, ctx.gen)
+    if not rt.benchmark_names and not diag:
+        return profile
+    ckpt = rt.role_ckpt(ctx, "student")
+    cache = ctx.work_dir / "analyze"
+    cache.mkdir(parents=True, exist_ok=True)
+    steer_file, diag_file = cache / "steer.jsonl", cache / "diag.jsonl"
+    want_steer = {(it.item_id, s) for it in plan.all_items for s in plan.seeds}
+    dseeds = [derive_seed(ctx.gen, "ANALYZE", "diag", i) for i in range(rt.config.diagnostic.seeds_per_item)]
+    want_diag = {(t.task_id, s) for t in diag for s in dseeds}
+
+    def cached(path: Path, want: set, load) -> list | None:
+        if not path.is_file():
+            return None
+        got = load(path.read_bytes())
+        keys = {((g.result if hasattr(g, "result") else g).task_id, (g.result if hasattr(g, "result") else g).seed)
+                for g in got}
+        return got if keys == want and len(got) == len(want) else None
+
+    from rsi.orchestrator.promoter import dump_results, load_results
+
+    scored = cached(steer_file, want_steer, _load_scored) if want_steer else []
+    results = cached(diag_file, want_diag, load_results) if want_diag else []
+    if scored is None or results is None:
+        rt.ensure_served([ckpt])
+
+        async def main():
+            from rsi.eval.benchmarks.runner import run_bench
+            from rsi.eval.harness import evaluate
+            from rsi.verify.sandbox import SandboxUnavailable
+
+            client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(ckpt)), store=False)
+            try:
+                s, d = scored, results
+                if s is None:
+                    try:
+                        s = await run_bench(client, plan.all_items, rt.standard, list(plan.seeds), ckpt,
+                                            concurrency=min(rt.max_concurrency, 64),
+                                            sandbox_workers=rt.verify_concurrency)
+                    except SandboxUnavailable as e:
+                        raise StageFailure(f"a configured benchmark is scored in the sandbox, which is not "
+                                           f"available here: {e}") from e
+                if d is None:
+                    d = await evaluate(client, diag, rt.standard, dseeds, ckpt, concurrency=rt.max_concurrency)
+            finally:
+                await client.aclose()
+            client.raise_if_exceeded()
+            return s, d
+
+        new_scored, new_results = asyncio.run(main())
+        if scored is None:
+            _check_failed([x.result for x in new_scored], "steer-role")
+            _write(steer_file, _dump_scored(new_scored))
+        if results is None:
+            _check_failed(new_results, "diagnostic")
+            _write(diag_file, dump_results(new_results))
+        scored, results = new_scored, new_results
+    out = profile
+    if rt.benchmark_names:
+        from rsi.eval.benchmarks import target
+
+        tp = target.capability_profile(scored, plan.all_items, gen=ctx.gen)
+        tp["sample"] = {"ckpt": ckpt, "items": {n: len(v) for n, v in plan.items.items()},
+                        "seeds_per_item": len(plan.seeds), "skipped": dict(sorted(plan.skipped.items()))}
+        out = target.merge_profile(out, tp)
+    if diag:
+        from rsi.analyze import diagnostic
+        from rsi.eval.holdout_gen import GENERATOR_VERSION
+
+        dp = diagnostic.diagnostic_profile(results, diag, gen=ctx.gen, generator=GENERATOR_VERSION)
+        dp["ckpt"] = ckpt
+        out = diagnostic.merge(out, dp)
+    return out
+
+
 class Analyze:
     def __init__(self, rt: Runtime):
         self.rt = rt
 
     def __call__(self, ctx: StageContext, inp: AnalyzeInput) -> AnalyzeOutput:
         profile = build_profile(self.rt, ctx.gen, inp.prev_gen, self.rt.strategy(ctx))
+        profile = measure(self.rt, ctx, profile)
         return AnalyzeOutput(profile_ref=self.rt.put_json(ctx, "profile.json", profile))

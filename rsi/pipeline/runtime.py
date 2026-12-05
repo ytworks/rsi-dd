@@ -112,6 +112,59 @@ def _default_client(urls: tuple[str, ...], concurrency: int) -> Callable[[str], 
     return make
 
 
+def load_benchmarks(config: Any, root: str | os.PathLike[str] | None = None) -> tuple[str, ...]:
+    """Register what the run configuration's `benchmarks` / `benchmark_plugins` name (docs/BENCHMARKS.md),
+    with `rsi.eval.benchmarks.plugins.load_configured`; returns the configured names in order.
+
+    Called once per stage process where the runtime is built (`Runtime.__post_init__`), so every
+    stage of the process (SELECT's training-data filter too) sees the same registry; calling it
+    again with the same configuration changes nothing. Nothing is imported when neither key is set.
+    Relative paths were made absolute against the config file's directory when it was loaded.
+    `root` is the bench root (default: $RSI_BENCH_ROOT, else <$RSI_DATA_ROOT>/bench).
+    """
+    entries = getattr(config, "benchmarks", None) or ()
+    modules = tuple(getattr(config, "benchmark_plugins", None) or ())
+    if not entries and not modules:
+        return ()
+    from rsi.eval.benchmarks import plugins
+    from rsi.orchestrator.config import ConfigError
+
+    try:
+        return tuple(plugins.load_configured(config.benchmark_entries(), plugin_modules=modules, root=root))
+    except plugins.PluginError as e:
+        raise ConfigError(f"the configured benchmarks cannot be registered: {e}") from e
+
+
+TOOL_USE_FAMILY = "tool_use"
+DEFAULT_TOOL_CALLS = 16  # the family's reference programs need 2-5 calls (more at high difficulty); room to explore
+
+
+def tool_call_cap(config: Any) -> int:
+    """Tool calls allowed per attempt at a `tool_use` task: `tool_use.max_tool_calls` of the run
+    configuration, else `inference.standard.max_tool_calls` when above 0, else `DEFAULT_TOOL_CALLS`."""
+    explicit = getattr(getattr(config, "tool_use", None), "max_tool_calls", None)
+    if explicit is not None:
+        return int(explicit)
+    std = config.inference.standard.max_tool_calls
+    return std if std > 0 else DEFAULT_TOOL_CALLS
+
+
+def with_tool_calls(rt: Runtime, task: Task, config: InferenceConfig) -> InferenceConfig:
+    """The inference config of one attempt at `task`. A task of the `tool_use` family needs tool calls
+    (`config.max_tool_calls > 0`, or its loop ends before the first call): when `config` allows
+    none it gets `tool_call_cap`. Every other task, and a config that already allows calls, is
+    returned unchanged, so the attempt ids of a run without tool-use tasks are what they were."""
+    if config.max_tool_calls > 0:
+        return config
+    try:
+        name = family_for(task).name
+    except StageFailure:
+        return config
+    if name != TOOL_USE_FAMILY:
+        return config
+    return config.model_copy(update={"max_tool_calls": tool_call_cap(rt.config)})
+
+
 class ExtraStore:
     """Reasoning text and finish reason of attempts, which the `Attempt` record has no field for.
 
@@ -178,11 +231,13 @@ class Runtime:
     verify: Callable[..., Verdict] = azr_tasks.verify
     train_fn: Callable[..., dict] | None = None  # None: rsi.train.sft.train_sft (imported lazily)
     extras: ExtraStore = field(init=False)
+    benchmark_names: tuple[str, ...] = field(init=False, default=())  # configured benchmarks, in order
 
     def __post_init__(self) -> None:
         self.extras = ExtraStore(self.root)
         if self.client_factory is None:
             self.client_factory = _default_client(self.urls, self.max_concurrency)
+        self.benchmark_names = load_benchmarks(self.config)
 
     @classmethod
     def from_services(cls, sv, **overrides) -> Runtime:

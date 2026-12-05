@@ -56,6 +56,7 @@ from rsi.pipeline.runtime import (
     family_name,
     round_generation_state,
     verify_text,
+    with_tool_calls,
     write_json_atomic,
 )
 from rsi.store.schemas import (
@@ -176,7 +177,9 @@ class Teach:
             sem = asyncio.Semaphore(int(params.get("task_concurrency", 32)))
 
             async def attempt_fn(task: Task, *, config, seed, level, messages):
-                return await family_attempt(rt, ctx, client, task, config=config, seed=seed, ckpt=teacher,
+                # a tool_use task needs tool calls allowed (`tool_use.max_tool_calls`); others are unchanged
+                return await family_attempt(rt, ctx, client, task, config=with_tool_calls(rt, task, config),
+                                            seed=seed, ckpt=teacher,
                                             role=Role.teacher, level=level, messages=messages)
 
             async def one(task: Task) -> dict:

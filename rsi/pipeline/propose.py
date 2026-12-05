@@ -35,6 +35,17 @@ proposal call led to (`records`, the unit of the proposer reward), the prompt of
 accepted proposal (`prompts_ref`, so that SELECT can build proposer training examples) and
 the profile the round works with (`profile_ref`: TEACH finds the cost policy and the
 unsolved pool there).
+
+The owner's benchmarks (docs/BENCHMARKS.md, `benchmarks` of the run configuration) reach this
+stage through two channels only. (1) The capability hint: ANALYZE merged the weak areas measured
+on their steer role into the profile's `hint` and every per-family `hints` entry, so every family
+gets them with its hint. (2) Style references, opt-in per benchmark (`allow_style_references`,
+default false): `benchmark_eval.style_references` steer items of each such benchmark, as one
+block (`rsi.eval.benchmarks.target.style_block`) shown in every proposal prompt of the round -
+to AZR through `ProposerConfig.style_block`, to the other families in front of their own prompt.
+The block is cut out of the prompts kept for training (`prompts_ref`), so no benchmark text
+becomes training data; the task set records only how many references were shown and from which
+benchmarks. With no benchmark opting in, the prompts are exactly what they were.
 """
 from __future__ import annotations
 
@@ -195,23 +206,80 @@ def family_state_dir(rt: Runtime, ctx: StageContext) -> Path:
 
 class PromptTap:
     """Client wrapper that remembers what each request showed the model, by attempt id (the
-    prompt is not part of the `Attempt` record)."""
+    prompt is not part of the `Attempt` record). `redact` (the round's style block) is cut out of
+    what is remembered: those prompts become proposer training examples, benchmark text must not."""
 
-    def __init__(self, inner: Any):
+    def __init__(self, inner: Any, redact: str = ""):
         self.inner = inner
+        self.redact = redact.strip()
         self.messages: dict[str, list[dict]] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
 
+    def _clean(self, text: Any) -> Any:
+        if not self.redact or not isinstance(text, str):
+            return text
+        return text.replace(f"\n\n{self.redact}", "").replace(f"{self.redact}\n\n", "").replace(self.redact, "")
+
+    def _kept(self, m: dict) -> dict:
+        out = dict(m)
+        if self.redact and "content" in out:
+            out["content"] = self._clean(out["content"])
+        return out
+
     async def complete(self, *, prompt: str, messages: list[dict] | None = None, **kw) -> Attempt:
         att = await self.inner.complete(prompt=prompt, messages=messages, **kw)
-        self.messages[att.attempt_id] = ([dict(m) for m in messages] if messages
-                                         else [{"role": "user", "content": prompt}])
+        self.messages[att.attempt_id] = ([self._kept(m) for m in messages] if messages
+                                         else [{"role": "user", "content": self._clean(prompt)}])
         return att
 
 
-def azr_config(rt: Runtime, params: dict, inference: InferenceConfig, hint: str) -> ProposerConfig:
+class StyleBlock:
+    """Client wrapper for the task families that build their own proposal prompts: puts the round's
+    style block in front of every single-prompt request. A no-op without a block."""
+
+    def __init__(self, inner: Any, block: str):
+        self.inner, self.block = inner, block.strip()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def complete(self, *, prompt: str, messages: list[dict] | None = None, **kw) -> Attempt:
+        if self.block and messages is None:
+            prompt = f"{self.block}\n\n{prompt}"
+        return await self.inner.complete(prompt=prompt, messages=messages, **kw)
+
+
+def style_references(rt: Runtime, seed: int) -> tuple[str, dict[str, int]]:
+    """The round's style block and how many references of each benchmark it holds.
+
+    Only configured benchmarks whose policy has `allow_style_references` contribute, each
+    `benchmark_eval.style_references` steer items (`rsi.eval.benchmarks.target.style_references`, a
+    pure function of the seed). ("", {}) when none opts in, which is the default.
+    """
+    k = rt.config.benchmark_eval.style_references if rt.benchmark_names else 0
+    if k <= 0:
+        return "", {}
+    from rsi.eval.benchmarks import plugins, target
+
+    refs: list[str] = []
+    counts: dict[str, int] = {}
+    for name in rt.benchmark_names:
+        if not plugins.policy(name).allow_style_references:
+            continue
+        try:
+            got = target.style_references(name, k, seed)
+        except (OSError, plugins.PluginError) as e:
+            raise StageFailure(f"benchmark {name!r} allows style references, but its steer items cannot be read "
+                               f"here: {e}") from e
+        refs += got
+        counts[name] = len(got)
+    return target.style_block(refs), counts
+
+
+def azr_config(rt: Runtime, params: dict, inference: InferenceConfig, hint: str,
+               style_block: str = "") -> ProposerConfig:
     kinds = tuple(params.get("kinds", KINDS))
     mix = {k: params[f"mix_{k}"] for k in kinds if f"mix_{k}" in params}
     weights = {k: float(mix.get(k, 1)) for k in kinds} if mix else None
@@ -222,7 +290,7 @@ def azr_config(rt: Runtime, params: dict, inference: InferenceConfig, hint: str)
     return ProposerConfig(
         inference=inference, n_refs=int(params.get("n_refs", 3)), capability_hint=hint, kinds=kinds,
         n_inputs=int(params.get("n_inputs", 6)), max_similarity=float(params.get("max_similarity", 0.85)),
-        validate_concurrency=rt.verify_concurrency, kind_weights=weights)
+        validate_concurrency=rt.verify_concurrency, kind_weights=weights, style_block=style_block)
 
 
 class Propose:
@@ -253,20 +321,22 @@ class Propose:
         inference = InferenceConfig(reasoning_effort=float(p.get("reasoning_effort", std.reasoning_effort)),
                                     max_tokens=int(p.get("max_tokens", std.max_tokens)))
         buffer = load_buffer(rt, ctx.gen, inp.prior_task_set_refs)
-        cfg = azr_config(rt, p, inference, hint(AZR))
+        block, style_counts = style_references(rt, ctx.seed)
+        cfg = azr_config(rt, p, inference, hint(AZR), block)
         state_dir = family_state_dir(rt, ctx)
         rt.ensure_served([proposer])
 
         async def main():
             client = RecordingClient(rt, ctx, rt.client_factory(rt.model_name(proposer)))
-            tap = PromptTap(client)
+            tap = PromptTap(client, redact=block)
+            styled = StyleBlock(tap, block)
 
             async def one(name: str):
                 if name == AZR:
                     return await propose(tap, calls[name], gen=ctx.gen, ckpt=proposer, seed=ctx.seed, buffer=buffer,
                                          difficulty=difficulty(name), config=cfg)
                 return await others[name].propose(
-                    tap, calls[name], gen=ctx.gen, ckpt=proposer, seed=derive_seed(ctx.seed, "family", name),
+                    styled, calls[name], gen=ctx.gen, ckpt=proposer, seed=derive_seed(ctx.seed, "family", name),
                     difficulty=difficulty(name), state_dir=state_dir, inference=inference,
                     capability_hint=hint(name))
 
@@ -319,5 +389,7 @@ class Propose:
             "prompts_ref": rt.put_json(ctx, "proposal_prompts.json",
                                        {aid: m for aid, m in prompts.items() if aid in accepted_ids}),
         }
+        if style_counts:  # counts only: which benchmarks showed how many style references (never their text)
+            task_set["style_references"] = dict(sorted(style_counts.items()))
         return ProposeOutput(task_set_ref=rt.put_json(ctx, "task_set.json", task_set),
                              n_proposed=len(records), n_valid=n_accepted)

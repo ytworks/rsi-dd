@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from rsi.orchestrator.config import load_config
+from rsi.orchestrator.config import _absolute_benchmark_paths, load_config
 
 
 def _set(tree: dict, dotted: str, value) -> None:
@@ -52,6 +52,9 @@ def derive(base: Path, out: Path, overrides: list[str]) -> Path:
         else:
             _set(cfg, key, value)
     cfg["strategy"] = "strategy.yaml"
+    # the derived file lives in another directory: relative benchmark spec / plugin paths would
+    # then point elsewhere, so resolve them against the directory of the base config first
+    _absolute_benchmark_paths(cfg, base.parent)
     out.mkdir(parents=True, exist_ok=True)
     _write_if_changed(out / "strategy.yaml", yaml.safe_dump(strategy, sort_keys=True))
     _write_if_changed(out / "base.yaml", yaml.safe_dump(cfg, sort_keys=True))

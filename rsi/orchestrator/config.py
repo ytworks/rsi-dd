@@ -196,6 +196,81 @@ class EvalSection(_Strict):
     public_veto: PublicVetoConfig = PublicVetoConfig()
 
 
+_BENCH_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")  # rsi.eval.benchmarks.plugins.check_name
+
+
+class BenchmarkEntry(_Strict):
+    """One entry of `benchmarks` (docs/BENCHMARKS.md §5), handed as it is to
+    `rsi.eval.benchmarks.plugins.load_configured`. None keeps the spec's (or plug-in's) setting."""
+
+    name: str  # installed by scripts/add_benchmark.py, registered by a plug-in, or bundled
+    spec: str | None = None  # a spec file read in place; relative: to the directory of the config file
+    use: Literal["main", "veto", "report"] | None = None  # of the gate role in the promotion decision
+    roles: dict[str, Any] | None = None  # {steer, gate, sealed, after, after_role}; frozen once installed
+    allow_style_references: bool | None = None  # a few steer items shown to the proposer as examples
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str):
+        if not _BENCH_NAME.match(v):
+            raise ValueError("a benchmark name is 1-64 characters of a-z, 0-9, '_' and '-'")
+        return v
+
+    @field_validator("roles")
+    @classmethod
+    def _roles(cls, v):
+        if v is None:
+            return v
+        # imported here: importing rsi.eval.benchmarks loads the adapters
+        from rsi.eval.benchmarks.roles import RoleError, RoleSpec
+
+        try:
+            return RoleSpec.from_mapping(v).to_json()
+        except RoleError as e:
+            raise ValueError(str(e)) from None
+
+
+class SteerEvalConfig(_Strict):
+    """ANALYZE: the current checkpoint on a sample of each configured benchmark's steer role."""
+
+    items: int = Field(default=200, ge=0)  # per benchmark; a stable sample, drawn anew every generation; 0: none
+    seeds_per_item: int = Field(default=1, gt=0)
+    max_requests: int = Field(default=2000, gt=0)  # per generation, all benchmarks together
+
+
+class GateBenchConfig(_Strict):
+    """EVAL: candidate, parent and best ancestor on each configured benchmark's gate role."""
+
+    seeds_per_item: int | None = Field(default=None, gt=0)  # None: gate.seeds_per_item
+    max_requests: int = Field(default=20000, gt=0)  # per generation, all models together
+    main_by: Literal["benchmark", "category"] = "benchmark"  # domain of `use: main` evidence
+
+
+class BenchmarkEvalConfig(_Strict):
+    """How the configured benchmarks are evaluated; read only when `benchmarks` is not empty."""
+
+    steer: SteerEvalConfig = SteerEvalConfig()
+    gate: GateBenchConfig = GateBenchConfig()
+    style_references: int = Field(default=3, ge=0)  # PROPOSE: per benchmark with allow_style_references
+
+
+class DiagnosticConfig(_Strict):
+    """ANALYZE's diagnostic set (PLAN §4.2): the current checkpoint on a fresh `diag`-split sample of the
+    procedural generator (rsi.eval.holdout_gen) every generation, merged into the capability profile."""
+
+    enabled: bool = False
+    items_per_template: int = Field(default=2, gt=0)
+    seeds_per_item: int = Field(default=1, gt=0)
+
+
+class ToolUseConfig(_Strict):
+    """Tool calls of the `tool_use` task family (rsi/curriculum/families/tool_use.py)."""
+
+    # Cap per attempt at a tool_use task. None: inference.standard.max_tool_calls when it is above 0,
+    # else rsi.pipeline.runtime.DEFAULT_TOOL_CALLS. Tasks of other families keep the standard config.
+    max_tool_calls: int | None = Field(default=None, gt=0)
+
+
 class RunConfig(_Strict):
     data_root: str | None = None  # None: $RSI_DATA_ROOT, else ./data
     track: Track = Track.a
@@ -213,16 +288,51 @@ class RunConfig(_Strict):
     # Kept as written; its schema is `rsi.pipeline.trackb.TrackBConfig` and `load_config` checks it.
     track_b: dict[str, Any] | None = None
     strategy: str  # path of the initial strategy file, relative to this file
+    # The owner's benchmarks (docs/BENCHMARKS.md): steer the curriculum, take part in promotion, are
+    # reported at milestones. Part of result_hash (and of the eval box's pinned copy) only when set.
+    benchmarks: tuple[BenchmarkEntry, ...] = ()
+    benchmark_plugins: tuple[str, ...] = ()  # modules / spec files that call register; relative: to this file
+    benchmark_eval: BenchmarkEvalConfig = BenchmarkEvalConfig()
+    diagnostic: DiagnosticConfig = DiagnosticConfig()
+    tool_use: ToolUseConfig = ToolUseConfig()
+
+    @model_validator(mode="after")
+    def _unique_benchmarks(self):
+        names = [e.name for e in self.benchmarks]
+        twice = sorted(n for n in set(names) if names.count(n) > 1)
+        if twice:
+            raise ValueError(f"benchmarks: listed twice: {twice}")
+        return self
 
     def root(self) -> Path:
         return data_root(self.data_root)
+
+    def optional_result_fields(self) -> dict[str, Any]:
+        """The result-affecting settings that are part of `result_hash` (and of the eval box's pinned
+        copy, `rsi.eval.isolation.result_config`) only when set: a run that sets none of them keeps
+        the hash it had before they existed."""
+        d: dict[str, Any] = {}
+        if self.benchmarks:
+            d["benchmarks"] = [e.model_dump(mode="json", exclude_none=True) for e in self.benchmarks]
+        if self.benchmark_plugins:
+            d["benchmark_plugins"] = list(self.benchmark_plugins)
+        for key, default in (("benchmark_eval", BenchmarkEvalConfig()), ("diagnostic", DiagnosticConfig()),
+                             ("tool_use", ToolUseConfig())):
+            if getattr(self, key) != default:
+                d[key] = getattr(self, key).model_dump(mode="json")
+        return d
+
+    def benchmark_entries(self) -> list[dict[str, Any]]:
+        """`benchmarks` in the form `rsi.eval.benchmarks.plugins.load_configured` takes."""
+        return [e.model_dump(mode="json", exclude_none=True) for e in self.benchmarks]
 
     def result_hash(self) -> str:
         """Hash of the settings that change what stages compute (not budgets, urls or paths).
 
         Role overrides are part of it only when one is set, so the hash of a run without
         overrides is what it was before `roles` existed. The same holds for the `track_b`
-        section: when there is one, its settings without the replica URLs are part of the hash.
+        section: when there is one, its settings without the replica URLs are part of the hash;
+        and for the benchmark, diagnostic and tool-use settings (`optional_result_fields`).
         """
         d = self.model_dump(mode="json", include={"track", "base_model", "inference", "gate", "promotion"})
         if self.roles.overridden():
@@ -232,6 +342,7 @@ class RunConfig(_Strict):
             from rsi.pipeline.trackb import trackb_config
 
             d["track_b"] = trackb_config(self).result_fields()
+        d.update(self.optional_result_fields())
         return content_hash(d)
 
 
@@ -380,6 +491,24 @@ def dump_strategy(spec: StrategySpec, path: str | os.PathLike[str]) -> Path:
     return p
 
 
+_PATH_SUFFIXES = (".py", ".yaml", ".yml", ".json")
+
+
+def _absolute_benchmark_paths(data: dict, base: Path) -> None:
+    """Relative `benchmarks[].spec` and path-like `benchmark_plugins` entries, made absolute against the
+    directory of the config file (docs/BENCHMARKS.md §5), so that every process (the eval box included)
+    finds the same files. Module names and names of installed benchmarks are left alone."""
+    base = Path(os.path.abspath(base))
+    for entry in data.get("benchmarks") or ():
+        if isinstance(entry, dict) and isinstance(entry.get("spec"), str) and not os.path.isabs(entry["spec"]):
+            entry["spec"] = os.path.normpath(base / entry["spec"])
+    refs = data.get("benchmark_plugins")
+    if isinstance(refs, list):
+        data["benchmark_plugins"] = [
+            os.path.normpath(base / r) if isinstance(r, str) and not os.path.isabs(r.strip())
+            and (r.strip().lower().endswith(_PATH_SUFFIXES) or "/" in r) else r for r in refs]
+
+
 def load_config(path: str | os.PathLike[str], data_root_override: str | None = None,
                 stage_set: str | None = None) -> tuple[RunConfig, StrategySpec]:
     """Load the base config and the strategy file it points to."""
@@ -389,6 +518,7 @@ def load_config(path: str | os.PathLike[str], data_root_override: str | None = N
         data["data_root"] = data_root_override
     if stage_set is not None:
         data["stage_set"] = stage_set
+    _absolute_benchmark_paths(data, p.parent)
     cfg = _validate(RunConfig, data, p)
     cfg.promotion.resolve()
     if cfg.track_b is not None:  # checked now, not at the first stage that asks for the Track B settings

@@ -1,7 +1,10 @@
 """STUDENT: n samples per task at the standard config, each verified.
 
 The student is `roles.student` of the run config, else the generation's parent checkpoint.
-Samples and verdicts go through the task's family (`rsi.pipeline.runtime`).
+Samples and verdicts go through the task's family (`rsi.pipeline.runtime`). A task of the
+`tool_use` family is sampled with the tool-call cap of the run configuration
+(`rsi.pipeline.runtime.with_tool_calls`: `tool_use.max_tool_calls`) when the standard config
+allows no tool call; every other task gets the standard config unchanged.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from rsi.pipeline.runtime import (
     Runtime,
     family_attempt,
     verify_answer,
+    with_tool_calls,
 )
 from rsi.store.schemas import Role, Task, derive_seed
 
@@ -43,7 +47,7 @@ class Student:
             async def one(task: Task, i: int):
                 try:
                     att = await family_attempt(
-                        rt, ctx, client, task, config=inp.inference,
+                        rt, ctx, client, task, config=with_tool_calls(rt, task, inp.inference),
                         seed=derive_seed(ctx.seed, task.task_id, "student", i),
                         ckpt=student, role=Role.student, level=0)
                 except (asyncio.CancelledError, StageFailure):

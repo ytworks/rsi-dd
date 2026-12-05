@@ -366,6 +366,40 @@ class BoxHarness:
         return box_run(self.store, request, serving=self.serving, client_factory=self.pool, spec=self.spec, **kw)
 
 
+# ------------------------------------------------- the owner's benchmarks (docs/BENCHMARKS.md)
+
+BENCH_CATEGORIES = ("algebra", "geometry", "counting")
+
+
+def bench_statement(name: str, i: int) -> str:
+    """An invented problem statement of benchmark `name` (words that occur nowhere else)."""
+    return (f"[{name}] Exercise {i}: a quarry logbook records {i + 3} slate blocks of {7 * i + 11} kilograms and "
+            f"{i + 5} granite blocks of {13 * i + 2} kilograms; give the total mass once the {i % 7 + 2} lightest "
+            f"slate blocks have left yard number {4000 + i}.")
+
+
+def write_benchmark(directory: Path, name: str, *, n: int = 120, **spec: Any) -> tuple[Path, dict[str, str]]:
+    """A small `exact`-format benchmark as a spec file plus data (`plugins.register_spec` / `benchmarks[].spec`).
+
+    Item i has the id `<name>/q<i>`, category `BENCH_CATEGORIES[i % 3]` and answer 900000 + i.
+    Returns (spec file, {item id: a correct answer text}). `spec` adds keys (use, roles, ...)."""
+    import yaml
+
+    d = Path(directory) / f"src_{name}"
+    d.mkdir(parents=True, exist_ok=True)
+    rows = [{"id": f"q{i}", "prompt": bench_statement(name, i), "answer": 900000 + i,
+             "category": BENCH_CATEGORIES[i % 3], "difficulty": ("easy", "hard")[i % 2]} for i in range(n)]
+    (d / "items.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (d / f"{name}.yaml").write_text(yaml.safe_dump({"name": name, "format": "exact", "data": "items.jsonl", **spec}))
+    return d / f"{name}.yaml", {f"{name}/q{i}": f"Answer: {900000 + i}" for i in range(n)}
+
+
+def benchmarks_override(*entries: dict) -> str:
+    """`benchmarks=[...]` for `rsi.pipeline.runconfig.derive`."""
+    return "benchmarks=" + json.dumps([{k: str(v) if isinstance(v, Path) else v for k, v in e.items()}
+                                       for e in entries])
+
+
 # ------------------------------------------- fake round trainers and gradient selection (TRAIN)
 
 class FakeRoundTrainer:

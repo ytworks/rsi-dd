@@ -36,6 +36,33 @@ Public-benchmark veto (`eval.public_veto.enabled`, `rsi.eval.public_veto`): cand
 best ancestor on the gate halves of the fetched public benchmarks within a request budget;
 the resulting bound is `public_bench_ref`. Off by default, and then the veto of the promotion
 rule is "not provided".
+
+The owner's benchmarks (`benchmarks` of the run configuration, docs/BENCHMARKS.md), in both
+modes - in the box when the evaluation is isolated, so their items, outputs and per-item results
+stay in the protected store. Candidate, parent and best ancestor answer the GATE role of every
+configured benchmark (same items, seeds `derive_seed(gen, "EVAL", "bench", i)`; a request budget
+`benchmark_eval.gate.max_requests` thins every benchmark alike, to the same stable subset every
+generation; a bundled benchmark that was never fetched is skipped and named). Then
+`rsi.eval.benchmarks.target.promotion_inputs` splits the results by each benchmark's `use`:
+`main` results are relabelled (domain `target:<name>`) and appended to the procedural gate
+results that the decision reads (candidate, parent and best ancestor alike), so they are main
+evidence and get the per-domain guard; `veto` results become a `PublicBenchBound` (candidate vs
+best ancestor) that joins the bundled public veto - `public_bench_ref` is the stricter of the
+two; `report` results only enter `report["benchmarks"]`. The bundled public veto is then
+restricted to bundled benchmarks with `use: veto` that are not configured (those are evaluated
+here). Without configured benchmarks none of this runs and every output is what it was.
+
+Gate uniqueness. Gates drawn with different seeds overlap (a few percent of their problems).
+Every generation's gate leaves out the problems (by prompt hash) of every earlier gate of the
+lineage and is topped up with fresh problems of the same template and difficulty level, so its
+size stays as configured (`fresh_gate`). The ledger of earlier gates is kept where the gate data
+lives: <data root>/pipeline/gate_ledger/ in the default mode, the gate directories in the
+protected store when the evaluation is isolated. Where a template has no fresh problem left at a
+level, the earlier problem stays and is counted in `gate_overlap.kept` of the report.
+
+Track B (`ctx.track`, default mode only; isolation refuses Track B with the guard on): the
+candidate's non-inferiority at the teacher pass count is evaluated on the same gate tasks
+(`rsi.pipeline.trackb.eval_teacher_passes`) and PROMOTE's guard reads what it leaves.
 """
 from __future__ import annotations
 
@@ -46,9 +73,12 @@ import hashlib
 import json
 import math
 import os
+import random
+import re
 import sys
-from collections import defaultdict
-from collections.abc import Callable
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -64,14 +94,17 @@ from rsi.orchestrator.stages import (
     StageFailure,
     State,
 )
-from rsi.pipeline.runtime import RecordingClient, Runtime, write_json_atomic
-from rsi.store.schemas import Task, derive_seed
+from rsi.pipeline.runtime import RecordingClient, Runtime, stage_runs, write_json_atomic
+from rsi.store.schemas import Task, Track, content_hash, derive_seed
 
 SPLIT = "gate"
 CHUNK_TASKS = 200
 MAX_FAILED_FRACTION = 0.02  # of one model's requests in a chunk; above it the chunk is not kept
 REQUEST_VERSION = 1
 BOX_HINT = "run scripts/eval_isolation.sh run --gen {gen} --run <run> (it evaluates in the eval box and applies the result)"
+MAX_TRIES_PER_TASK = 400  # as rsi.eval.holdout_gen.generate
+DEAD_AFTER = 3  # draws in a row without a fresh problem at a difficulty level: the level is exhausted
+BENCH_SALT = "benchmark-gate"
 
 
 def gate_tasks(seed: int, items_per_domain: int) -> list[Task]:
@@ -114,6 +147,345 @@ def isolation_enabled(config: Any) -> bool:
     return ecfg is not None and ecfg.isolation.enabled
 
 
+# ================================================================ gate uniqueness
+
+def prompt_hash(prompt: str) -> str:
+    """Key of a gate problem in the ledger of earlier gates."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:32]
+
+
+def _template_stream(template: Any, seed: int) -> Iterator[tuple[int, Task | None]]:
+    """(difficulty, task) of one gate template in exactly the order `holdout_gen.generate(SPLIT, seed, n)`
+    draws them, without an end. Where `generate` would raise (no new problem in `MAX_TRIES_PER_TASK`
+    draws) this yields (difficulty, None) and goes on with the next index."""
+    from rsi.eval.holdout_gen import N_DIFFICULTIES, instantiate, split_of
+
+    rng = random.Random(derive_seed(GENERATOR_VERSION, SPLIT, seed, template.id))
+    seen: set[str] = set()
+    i = 0
+    while True:
+        difficulty = i % N_DIFFICULTIES
+        i += 1
+        for _ in range(MAX_TRIES_PER_TASK):
+            params, prompt = instantiate(template, rng, difficulty)
+            if prompt not in seen and split_of(prompt) == SPLIT:
+                break
+        else:
+            yield difficulty, None
+            continue
+        seen.add(prompt)
+        yield difficulty, Task(
+            task_id=f"{SPLIT}-{content_hash([GENERATOR_VERSION, template.id, prompt])}", gen=0, domain=template.domain,
+            kind=template.id, prompt=prompt,
+            verifier_spec={"type": "exact", "answer": template.answer(params), "template": template.id,
+                           "difficulty": difficulty},
+            proposer_ckpt=GENERATOR_VERSION, seed=seed)
+
+
+def fresh_gate(seed: int, items_per_domain: int, exclude: set[str] | frozenset[str] = frozenset()
+               ) -> tuple[list[Task], dict]:
+    """`gate_tasks(seed, items_per_domain)` without the problems whose prompt hash is in `exclude`
+    (those of earlier gates of the lineage), each replaced by the next fresh problem of the same
+    template and difficulty level that the generator draws after the gate's own, in place. The
+    gate keeps its size and its mix of templates and levels; with nothing to exclude it is
+    exactly `gate_tasks(seed, items_per_domain)`. Returns (tasks, counts: excluded / replaced /
+    kept, where `kept` earlier problems stay because their template has no fresh one left)."""
+    tasks = gate_tasks(seed, items_per_domain)
+    hit = {i for i, t in enumerate(tasks) if prompt_hash(t.prompt) in exclude}
+    info = {"n_tasks": len(tasks), "excluded": len(hit), "replaced": 0, "kept": 0}
+    if not hit:
+        return tasks, info
+    from rsi.eval.holdout_gen import TEMPLATES
+
+    positions: dict[str, list[int]] = defaultdict(list)
+    for i, t in enumerate(tasks):
+        positions[t.kind].append(i)
+    out = list(tasks)
+    for kind in sorted({tasks[i].kind for i in hit}):
+        pos = positions[kind]
+        stream = _template_stream(TEMPLATES[kind], seed)
+        prefix = [next(stream)[1] for _ in pos]
+        if [None if t is None else t.task_id for t in prefix] != [tasks[i].task_id for i in pos]:
+            raise RuntimeError(f"template {kind}: the gate generator does not reproduce its own gate; "
+                               "rsi.eval.holdout_gen.generate and this module disagree")
+        need = Counter(tasks[i].verifier_spec["difficulty"] for i in pos if i in hit)
+        spare: dict[int, list[Task]] = defaultdict(list)
+        misses: Counter = Counter()
+        while any(len(spare[d]) < n and misses[d] < DEAD_AFTER for d, n in need.items()):
+            d, t = next(stream)
+            if d not in need or len(spare[d]) >= need[d]:
+                continue
+            if t is None:
+                misses[d] += 1
+                continue
+            misses[d] = 0
+            if prompt_hash(t.prompt) not in exclude:
+                spare[d].append(t)
+        for i in pos:
+            if i in hit:
+                d = tasks[i].verifier_spec["difficulty"]
+                if spare[d]:
+                    out[i] = spare[d].pop(0)
+                    info["replaced"] += 1
+                else:
+                    info["kept"] += 1
+    return out, info
+
+
+def gate_ledger_dir(root: Path) -> Path:
+    """Default mode: one file per generation with the prompt hashes of the gates it drew."""
+    return Path(root) / "pipeline" / "gate_ledger"
+
+
+def _ledger_file(root: Path, gen: int) -> Path:
+    return gate_ledger_dir(root) / f"gen_{gen:04d}.json"
+
+
+def _read_ledger(root: Path, gen: int) -> list[dict]:
+    path = _ledger_file(root, gen)
+    return json.loads(path.read_text(encoding="utf-8"))["gates"] if path.is_file() else []
+
+
+def record_gate(root: Path, gen: int, seed: int, items_per_domain: int, tasks: Sequence[Task]) -> None:
+    """Enter a gate in the default-mode ledger (once per gate seed of a generation)."""
+    gates = [g for g in _read_ledger(root, gen) if g["gate_seed"] != seed]
+    gates.append({"gate_seed": seed, "items_per_domain": items_per_domain, "generator": GENERATOR_VERSION,
+                  "prompt_hashes": sorted({prompt_hash(t.prompt) for t in tasks})})
+    write_json_atomic(_ledger_file(root, gen), {"gen": gen, "gates": gates})
+
+
+def earlier_gate_prompts(rt: Runtime, gen: int, *, write: bool = True) -> set[str]:
+    """Default mode: prompt hashes of every gate of generations before `gen` in this run. A generation
+    evaluated before the ledger existed has no entry: its gate is redrawn from the seed its EVAL
+    recorded (without exclusions, as it was drawn then) and entered."""
+    out: set[str] = set()
+    for g in range(gen):
+        gates = _read_ledger(rt.root, g)
+        if not gates:
+            for inp, _ in stage_runs(rt, g, State.EVAL):
+                tasks = gate_tasks(int(inp["gate_seed"]), int(inp["items_per_domain"]))
+                if write:
+                    record_gate(rt.root, g, int(inp["gate_seed"]), int(inp["items_per_domain"]), tasks)
+                gates.append({"prompt_hashes": [prompt_hash(t.prompt) for t in tasks]})
+        for entry in gates:
+            out.update(entry["prompt_hashes"])
+    return out
+
+
+def box_earlier_gate_prompts(store: Any, lineage: str, gen: int) -> set[str]:
+    """Isolated mode: prompt hashes of the gates of the lineage's generations before `gen`, read from
+    the gate directories in the protected store (`gen_NNNN-<sha16>/items.jsonl`): the ledger is the
+    gate data itself."""
+    out: set[str] = set()
+    top = store.root / "gates" / lineage
+    for d in sorted(top.glob("gen_*")) if top.is_dir() else ():
+        m = re.match(r"gen_(\d+)-", d.name)
+        if m is None or int(m.group(1)) >= gen or not (d / "items.jsonl").is_file():
+            continue
+        out.update(prompt_hash(json.loads(line)["prompt"])
+                   for line in (d / "items.jsonl").read_text(encoding="utf-8").splitlines() if line.strip())
+    return out
+
+
+# ============================================================ configured benchmarks
+
+class BenchGateError(RuntimeError):
+    """A configured benchmark's gate role cannot be evaluated (data missing, no sandbox)."""
+
+
+@dataclass
+class BenchGatePlan:
+    """The gate-role items of the configured benchmarks that candidate, parent and ancestor answer."""
+    items: dict[str, list] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
+    seeds: list[int] = field(default_factory=list)
+    available_requests: int = 0
+
+    @property
+    def all_items(self) -> list:
+        return [it for name in self.items for it in self.items[name]]
+
+
+def bench_gate_plan(names: Sequence[str], *, gen: int, seeds_per_item: int, max_requests: int, n_models: int,
+                    root: str | None = None, sandbox_ok: bool | None = None) -> BenchGatePlan:
+    """The gate items of `names` (all configured benchmarks), thinned alike to fit `max_requests` (all
+    models together; the same stable subset every generation). A bundled benchmark that was never
+    fetched, or needs the sandbox where there is none, is skipped and named; for a user benchmark
+    that is an error (`BenchGateError`)."""
+    from rsi.eval.benchmarks import base, plugins, target
+
+    plan = BenchGatePlan(seeds=[derive_seed(gen, "EVAL", "bench", i) for i in range(seeds_per_item)])
+    for name in names:
+        user = plugins.is_user(name)
+        if plugins.get(name).uses_sandbox:
+            if sandbox_ok is None:
+                from rsi.verify.sandbox import sandbox_available
+
+                sandbox_ok = sandbox_available()
+            if not sandbox_ok:
+                if user:
+                    raise BenchGateError(f"benchmark {name!r} is scored in the sandbox, which is not available here")
+                plan.skipped[name] = "the sandbox is not available here"
+                continue
+        try:
+            items = target.gate_items(name, root)
+        except PermissionError as e:
+            raise NotImplementedError(
+                f"benchmark {name!r}: the evaluating process cannot read its data ({e}). A benchmark installed "
+                "with --private is readable by its owner only, and nothing copies it into the eval box's "
+                "protected store (scripts/eval_isolation.sh import-bench runs as the eval uid); install it "
+                "readable by the evaluator") from e
+        except FileNotFoundError as e:
+            if user:
+                raise BenchGateError(f"benchmark {name!r}: its data is missing ({e})") from e
+            plan.skipped[name] = "not fetched"
+            continue
+        except plugins.PluginError as e:
+            raise BenchGateError(str(e)) from e
+        if items:
+            plan.items[name] = items
+        else:
+            plan.skipped[name] = "no items in the gate role"
+    per_model = sum(it.n_attempts for it in plan.all_items) * len(plan.seeds)
+    plan.available_requests = per_model * n_models
+    if plan.available_requests > max_requests:
+        share = max_requests / plan.available_requests
+        for name in list(plan.items):
+            keep = base.stable_sample(plan.items[name], int(share * len(plan.items[name])), salt=BENCH_SALT)
+            if keep:
+                plan.items[name] = keep
+            else:
+                del plan.items[name]
+                plan.skipped[name] = "the request budget leaves no item for it"
+    return plan
+
+
+def _covers(results: list[ItemResult] | None, want: set[tuple[str, int]], ckpt: str) -> bool:
+    return (results is not None and len(results) == len(want)
+            and {(r.task_id, r.seed) for r in results} == want and all(r.ckpt == ckpt for r in results))
+
+
+async def bench_gate_run(solvers: dict[str, Any], ckpts: dict[str, str], plan: BenchGatePlan, config: Any, *,
+                         load: Callable[[str], list[ItemResult] | None],
+                         save: Callable[[str, list[ItemResult]], None], concurrency: int = 64,
+                         sandbox_workers: int = 8) -> dict[str, list[ItemResult]]:
+    """Every model of `solvers` on the plan's items with the plan's seeds, interleaved. A stored result
+    set is reused when it covers exactly the planned items and seeds for the same checkpoint;
+    a model with too many failed requests raises `BenchGateError` and nothing is kept for it."""
+    from rsi.eval.benchmarks import runner
+
+    items = plan.all_items
+    want = {(it.item_id, s) for it in items for s in plan.seeds}
+
+    async def side(label: str) -> list[ItemResult]:
+        done = load(label)
+        if _covers(done, want, ckpts[label]):
+            return done
+        res = await runner.evaluate_bench(solvers[label], items, config, plan.seeds, ckpts[label],
+                                          concurrency=concurrency, sandbox_workers=sandbox_workers)
+        n_failed = sum(r.failed for r in res)
+        if n_failed > MAX_FAILED_FRACTION * len(res):
+            raise BenchGateError(f"{n_failed} of {len(res)} benchmark gate requests of the {label} model failed, "
+                                 f"e.g. {next(r.error for r in res if r.failed)!r}; rerun to repeat them")
+        save(label, res)
+        return res
+
+    if not items:
+        return {label: [] for label in solvers}
+    got = await asyncio.gather(*[side(label) for label in solvers])
+    return dict(zip(solvers, got))
+
+
+def bench_bound_json(bound: Any) -> dict | None:
+    return None if bound is None else {"estimate": bound.estimate, "upper": bound.upper}
+
+
+def bench_decision_inputs(results: dict[str, list[ItemResult]], bench: dict[str, list[ItemResult]],
+                          plan: BenchGatePlan, promo: Any, *, main_by: str, bundled_bound: Any = None
+                          ) -> tuple[dict[str, list[ItemResult]], Any, dict]:
+    """(what `promote.decide` reads per model: the procedural gate results plus the `use: main` evidence,
+    the veto bound: the stricter of the configured benchmarks' and the bundled one, and the
+    aggregates for the report). `results` / `bench` are keyed by "cand", "parent" and, when the
+    best ancestor is another checkpoint, "ancestor"."""
+    from rsi.eval.benchmarks import target
+
+    pi = target.promotion_inputs(bench["cand"], bench["parent"], plan.all_items,
+                                 best_ancestor=bench.get("ancestor"), alpha=promo.alpha, n_boot=promo.n_boot,
+                                 seed=promo.boot_seed, by=main_by)
+    main = {"cand": pi.main_cand, "parent": pi.main_parent}
+    if "ancestor" in results:
+        main["ancestor"] = pi.main_ancestor or []
+    merged = {label: list(results[label]) + list(main.get(label, [])) for label in results}
+    bound = target.strictest(pi.public_bench, bundled_bound)
+    ev = pi.main
+    report = {
+        "items": {name: len(v) for name, v in sorted(plan.items.items())},
+        "skipped": dict(sorted(plan.skipped.items())), "seeds_per_item": len(plan.seeds),
+        "n_requests": sum(it.n_attempts for it in plan.all_items) * len(plan.seeds) * len(bench),
+        "available_requests": plan.available_requests,
+        "use": {u: target.names_for(u, list(plan.items)) for u in ("main", "veto", "report")},
+        "main": None if ev is None else {
+            "estimate": ev.estimate, "lower": ev.lower, "alpha": ev.alpha, "n_items": ev.n_items,
+            "n_clusters": ev.n_clusters, "by": main_by,
+            "per_domain": {d: {"estimate": b.estimate, "lower": b.lower} for d, b in sorted(ev.per_domain.items())}},
+        "veto": bench_bound_json(pi.public_bench), "public_bench": bench_bound_json(bound),
+        "aggregates": pi.report,
+    }
+    return merged, bound, report
+
+
+def bundled_veto_names(configured: Sequence[str], names: Sequence[str] | None) -> list[str] | None:
+    """The benchmarks of the bundled public veto (`eval.public_veto`). Without configured benchmarks:
+    `eval.public_veto.benchmarks` as before (None: every fetched one). With them: the bundled ones
+    among those (None: all bundled) whose `use` is veto and that are not configured - a configured
+    benchmark is evaluated with the others on its gate role."""
+    if not configured:
+        return None if names is None else list(names)
+    from rsi.eval.benchmarks import BUNDLED, target
+
+    pool = [n for n in (sorted(BUNDLED) if names is None else names) if n in BUNDLED and n not in configured]
+    return target.names_for("veto", pool)
+
+
+def benchmark_code(names: Sequence[str], plugin_refs: Sequence[str] = ()) -> dict[str, str]:
+    """sha256 of what the configured user benchmarks are made of, where this process reads them: the
+    manifest of an installed one (it holds the data's hash, checked on every load), the spec file
+    and data file of one read in place, the module of a Python plug-in. The eval box pins it beside
+    its evaluator code, so a changed benchmark needs an operator's --accept-code."""
+    import importlib.util
+
+    from rsi.eval.benchmarks import plugins
+    from rsi.eval.benchmarks.base import sha256_file
+
+    def module_file(ref: str) -> str | None:
+        if os.path.isfile(ref):
+            return ref
+        try:
+            found = importlib.util.find_spec(ref)
+        except (ImportError, ValueError):
+            return None
+        return found.origin if found is not None and found.origin and os.path.isfile(found.origin) else None
+
+    def digest(path: str | None) -> str:  # a missing file is reported by whoever reads it, not here
+        return sha256_file(path) if path is not None and os.path.isfile(path) else f"missing:{path}"
+
+    out: dict[str, str] = {}
+    for ref in plugin_refs:
+        out[f"plugin:{ref}"] = digest(module_file(ref))
+    for name in names:
+        if not plugins.is_user(name):
+            continue
+        reg = plugins.registered(name)
+        if reg.spec is not None and reg.frozen_roles:
+            out[f"{name}:manifest"] = digest(os.path.join(reg.source, plugins.MANIFEST))
+        elif reg.spec is not None:
+            out[f"{name}:spec"] = digest(reg.source)
+            out[f"{name}:data"] = digest(plugins.data_path(reg.spec, reg.source))
+        else:
+            out[f"{name}:module"] = digest(module_file(reg.source))
+    return dict(sorted(out.items()))
+
+
 class Evaluate:
     def __init__(self, rt: Runtime):
         self.rt = rt
@@ -123,9 +495,12 @@ class Evaluate:
         if isolation_enabled(rt.config):
             return BoxEvaluate(rt)(ctx, inp)
         try:
-            tasks = gate_tasks(inp.gate_seed, inp.items_per_domain)
+            exclude = earlier_gate_prompts(rt, ctx.gen, write=not ctx.replay)
+            tasks, overlap = fresh_gate(inp.gate_seed, inp.items_per_domain, exclude)
         except RuntimeError as e:
             raise StageFailure(f"gate generation failed: {e}") from e
+        if not ctx.replay:  # entered before anything is evaluated: a gate that was drawn is used
+            record_gate(rt.root, ctx.gen, inp.gate_seed, inp.items_per_domain, tasks)
         models = [("cand", inp.ckpt_id), ("parent", inp.parent_ckpt)]
         if inp.best_ancestor_ckpt is not None:
             models.append(("ancestor", inp.best_ancestor_ckpt))
@@ -133,6 +508,39 @@ class Evaluate:
         chunks = [tasks[i:i + CHUNK_TASKS] for i in range(0, len(tasks), CHUNK_TASKS)]
         cache = ctx.work_dir / "eval"
         cache.mkdir(parents=True, exist_ok=True)
+        bplan = None
+        if rt.benchmark_names:
+            bg = rt.config.benchmark_eval.gate
+            try:
+                bplan = bench_gate_plan(rt.benchmark_names, gen=ctx.gen,
+                                        seeds_per_item=bg.seeds_per_item or rt.config.gate.seeds_per_item,
+                                        max_requests=bg.max_requests, n_models=len(models))
+            except BenchGateError as e:
+                raise StageFailure(f"the configured benchmarks cannot be evaluated: {e}") from e
+
+        def bench_load(label: str) -> list[ItemResult] | None:
+            path = cache / f"bench-{label}.jsonl"
+            return load_results(path.read_bytes()) if path.is_file() else None
+
+        def bench_done(label: str, ckpt: str) -> bool:
+            want = {(it.item_id, s) for it in bplan.all_items for s in bplan.seeds}
+            return not want or _covers(bench_load(label), want, ckpt)
+
+        async def bench_main(group: list[tuple[str, str]]) -> dict[str, list[ItemResult]]:
+            clients = {label: RecordingClient(rt, ctx, rt.client_factory(rt.model_name(ckpt)), store=False)
+                       for label, ckpt in group}
+            try:
+                return await bench_gate_run(
+                    clients, dict(group), bplan, inp.inference, load=bench_load,
+                    save=lambda label, res: _write(cache / f"bench-{label}.jsonl", dump_results(res)),
+                    concurrency=min(rt.max_concurrency, 64), sandbox_workers=rt.verify_concurrency)
+            except BenchGateError as e:
+                for c in clients.values():
+                    c.raise_if_exceeded()
+                raise StageFailure(str(e)) from e
+            finally:
+                for c in clients.values():
+                    await c.aclose()
 
         # Passes: every model at once when their adapters fit on a replica together.
         adapters = {rt.lineage.checkpoint(ckpt).adapter_hash for _, ckpt in models} - {None}
@@ -169,19 +577,36 @@ class Evaluate:
             return out
 
         results: dict[str, list[ItemResult]] = {}
+        bench: dict[str, list[ItemResult]] = {}
         for group in passes:
             def missing(label: str) -> bool:
                 return any(not (cache / f"{label}-{k:05d}.jsonl").is_file() for k in range(len(chunks)))
 
-            if any(missing(label) for label, _ in group):  # a finished pass needs no server
+            # a finished pass needs no server
+            if any(missing(label) or (bplan is not None and not bench_done(label, ckpt)) for label, ckpt in group):
                 rt.ensure_served([ckpt for _, ckpt in group])
             results |= asyncio.run(main(group))
-        refs = {label: rt.put_blob(ctx, f"results-{label}.jsonl", dump_results(res))
-                for label, res in results.items()}
-        public, public_ref = None, None
+            if bplan is not None:
+                bench |= asyncio.run(bench_main(group))
+        public, public_ref, bundled = None, None, None
         ecfg = _eval_cfg(rt.config)
         if ecfg is not None and ecfg.public_veto.enabled:
-            public, public_ref = self._public_veto(ctx, inp, cache, ecfg.public_veto)
+            public, bundled = self._public_veto(ctx, inp, cache, ecfg.public_veto)
+            if bplan is None and bundled is not None:
+                public_ref = rt.put_json(ctx, "public_bench.json", bundled)
+        merged, bench_report = results, None
+        if bplan is not None:
+            from rsi.eval.promote import PublicBenchBound
+            from rsi.orchestrator.config import PromotionPointer
+
+            promo = PromotionPointer(config=rt.config.promotion.config).resolve()
+            merged, bound, bench_report = bench_decision_inputs(
+                results, bench, bplan, promo, main_by=rt.config.benchmark_eval.gate.main_by,
+                bundled_bound=None if bundled is None else PublicBenchBound(**bundled))
+            if bound is not None:
+                public_ref = rt.put_json(ctx, "public_bench.json", bench_bound_json(bound))
+        refs = {label: rt.put_blob(ctx, f"results-{label}.jsonl", dump_results(res))
+                for label, res in merged.items()}
         report = {
             "gen": ctx.gen, "split": SPLIT, "gate_seed": inp.gate_seed, "inference_seeds": seeds,
             "inference": inp.inference.model_dump(mode="json"), "n_tasks": len(tasks),
@@ -190,20 +615,32 @@ class Evaluate:
                                **summarize(results[label])} for label, ckpt in models},
             "public_bench": public,
         }
+        if bench_report is not None:
+            report["benchmarks"] = bench_report
+        if overlap["excluded"]:
+            report["gate_overlap"] = {k: overlap[k] for k in ("excluded", "replaced", "kept")}
+        if ctx.track == Track.b:  # imported here: Track A never touches it
+            from rsi.pipeline import trackb
+
+            report["track_b"] = trackb.eval_teacher_passes(rt, ctx, inp, tasks, cand_results_ref=refs["cand"])
         return EvalOutput(report_ref=rt.put_json(ctx, "report.json", report), cand_results_ref=refs["cand"],
                           parent_results_ref=refs["parent"], ancestor_results_ref=refs.get("ancestor"),
                           public_bench_ref=public_ref, n_items=len(tasks))
 
-    def _public_veto(self, ctx: StageContext, inp: EvalInput, cache: Path, pv: Any) -> tuple[dict, str | None]:
+    def _public_veto(self, ctx: StageContext, inp: EvalInput, cache: Path, pv: Any) -> tuple[dict, dict | None]:
         """Candidate and best ancestor on the public gate halves (default mode: in this container).
-        Returns (aggregates for the report, ref of the bound or None)."""
+        Returns (aggregates for the report, the bound's JSON or None)."""
         from rsi.eval import public_veto
         from rsi.orchestrator.config import PromotionPointer
 
         rt = self.rt
         anc_ckpt = inp.best_ancestor_ckpt or inp.parent_ckpt
+        names = bundled_veto_names(rt.benchmark_names, pv.benchmarks)
+        if names is not None and not names:
+            return {"bound": None, "reason": "no bundled benchmark is left for the public veto: the configured "
+                    "benchmarks are evaluated on their gate roles", "items": {}, "skipped": {}}, None
         try:
-            plan = public_veto.plan(None, names=pv.benchmarks, seeds_per_item=pv.seeds_per_item,
+            plan = public_veto.plan(None, names=names, seeds_per_item=pv.seeds_per_item,
                                     max_requests=pv.max_requests)
         except ImportError as e:
             raise StageFailure(f"the public veto is enabled but the benchmark adapters cannot be imported: {e}") \
@@ -236,8 +673,7 @@ class Evaluate:
         if plan.all_items and not all((cache / f"public-{label}.jsonl").is_file() for label in ("cand", "ancestor")):
             rt.ensure_served([inp.ckpt_id, anc_ckpt])
         outcome = asyncio.run(main())
-        bound = outcome.bound_json()
-        return outcome.public(), None if bound is None else rt.put_json(ctx, "public_bench.json", bound)
+        return outcome.public(), outcome.bound_json()
 
 
 # ============================================================== isolated mode
@@ -333,6 +769,18 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
     code = store.pin("evaluator_code", iso.evaluator_code(), accept_change=accept_code)
     cfg = iso.config_from_pin(pinned)
     base_model = cfg.base_model
+    broot = bench_root or iso.bench_root_for_box(store)
+    bench_names: tuple[str, ...] = ()
+    if cfg.benchmarks or cfg.benchmark_plugins:  # registered from the PINNED configuration, read where the box reads
+        from rsi.orchestrator.config import ConfigError
+        from rsi.pipeline.runtime import load_benchmarks
+
+        try:
+            bench_names = load_benchmarks(cfg, broot)
+        except ConfigError as e:
+            raise iso.IsolationError(str(e)) from e
+        store.pin(f"benchmark_code/{lineage}", benchmark_code(bench_names, cfg.benchmark_plugins),
+                  accept_change=accept_code)
     if spec is None:
         ad = cfg.eval.adapter
         spec = AdapterSpec(rank=ad.rank, lora_alpha=ad.lora_alpha, max_bytes=ad.max_bytes)
@@ -362,9 +810,20 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
 
     gate = iso.claim_gate(store, lineage=lineage, gen=gen, adapter=cand, allow_new_candidate=allow_new_candidate)
     gdir = store.dir("gates", lineage, f"gen_{gen:04d}-{cand.sha256[:16]}")
-    tasks = gate_tasks(gate.seed, cfg.gate.items_per_domain)
-    if not (gdir / "items.jsonl").is_file():
-        store.write_bytes(gdir / "items.jsonl", "".join(t.model_dump_json() + "\n" for t in tasks).encode())
+    items_file, overlap_file = gdir / "items.jsonl", gdir / "gate_overlap.json"
+    if items_file.is_file():  # a resumed gate: exactly the items it was drawn with
+        tasks = [Task.model_validate_json(line) for line in items_file.read_text(encoding="utf-8").splitlines()
+                 if line.strip()]
+        overlap = json.loads(overlap_file.read_text()) if overlap_file.is_file() else {"excluded": 0}
+    else:
+        try:
+            tasks, overlap = fresh_gate(gate.seed, cfg.gate.items_per_domain,
+                                        box_earlier_gate_prompts(store, lineage, gen))
+        except RuntimeError as e:
+            raise iso.IsolationError(f"gate generation failed: {e}") from e
+        if overlap["excluded"]:
+            store.write_json(overlap_file, overlap)
+        store.write_bytes(items_file, "".join(t.model_dump_json() + "\n" for t in tasks).encode())
     # what earlier (interrupted) runs of this gate spent counts against the budget and is in the report
     budget = iso.BoxBudget.resume(store, gdir / "usage.json", tokens=request.get("budget", {}).get("tokens"),
                                   gpu_s=request.get("budget", {}).get("gpu_s"))
@@ -392,18 +851,67 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
     labels = [label for label, _ in entries]
     n_adapters = len({a.sha256 for a in admitted.values()})
     passes = [labels] if n_adapters <= serving.max_loras else [labels[:2], labels[2:]]
+    bplan = None
+    if bench_names:  # the configured benchmarks' gate roles: items, outputs and results stay in the store
+        bg = cfg.benchmark_eval.gate
+        try:
+            bplan = bench_gate_plan(bench_names, gen=gen, seeds_per_item=bg.seeds_per_item or cfg.gate.seeds_per_item,
+                                    max_requests=bg.max_requests, n_models=len(labels), root=broot,
+                                    sandbox_ok=sandbox_ok)
+        except BenchGateError as e:
+            raise iso.IsolationError(f"the configured benchmarks cannot be evaluated: {e}") from e
+        bdir = store.dir("gates", lineage, gdir.name, "benchmarks")
+
+    def bench_load(label: str) -> list[ItemResult] | None:
+        path = bdir / f"{label}.jsonl"
+        return iso.load_results(path.read_bytes()) if path.is_file() else None
+
+    def bench_done(label: str) -> bool:
+        want = {(it.item_id, s) for it in bplan.all_items for s in bplan.seeds}
+        return not want or _covers(bench_load(label), want, ckpts[label])
+
+    async def bench_pass(group: list[str]) -> dict[str, list[ItemResult]]:
+        solvers = {label: iso.RecordingSolver(client_factory(names[label]), budget) for label in group}
+
+        def save(label: str, res: list[ItemResult]) -> None:
+            store.write_bytes(bdir / f"attempts-{label}.jsonl",
+                              "".join(json.dumps(a, sort_keys=True, ensure_ascii=False) + "\n"
+                                      for a in solvers[label].drain()).encode())
+            store.write_bytes(bdir / f"{label}.jsonl", iso.dump_results(res))
+
+        try:
+            return await bench_gate_run(solvers, {x: ckpts[x] for x in group}, bplan, inference, load=bench_load,
+                                        save=save, concurrency=min(concurrency, 64))
+        except BenchGateError as e:
+            for s in solvers.values():
+                s.raise_if_exceeded()
+            raise iso.GateIncomplete(str(e)) from e
+        finally:
+            save_usage()
+            for s in solvers.values():
+                await s.aclose()
+
     results: dict[str, list[ItemResult]] = {}
-    veto = None
+    bench: dict[str, list[ItemResult]] = {}
+    veto, public_note = None, None
     try:
         for group in passes:
-            if not iso.chunks_done(gdir, group, len(tasks), CHUNK_TASKS):  # a finished pass needs no server
+            # a finished pass needs no server
+            if not iso.chunks_done(gdir, group, len(tasks), CHUNK_TASKS) or (
+                    bplan is not None and not all(bench_done(x) for x in group)):
                 serve(group)
             results |= asyncio.run(gate_pass(group))
+            if bplan is not None:
+                bench |= asyncio.run(bench_pass(group))
 
         pv = cfg.eval.public_veto
-        if pv.enabled:
+        veto_names = bundled_veto_names(bench_names, pv.benchmarks)
+        if pv.enabled and veto_names is not None and not veto_names:
+            public_note = {"bound": None, "reason": "no bundled benchmark is left for the public veto: the configured "
+                           "benchmarks are evaluated on their gate roles", "items": {}, "skipped": {}}
+        elif pv.enabled:
             anc_label = "ancestor" if "ancestor" in ckpts else "parent"
-            plan = public_veto.plan(bench_root or iso.bench_root_for_box(store), names=pv.benchmarks,
+            plan = public_veto.plan(broot, names=veto_names,
                                     seeds_per_item=pv.seeds_per_item, max_requests=pv.max_requests,
                                     sandbox_ok=sandbox_ok)
             pdir = store.dir("gates", lineage, gdir.name, "public")
@@ -440,8 +948,13 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
     for a in admitted.values():  # what was served is still what was checked
         verify(a.dir, a.sha256, spec, base_model)
 
-    decision = decide(results["cand"], results["parent"], best_ancestor=results.get("ancestor"),
-                      public_bench=None if veto is None else veto.bound, config=promo)
+    merged, bound, bench_report = results, None if veto is None else veto.bound, None
+    if bplan is not None:
+        merged, bound, bench_report = bench_decision_inputs(results, bench, bplan, promo,
+                                                            main_by=cfg.benchmark_eval.gate.main_by,
+                                                            bundled_bound=bound)
+    decision = decide(merged["cand"], merged["parent"], best_ancestor=merged.get("ancestor"),
+                      public_bench=bound, config=promo)
 
     # Ability scale (PLAN L1 / L2a): difficulties are fitted once, on the base model's gate results.
     table_file = store.path("ability", lineage, "gate-difficulty.json")
@@ -462,8 +975,8 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
         except ValueError as e:  # e.g. no gate template overlaps the fitted cells
             scale = {"error": str(e)}
 
-    def digest(label: str) -> str:
-        return hashlib.sha256(iso.dump_results(results[label])).hexdigest()
+    def digest(label: str) -> str:  # of what the decision read
+        return hashlib.sha256(iso.dump_results(merged[label])).hexdigest()
 
     report = {
         "v": 1, "kind": "gate", "lineage": lineage, "gen": gen, "split": SPLIT, "generator": GENERATOR_VERSION,
@@ -473,7 +986,7 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
         "models": {label: {"ckpt": ckpts[label], "model": names[label],
                            "adapter_sha256": admitted[label].sha256 if label in admitted else None,
                            "results_sha256": digest(label), **iso.rates(results[label])} for label in labels},
-        "public_bench": None if veto is None else veto.public(),
+        "public_bench": public_note if veto is None else veto.public(),
         "ability": scale,
         "promotion_config": pinned["promotion"]["config"],
         "decision": json.loads(json.dumps(dataclasses.asdict(decision))),
@@ -481,6 +994,10 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
         "pins": {"config": hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest(),
                  "evaluator_code": hashlib.sha256(json.dumps(code, sort_keys=True).encode()).hexdigest()},
     }
+    if bench_report is not None:  # aggregates only; per-item results stay in <gate>/benchmarks/
+        report["benchmarks"] = bench_report
+    if overlap.get("excluded"):
+        report["gate_overlap"] = {k: overlap[k] for k in ("excluded", "replaced", "kept")}
     store.write_json(gdir / "record.json", {"report": report, "request": request})
     store.export(report_name(lineage, gen), report)
     return report
@@ -553,7 +1070,10 @@ class BoxEvaluate:
                                "copy until an operator accepts the new one (scripts/eval_isolation.sh).")
         ctx.budget.charge(tokens=int(rep["usage"]["tokens"]), gpu_s=float(rep["usage"]["gpu_s"]))
         refs = {label: rt.put_blob(ctx, f"sealed-{label}.json", _blob(_pointer(rep, label))) for label in models}
-        bound = (rep.get("public_bench") or {}).get("bound")
+        if "benchmarks" in rep:  # the veto the box's decision read: configured benchmarks and bundled, the stricter
+            bound = rep["benchmarks"].get("public_bench")
+        else:
+            bound = (rep.get("public_bench") or {}).get("bound")
         return EvalOutput(
             report_ref=rt.put_blob(ctx, "report.json", _blob(rep)), cand_results_ref=refs["cand"],
             parent_results_ref=refs["parent"], ancestor_results_ref=refs.get("ancestor"),
