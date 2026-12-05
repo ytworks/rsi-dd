@@ -11,7 +11,7 @@ import sys
 import pytest
 import yaml
 
-from rsi.eval.benchmarks import BENCHMARKS, BUNDLED, BenchItem, Benchmark, Score, plugins, register, unregister
+from rsi.eval.benchmarks import BENCHMARKS, BUNDLED, BenchItem, Benchmark, Score, dedup, plugins, register, unregister
 from rsi.eval.benchmarks.base import select_half
 from rsi.eval.benchmarks.formats import FormatError
 from rsi.eval.benchmarks.plugins import PluginError
@@ -355,7 +355,13 @@ def test_install_writes_data_spec_manifest_and_hashed_index(tmp_path):
     assert man["near_index"] == {"path": "user_index/mine.idx", "sha256": plugins.sha256_file(index), "documents": 40}
     assert b"Invented exercise" not in index.read_bytes() and stat.S_IMODE(index.stat().st_mode) == 0o644
     side = json.loads((root / "user_index" / "mine.json").read_text())
-    assert side == {"name": "mine", "canary": "mine-canary-7f3a9c21"}
+    # the canary as keyed hashes only: no text of it the training side could read
+    assert set(side) == {"name", "canary_hashes"} and len(side["canary_hashes"]) == 1
+    assert "mine-canary-7f3a9c21" not in (root / "user_index" / "mine.json").read_text()
+    sealed = dedup.CanarySet(dedup.filter_key(root / "user_index"))
+    for entry in side["canary_hashes"]:
+        sealed.add_entry(entry)
+    assert sealed.found_in("text with mine-canary-7f3a9c21 inside") and not sealed.found_in("other text")
     assert plugins.list_installed(root) == ["mine"] and plugins.list_installed(tmp_path / "empty") == []
 
 

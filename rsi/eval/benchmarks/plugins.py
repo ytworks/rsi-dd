@@ -628,9 +628,9 @@ def install(spec: BenchSpec, data: str | os.PathLike[str], root: str | os.PathLi
 
     Written: ``items.jsonl`` (the data file, byte for byte), ``spec.json``, ``manifest.json``
     (sha256 of both, counts per role and category, the frozen roles) and, outside the
-    directory, ``<bench root>/user_index/<name>.idx`` (+ ``<name>.json`` with the canary): the
-    hashed near-duplicate index that the training side reads to filter its own tasks, and
-    which holds no text.
+    directory, ``<bench root>/user_index/<name>.idx`` (+ ``<name>.json`` with the canary as keyed
+    hashes, ``canary_hashes``): the hashed near-duplicate index that the training side reads to
+    filter its own tasks, and which holds no text.
 
     An installed benchmark is replaced only with ``update``, and only if that moves no item to
     another role: the roles must be the installed ones, and an item that stays must keep its
@@ -664,8 +664,13 @@ def install(spec: BenchSpec, data: str | os.PathLike[str], root: str | os.PathLi
         os.makedirs(os.path.dirname(idx_path), exist_ok=True)
         near_index(items, spec.index_by_cluster).save(idx_path)
         os.chmod(idx_path, 0o644)
+        # the canary as keyed hashes under the index directory's key (no text the training side could read)
+        sealed = dedup.CanarySet(dedup.filter_key(os.path.dirname(os.path.abspath(idx_path)), create=True))
+        if spec.canary:
+            sealed.add(spec.canary)
         _write(index_meta_path(spec.name, top),
-               (json.dumps({"name": spec.name, "canary": spec.canary}, sort_keys=True) + "\n").encode(), 0o644)
+               (json.dumps({"name": spec.name, "canary_hashes": sealed.entries()}, sort_keys=True) + "\n").encode(),
+               0o644)
         manifest = {
             "name": spec.name, "status": "installed", "format": spec.format, "use": spec.use,
             "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "private": private,

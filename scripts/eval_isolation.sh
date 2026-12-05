@@ -40,6 +40,17 @@
 #       status: what the store holds (counts). audit: the gate ledger of a generation with its
 #       commitment checked. import-bench: copy the fetched public benchmarks into the store.
 #
+#   scripts/eval_isolation.sh import-domain ID|PATH [--config PATH] [--force]
+#       Import a target domain (docs/DOMAINS.md): the dev container writes the training side under
+#       the shared data root (/data/domains/<id>/<version>) and pipes the evaluation package (gate,
+#       sealed) straight into the box (`rsi domain import ID --to-box | python -m rsi.eval.isolation
+#       import-domain`); the package is never written outside the protected store.
+#
+#   scripts/eval_isolation.sh import-private NAME
+#       A user benchmark installed with `scripts/add_benchmark.py --private` (readable by its owner
+#       only): this host user tars <data root>/bench/user/NAME/{items.jsonl,spec.json,manifest.json}
+#       into the box's own copy (python -m rsi.eval.isolation import-private --name NAME).
+#
 #   scripts/eval_isolation.sh probe
 #       Red-team check: tries to list / read / write the protected store from the dev container and
 #       from the training image. Exit 0 iff every attempt is denied.
@@ -101,7 +112,7 @@ while [[ $# -gt 0 ]]; do
 done
 run() { if [[ $DRY -eq 1 ]]; then { printf 'DRY:'; printf ' %q' "$@"; printf '\n'; } >&2; else "$@"; fi; }
 need_run() { [[ "$RUN" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--run NAME (or --lineage NAME) is required"; }
-need_home() { [[ -d "$DATA_ROOT/evalbox/private" ]] || die "no eval home under $DATA_ROOT: run scripts/eval_isolation.sh init"; }
+need_home() { [[ $DRY -eq 1 || -d "$DATA_ROOT/evalbox/private" ]] || die "no eval home under $DATA_ROOT: run scripts/eval_isolation.sh init"; }
 
 BOX=("${COMPOSE[@]}" --profile evalbox run --rm -T)
 for v in RSI_MAX_LORAS RSI_MAX_CONCURRENCY; do
@@ -176,6 +187,34 @@ case "$CMD" in
     ;;
 
   import-bench) box python -m rsi.eval.isolation import-bench ${REST[@]+"${REST[@]}"} ;;
+
+  import-domain)
+    [[ ${#REST[@]} -ge 1 ]] || die "import-domain needs the domain id or profile path"
+    need_home
+    DOMAIN_ARGS=("${REST[@]}")
+    DEV_ONE=("${COMPOSE[@]}" --profile dev run --rm -T dev python -m rsi.cli domain import "${DOMAIN_ARGS[@]}" \
+             ${CONFIG:+--config "$CONFIG"} --to-box)
+    BOX_ONE=("${BOX[@]}" evalbox python -m rsi.eval.isolation import-domain)
+    if [[ $DRY -eq 1 ]]; then
+      { printf 'DRY:'; printf ' %q' "${DEV_ONE[@]}"; printf ' |'; printf ' %q' "${BOX_ONE[@]}"; printf '\n'; } >&2
+    else
+      "${DEV_ONE[@]}" | "${BOX_ONE[@]}"
+    fi
+    ;;
+
+  import-private)
+    [[ ${#REST[@]} -eq 1 && "${REST[0]}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "import-private needs one benchmark NAME"
+    need_home
+    src="$DATA_ROOT/bench/user/${REST[0]}"
+    [[ $DRY -eq 1 || -f "$src/manifest.json" ]] || die "no installed benchmark ${REST[0]} under $DATA_ROOT/bench/user"
+    BOX_ONE=("${BOX[@]}" evalbox python -m rsi.eval.isolation import-private --name "${REST[0]}")
+    if [[ $DRY -eq 1 ]]; then
+      { printf 'DRY: tar -C %q -cf - items.jsonl spec.json manifest.json |' "$src"; printf ' %q' "${BOX_ONE[@]}"
+        printf '\n'; } >&2
+    else
+      tar -C "$src" -cf - items.jsonl spec.json manifest.json | "${BOX_ONE[@]}"
+    fi
+    ;;
 
   replicas)
     run "${COMPOSE[@]}" --profile dev run --rm -T dev python -m rsi.serve.identity ${REST[@]+"${REST[@]}"}

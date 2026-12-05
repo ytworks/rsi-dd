@@ -225,3 +225,25 @@ def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_targe
     assert table["target_suite"] == cmp.DOMAIN
     assert table["rows"]["a-s0"]["target_accuracy"] == 1.0 and table["rows"][cmp.BASE_LABEL]["target_accuracy"] == 0.0
     assert "general_accuracy" in table["rows"]["a-s0"]
+
+
+def test_the_host_script_pipes_a_domain_package_and_a_private_benchmark_into_the_box():
+    import subprocess
+
+    env = {"PATH": "/usr/bin:/bin", "RSI_EVAL_UID": "64020", "HOME": "/tmp", "RSI_DATA_ROOT": "/srv/rsi"}
+    r = subprocess.run(["bash", "scripts/eval_isolation.sh", "import-domain", "ja_procedures", "--dry-run"],
+                       check=False, cwd=REPO, capture_output=True, text=True, timeout=60, env=env)
+    dry = [x for x in r.stderr.splitlines() if x.startswith("DRY:")]
+    assert r.returncode == 0 and len(dry) == 1, r.stderr
+    assert "dev python -m rsi.cli domain import ja_procedures --to-box |" in dry[0]
+    assert dry[0].endswith("evalbox python -m rsi.eval.isolation import-domain")
+    r = subprocess.run(["bash", "scripts/eval_isolation.sh", "import-private", "mine", "--dry-run"],
+                       check=False, cwd=REPO, capture_output=True, text=True, timeout=60, env=env)
+    dry = [x for x in r.stderr.splitlines() if x.startswith("DRY:")]
+    assert r.returncode == 0 and dry == [
+        "DRY: tar -C /srv/rsi/bench/user/mine -cf - items.jsonl spec.json manifest.json | docker compose --env-file "
+        + (".env" if (REPO / ".env").is_file() else ".env.example") + " -f docker/compose.yaml --profile evalbox run "
+        "--rm -T evalbox python -m rsi.eval.isolation import-private --name mine"], r.stderr
+    bad = subprocess.run(["bash", "scripts/eval_isolation.sh", "import-private", "../x", "--dry-run"], check=False,
+                         cwd=REPO, capture_output=True, text=True, timeout=60, env=env)
+    assert bad.returncode == 64
