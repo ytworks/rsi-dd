@@ -211,6 +211,17 @@ def test_collect_lines_reads_the_run_ledgers(tmp_path):
     assert set(r["day"]) >= {"2025-12-05", "2025-12-06"} and r["experiment"] == {"E3": {"gpu_s": 17.0, "tokens": 0}}
 
 
+def test_verified_tokens_are_read_from_every_trainer_call(tmp_path):
+    # the metered trainer calls write kind sft / opsd / ... (rsi.pipeline.metered), never "train"; the COST
+    # experiment's report showed 0 verified tokens for every arm before this was read
+    root = tmp_path / "data"
+    spend(root, "E3-sft-s0", 160.0, detail={"kind": "sft", "outcome": "ok", "train_tokens": 4000})
+    spend(root, "E3-sft-s0", 90.0, detail={"kind": "opsd", "outcome": "overrun", "train_tokens": 500})
+    spend(root, "E3-sft-s0", 60.0, detail={"kind": "sft", "outcome": "error", "train_tokens": 999})
+    spend(root, "E3-sft-s0", 5.0, state="EVAL", detail={"kind": "eval", "outcome": "ok"})
+    assert L.verified_train_tokens(root, "E3-sft-s0") == 4500
+
+
 def test_efficiency_measures():
     m = L.efficiency(gpu_s=7200.0, gain_pp=3.0, verified_tokens=1_000_000,
                      curve=[(3600.0, 0.40), (7200.0, 0.52), (10800.0, 0.55)], target=0.5)

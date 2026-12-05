@@ -685,14 +685,15 @@ def efficiency(*, gpu_s: float, gain_pp: float | None = None, verified_tokens: f
 
 def verified_train_tokens(data_root: Path, run: str) -> int:
     """Tokens that entered the training loss (the trainers' `label_tokens` / `tokens`), from the ledger
-    lines of the run's training jobs."""
+    lines of the run's training jobs: every settled trainer call (`rsi.pipeline.metered`, kind sft / srt /
+    opsd / grpo / dapt / ...) that carries `train_tokens`."""
     total = 0
     base = Path(data_root) / "pipeline"
     for root in [base / run, *sorted(base.glob(f"{run}.meta-g*"))]:
         for f in _ledger_files(root):
             for line in BudgetLedger(f).entries():
                 d = line.get("d") or {}
-                if d.get("kind") == "train" and d.get("outcome") in ("ok", "overrun"):
+                if "train_tokens" in d and d.get("outcome") in ("ok", "overrun"):
                     total += int(d.get("train_tokens") or 0)
     return total
 
