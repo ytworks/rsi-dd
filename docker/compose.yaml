@@ -109,6 +109,9 @@ services:
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
     working_dir: /workspace
     network_mode: host
+    # PID 1 を tini にして、サンドボックス（bubblewrap）の終了したプロセスを回収させる。
+    # 無いとテスト一式の1回で約1万のゾンビプロセスが残る。
+    init: true
     # rsi/verify/sandbox.py は bubblewrap で非特権ユーザー名前空間を作る。Docker 既定の
     # seccomp は unshare(CLONE_NEWUSER) を、docker-default の AppArmor は mount を拒否する
     # ため両方を外す（コンテナは非 root・追加 capability なしのまま）。
