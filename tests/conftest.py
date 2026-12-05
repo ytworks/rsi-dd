@@ -43,6 +43,8 @@ def _no_real_stores(monkeypatch, tmp_path_factory):
     base = tmp_path_factory.getbasetemp()
     monkeypatch.setenv("RSI_BENCH_ROOT", str(base / "no-bench-root"))
     monkeypatch.setenv("RSI_EVAL_HOME", str(base / "no-eval-home"))
+    # the replicas' shared GPU clocks (rsi/serve/meter.py) of a test's clients: not the real data root's
+    monkeypatch.setenv("RSI_REPLICA_METER_DIR", str(tmp_path_factory.mktemp("replica-meter")))
 
 
 # ------------------------------------------------------------------ parallel runs

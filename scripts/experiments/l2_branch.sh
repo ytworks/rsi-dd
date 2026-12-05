@@ -24,11 +24,16 @@
 #   random   <run>.l2c-g<G>-s<S>-random    a random-search strategy (uniform over the whitelist,
 #            seeded by g) on top of the generation-0 strategy
 #
-# The three trained models answer the same items. Before anything starts, the planned branch
-# points and seeds are recorded (<run>/l2/l2c/plan.json). E9 succeeds when evolved - gen0 has a
-# positive lower bound at every planned branch point and evolved beats random over them together
-# (rsi.eval.l2.branch_points); while any planned branch point lacks a seed of any arm the judgement
-# is `incomplete`.
+# The three trained models and M_g itself (`start`, the model all three started from) answer the
+# same items. Before anything starts, the planned branch points and seeds are recorded
+# (<run>/l2/l2c/plan.json). E9 succeeds when evolved - gen0 has a positive lower bound at every
+# planned branch point and evolved beats random over them together (rsi.eval.l2.branch_points);
+# while any planned branch point lacks a seed of any arm the judgement is `incomplete`. The report
+# also has, per branch point and arm, the improvement over M_g on these target-domain items
+# (`improvement_over_start`) and the GPU time the arm actually consumed (`gpu`: the sub-run's budget
+# ledgers; the evolved arm with META's trials of generation g-1 added), and the improvement per
+# GPU-hour. In an isolated run (the formal E9) the items are drawn and scored only in the eval box,
+# after every sub-run is trained (scripts/experiments/l2_common.sh, l2_report).
 #
 # Usage: scripts/experiments/l2_branch.sh --run NAME [--gens "1 2 3 4 5 6"] [--seeds 2] [options]
 set -euo pipefail
@@ -66,5 +71,7 @@ for g in $GENS; do
       fi
     done
   done
+  # M_g itself on the same items: what every strategy improved on (the sub-runs' current checkpoint is M_g)
+  l2_eval "$RUN.l2c-g$g-s0-gen0" "$g" "$L2_DIR/l2c/g$g" start=current
 done
-l2_report
+l2_report l2c

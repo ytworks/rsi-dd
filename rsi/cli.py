@@ -7,6 +7,8 @@
     rsi rollback --reason TEXT          return to the previously promoted checkpoint
     rsi next [--json]                   what the lineage needs next (scripts/run_lineage.sh asks this)
     rsi experiment ID [--arm NAME]      the commands that launch an experiment of configs/experiments
+    rsi experiment-ledger ID ACTION     the experiment's GPU ledger: open, begin / end ENTRY, report
+    rsi domain check|show|import ID     a domain profile: check it, show it, import its data (docs/DOMAINS.md)
 
 Exit status of run / resume: 0 the generation is promoted, rejected or paused; 2 it needs
 attention; 3 its META planned strategy trials that must be run on the host first
@@ -75,6 +77,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--arm", default=None, help="one arm (default: every arm today's pipeline can run)")
     sp.add_argument("--seeds", type=int, default=None, help="training seeds per arm (default: the experiment's)")
     sp.add_argument("--list", action="store_true", help="describe the experiment and its arms instead")
+    sp.add_argument("--entries", action="store_true",
+                    help="prefix every command with its entry of the experiment's GPU ledger (rsi.orchestrator.ledger; "
+                         "'-' for a check), as scripts/run_experiment.sh reads the plan")
     sp.add_argument("--common-eval", action="store_true",
                     help="only the command of the common evaluation of the arms (rsi.eval.compare)")
     return p
@@ -101,6 +106,14 @@ def _run(app: _App, args) -> int:
     if args.cmd == "resume" and read_manifest(app.root, args.gen) is None:
         print(f"generation {args.gen} was never started; use `rsi run --gen {args.gen}`", file=sys.stderr)
         return EXIT_ERROR
+    if app.config.domain is not None:  # before anything runs: the domain's data is imported, and a resume uses
+        from rsi.domain.data import DomainError, pin_generation, require_data  # the data version it started with
+
+        try:
+            require_data(app.config.domain_profile(), app.root)
+            pin_generation(gen_dir(app.root, args.gen), app.config.domain_pin(), allow_change=args.allow_drift)
+        except DomainError as e:
+            raise ConfigError(str(e)) from e
     runner = app.runner()
     runner.bootstrap_base()
     res = runner.run(args.gen, until=State(args.until) if args.until else None, allow_drift=args.allow_drift)
@@ -349,6 +362,8 @@ DEV_SCRIPTS = "scripts/"  # a `host` arm may only run a script of the repository
 # come from the operator's environment (or the base config), not from the experiment file.
 EVAL_REPLICAS_ENV = "RSI_EVAL_REPLICA_URLS"
 FORMAL_PREFLIGHT = ["preflight", "scripts/eval_isolation.sh", "probe"]  # the store is locked to the eval uid
+# the evaluation replicas are other server instances than the training side's, by what the servers report
+REPLICA_PREFLIGHT = ["preflight", "scripts/eval_isolation.sh", "replicas"]
 
 
 def _urls(text: str | None) -> list[str]:
@@ -362,17 +377,27 @@ def formal_overrides(env: Mapping[str, str] | None = None) -> list[str]:
     return [f"eval.isolation.replica_urls={json.dumps(urls)}"] if urls else []
 
 
-def formal_problems(spec: ExperimentSpec, chosen: Sequence[str], env: Mapping[str, str] | None = None) -> list[str]:
+def formal_problems(spec: ExperimentSpec, chosen: Sequence[str], env: Mapping[str, str] | None = None,
+                    replicas: dict[str, list[str]] | None = None) -> list[str]:
     """Why the arms `chosen` of a formal experiment may not start ([]: they may). Every arm that
     runs generations (driver generation or lineage) must, in the configuration it will run with
     (its --config or configs/base.yaml, the experiment's and the arm's overrides, then
     `formal_overrides`), evaluate in the eval box: eval.isolation.enabled true, and evaluation
     replicas of their own - eval.isolation.replica_urls set and sharing no server with the replicas
     that generate and train ($RSI_REPLICA_URLS, else replicas.urls). PLAN §4.9: the evaluation runs
-    on inference processes that share no server, log or cache with the training side."""
+    on inference processes that share no server, log or cache with the training side.
+
+    Servers are compared as the inference client reaches them (`rsi.serve.identity.same_server`: the
+    client's URL normalisation, host and port, every loopback name one host), not as strings. Which
+    server INSTANCE answers is asked at start-up by the plan's `REPLICA_PREFLIGHT` (aliases that the
+    URLs cannot show). `replicas`, when given, receives the evaluation and training URLs of the arms."""
     from rsi.pipeline.runconfig import derive
+    from rsi.serve.identity import same_server
 
     env = os.environ if env is None else env
+    if replicas is not None:
+        replicas.setdefault("eval", [])
+        replicas.setdefault("train", [])
     repo = Path(__file__).resolve().parents[1]
     arms = spec.all_arms()
     problems = []
@@ -389,12 +414,26 @@ def formal_problems(spec: ExperimentSpec, chosen: Sequence[str], env: Mapping[st
                 problems.append(f"arm {name}: its configuration does not load ({e})")
                 continue
             iso = cfg.eval.isolation
+            train = _urls(env.get("RSI_REPLICA_URLS")) or list(cfg.replicas.urls)
             if not iso.enabled:
                 problems.append(f"arm {name}: eval.isolation.enabled is false")
             if not iso.replica_urls:
                 problems.append(f"arm {name}: no evaluation replicas (eval.isolation.replica_urls is not set)")
-            elif shared := sorted(set(iso.replica_urls) & set(_urls(env.get("RSI_REPLICA_URLS")) or cfg.replicas.urls)):
-                problems.append(f"arm {name}: the evaluation replicas {', '.join(shared)} also generate and train")
+                continue
+            shared, bad = [], []
+            for e in iso.replica_urls:
+                try:
+                    if any(same_server(e, t) for t in train):
+                        shared.append(e)
+                except ValueError as err:
+                    bad.append(str(err))
+            if bad:
+                problems.append(f"arm {name}: {'; '.join(sorted(set(bad)))}")
+            if shared:
+                problems.append(f"arm {name}: the evaluation replicas {', '.join(sorted(shared))} also generate and train")
+            if replicas is not None:
+                replicas["eval"] = list(dict.fromkeys([*replicas["eval"], *iso.replica_urls]))
+                replicas["train"] = list(dict.fromkeys([*replicas["train"], *train]))
     return problems
 
 
@@ -406,10 +445,78 @@ def common_eval_command(spec: ExperimentSpec, seeds: int | None = None, ref: str
     return ["host", "scripts/experiments/common_eval.sh", ref or spec.id, *(["--seeds", str(seeds)] if seeds else [])]
 
 
+# Track B arms (E1, E5): vLLM fixes the loop pass count when a replica starts, so before an arm computes
+# anything its replica groups are switched to the arm's pass counts where needed and verified on the
+# servers (scripts/serve_trackb.sh ensure: start arguments and a probe, rsi.serve.passcheck); a mismatch
+# stops the experiment there. The stages verify again before they compute (rsi.pipeline.trackb).
+TRACKB_ENSURE = ["preflight", "scripts/serve_trackb.sh", "ensure"]
+
+
+def trackb_arm(spec: ExperimentSpec, name: str, env: Mapping[str, str] | None = None):
+    """(Track B settings, pass count -> replica URLs the arm's runs compute on) of a Track B arm that
+    runs generations - its configuration as `formal_problems` derives it, URLs as the run will
+    resolve them ($RSI_REPLICA_URLS, $RSI_TRACKB_TEACHER_URLS) - else None. Only an arm whose base
+    configuration has a `track_b` section (or `track: B`) is loaded."""
+    import yaml
+
+    from rsi.pipeline import trackb
+    from rsi.pipeline.runconfig import derive
+    from rsi.store.schemas import Track
+
+    a = spec.all_arms()[name]
+    if (a.driver or spec.driver) not in ("generation", "lineage"):
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    args = [*spec.args, *a.args]
+    base = repo / args[args.index("--config") + 1] if "--config" in args else repo / "configs" / "base.yaml"
+    raw = yaml.safe_load(base.read_text(encoding="utf-8")) or {}
+    if raw.get("track_b") is None and str(raw.get("track", "A")) != "B":
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg, _ = load_config(derive(base, Path(tmp) / name, list(spec.arm_overrides(name))))
+    if cfg.track != Track.b:
+        return None
+    tb = trackb.trackb_config(cfg)
+    return tb, trackb.serving_groups(cfg, tb, env)
+
+
+def trackb_ensure_command(tb, groups: Mapping[int, Sequence[str]]) -> list[str]:
+    return [*TRACKB_ENSURE, "--student-passes", str(tb.student_passes), "--teacher-passes", str(tb.teacher_passes),
+            *[w for p, urls in sorted(groups.items()) for w in ("--expect", f"{p}={','.join(urls)}")]]
+
+
+def common_eval_commands(spec: ExperimentSpec, seeds: int | None = None, ref: str | None = None) -> list[list[str]]:
+    """The common evaluation as plan lines: `common_eval_command`. For a Track B experiment, per teacher
+    pass count among the arms - the count the last arm left served first, so that the groups switch
+    once less - the groups switched to it and verified (`trackb_ensure_command`), then the arms of that
+    count with the base model at that count on the common items and inference seeds: each teacher
+    condition's non-inferiority (`python -m rsi.eval.compare experiment ID --teacher-passes N`); the
+    comparison at the STUDENT pass count (`common_eval_command`: every arm's 1-pass student and the
+    base model on one set, H1-H3 of E5) runs after the first verification."""
+    ce = spec.common_eval
+    arms = list(ce.arms) if ce is not None and ce.arms else [n for n, a in spec.all_arms().items() if not a.needs]
+    phases: dict[int, list[str]] = {}
+    for name in reversed(arms):
+        got = trackb_arm(spec, name)
+        if got is not None and got[0].teacher_passes not in phases:
+            phases[got[0].teacher_passes] = trackb_ensure_command(*got)
+    if not phases:
+        return [common_eval_command(spec, seeds, ref)]
+    out: list[list[str]] = []
+    for i, (n, ensure) in enumerate(phases.items()):
+        out.append(ensure)
+        if i == 0:
+            out.append(common_eval_command(spec, seeds, ref))
+        out.append(["dev", "python", "-m", "rsi.eval.compare", "experiment", ref or spec.id, "--teacher-passes", str(n),
+                    *(["--seeds", str(seeds)] if seeds else [])])
+    return out
+
+
 def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int | None = None) -> list[list[str]]:
     """The commands that launch an experiment: one list of words per command, the first word
     `host` (run on the host, in the repository), `dev` (run in the dev container) or `preflight`
-    (a host script that must succeed before any other command is run; formal experiments).
+    (a host script that must succeed before any other command is run; formal experiments, and before
+    every Track B arm the switch and verification of its replica groups, `trackb_ensure_command`).
 
     generation  scripts/run_generation.sh, one fresh run per seed. A run has no seed of its own:
                 seeds derive from the generation number, so seed s is generation s of run <id>-<arm>-s<s>.
@@ -421,7 +528,9 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
     NotImplementedError; without `arm` such arms are left out (and it is an error if none is left).
     A formal experiment (`ExperimentSpec.formal`) raises ConfigError, launching nothing, unless
     `formal_problems` finds none; its plan starts with the eval box's lock check (`FORMAL_PREFLIGHT`)
-    and its generation and lineage arms carry `formal_overrides`."""
+    and, when an arm runs generations, the check that its evaluation replicas are other server
+    instances than the training side's (`REPLICA_PREFLIGHT`, rsi.serve.identity), and its generation
+    and lineage arms carry `formal_overrides`."""
     arms = spec.all_arms()
     if arm is not None:
         if arm not in arms:
@@ -435,13 +544,16 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
                                   f"see `rsi experiment {spec.id} --list`")
     out: list[list[str]] = []
     if spec.formal:
-        if problems := formal_problems(spec, chosen):
+        reps: dict[str, list[str]] = {}
+        if problems := formal_problems(spec, chosen, replicas=reps):
             raise ConfigError(
                 f"experiment {spec.id} is formal (its conclusion rests on the independent evaluation, PLAN §4.9) "
                 f"and cannot start: {'; '.join(problems)}. Set up the eval box once (scripts/eval_isolation.sh init), "
                 f"start evaluation replicas of their own and name them in {EVAL_REPLICAS_ENV}=URL,... (or "
                 "eval.isolation.replica_urls of the config); the arms set eval.isolation.enabled=true themselves")
         out.append(list(FORMAL_PREFLIGHT))
+        if reps["eval"]:  # arms that run generations: their evaluation servers are other instances
+            out.append([*REPLICA_PREFLIGHT, "--eval", ",".join(reps["eval"]), "--train", ",".join(reps["train"])])
     urls = os.environ.get("RSI_REPLICA_URLS") or ",".join(
         load_config(Path(__file__).resolve().parents[1] / "configs" / "base.yaml")[0].replicas.urls)
     for name in chosen:
@@ -450,6 +562,8 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
         formal = formal_overrides() if spec.formal and driver in ("generation", "lineage") else []
         sets = [w for kv in (*spec.arm_overrides(name), *formal) for w in ("--set", kv)]
         args = [*spec.args, *a.args]
+        if (tb_arm := trackb_arm(spec, name)) is not None:  # Track B: the arm's pass counts, switched and verified
+            out.append(trackb_ensure_command(*tb_arm))
         if driver == "lineage":
             out.append(["host", "scripts/run_lineage.sh", "--run", f"{spec.id}-{name}", *args, *sets])
             continue
@@ -464,7 +578,42 @@ def experiment_commands(spec: ExperimentSpec, arm: str | None = None, seeds: int
                                       + (" that starts with a script under scripts/" if driver == "host" else ""))
                 out.append([driver, *words, *sets])
     if arm is None and spec.common_eval is not None:  # last: it needs every arm's candidate
-        out.append(common_eval_command(spec, seeds))
+        out.extend(common_eval_commands(spec, seeds))
+    return out
+
+
+def experiment_entries(spec: ExperimentSpec, cmds: Sequence[Sequence[str]], seeds: int | None = None) -> list[str]:
+    """The entry of the experiment's GPU ledger (`rsi.orchestrator.ledger.plan_entries`) each command of
+    the plan belongs to, read off the command: a check (`preflight`) has none ('-'); a generation or
+    lineage arm's command names its run; the common evaluation is `common_eval`; a host or dev arm's
+    command is matched against the arm's own plan (its commands in seed order)."""
+    from rsi.orchestrator.ledger import plan_entries
+
+    by_run = {e.run: e.name for e in plan_entries(spec, seeds=seeds, limit_gpu_s=float("inf"),
+                                                  estimate=lambda *a: 0.0) if e.run}
+    arms = spec.all_arms()
+    own: dict[tuple[str, ...], str] = {}
+    for name, a in arms.items():
+        if a.needs or (a.driver or spec.driver) not in ("host", "dev"):
+            continue
+        k = 0
+        for cmd in experiment_commands(spec, name, seeds):
+            if cmd[0] != "preflight":
+                own.setdefault(tuple(cmd), f"{name}/s{k}")
+                k += 1
+    out = []
+    for cmd in cmds:
+        words = list(cmd)
+        if words[0] == "preflight":
+            out.append("-")
+        elif (len(words) > 1 and words[1] == common_eval_command(spec)[1]) or \
+                ("rsi.eval.compare" in words and "experiment" in words):
+            out.append("common_eval")
+        elif "--run" in words and words[words.index("--run") + 1] in by_run \
+                and words[1] in ("scripts/run_generation.sh", "scripts/run_lineage.sh"):
+            out.append(by_run[words[words.index("--run") + 1]])
+        else:
+            out.append(own.get(tuple(words), "-"))
     return out
 
 
@@ -491,10 +640,15 @@ def _experiment(args) -> int:
                   f"({', '.join(spec.common_eval.suites)}): {shlex.join(common_eval_command(spec)[1:])}")
         return EXIT_OK
     if args.common_eval:
-        print(shlex.join(common_eval_command(spec, args.seeds, args.id)))
+        cmds = common_eval_commands(spec, args.seeds, args.id)
+        entries = experiment_entries(spec, cmds, args.seeds) if args.entries else None
+        for i, cmd in enumerate(cmds):
+            print(shlex.join([entries[i], *cmd] if entries else cmd))
         return EXIT_OK
-    for cmd in experiment_commands(spec, args.arm, args.seeds):
-        print(shlex.join(cmd))
+    cmds = experiment_commands(spec, args.arm, args.seeds)
+    entries = experiment_entries(spec, cmds, args.seeds) if args.entries else None
+    for i, cmd in enumerate(cmds):
+        print(shlex.join([entries[i], *cmd] if entries else cmd))
     if args.arm is None:
         for name, a in arms.items():
             if a.needs:
@@ -503,6 +657,19 @@ def _experiment(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["experiment-ledger"]:  # the experiment's GPU ledger: its own arguments
+        from rsi.orchestrator import ledger
+
+        try:
+            return ledger.main(argv[1:])
+        except (ConfigError, ledger.LedgerError) as e:
+            print(f"rsi: {e}", file=sys.stderr)
+            return EXIT_ERROR
+    if argv[:1] == ["domain"]:  # domain profiles and their data (rsi/domain/cli.py): its own arguments
+        from rsi.domain.cli import main as domain_main
+
+        return domain_main(argv[1:])
     args = _parser().parse_args(argv)
     try:
         if args.cmd == "experiment":  # needs no run: neither the config nor the data root is opened

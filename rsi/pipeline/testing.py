@@ -284,7 +284,7 @@ class BoxHarness:
         from rsi.orchestrator.generation import Lineage
         from rsi.orchestrator.state_machine import GenerationRunner
         from rsi.pipeline.build import Build
-        from rsi.pipeline.evaluate import BoxEvaluate, BoxPromoter, Evaluate, promoter_for
+        from rsi.pipeline.evaluate import BoxEvaluate, Evaluate, promoter_for
         from rsi.pipeline.runconfig import derive
         from rsi.pipeline.runtime import Runtime
         from rsi.store.artifacts import ArtifactStore

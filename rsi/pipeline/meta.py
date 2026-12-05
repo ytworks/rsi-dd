@@ -636,14 +636,71 @@ class _Metered:
         return att
 
 
+BOX_SPLITS = ("gate", "sealed")  # drawn only in the eval box when the evaluation is isolated
+OWN_SPLIT = "meta_dev"  # META's own trials: evaluated on the training side also under isolation
+
+
+def _model_entries(rt: Runtime, models: Sequence[tuple[str, str]], conditions: dict, out_dir: Path) -> None:
+    """out_dir/<label>.model.json per model - public facts only: the sub-run, checkpoint, served hash, where
+    the served adapter is, the conditions of the evaluation, and the GPU time this run consumed when it
+    trained the model (`rsi.eval.l2.run_gpu_seconds`; None for a model it did not train)."""
+    from rsi.eval.l2 import run_gpu_seconds
+
+    built = {e.ckpt_id for e in rt.lineage.events() if e.kind == LineageEventKind.registered
+             and e.reason.startswith(("built in generation", "trained in generation"))}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for label, ckpt in models:
+        ck = rt.lineage.checkpoint(ckpt)
+        gpu = run_gpu_seconds(rt.root) if ckpt in built else None
+        write_json_atomic(out_dir / f"{label}.model.json", {
+            "v": 1, "label": label, "run": rt.root.name, "ckpt": ckpt, "adapter_hash": ck.adapter_hash,
+            "served_hash": ck.served_hash, "base_model": rt.config.base_model,
+            "path": None if ck.adapter_hash is None else str((rt.adapter_dir(ck.adapter_hash) / "vllm").resolve()),
+            "conditions": conditions, "trained_here": ckpt in built, "gpu_s": gpu and gpu["gpu_s"],
+            "gpu_by_state": gpu and gpu["by_state"], "gpu_source": gpu and gpu["source"]})
+
+
+def _register_for_box(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str, n_per_template: int,
+                      n_seeds: int, out_dir: Path) -> dict[str, dict]:
+    """`evaluate_ckpts` under isolation: only the model entries (no item, no seed, no result) for
+    `rsi.eval.l2 request`, which hands them to the eval box."""
+    from rsi.pipeline.evaluate import check_served_files
+
+    check_served_files(rt, models)  # a file replaced after its BUILD is not handed on under the checkpoint's id
+    _model_entries(rt, models, {"split": split, "n_per_template": n_per_template, "inference_seeds": n_seeds}, out_dir)
+    return {label: {"ckpt": ckpt, "registered_for": "evalbox", "served_hash": rt.lineage.checkpoint(ckpt).served_hash}
+            for label, ckpt in models}
+
+
 def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str, seed: int, n_per_template: int,
-                   n_seeds: int, out_dir: Path, budget: tuple[StageBudget, BudgetLedger] | None = None
-                   ) -> dict[str, dict]:
+                   n_seeds: int, out_dir: Path, budget: tuple[StageBudget, BudgetLedger] | None = None,
+                   register_only: bool | None = None) -> dict[str, dict]:
     """Every `(label, ckpt id)` on the same tasks of a procedural split with the same inference
     seeds at the standard config; per-item results go to out_dir/<label>.jsonl (a file that
     exists is kept, so an interrupted call continues). Returns label -> counts.
     `budget`: (stage budget, its ledger) that pays for the requests (`_Metered`); a request it
-    refuses raises `BudgetExceeded` once the evaluation is over, and nothing is kept."""
+    refuses raises `BudgetExceeded` once the evaluation is over, and nothing is kept.
+
+    Isolation (`eval.isolation.enabled`: the runs of a formal experiment and their sub-runs). A
+    Level 2 measurement decides what such an experiment concludes, so its items, seeds and per-item
+    results must not exist on the training side (PLAN §4.9). With `register_only` - the default
+    under isolation for every split but `OWN_SPLIT` (META's trials) - nothing is drawn, served or
+    scored: each model is entered as out_dir/<label>.model.json (sub-run, checkpoint, served hash,
+    the served adapter's path, the conditions split / items per template / inference seeds - not
+    `seed`: the box draws its own - and the GPU time the sub-run consumed if it trained the model),
+    and `rsi.eval.l2 request` / `box` evaluate them in the eval box once every hash is fixed. A
+    `BOX_SPLITS` split is never scored here under isolation."""
+    from rsi.pipeline.evaluate import isolation_enabled
+
+    isolated = isolation_enabled(rt.config)
+    if register_only is None:
+        register_only = isolated and split != OWN_SPLIT
+    if register_only:
+        return _register_for_box(rt, models, split=split, n_per_template=n_per_template, n_seeds=n_seeds,
+                                 out_dir=out_dir)
+    if isolated and split in BOX_SPLITS:
+        raise StageFailure(f"the {split} split of an isolated run is drawn and scored only in the eval box "
+                           "(rsi.eval.l2 request / box); it is not evaluated on the training side")
     tasks = generate(split, seed, n_per_template)
     seeds = [derive_seed("eval", split, seed, i) for i in range(n_seeds)]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -676,6 +733,8 @@ def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str
         res = load_results(path.read_bytes())
         summary[label] = {"ckpt": ckpt, "n": len(res), "n_tasks": len(tasks), "correct": sum(r.correct for r in res),
                           "tokens": sum(r.out_tokens for r in res)}
+    _model_entries(rt, models, {"split": split, "n_per_template": n_per_template, "inference_seeds": n_seeds,
+                                "seed": seed}, out_dir)  # what trained each model, for the Level 2 cost
     return summary
 
 

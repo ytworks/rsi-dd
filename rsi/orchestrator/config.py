@@ -238,12 +238,39 @@ class SteerEvalConfig(_Strict):
     max_requests: int = Field(default=2000, gt=0)  # per generation, all benchmarks together
 
 
+class RequiredSkillConfig(_Strict):
+    """A skill of a required suite: it needs this many gate items in as many clusters, and must not regress."""
+
+    name: str = Field(min_length=1, max_length=64)  # an item's meta[skill_key], else its category
+    min_items: int = Field(default=1, gt=0)
+    min_clusters: int = Field(default=1, gt=0)
+
+
+class RequiredSuiteConfig(_Strict):
+    """A required suite of the designated target (rsi.eval.benchmarks.target.required_suites): promotion
+    rests on it, and its minimum is reserved from the request budget before anything else. Its
+    benchmarks must be configured with `use: main`. The promotion config's evidence floors apply too."""
+
+    name: str = Field(min_length=1, max_length=64)
+    benchmarks: tuple[str, ...] = ()  # (): the benchmark called `name`
+    min_items: int = Field(default=1, gt=0)
+    min_clusters: int = Field(default=1, gt=0)
+    skills: tuple[RequiredSkillConfig, ...] = ()
+    skill_key: str = "skill"
+
+
 class GateBenchConfig(_Strict):
     """EVAL: candidate, parent and best ancestor on each configured benchmark's gate role."""
 
     seeds_per_item: int | None = Field(default=None, gt=0)  # None: gate.seeds_per_item
     max_requests: int = Field(default=20000, gt=0)  # per generation, all models together
     main_by: Literal["benchmark", "category"] = "benchmark"  # domain of `use: main` evidence
+    # Required suites of the designated target; every `use: main` benchmark that none names is one of its own.
+    required: tuple[RequiredSuiteConfig, ...] = ()
+    # The base model M0 also answers the target items when it is neither the parent nor the best ancestor
+    # (Level 1, "beats the base": reported, never decided on). Counted in max_requests; dropped when only
+    # the decision's minimum fits.
+    base_reference: bool = True
 
 
 class BenchmarkEvalConfig(_Strict):
@@ -295,6 +322,17 @@ class RunConfig(_Strict):
     benchmark_eval: BenchmarkEvalConfig = BenchmarkEvalConfig()
     diagnostic: DiagnosticConfig = DiagnosticConfig()
     tool_use: ToolUseConfig = ToolUseConfig()
+    # The target domain (docs/DOMAINS.md): a profile id of configs/domains/, or the path of a profile file
+    # (relative: to this file). Checked by `load_config` before anything runs; part of result_hash (with the
+    # profile's hash and the imported data version) and of the eval box's pinned copy only when set.
+    domain: str | None = None
+
+    @field_validator("domain")
+    @classmethod
+    def _domain_ref(cls, v):
+        if v is not None and (not v.strip() or "\n" in v):
+            raise ValueError("domain must be a profile id or the path of a profile file")
+        return v
 
     @model_validator(mode="after")
     def _unique_benchmarks(self):
@@ -320,7 +358,33 @@ class RunConfig(_Strict):
                              ("tool_use", ToolUseConfig())):
             if getattr(self, key) != default:
                 d[key] = getattr(self, key).model_dump(mode="json")
+        if self.domain is not None:
+            d["domain"] = self.domain
         return d
+
+    def domain_profile(self) -> Any:
+        """The `DomainProfile` of `domain` (None when no domain is set); `ConfigError` if it does not load."""
+        if self.domain is None:
+            return None
+        from rsi.domain.profile import DomainError, load_profile  # imported here: the domain layer is optional
+
+        try:
+            return load_profile(self.domain)
+        except DomainError as e:
+            raise ConfigError(f"domain: {e}") from e
+
+    def domain_pin(self) -> dict[str, Any] | None:
+        """What a generation pins of its domain: profile id, version and hash, and the imported data version
+        (`rsi.domain.data.run_pin`; None when no domain is set). A re-import with other data changes it."""
+        profile = self.domain_profile()
+        if profile is None:
+            return None
+        from rsi.domain.data import DomainError, run_pin
+
+        try:
+            return run_pin(profile, self.root())
+        except DomainError as e:
+            raise ConfigError(f"domain: {e}") from e
 
     def benchmark_entries(self) -> list[dict[str, Any]]:
         """`benchmarks` in the form `rsi.eval.benchmarks.plugins.load_configured` takes."""
@@ -343,6 +407,8 @@ class RunConfig(_Strict):
 
             d["track_b"] = trackb_config(self).result_fields()
         d.update(self.optional_result_fields())
+        if self.domain is not None:  # the profile's content and the data it was imported with, not only its name
+            d["domain_pin"] = self.domain_pin()
         return content_hash(d)
 
 
@@ -495,9 +561,10 @@ _PATH_SUFFIXES = (".py", ".yaml", ".yml", ".json")
 
 
 def _absolute_benchmark_paths(data: dict, base: Path) -> None:
-    """Relative `benchmarks[].spec` and path-like `benchmark_plugins` entries, made absolute against the
-    directory of the config file (docs/BENCHMARKS.md §5), so that every process (the eval box included)
-    finds the same files. Module names and names of installed benchmarks are left alone."""
+    """Relative `benchmarks[].spec` and path-like `benchmark_plugins` entries (and a path-like `domain`,
+    docs/DOMAINS.md §6), made absolute against the directory of the config file (docs/BENCHMARKS.md §5), so
+    that every process (the eval box included) finds the same files. Module names, names of installed
+    benchmarks and domain ids are left alone."""
     base = Path(os.path.abspath(base))
     for entry in data.get("benchmarks") or ():
         if isinstance(entry, dict) and isinstance(entry.get("spec"), str) and not os.path.isabs(entry["spec"]):
@@ -507,6 +574,10 @@ def _absolute_benchmark_paths(data: dict, base: Path) -> None:
         data["benchmark_plugins"] = [
             os.path.normpath(base / r) if isinstance(r, str) and not os.path.isabs(r.strip())
             and (r.strip().lower().endswith(_PATH_SUFFIXES) or "/" in r) else r for r in refs]
+    dom = data.get("domain")  # a profile path (rsi.domain.profile.profile_path) the same way; an id stays an id
+    if isinstance(dom, str) and (dom.strip().lower().endswith(_PATH_SUFFIXES) or "/" in dom) \
+            and not os.path.isabs(dom.strip()):
+        data["domain"] = os.path.normpath(base / dom.strip())
 
 
 def load_config(path: str | os.PathLike[str], data_root_override: str | None = None,
@@ -521,6 +592,12 @@ def load_config(path: str | os.PathLike[str], data_root_override: str | None = N
     _absolute_benchmark_paths(data, p.parent)
     cfg = _validate(RunConfig, data, p)
     cfg.promotion.resolve()
+    if cfg.domain is not None:  # an unknown scorer / family / tool or an inconsistent profile stops here
+        from rsi.domain.profile import check_profile
+
+        problems = check_profile(cfg.domain_profile())
+        if problems:
+            raise ConfigError(f"{p}: domain {cfg.domain!r} cannot be used:\n" + "\n".join(f"  {x}" for x in problems))
     if cfg.track_b is not None:  # checked now, not at the first stage that asks for the Track B settings
         # imported here: see `RunConfig.result_hash`
         from rsi.pipeline.trackb import check_run_config
@@ -593,6 +670,9 @@ class ExperimentArm(_Strict):
     args: tuple[str, ...] = ()
     seeds: int | None = Field(default=None, ge=1)
     needs: tuple[str, ...] = ()
+    # GPU-hours set aside for each seed's run of this arm in the experiment's ledger before anything
+    # starts (rsi.orchestrator.ledger); None: an equal share of what the fixed reservations leave
+    reserve_gpu_hours: float | None = Field(default=None, gt=0)
 
     _check = field_validator("overrides")(classmethod(lambda cls, v: _overrides(v)))
 
@@ -653,13 +733,20 @@ class CommonEvalSpec(_Strict):
     plus the multi-turn suites - at n = 1000 per domain a difference has a standard error of about
     1.2 pp (PLAN §7); the gate's own size (6000) is `items_per_domain: null`."""
 
-    arms: tuple[str, ...] = ()  # empty: every runnable generation arm
+    arms: tuple[str, ...] = ()  # empty: every runnable generation arm; a lineage arm takes part when named
     suites: tuple[Literal["standard", "revision", "tool_use"], ...] = ("standard", "revision", "tool_use")
     items_per_domain: int | None = Field(default=1000, ge=1)  # standard suite; null: gate.items_per_domain
     inference_seeds: int | None = Field(default=None, ge=1)  # null: gate.seeds_per_item
     revision_items_per_domain: int = Field(default=200, ge=1)  # self-revision suite, a subset of the standard items
     revision_turns: int = Field(default=3, ge=1)  # API calls at most per self-revision episode
     tool_per_template: int = Field(default=30, ge=1)  # tool-use suite (rsi.eval.multiturn.TOOL_TEMPLATES)
+    # general retention: every model also answers the gate halves of the fetched public benchmarks
+    # (rsi.eval.compare.RETENTION), at most this many requests per model (the same stable subset for all)
+    retention: bool = False
+    retention_max_requests: int = Field(default=20000, ge=1)
+    # GPU-hours set aside for the common evaluation in the experiment's ledger before any arm starts
+    # (rsi.orchestrator.ledger); None: estimated from the sizes above (ledger.common_eval_estimate)
+    reserve_gpu_hours: float | None = Field(default=None, gt=0)
 
 
 class ExperimentSpec(_Strict):

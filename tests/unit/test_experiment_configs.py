@@ -125,21 +125,64 @@ def test_the_jsd_arm_of_e3_trains_with_the_jsd(tmp_path):
     assert rest == plain.train.params and "opsd" not in plain.train.params
 
 
-def test_track_b_arms_carry_their_settings():
+STUDENT = "http://127.0.0.1:8010/v1,http://127.0.0.1:8011/v1"
+TEACHER = "http://127.0.0.1:8012/v1,http://127.0.0.1:8013/v1"
+
+
+def ensure(teacher, groups):
+    return [*cli.TRACKB_ENSURE, "--student-passes", "1", "--teacher-passes", str(teacher),
+            *[w for g in groups for w in ("--expect", g)]]
+
+
+def test_track_b_arms_carry_their_settings(monkeypatch):
+    for v in ("RSI_REPLICA_URLS", "RSI_TRACKB_TEACHER_URLS"):
+        monkeypatch.delenv(v, raising=False)
     e5 = load_experiment("E5")
     assert all("--config" in e5.args for _ in e5.all_arms()) and base_config(e5.args).name == "track_b.yaml"
     cmd = cli.experiment_commands(e5, "teacher3", seeds=1)
-    assert cmd == [["host", "scripts/run_generation.sh", "--gen", "0", "--run", "E5-teacher3-s0", "--config",
+    # the replica groups are switched to the arm's pass counts and verified on the servers first
+    assert cmd == [ensure(3, [f"1={STUDENT}", f"3={TEACHER}"]),
+                   ["host", "scripts/run_generation.sh", "--gen", "0", "--run", "E5-teacher3-s0", "--config",
                     "configs/track_b.yaml", "--set", "strategy.train.params.loss=loop_sd", "--set",
                     "strategy.select.min_experiences=1", "--set", "track_b.teacher_passes=3", "--set",
                     "strategy.train.params.rounds=3"]]
-    assert len(cli.experiment_commands(e5)) == 3 * len(e5.all_arms())  # one run per arm and seed; no common evaluation
     e1 = load_experiment("E1")
     for name in ("passes", "passes-k4", "passes5", "loopcd", "loopcd-w0.5", "loopcd-w2.0"):
-        (cmd,) = cli.experiment_commands(e1, name, seeds=1)
+        (switch, cmd) = cli.experiment_commands(e1, name, seeds=1)
         assert cmd[cmd.index("--until") + 1] == "VERIFY" and cmd[cmd.index("--config") + 1] == "configs/track_b.yaml"
         assert ("track_b.teach.loopcd.enabled=true" in cmd) == name.startswith("loopcd")
-    assert "--config" not in cli.experiment_commands(e1, "L2-k8", seeds=1)[0]  # the Track A arms are as before
+        assert switch == ensure(5, [f"1={STUDENT}", f"5={TEACHER}"]) if name == "passes5" else \
+            switch == ensure(3, [f"1={STUDENT}", f"3={TEACHER}"])
+    (cmd,) = cli.experiment_commands(e1, "L2-k8", seeds=1)
+    assert "--config" not in cmd and cmd[0] == "host"  # the Track A arms are as before
+
+
+def test_e5_switches_and_verifies_the_teacher_passes_before_every_arm(monkeypatch, capsys):
+    """Review 4810811479: 3, 5, 3 teacher passes in the arms' order, each verified before the arm starts;
+    then the common evaluation of the 1-pass students and each teacher condition at its own count."""
+    monkeypatch.delenv("RSI_REPLICA_URLS", raising=False)
+    monkeypatch.setenv("RSI_TRACKB_TEACHER_URLS", "http://127.0.0.1:8012/v1")  # one teacher GPU (serve_trackb.sh up)
+    e5 = load_experiment("E5")
+    plan = cli.experiment_commands(e5)
+    served, arms_at = None, []
+    for cmd in plan:
+        if cmd[:3] == cli.TRACKB_ENSURE:
+            served = int(cmd[cmd.index("--teacher-passes") + 1])
+            assert cmd[-4:] == ["--expect", f"1={STUDENT}", "--expect", f"{served}=http://127.0.0.1:8012/v1"]
+        elif cmd[1] == "scripts/run_generation.sh":
+            assert f"track_b.teacher_passes={served}" in cmd  # every run computes on the count just verified
+            arms_at.append((cmd[cmd.index("--run") + 1], served))
+    assert [p for run, p in arms_at if run.endswith("-s0")] == [3, 5, 3, 3] and len(arms_at) == 12
+    tail = plan[-5:]
+    assert tail == [ensure(3, [f"1={STUDENT}", "3=http://127.0.0.1:8012/v1"]),
+                    ["host", "scripts/experiments/common_eval.sh", "E5"],
+                    ["dev", "python", "-m", "rsi.eval.compare", "experiment", "E5", "--teacher-passes", "3"],
+                    ensure(5, [f"1={STUDENT}", "5=http://127.0.0.1:8012/v1"]),
+                    ["dev", "python", "-m", "rsi.eval.compare", "experiment", "E5", "--teacher-passes", "5"]]
+    assert len(plan) == 4 * 4 + 5  # a switch and three seeds per arm, then the common evaluation
+    assert e5.common_eval is not None and e5.common_eval.suites == ("standard",)
+    assert cli.main(["experiment", "E5", "--common-eval"]) == 0
+    assert capsys.readouterr().out.splitlines()[1] == "host scripts/experiments/common_eval.sh E5"
 
 
 def test_budgets_follow_the_plan():
@@ -165,8 +208,9 @@ def test_ablation_matrix_is_generated(monkeypatch):
     # the final configuration is the experiment's own overrides; an arm's come after them and win
     assert spec.arm_overrides("full") == spec.overrides and spec.arm_overrides("minus-reviser")[-1] == "strategy.train.params.loss=sft"
     assert "eval.isolation.enabled=true" in spec.overrides
-    # the eval box's lock check, 13 arms, then the common evaluation of their candidates (rsi.eval.compare)
-    assert not any(a.needs for a in arms.values()) and len(cli.experiment_commands(spec, seeds=1)) == 15
+    # the eval box's lock check, the replica identity check, 13 arms, then the common evaluation of their
+    # candidates (rsi.eval.compare)
+    assert not any(a.needs for a in arms.values()) and len(cli.experiment_commands(spec, seeds=1)) == 16
     # needs are inherited: by the component arms from the matrix, by a cell from the factors that are on
     data = spec.model_dump(mode="json")
     data["ablation"]["needs"] = ["the final configuration"]
@@ -185,12 +229,13 @@ def test_commands_of_an_experiment(monkeypatch):
     pin = ["--set", 'eval.isolation.replica_urls=["http://e:9/v1"]']
     e2 = load_experiment("E2")
     cmds = cli.experiment_commands(e2, "n8000")
-    assert cmds == [cli.FORMAL_PREFLIGHT] + [
+    ids = [*cli.REPLICA_PREFLIGHT, "--eval", "http://e:9/v1", "--train", "http://h:1/v1"]
+    assert cmds == [cli.FORMAL_PREFLIGHT, ids] + [
         ["host", "scripts/run_generation.sh", "--gen", str(s), "--run", f"E2-n8000-s{s}", *box, "--set",
          "strategy.curriculum.n_tasks=8000", *pin] for s in range(3)]
-    # the lock check, every arm, then the common evaluation
-    assert len(cli.experiment_commands(e2)) == 14 and len(cli.experiment_commands(e2, seeds=1)) == 6
-    (_, anyone) = cli.experiment_commands(e2, "any-solution", seeds=1)
+    # the lock check, the replica identity check, every arm, then the common evaluation
+    assert len(cli.experiment_commands(e2)) == 15 and len(cli.experiment_commands(e2, seeds=1)) == 7
+    (_, _, anyone) = cli.experiment_commands(e2, "any-solution", seeds=1)
     assert anyone[-4:-2] == ["--set", "strategy.select.params.target=any"]
     blocked = e2.model_copy(update={"arms": {"only": e2.arms["any-solution"].model_copy(
         update={"control": True, "needs": ("something SELECT lacks",)})}})
@@ -206,8 +251,8 @@ def test_commands_of_an_experiment(monkeypatch):
     assert e10 == [["host", "scripts/run_selfwrite.sh", "--run", f"E10-edit-k8-r4-s{s}", "--urls", "http://h:1/v1",
                     "--candidates", "8", "--max-rank", "4"] for s in (0, 1)]
     e3 = cli.experiment_commands(load_experiment("E3"), seeds=1)
-    assert len(e3) == 9  # the lock check, every arm (the JSD one included), the common evaluation
-    (_, jsd) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
+    assert len(e3) == 10  # the lock and replica checks, every arm (the JSD one included), the common evaluation
+    (_, _, jsd) = cli.experiment_commands(load_experiment("E3"), "opsd-jsd", seeds=1)
     assert jsd in e3 and "strategy.train.params.opsd.divergence=jsd" in jsd
     with pytest.raises(ConfigError, match="no arm"):
         cli.experiment_commands(e2, "nope")
@@ -219,8 +264,9 @@ def test_commands_of_an_experiment(monkeypatch):
                    "--out", "/data/runs/E0-public-s0"]]  # C_std: inference.standard of configs/base.yaml
     monkeypatch.setenv("RSI_EVAL_REPLICA_URLS", "http://e:9/v1")  # E8 is formal (tests/unit/test_formal_experiments.py)
     e8 = cli.experiment_commands(load_experiment("E8"))
-    assert e8[0] == cli.FORMAL_PREFLIGHT
-    assert e8[1][:6] == ["host", "scripts/run_lineage.sh", "--run", "E8-lineage", "--gens", "6"]
+    assert e8[0] == cli.FORMAL_PREFLIGHT and e8[1][:3] == cli.REPLICA_PREFLIGHT
+    assert e8[2][:6] == ["host", "scripts/run_lineage.sh", "--run", "E8-lineage", "--gens", "6"]
+    assert e8[-1] == ["host", "scripts/experiments/common_eval.sh", "E8"]  # the end point (review 4810811482)
     assert ["host", "scripts/experiments/l2_improver.sh", "--run", "E8-lineage", "--gens", "0 3 6", "--seeds", "3"] in e8
 
 

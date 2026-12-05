@@ -8,16 +8,25 @@
 #   l2_drive   SUB SEED [UNTIL]  scripts/run_generation.sh --gen SEED --run SUB --until BUILD (no gate).
 #                              A sub-run has no seed of its own: seeds derive from the generation
 #                              number, so training seed s is generation s of a fresh sub-run.
-#   l2_eval    SUB DIR LABEL=CKPT...   dev container: the checkpoints on the same gate-like items;
-#                              per-item results in DIR/<LABEL>.jsonl
+#   l2_eval    SUB G DIR LABEL=CKPT...   dev container: the checkpoints on the same gate-like items;
+#                              per-item results in DIR/<LABEL>.jsonl. In an ISOLATED run (eval.isolation.enabled:
+#                              the formal E8 / E9) nothing is drawn or scored there: each model is only entered
+#                              (DIR/<LABEL>.model.json: sub-run, checkpoint, served hash, conditions, GPU time)
 #
 #   l2_plan    MEASURE [CONTROLS]   dev container: record what the measure needs (--gens, --seeds; CONTROLS:
 #                              same-condition branch points) in /data/pipeline/<run>/l2/<measure>/plan.json,
 #                              before any sub-run starts. Merged with what was recorded: a later call for
 #                              a subset of the generations never lowers the requirement.
 #
+#   l2_report  MEASURE         last: the measures. In an isolated run, once every sub-run is trained and every
+#                              hash fixed: dev `rsi.eval.l2 request` (exit 3), evalbox `rsi.eval.l2 box` (the
+#                              same private items for every model, scored on the evaluation replicas, the
+#                              calibrated scale and paired bounds computed in the box; aggregates, counts and
+#                              the commitments leave it), dev `rsi.eval.l2 fetch`; then `report` in either case.
+#
 # Results go to /data/pipeline/<run>/l2/<measure>/g<G>/s<S>/; `python -m rsi.eval.l2 report
-# --run-root /data/pipeline/<run>` turns them into the measures that `rsi status` shows.
+# --run-root /data/pipeline/<run>` turns them into the measures that `rsi status` shows (in an isolated
+# run from the box's report, /data/pipeline/<run>/l2/box/<measure>.json).
 # A sub-run that ends without a candidate leaves its seed incomplete; the report uses complete seeds
 # and lists what the plan needs and is missing (E9's L2c judgement is `incomplete` until nothing is).
 
@@ -33,6 +42,7 @@ N_PER_TEMPLATE=150      # tasks per generator template
 INFERENCE_SEEDS=3
 DRY=0
 SETS=()
+BOX_ARGS=()             # eval box options (--accept-config): operator decisions the box records
 
 l2_die() { echo "$L2_NAME: $*" >&2; exit 64; }
 l2_usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; cat >&2 <<'USAGE'
@@ -45,6 +55,7 @@ common options:
                         the evaluation items                                [gate, 20261205, 150, 3]
   --urls URLS, --train-gpu N   as for scripts/run_generation.sh
   --set KEY=VALUE       override of every sub-run's configuration; repeatable
+  --accept-config       isolated run: let the eval box replace its pinned configuration / item conditions
   --dry-run             print the commands instead of running them; nothing is read or started
 USAGE
 }
@@ -65,6 +76,7 @@ l2_parse() {
       --urls) URLS="$2"; shift 2 ;;
       --train-gpu) TRAIN_GPU="$2"; shift 2 ;;
       --set) SETS+=("$2"); shift 2 ;;
+      --accept-config) BOX_ARGS+=("$1"); shift ;;
       --dry-run) DRY=1; shift ;;
       -h|--help) l2_usage; exit 0 ;;
       *) l2_die "unknown argument $1" ;;
@@ -136,7 +148,24 @@ l2_plan() {
     --seeds "$SEEDS" --controls "$controls" > /dev/null
 }
 
+# l2_report MEASURE: the measures. An isolated run evaluates every entered model in the eval box first.
 l2_report() {
+  local measure="$1" rc=0 request="/data/pipeline/$RUN/l2/box/request-$1.json" env=() v
+  l2_in dev "$RUN" python -m rsi.eval.l2 request --run-root "/data/pipeline/$RUN" --measure "$measure" > /dev/null \
+    || rc=$?
+  if [[ $DRY -eq 1 ]]; then rc=3; fi                  # show the isolated steps as well
+  if [[ $rc -eq 3 ]]; then
+    l2_log "$measure: isolated run - the eval box evaluates every model on items drawn with its secret"
+    for v in RSI_EVAL_REPLICA_URLS RSI_MAX_LORAS RSI_MAX_CONCURRENCY; do
+      if [[ -n "${!v:-}" ]]; then env+=(-e "$v=${!v}"); fi
+    done
+    l2_do "${COMPOSE[@]}" --profile evalbox run --rm -T ${env[@]+"${env[@]}"} evalbox \
+      python -m rsi.eval.l2 box --request "$request" ${BOX_ARGS[@]+"${BOX_ARGS[@]}"}
+    l2_in dev "$RUN" python -m rsi.eval.l2 fetch --request "$request" > /dev/null
+  elif [[ $rc -ne 0 ]]; then
+    echo "$L2_NAME: the $measure request for the eval box failed (status $rc)" >&2
+  fi
   l2_log "done; measures: python -m rsi.eval.l2 report --run-root /data/pipeline/$RUN"
   l2_in dev "$RUN" python -m rsi.eval.l2 report --run-root "/data/pipeline/$RUN" > /dev/null
+  if [[ $rc -ne 0 && $rc -ne 3 ]]; then exit "$rc"; fi
 }

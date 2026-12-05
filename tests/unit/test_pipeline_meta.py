@@ -647,6 +647,35 @@ def test_evaluate_ckpts_pairs_models_on_the_same_items(tmp_path):
     assert dataclasses.is_dataclass(a[0]) and isinstance(env.rt.registry.get(Task, tasks[0].task_id), type(None))
 
 
+def test_an_isolated_run_draws_and_scores_no_level_2_item_on_the_training_side(tmp_path, capsys):
+    """Review 4810811457: under isolation `evaluate_ckpts` (the `eval` of the L2 drivers) only enters the
+    models for the eval box - no item, no seed, no request, no per-item result in the shared run."""
+    env = Env(tmp_path, ["eval.isolation.enabled=true", 'eval.isolation.replica_urls=["http://eval/v1"]'])
+    # env.dev is empty: any request for an item raises in the fake pool
+    out = pm.evaluate_ckpts(env.rt, [("before", env.base), ("after", env.base)], split="gate", seed=77,
+                            n_per_template=2, n_seeds=3, out_dir=tmp_path / "l2" / "g0" / "s0")
+    assert out["before"]["registered_for"] == "evalbox" and not list((tmp_path / "l2").rglob("*.jsonl"))
+    entry = json.loads((tmp_path / "l2" / "g0" / "s0" / "after.model.json").read_text())
+    assert entry["ckpt"] == env.base and entry["path"] is None and entry["run"] == "main"
+    assert entry["conditions"] == {"split": "gate", "n_per_template": 2, "inference_seeds": 3}  # the seed is the box's
+    assert entry["trained_here"] is False and entry["gpu_s"] is None  # the base model: this run trained nothing
+    # the same through the drivers' command
+    conf = tmp_path / "conf" / "main" / "base.yaml"
+    assert pm.main(["--config", str(conf), "--data-root", str(env.root), "eval", "--model", "x=current", "--seed", "1",
+                    "--n-per-template", "1", "--out-dir", str(tmp_path / "l2b")]) == 0
+    assert json.loads(capsys.readouterr().out)["x"]["registered_for"] == "evalbox"
+    assert (tmp_path / "l2b" / "x.model.json").is_file() and not (tmp_path / "l2b" / "x.jsonl").exists()
+    # a box split is never scored here under isolation; META's own split (its trials) still is
+    with pytest.raises(pm.StageFailure, match="only in the eval box"):
+        pm.evaluate_ckpts(env.rt, [("x", env.base)], split="gate", seed=77, n_per_template=1, n_seeds=1,
+                          out_dir=tmp_path / "x", register_only=False)
+    tasks = generate("meta_dev", 5, 1)
+    env.dev = {t.task_id: t.verifier_spec["answer"] for t in tasks}
+    got = pm.evaluate_ckpts(env.rt, [("results", env.base)], split="meta_dev", seed=5, n_per_template=1, n_seeds=1,
+                            out_dir=tmp_path / "trial")
+    assert got["results"]["n"] == len(tasks) and (tmp_path / "trial" / "results.jsonl").is_file()
+
+
 def test_matched_control_is_trained_on_a_fixed_set_and_registered(tmp_path, capsys):
     """The control arm of L2b: SELECT's data, cut to match a target, trained with the TRAIN stage."""
     from rsi.eval.l2 import ExampleStat, match_control

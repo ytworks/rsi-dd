@@ -84,8 +84,10 @@ def test_the_mechanism_is_generic_any_experiment_can_declare_itself_formal(env, 
     with pytest.raises(ConfigError, match="X1 is formal"):
         cli.experiment_commands(spec, "n1000", seeds=1)
     spec = ExperimentSpec.model_validate(data | {"overrides": [*data["overrides"], "eval.isolation.enabled=true"]})
-    pre, run = cli.experiment_commands(spec, "n1000", seeds=1)
+    pre, ids, run = cli.experiment_commands(spec, "n1000", seeds=1)
     assert pre == cli.FORMAL_PREFLIGHT and run[-1] == f'eval.isolation.replica_urls=["{EVAL}"]'
+    base_urls = ",".join(load_config(REPO / "configs" / "base.yaml")[0].replicas.urls)  # TRAIN is one of them
+    assert ids == [*cli.REPLICA_PREFLIGHT, "--eval", EVAL, "--train", base_urls] and TRAIN in base_urls
     # or the replicas in the configuration itself instead of the environment
     env.delenv(cli.EVAL_REPLICAS_ENV)
     pinned = ExperimentSpec.model_validate(data | {"overrides": [

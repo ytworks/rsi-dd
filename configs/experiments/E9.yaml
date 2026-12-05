@@ -5,7 +5,10 @@ hypothesis: Letting the model propose strategy changes that are inherited only w
 control: The generation-0 strategy and a random-search strategy, from the same checkpoints at the same budget (branch-point trials, L2c).
 independent_variables:
   - {name: source of the strategy, values: [evolved, generation 0, random search]}
-metrics: [L2c - paired difference evolved - gen0 and evolved - random at each of the six branch points, share of adopted strategies that came from the model]
+metrics:
+  - L2c - paired difference evolved - gen0 and evolved - random at each of the six branch points
+  - "per branch point and arm, from the same M_g at the same training budget: the improvement over M_g on the target-domain items (`improvement_over_start`) and the GPU time actually consumed (`gpu`; the evolved arm with META's trials of generation g-1), and the improvement per GPU-hour"
+  - share of adopted strategies that came from the model
 budget_gpu_hours: 2400
 seeds: 1
 success: At each of the six branch points g = 1 .. 6, with both seeds of all three arms complete, the lower bound of evolved - gen0 is above 0, and evolved beats random search over the branch points together.
@@ -32,6 +35,7 @@ arms:
     args: [scripts/experiments/l2_branch.sh, --run, "{id}-evolving", --gens, "1 2 3 4 5 6", --seeds, "2", --budget-gpu-s, "90000"]
 analysis:
   - "python -m rsi.eval.l2 report --run-root /data/pipeline/E9-evolving   (l2c.status is the success condition: supported, not_supported or incomplete)"
+  - "formal: every L2c model is scored in the eval box after all sub-runs are trained (items drawn with the box secret over every served hash); the box's aggregates are in /data/pipeline/E9-evolving/l2/box/l2c.json and summary.json `box.l2c` says what is missing and whether the calibrated scale was available"
   - "rsi status on run E9-evolving: per generation, what META adopted and from which source"
 notes: >-
   Branch points (PLAN §4.9 L2c). Branch point g is M_g, the checkpoint generation g starts from, and

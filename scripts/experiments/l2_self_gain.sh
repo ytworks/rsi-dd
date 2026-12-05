@@ -31,4 +31,4 @@ for g in $GENS; do
     fi
   done
 done
-l2_report
+l2_report l2a

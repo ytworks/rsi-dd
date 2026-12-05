@@ -35,6 +35,11 @@ reference row, on ONE common problem set:
   model and suite, every non-control arm against every control arm (pooled over training seeds and
   per seed) and every arm against the base model.
 
+TRACK B (E5; rsi/eval/trackb_compare.py): the same set, first at the student pass count (every arm's
+1-pass student), then with `--teacher-passes N` the arms of an N-pass teacher and the base model at N
+passes on the same items - each teacher condition's non-inferiority. Each step first verifies on the
+servers that its replicas serve its pass count (rsi.serve.passcheck).
+
 GENERATION (`python -m rsi.eval.compare generation --gen G`, in a run's environment): parent and
 candidate of one generation on the multi-turn suites (and, on request, the standard one), paired,
 at the run's standard config - the path that shows a change of API calls until solved between
@@ -49,7 +54,18 @@ the seed as an HMAC under the box secret, leaves out the problems of the arm run
 evaluates on the evaluation replicas at the box's pinned copy of the configuration, keeps items and
 per-item results in the protected store and exports only the aggregate report; `fetch` puts that
 report into the experiment's result directory. scripts/experiments/common_eval.sh does the three
-(it is the step `rsi experiment` plans). The generation comparison is not available under isolation.
+(it is the step `rsi experiment` plans). The generation comparison of an isolated run goes the same
+way (`generation` writes <run>/evalbox/requests/compare_gen_NNNN.json and exits 3, `box` runs
+`box_generation`, `fetch` puts the report under <run>/pipeline/compare/gen_NNNN/); the host command
+is `scripts/eval_isolation.sh compare --run NAME --gen G`.
+
+LINEAGE ARMS AND THE PER-MODEL TABLE. A lineage arm named in `common_eval.arms` (E8's `lineage`)
+takes part with the checkpoint in force after its last generation (`inspect_lineage`), so a
+many-generation lineage and a one-generation control (E8's `single-generation`) are compared with
+the base model on the same unseen items once both final hashes are fixed. Every report carries
+`table`: per model the target-domain accuracy (the standard suite), general retention (with
+`common_eval.retention`: the gate halves of the fetched public benchmarks, `RETENTION`), API calls,
+tokens and seconds of every suite, and the GPU time its run actually consumed (`gpu_s`).
 
     scripts/experiments/common_eval.sh E3 [--seeds N]          the step as `rsi experiment` plans it
     python -m rsi.eval.compare experiment E3 [--seeds N] [--dry-run] [--allow-incomplete]
@@ -154,8 +170,11 @@ def compare_sets(cands: Sequence[Sequence[ItemResult]], refs: Sequence[Sequence[
                templates and inference seeds; with several training seeds also over those,
                `rsi.eval.l2.difference`)
     <cost>     on the cells both solved: relative saving 1 - cand / ref per domain, macro-averaged, with
-               its lower bound (`rsi.eval.stats.token_reduction_bound`; the pairs of all training seeds
-               are pooled), and the means of both sides there. Positive = the candidate is cheaper.
+               its lower bound (`rsi.eval.stats.token_reduction_bound`: the inference seeds of a task
+               stay together, templates are resampled; the pairs of all training seeds are pooled),
+               and the means of both sides there PER JOINTLY SOLVED (task, seed) CELL. Positive = the
+               candidate is cheaper. Beside them, per side, the solve rate and the mean cost over all
+               attempts (`all_attempts`), so that a model whose few solved cells got shorter is seen.
     """
     cands = [list(c) for c in cands]
     refs = [list(r) for r in refs] if refs else []
@@ -179,12 +198,19 @@ def compare_sets(cands: Sequence[Sequence[ItemResult]], refs: Sequence[Sequence[
         est = difference(cands, refs, alpha=alpha, n_boot=n_boot)
         out["accuracy"] = {"estimate": round(est.estimate, 6), "lower": round(est.lower, 6),
                            "upper": round(est.upper, 6)}
+    cells = [cr for c, r in zip(cands, refs) for cr in _jointly_solved(c, r)]
     for metric in COST_METRICS:
         pairs = [tp for c, r in zip(cands, refs) for tp in cost_pairs(c, r, metric)]
-        row: dict[str, Any] = {"jointly_solved_tasks": len(pairs)}
+        row: dict[str, Any] = {"jointly_solved_tasks": len(pairs), "jointly_solved_cells": len(cells)}
+        row["all_attempts"] = {side: {"solve_rate": round(fmean(float(x.correct) for x in xs), 6),
+                                      "mean": round(fmean(float(getattr(x, metric)) for x in xs), 6)}
+                               for side, xs in (("cand", [x for c in cands for x in c]),
+                                                ("ref", [x for r in refs for x in r])) if xs}
         if pairs:
-            row["cand_mean"] = round(fmean(tp.cand_tokens for tp in pairs), 6)
-            row["ref_mean"] = round(fmean(tp.parent_tokens for tp in pairs), 6)
+            # per jointly solved (task, seed) cell: `cost_pairs` sums a task's seeds, so its mean per task
+            # grows with the number of inference seeds
+            row["cand_mean"] = round(fmean(float(getattr(c, metric)) for c, _ in cells), 6)
+            row["ref_mean"] = round(fmean(float(getattr(r, metric)) for _, r in cells), 6)
             try:
                 b = token_reduction_bound(pairs, alpha=alpha, n_boot=n_boot)
                 row["reduction"] = {"estimate": round(b.estimate, 6), "lower": round(b.lower, 6)}
@@ -193,6 +219,13 @@ def compare_sets(cands: Sequence[Sequence[ItemResult]], refs: Sequence[Sequence[
                 row["note"] = str(e)
         out[f"{metric}_on_jointly_solved"] = row
     return out
+
+
+def _jointly_solved(cand: Sequence[ItemResult], ref: Sequence[ItemResult]) -> list[tuple[ItemResult, ItemResult]]:
+    """The (task, seed) cells both sides solved, as (candidate result, reference result)."""
+    by = {(r.task_id, r.seed): r for r in ref}
+    return [(c, by[(c.task_id, c.seed)]) for c in cand
+            if (c.task_id, c.seed) in by and c.correct and by[(c.task_id, c.seed)].correct]
 
 
 # ================================================================ the common seed
@@ -215,6 +248,10 @@ def inference_seeds(seed: int, n: int) -> list[int]:
 
 # ================================================================ items
 
+TARGET = "standard"  # the suite of the target domains: the gate generator's domains, which the gate promotes on
+RETENTION = "retention"  # general retention: the gate halves of the fetched public benchmarks (rsi.eval.public_veto)
+
+
 @dataclass(frozen=True)
 class Sizes:
     items_per_domain: int  # standard suite (gate split)
@@ -224,17 +261,32 @@ class Sizes:
     revision_turns: int = DEFAULT_REVISION_TURNS
     tool_per_template: int = 30
     max_tool_calls: int = 16
+    retention: bool = False  # also the RETENTION suite
+    retention_max_requests: int = 20000  # of one model on the RETENTION suite (stable subsets beyond it)
 
     def __post_init__(self) -> None:
         if not self.suites or set(self.suites) - set(SUITES) or len(set(self.suites)) != len(self.suites):
             raise ValueError(f"suites must be distinct names of {SUITES}, got {self.suites}")
         if min(self.items_per_domain, self.inference_seeds, self.revision_turns) < 1 or \
-                min(self.revision_items_per_domain, self.tool_per_template) < 1:
+                min(self.revision_items_per_domain, self.tool_per_template, self.retention_max_requests) < 1:
             raise ValueError("every size must be >= 1")
 
 
-def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = frozenset()) -> tuple[dict, dict]:
-    """(suite -> tasks, information about the draw). Standard items avoid the prompts in `exclude`."""
+def sizes_json(sizes: Sizes) -> dict:
+    """`sizes` as a manifest / request records it; the retention fields only when the suite is on
+    (manifests written before it existed stay equal)."""
+    d = dataclasses.asdict(sizes)
+    if not sizes.retention:
+        d.pop("retention")
+        d.pop("retention_max_requests")
+    return d
+
+
+def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = frozenset(), *,
+                bench_root: str | None = None) -> tuple[dict, dict]:
+    """(suite -> tasks, information about the draw). Standard items avoid the prompts in `exclude`.
+    With `sizes.retention` the RETENTION suite holds the public benchmarks' gate halves found under
+    `bench_root` (default: the fetched ones); when there is none, `info["retention"]` says why."""
     from rsi.pipeline.evaluate import (
         fresh_gate,  # the gate's own generator and ledger rules
     )
@@ -250,8 +302,28 @@ def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = fr
             out["revision"] = stratified(standard, sizes.revision_items_per_domain)
     if "tool_use" in sizes.suites:
         out["tool_use"] = tool_tasks("gate", seed, sizes.tool_per_template)
+    if sizes.retention:
+        from rsi.eval import public_veto
+
+        vp = public_veto.plan(bench_root, seeds_per_item=sizes.inference_seeds,
+                              max_requests=sizes.retention_max_requests, n_models=1)
+        info[RETENTION] = {"half": vp.half, "items": {n: len(v) for n, v in sorted(vp.items.items())},
+                           "skipped": dict(sorted(vp.skipped.items())), "requests_per_model": vp.n_requests,
+                           "available_requests_per_model": vp.available_requests}
+        if vp.all_items:
+            out[RETENTION] = vp.all_items
+        else:
+            info[RETENTION]["not_measured"] = "no public benchmark is available to the evaluation"
     info["n_items"] = {s: len(t) for s, t in out.items()}
     return out, info
+
+
+def suite_budget(suite: str, standard: InferenceConfig, sizes: Sizes) -> dict:
+    """What bounds one episode of a suite (`rsi.eval.multiturn.budget`, and the RETENTION suite)."""
+    if suite == RETENTION:
+        return {"suite": suite, "request": standard.model_dump(mode="json"), "max_api_calls": 1,
+                "max_tokens_per_episode": standard.max_tokens, "items": "gate halves of the public benchmarks"}
+    return budget(suite, standard, max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
 
 
 # ================================================================ models and serving
@@ -352,6 +424,44 @@ def load_results(path: Path) -> list[ItemResult]:
     return [ItemResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+SPEND_LOG = "spend.jsonl"  # what every evaluated chunk cost (rsi.orchestrator.ledger reads it)
+
+
+def _usage(client: Any) -> dict | None:
+    f = getattr(client, "usage", None)
+    return dict(f()) if callable(f) else None
+
+
+def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | None, client: Any, kept: bool) -> None:
+    """One line of `SPEND_LOG`: the GPU seconds of a chunk's requests (`rsi.serve.client.Client.usage`), also
+    of a chunk that was not kept (too many failed requests) or was interrupted by an error."""
+    after = _usage(client)
+    if before is None or after is None:
+        return
+    line = {"ts": time.time(), "suite": suite, "model": m.name, "chunk": k, "kept": kept,
+            **{key: after[key] - before[key] for key in ("gpu_s", "gpu_s_failed", "wait_s", "n_requests", "n_failed",
+                                                          "n_tries") if key in after and key in before}}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / SPEND_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def spend_totals(out_dir: Path) -> dict:
+    """The sums of `SPEND_LOG` (what an evaluation directory's requests cost, chunks not kept included)."""
+    tot = {"gpu_s": 0.0, "gpu_s_discarded": 0.0, "n_chunks": 0, "n_chunks_discarded": 0, "n_requests": 0}
+    p = out_dir / SPEND_LOG
+    for line in p.read_text(encoding="utf-8").splitlines() if p.is_file() else ():
+        with contextlib.suppress(ValueError, KeyError):
+            x = json.loads(line)
+            tot["gpu_s"] += float(x["gpu_s"])
+            tot["n_chunks"] += 1
+            tot["n_requests"] += int(x.get("n_requests") or 0)
+            if not x.get("kept", True):
+                tot["gpu_s_discarded"] += float(x["gpu_s"])
+                tot["n_chunks_discarded"] += 1
+    return tot
+
+
 def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *, standard: InferenceConfig,
                     seeds: Sequence[int], sizes: Sizes, out_dir: Path, serving: Serving,
                     client_factory: Callable[[str], Any], concurrency: int = 256) -> dict[str, dict[str, list]]:
@@ -370,15 +480,25 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
 
     async def one(client: Any, suite: str, m: Model, k: int, chunk: list[Task]) -> None:
         p = path(suite, m, k)
-        if p.is_file():
+        if p.is_file():  # kept from an earlier run: reused, not computed again (and not charged again)
             return
-        res = await evaluate_suite(client, suite, chunk, standard, seeds, m.ckpt, concurrency=concurrency,
-                                   max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
-        n_failed = sum(r.failed for r in res)
-        if n_failed > MAX_FAILED_FRACTION * len(res):
-            raise CompareError(f"{n_failed} of {len(res)} {suite} requests for {m.label} ({m.name!r}) failed, e.g. "
-                               f"{next(r.error for r in res if r.failed)!r}; rerun to continue from this chunk")
-        _write(p, _dump(res))
+        before, kept = _usage(client), False
+        try:
+            if suite == RETENTION:  # public benchmark items, scored by their own adapters
+                from rsi.eval.benchmarks.runner import evaluate_bench
+
+                res = await evaluate_bench(client, chunk, standard, seeds, m.ckpt, concurrency=min(concurrency, 64))
+            else:
+                res = await evaluate_suite(client, suite, chunk, standard, seeds, m.ckpt, concurrency=concurrency,
+                                           max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
+            n_failed = sum(r.failed for r in res)
+            if n_failed > MAX_FAILED_FRACTION * len(res):
+                raise CompareError(f"{n_failed} of {len(res)} {suite} requests for {m.label} ({m.name!r}) failed, "
+                                   f"e.g. {next(r.error for r in res if r.failed)!r}; rerun to continue from this chunk")
+            _write(p, _dump(res))
+            kept = True
+        finally:  # the experiment's GPU ledger counts every chunk's cost (rsi.orchestrator.ledger)
+            _record_spend(out_dir, suite, m, k, before, client, kept)
 
     async def run(group: list[Model]) -> None:
         clients = {m.name: client_factory(m.name) for m in group}
@@ -409,18 +529,18 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
 
 def run_common(models: Sequence[Model], *, seed: GateSeed, exclude: set[str] | frozenset[str], sizes: Sizes,
                standard: InferenceConfig, out_dir: Path, serving: Serving, client_factory: Callable[[str], Any],
-               manifest: Mapping[str, Any], concurrency: int = 256) -> dict[str, dict[str, list]]:
+               manifest: Mapping[str, Any], concurrency: int = 256,
+               bench_root: str | None = None) -> dict[str, dict[str, list]]:
     """Draw the items of `seed`, write the manifest (refusing a directory that holds another evaluation)
     and evaluate. The seed itself is not written; the manifest has its commitment."""
     labels = [m.label for m in models]
     if len(set(labels)) != len(labels):
         raise ValueError("model labels must be unique")
-    items, info = build_items(seed.seed, sizes, exclude)
+    items, info = build_items(seed.seed, sizes, exclude, bench_root=bench_root)
     seeds = inference_seeds(seed.seed, sizes.inference_seeds)
     full = {**manifest, "commitment": seed.commitment, "inference": standard.model_dump(mode="json"),
-            "budgets": {s: budget(s, standard, max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
-                        for s in items},
-            "sizes": dataclasses.asdict(sizes), "items": info, "n_excluded_prompts": len(exclude),
+            "budgets": {s: suite_budget(s, standard, sizes) for s in items},
+            "sizes": sizes_json(sizes), "items": info, "n_excluded_prompts": len(exclude),
             "models": [{"label": m.label, "name": m.name, "ckpt": m.ckpt, **m.info} for m in models]}
     mpath = out_dir / "manifest.json"
     if mpath.is_file():
@@ -504,7 +624,40 @@ def build_report(manifest: Mapping[str, Any], results: Mapping[str, Mapping[str,
                 row["per_train_seed"] = per_seed
             block["comparisons"][name] = row
         report["suites"][suite] = block
+    report["table"] = model_table(manifest, report["suites"])
     return report
+
+
+def model_table(manifest: Mapping[str, Any], suites: Mapping[str, Any]) -> dict:
+    """One row per evaluated model, every number from the same items, inference seeds and inference
+    config: accuracy on the target domains (the TARGET suite), general retention (the RETENTION suite,
+    or why it was not measured), the mean API calls, generated tokens and seconds per episode of every
+    suite (and per solved episode), and the GPU time that produced the model - what its run actually
+    consumed (`gpu_s` of the model's entry: the run's budget ledgers, `rsi.eval.l2.run_gpu_seconds`;
+    0 for the base model, which nothing trained)."""
+    rows: dict[str, Any] = {}
+    for m in manifest.get("models", []):
+        label = m["label"]
+        meas = {s: b["measures"][label] for s, b in suites.items() if label in b["measures"]}
+        row: dict[str, Any] = {k: m[k] for k in ("arm", "train_seed", "run", "driver", "status", "gen", "candidate")
+                               if m.get(k) is not None}
+        row["target_accuracy"] = (meas.get(TARGET) or {}).get("accuracy")
+        row["retention_accuracy"] = (meas.get(RETENTION) or {}).get("accuracy")
+        for metric in COST_METRICS:
+            row[metric] = {s: x[metric]["mean"] for s, x in meas.items()}
+            row[f"{metric}_per_solved"] = {s: x[metric]["per_solved"] for s, x in meas.items()}
+        gpu = 0.0 if m.get("status") == "base" else m.get("gpu_s")
+        row["gpu_s"] = gpu
+        row["gpu_h"] = None if gpu is None else round(gpu / 3600, 4)
+        rows[label] = row
+    info = (manifest.get("items") or {}).get(RETENTION)
+    if RETENTION in suites:
+        retention = "measured"
+    elif info is not None:
+        retention = f"not measured: {info.get('not_measured', 'no item')}"
+    else:
+        retention = "not requested (common_eval.retention is off)"
+    return {"target_suite": TARGET if TARGET in suites else None, "retention": retention, "rows": rows}
 
 
 # ================================================================ experiments
@@ -523,14 +676,16 @@ def _experiment_base_config(spec: Any) -> Path:
 
 
 def experiment_arms(spec: Any, only: Sequence[str] = ()) -> list[str]:
-    """The arms the common evaluation covers: `only`, else every runnable generation arm."""
+    """The arms the common evaluation covers: `only`, else every runnable generation arm. A lineage arm
+    takes part when it is named: its model is the checkpoint in force after its last generation."""
     arms = spec.all_arms()
     names = list(only) or [n for n, a in arms.items() if not a.needs and (a.driver or spec.driver) == "generation"]
     for n in names:
         if n not in arms:
             raise CompareError(f"experiment {spec.id} has no arm {n!r}")
-        if (arms[n].driver or spec.driver) != "generation":
-            raise CompareError(f"experiment {spec.id}, arm {n}: only generation arms build a candidate to compare")
+        if (arms[n].driver or spec.driver) not in ("generation", "lineage"):
+            raise CompareError(f"experiment {spec.id}, arm {n}: only generation and lineage arms build a model "
+                               "to compare")
     return names
 
 
@@ -572,6 +727,31 @@ class ArmRun:
     base_model: str | None = None
     inference: dict | None = None  # the run's own standard config
     isolated: bool = False  # the run evaluated in the eval box
+    driver: str = "generation"  # "lineage": the model is the checkpoint in force after the last generation
+    gpu_s: float | None = None  # what the run actually consumed (rsi.eval.l2.run_gpu_seconds)
+    track: str = "A"  # rsi.store.schemas.Track value of the run (Track A unless its configuration says otherwise)
+
+
+def _read_run(out: ArmRun, root: Path) -> None:
+    """The run configuration's facts (base model, standard inference, isolation) and the GPU time the
+    run consumed, into `out`."""
+    from rsi.eval.l2 import run_gpu_seconds
+
+    conf = root / "config" / "base.yaml"
+    if conf.is_file():
+        from rsi.orchestrator.config import ConfigError, load_config
+
+        try:
+            from rsi.pipeline.evaluate import isolation_enabled
+
+            cfg, _ = load_config(conf, str(root))
+            out.base_model = cfg.base_model
+            out.inference = cfg.inference.standard.to_inference_config().model_dump(mode="json")
+            out.isolated = isolation_enabled(cfg)
+            out.track = cfg.track.value
+        except (ConfigError, OSError) as e:  # what it trained at is then unknown; the candidate still counts
+            out.detail = f"its run configuration cannot be read ({e})"
+    out.gpu_s = run_gpu_seconds(root)["gpu_s"]
 
 
 def inspect_run(data_root: Path, arm: str, train_seed: int, run: str, gen: int) -> tuple[ArmRun, set[str]]:
@@ -590,19 +770,7 @@ def inspect_run(data_root: Path, arm: str, train_seed: int, run: str, gen: int) 
     if not (root / "index.sqlite").is_file():
         out.detail = "the run was never started"
         return out, set()
-    conf = root / "config" / "base.yaml"
-    if conf.is_file():
-        from rsi.orchestrator.config import ConfigError, load_config
-
-        try:
-            from rsi.pipeline.evaluate import isolation_enabled
-
-            cfg, _ = load_config(conf, str(root))
-            out.base_model = cfg.base_model
-            out.inference = cfg.inference.standard.to_inference_config().model_dump(mode="json")
-            out.isolated = isolation_enabled(cfg)
-        except (ConfigError, OSError) as e:  # what it trained at is then unknown; the candidate still counts
-            out.detail = f"its run configuration cannot be read ({e})"
+    _read_run(out, root)
     reg = Registry(root)
     try:
         rt = SimpleNamespace(root=root, registry=reg, artifacts=ArtifactStore(root), lineage=Lineage(reg))
@@ -622,14 +790,74 @@ def inspect_run(data_root: Path, arm: str, train_seed: int, run: str, gen: int) 
     return out, exclude
 
 
+def lineage_gens(spec: Any, arm: Any) -> int | None:
+    """The `--gens N` a lineage arm runs (scripts/run_lineage.sh: generations 0 .. N-1)."""
+    args = [*spec.args, *arm.args]
+    return int(args[args.index("--gens") + 1]) if "--gens" in args else None
+
+
+def inspect_lineage(data_root: Path, arm: str, run: str, n_gens: int | None) -> tuple[ArmRun, set[str]]:
+    """What a lineage arm left: the checkpoint in force after its last generation (M_N after N
+    generations: the last promoted candidate, else the base model), once `n_gens` generations are
+    over or the lineage stopped (four rejections in a row) - else `missing`. `gen` is that last
+    generation; the prompt hashes are those of every gate the lineage drew."""
+    from types import SimpleNamespace
+
+    from rsi.orchestrator.generation import Lineage
+    from rsi.orchestrator.state_machine import read_manifest
+    from rsi.pipeline.evaluate import earlier_gate_prompts
+    from rsi.pipeline.meta import adopted_after, generation_over, last_run_end
+    from rsi.store.artifacts import ArtifactStore
+    from rsi.store.registry import Registry
+    from rsi.store.schemas import Track
+
+    root = data_root / "pipeline" / run
+    out = ArmRun(arm, 0, run, -1, "missing", driver="lineage")
+    if not (root / "index.sqlite").is_file():
+        out.detail = "the run was never started"
+        return out, set()
+    _read_run(out, root)
+    reg = Registry(root)
+    try:
+        rt = SimpleNamespace(root=root, registry=reg, artifacts=ArtifactStore(root), lineage=Lineage(reg),
+                             config=SimpleNamespace(track=Track(out.track)))
+        started = sorted(int(p.name[4:]) for p in (root / "orchestrator").glob("gen_[0-9]*")
+                         if read_manifest(root, int(p.name[4:])) is not None)
+        if not started:
+            out.detail = "no generation was started"
+            return out, set()
+        last = started[-1]
+        end = last_run_end(root, last)
+        stopped = end is not None and end.get("status") == "stopped"
+        over = generation_over(rt, last)
+        if not over or (n_gens is not None and last < n_gens - 1 and not stopped):
+            out.detail = (f"{last + 1 if over else last} of {n_gens or '?'} generations are over; the lineage's "
+                          "final model is not fixed yet")
+            return out, set()
+        ckpt = adopted_after(rt, last)
+        ck = rt.lineage.checkpoint(ckpt)
+        out.gen, out.status, out.ckpt, out.adapter_hash, out.served_hash = last, "candidate", ckpt, ck.adapter_hash, \
+            ck.served_hash
+        out.detail = f"the checkpoint in force after generation {last}" + (" (the lineage stopped there)"
+                                                                           if stopped else "")
+        return out, earlier_gate_prompts(rt, last + 1, write=False)
+    finally:
+        reg.close()
+
+
 def experiment_plan(spec: Any, data_root: Path, *, seeds: int | None = None,
                     arms: Sequence[str] = ()) -> tuple[list[ArmRun], set[str]]:
-    """Every (arm, training seed) run of the experiment as `rsi experiment` names them, and the union of
-    their gates' prompt hashes."""
+    """Every (arm, training seed) run of the experiment as `rsi experiment` names them (a lineage arm:
+    its one run `<id>-<arm>`), and the union of their gates' prompt hashes."""
     all_arms = spec.all_arms()
     runs, exclude = [], set()
     for name in experiment_arms(spec, arms):
         a = all_arms[name]
+        if (a.driver or spec.driver) == "lineage":
+            r, ex = inspect_lineage(data_root, name, f"{spec.id}-{name}", lineage_gens(spec, a))
+            runs.append(r)
+            exclude |= ex
+            continue
         for s in range(seeds or a.seeds or spec.seeds):
             r, ex = inspect_run(data_root, name, s, f"{spec.id}-{name}-s{s}", s)
             runs.append(r)
@@ -646,7 +874,7 @@ def experiment_models(runs: Sequence[ArmRun], base_model: str, data_root: Path,
     models = [Model(BASE_LABEL, base_model, BASE_LABEL, None, {"status": "base"})]
     for r in runs:
         info = {"arm": r.arm, "train_seed": r.train_seed, "run": r.run, "gen": r.gen, "status": r.status,
-                "served_hash": r.served_hash, "candidate": r.ckpt}
+                "served_hash": r.served_hash, "candidate": r.ckpt, "driver": r.driver, "gpu_s": r.gpu_s}
         if r.status == "no_candidate" or r.adapter_hash is None:
             if r.status == "candidate":  # a candidate without an adapter is the base model itself
                 info["status"] = "candidate_is_base"
@@ -682,7 +910,8 @@ def _sizes(ce: Any, cfg: Any, overrides: Mapping[str, Any]) -> Sizes:
                  inference_seeds=get("inference_seeds") or cfg.gate.seeds_per_item,
                  suites=tuple(get("suites")), revision_items_per_domain=get("revision_items_per_domain"),
                  revision_turns=get("revision_turns"), tool_per_template=get("tool_per_template"),
-                 max_tool_calls=tool_call_cap(cfg))
+                 max_tool_calls=tool_call_cap(cfg), retention=bool(getattr(ce, "retention", False)),
+                 retention_max_requests=getattr(ce, "retention_max_requests", 20000))
 
 
 def _urls(a: argparse.Namespace, cfg: Any) -> tuple[str, ...]:
@@ -725,9 +954,12 @@ def _experiment_cmd(a: argparse.Namespace) -> int:
     top = Path(a.out) if a.out else root / "experiments" / spec.id / "common_eval"
     conf = derive(_experiment_base_config(spec), top / "config", list(spec.overrides))
     cfg, _ = load_config(conf, str(root))
-    if cfg.track != Track.a:
-        print(f"rsi.eval.compare: experiment {spec.id} is a Track B experiment; the common evaluation serves "
-              "Track A checkpoints only", file=sys.stderr)
+    if cfg.track != Track.a:  # E5: 1-pass students, then each teacher condition at its pass count, verified
+        from rsi.eval.trackb_compare import trackb_experiment
+
+        return trackb_experiment(a, spec, ce, cfg, conf, root, top)
+    if getattr(a, "teacher_passes", None) is not None:
+        print("rsi.eval.compare: --teacher-passes is for Track B experiments", file=sys.stderr)
         return 1
     runs, exclude = experiment_plan(spec, root, seeds=a.seeds, arms=tuple(ce.arms))
     # a formal experiment's arms evaluate in the eval box (rsi.cli.formal_problems), so does their comparison
@@ -806,9 +1038,10 @@ def _write_request(exp: str, cfg: Any, runs: Sequence[ArmRun], sizes: Sizes, top
             path = str((root / "ckpt" / "pipeline" / r.run / adapter_rel(r.adapter_hash) / "vllm").resolve())
         models.append({"label": r.run, "arm": r.arm, "train_seed": r.train_seed, "run": r.run, "gen": r.gen,
                        "status": r.status if path or r.status != "candidate" else "candidate_is_base",
-                       "ckpt": r.ckpt, "served_hash": r.served_hash, "path": path})
+                       "ckpt": r.ckpt, "served_hash": r.served_hash, "path": path, "driver": r.driver,
+                       "gpu_s": r.gpu_s})
     request = {"v": REQUEST_VERSION, "experiment": exp, "config": result_config(cfg), "models": models,
-               "sizes": {k: v for k, v in dataclasses.asdict(sizes).items() if k != "max_tool_calls"},
+               "sizes": {k: v for k, v in sizes_json(sizes).items() if k != "max_tool_calls"},
                "arms": arms, "complete": complete, "missing": missing, "arms_trained_at_another_inference": other,
                "replica_urls": urls}
     path = request_path(top)
@@ -850,9 +1083,7 @@ def box_common(store: Any, request: Mapping[str, Any], *, serving: Any, client_f
     four measures and the paired comparisons, a commitment to the seed), exported to the outbox under
     `outbox_name(experiment)`. Returns (report, outbox name)."""
     from rsi.eval import isolation as iso
-    from rsi.eval.adapter_check import AdapterSpec
     from rsi.pipeline.evaluate import box_earlier_gate_prompts
-    from rsi.pipeline.runtime import tool_call_cap
 
     if request.get("v") != REQUEST_VERSION:
         raise iso.IsolationError(f"unsupported request version {request.get('v')!r}")
@@ -860,48 +1091,132 @@ def box_common(store: Any, request: Mapping[str, Any], *, serving: Any, client_f
     pinned = store.pin(f"config/experiment.{exp}", request["config"], accept_change=accept_config)
     cfg = iso.config_from_pin(pinned)
     base_model = cfg.base_model
-    if spec is None:
-        ad = cfg.eval.adapter
-        spec = AdapterSpec(rank=ad.rank, lora_alpha=ad.lora_alpha, max_bytes=ad.max_bytes)
+    entries, exclude = [], set()
+    for e in request["models"]:
+        run = iso.check_name(e["run"], "run")
+        info = {k: e.get(k) for k in ("arm", "train_seed", "run", "gen", "status", "served_hash", "driver", "gpu_s")}
+        info["candidate"] = e.get("ckpt")
+        exclude |= box_earlier_gate_prompts(store, run, int(e["gen"]) + 1)
+        entries.append((run, e, info))
+    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), base_model, entries)
+    hashes = sorted({a.sha256 for a in admitted.values()})
+    seed = common_seed({"experiment": exp, "base_model": base_model, "served": hashes}, secret=store.secret())
+    out_dir = store.dir("common_eval", exp, seed.commitment[:16])
+    manifest = {"kind": "experiment", "experiment": exp, "seed_kind": "box",
+                **{k: request.get(k) for k in ("complete", "missing", "arms", "arms_trained_at_another_inference")}}
+    report = _box_evaluate(store, cfg, models, admitted, request, seed=seed, exclude=exclude, out_dir=out_dir,
+                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency)
+    name = outbox_name(exp)
+    store.export(name, report)
+    return report, name
+
+
+def _box_spec(cfg: Any, spec: Any) -> Any:
+    from rsi.eval.adapter_check import AdapterSpec
+
+    if spec is not None:
+        return spec
+    ad = cfg.eval.adapter
+    return AdapterSpec(rank=ad.rank, lora_alpha=ad.lora_alpha, max_bytes=ad.max_bytes)
+
+
+def _box_models(store: Any, serving: Any, spec: Any, base_model: str,
+                entries: Sequence[tuple[str, Mapping[str, Any], dict]]) -> tuple[list[Model], dict[str, Any]]:
+    """The base model and every `(label, request entry, info)` as the box serves it: an entry without
+    `path` is the base model; one with is admitted as the box's own checked copy, whose sha256 must be the
+    `served_hash` its run registered at BUILD. Returns (models, served name -> Admitted)."""
+    from rsi.eval import isolation as iso
+
     home = store.home.resolve()
     admitted: dict[str, Any] = {}
     models = [Model(BASE_LABEL, base_model, BASE_LABEL, None, {"status": "base"})]
-    exclude: set[str] = set()
-    for e in request["models"]:
-        run = iso.check_name(e["run"], "run")
-        info = {k: e.get(k) for k in ("arm", "train_seed", "run", "gen", "status", "served_hash")}
-        info["candidate"] = e.get("ckpt")
-        exclude |= box_earlier_gate_prompts(store, run, int(e["gen"]) + 1)
+    for label, e, info in entries:
         if e.get("path") is None:
-            models.append(Model(run, base_model, f"{run}:{BASE_LABEL}", None, info))
+            models.append(Model(label, base_model, f"{label}:{BASE_LABEL}", None, info))
             continue
         src = Path(e["path"]).resolve()
         if home == src or home in src.parents:
             raise iso.IsolationError("an adapter path inside the eval home is not a candidate")
         adm = serving.admit(src, spec, base_model)
         if adm.sha256 != e.get("served_hash"):
-            raise iso.IsolationError(f"{run}: the adapter file has sha256 {adm.sha256[:16]}, its run registered "
+            raise iso.IsolationError(f"{label}: the adapter file has sha256 {adm.sha256[:16]}, its run registered "
                                      f"{str(e.get('served_hash'))[:16]}: the adapter changed after BUILD")
         name = iso.box_adapter_name(adm.sha256)
         admitted[name] = adm
-        models.append(Model(run, name, e.get("ckpt") or run, f"{serving.serve_prefix.rstrip('/')}/{adm.dir.name}",
+        models.append(Model(label, name, e.get("ckpt") or label, f"{serving.serve_prefix.rstrip('/')}/{adm.dir.name}",
                             info))
-    hashes = sorted({a.sha256 for a in admitted.values()})
-    seed = common_seed({"experiment": exp, "base_model": base_model, "served": hashes}, secret=store.secret())
-    sizes = Sizes(**{**request["sizes"], "suites": tuple(request["sizes"]["suites"]), "max_tool_calls": tool_call_cap(cfg)})
-    out_dir = store.dir("common_eval", exp, seed.commitment[:16])
-    manifest = {"kind": "experiment", "experiment": exp, "seed_kind": "box",
-                **{k: request.get(k) for k in ("complete", "missing", "arms", "arms_trained_at_another_inference")}}
-    results = run_common(models, seed=seed, exclude=exclude, sizes=sizes, standard=cfg.inference.standard.to_inference_config(),
-                         out_dir=out_dir, serving=_BoxGroups(serving, admitted, base_model),
-                         client_factory=client_factory, manifest=manifest, concurrency=concurrency)
+    return models, admitted
+
+
+def _box_evaluate(store: Any, cfg: Any, models: Sequence[Model], admitted: dict[str, Any],
+                  request: Mapping[str, Any], *, seed: GateSeed, exclude: set[str], out_dir: Path,
+                  manifest: Mapping[str, Any], serving: Any, client_factory: Callable[[str], Any],
+                  concurrency: int) -> dict:
+    """`run_common` inside the box at the pinned configuration's standard inference, and the aggregate
+    report: what may leave the box."""
+    from rsi.eval import isolation as iso
+    from rsi.pipeline.runtime import tool_call_cap
+
+    sizes = Sizes(**{**request["sizes"], "suites": tuple(request["sizes"]["suites"]),
+                     "max_tool_calls": tool_call_cap(cfg)})
+    results = run_common(models, seed=seed, exclude=exclude, sizes=sizes,
+                         standard=cfg.inference.standard.to_inference_config(), out_dir=out_dir,
+                         serving=_BoxGroups(serving, admitted, cfg.base_model), client_factory=client_factory,
+                         manifest=manifest, concurrency=concurrency, bench_root=iso.bench_root_for_box(store))
     full = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     report = build_report(full, results)
     report |= {"per_item": "kept in the eval box", "n_items": full["items"]["n_items"],
                "n_excluded_prompts": full["n_excluded_prompts"], "sizes": full["sizes"],
+               "spend": spend_totals(out_dir),  # what the box's requests cost: the experiment's GPU ledger
                "models": [{k: m.get(k) for k in ("label", "arm", "train_seed", "run", "status", "served_hash",
-                                                 "candidate")} for m in full["models"]]}
-    name = outbox_name(exp)
+                                                 "candidate", "driver", "gpu_s")} for m in full["models"]]}
+    if RETENTION in full["items"]:
+        report["retention_items"] = full["items"][RETENTION]
+    return report
+
+
+def generation_outbox_name(lineage: str, gen: int) -> str:
+    return f"compare/{lineage}/gen_{gen:04d}.json"
+
+
+def generation_request_path(root: Path, gen: int) -> Path:
+    return Path(root) / "evalbox" / "requests" / f"compare_gen_{gen:04d}.json"
+
+
+def box_generation(store: Any, request: Mapping[str, Any], *, serving: Any, client_factory: Callable[[str], Any],
+                   spec: Any = None, accept_config: bool = False, concurrency: int = 256) -> tuple[dict, str]:
+    """The generation comparison (parent and candidate of one generation, `generation`) of an isolated run,
+    inside the eval box: both adapters admitted as the box's copies and checked against their served
+    hashes, the seed an HMAC under the box secret of the candidate's hash, the problems of every gate the
+    lineage drew in the box up to this generation left out, the box's pinned copy of the run's
+    configuration (the gate's pin). Per-item results stay in the store (compare/<lineage>/gen_NNNN/...);
+    the aggregate report goes to the outbox (`generation_outbox_name`). Returns (report, outbox name)."""
+    from rsi.eval import isolation as iso
+    from rsi.pipeline.evaluate import box_earlier_gate_prompts
+
+    if request.get("v") != REQUEST_VERSION or request.get("kind") != "generation":
+        raise iso.IsolationError(f"not a generation comparison request (v {request.get('v')!r}, "
+                                 f"kind {request.get('kind')!r})")
+    lineage, gen = iso.check_name(request["lineage"], "lineage"), int(request["gen"])
+    pinned = store.pin(f"config/{lineage}", request["config"], accept_change=accept_config)
+    cfg = iso.config_from_pin(pinned)
+    by = {e["label"]: e for e in request["models"]}
+    if set(by) != {"parent", "cand"}:
+        raise iso.IsolationError("a generation comparison names exactly a parent and a candidate")
+    entries = [(label, by[label], {"ckpt": by[label].get("ckpt"), "served_hash": by[label].get("served_hash")})
+               for label in ("parent", "cand")]
+    models, admitted = _box_models(store, serving, _box_spec(cfg, spec), cfg.base_model, entries)
+    # parent and candidate (the base model takes part only as a parent without adapter), under their checkpoint ids
+    models = [dataclasses.replace(m, ckpt=by[m.label].get("ckpt") or m.ckpt) for m in models[1:]]
+    if models[0].name == models[1].name:
+        raise iso.IsolationError("the candidate serves the same model as its parent")
+    seed = common_seed({"run": lineage, "gen": gen, "served": [by["cand"].get("served_hash")]}, secret=store.secret())
+    out_dir = store.dir("compare", lineage, f"gen_{gen:04d}", seed.commitment[:16])
+    manifest = {"kind": "generation", "run": lineage, "gen": gen, "seed_kind": "box"}
+    report = _box_evaluate(store, cfg, models, admitted, request, seed=seed,
+                           exclude=box_earlier_gate_prompts(store, lineage, gen + 1), out_dir=out_dir,
+                           manifest=manifest, serving=serving, client_factory=client_factory, concurrency=concurrency)
+    name = generation_outbox_name(lineage, gen)
     store.export(name, report)
     return report, name
 
@@ -921,19 +1236,27 @@ def _box_cmd(a: argparse.Namespace) -> int:
         serve_dir = Path(env.get("RSI_EVAL_SERVE_DIR") or store.home / "serve")
         serving = iso.BoxServing(urls, serve_dir, (env.get("RSI_EVAL_SERVE_PREFIX") or str(serve_dir)).rstrip("/"),
                                  max_loras=int(env.get("RSI_MAX_LORAS") or 2))
-        report, name = box_common(store, request, serving=serving, client_factory=_client_factory(urls, conc),
-                                  accept_config=a.accept_config, concurrency=conc)
+        if not urls:
+            raise iso.IsolationError("no evaluation replicas: name them in RSI_EVAL_REPLICA_URLS")
+        run = box_generation if request.get("kind") == "generation" else box_common
+        try:
+            report, name = run(store, request, serving=serving, client_factory=_client_factory(urls, conc),
+                               accept_config=a.accept_config, concurrency=conc)
+        finally:
+            serving.release()
     except (iso.IsolationError, AdapterRejected, CompareError) as e:
         print(f"eval box: {e}", file=sys.stderr)
         return 2
     finally:
         os.umask(old_umask)
-    print(f"eval box: common evaluation of {report['experiment']} exported to {store.outbox / name}")
+    what = f"generation {report['gen']} of {report['run']}" if report.get("kind") == "generation" else \
+        f"the common evaluation of {report['experiment']}"
+    print(f"eval box: {what} exported to {store.outbox / name}")
     return 0
 
 
 def _fetch_cmd(a: argparse.Namespace) -> int:
-    """Dev side: the box's aggregate report into the experiment's result directory."""
+    """Dev side: the box's aggregate report into the experiment's (or the generation's) result directory."""
     from rsi.eval.isolation import eval_home, read_outbox
 
     path = Path(a.request)
@@ -942,10 +1265,19 @@ def _fetch_cmd(a: argparse.Namespace) -> int:
     if home is None:
         print("rsi.eval.compare: no eval home (set RSI_EVAL_HOME)", file=sys.stderr)
         return 1
-    report = read_outbox(home, outbox_name(request["experiment"]))
-    top = path.parent
+    if request.get("kind") == "generation":
+        report = read_outbox(home, generation_outbox_name(request["lineage"], int(request["gen"])))
+        if (report.get("kind"), report.get("run"), report.get("gen")) != ("generation", request["lineage"],
+                                                                           int(request["gen"])):
+            raise CompareError("the box's report is not the comparison of this generation")
+        top = Path(request["out"])
+    else:
+        report = read_outbox(home, outbox_name(request["experiment"]))
+        top = path.parent
     out_dir = top / report["commitment"][:16]
     _write(out_dir / "report.json", json.dumps(report, indent=1, sort_keys=True).encode())
+    if request.get("kind") != "generation" and isinstance(report.get("spend"), dict):
+        _write(out_dir / "spend_box.json", json.dumps(report["spend"], indent=1, sort_keys=True).encode())
     _write(top / "latest.json", json.dumps({"dir": str(out_dir), "commitment": report["commitment"],
                                             "complete": report.get("complete"), "in_box": True}, indent=1).encode())
     print(json.dumps(_headline(report), indent=1))
@@ -978,6 +1310,11 @@ def _headline(report: Mapping[str, Any]) -> dict:
                           **{f"{m}_saving": (c[f"{m}_on_jointly_solved"].get("reduction") or {}).get("estimate")
                              for m in COST_METRICS}}
         out[suite] = {"measures": rows, "comparisons": comp}
+    if report.get("table"):
+        t = report["table"]
+        out["per_model"] = {"retention": t["retention"],
+                            **{label: {k: r.get(k) for k in ("target_accuracy", "retention_accuracy", "gpu_h")}
+                               for label, r in t["rows"].items()}}
     return out
 
 
@@ -995,9 +1332,6 @@ def _generation_cmd(a: argparse.Namespace) -> int:
     from rsi.store.registry import Registry
 
     cfg, _ = load_config(a.config, a.data_root)
-    if (why := _isolation_refusal(cfg, f"generation {a.gen}")) is not None:
-        print(f"rsi.eval.compare: {why}", file=sys.stderr)
-        return 1
     root = cfg.root()
     reg = Registry(root)
     try:
@@ -1015,12 +1349,14 @@ def _generation_cmd(a: argparse.Namespace) -> int:
         if models[0].name == models[1].name:
             print("rsi.eval.compare: the candidate serves the same model as its parent", file=sys.stderr)
             return 1
-        served = rt.lineage.checkpoint(cand).served_hash
-        seed = common_seed({"run": lineage_id(root), "gen": a.gen, "served": [served]})
         ce = _common_eval_settings(None)
         sizes = _sizes(ce, cfg, {"items_per_domain": a.items_per_domain or ce.revision_items_per_domain,
                                  "inference_seeds": a.inference_seeds,
                                  "suites": tuple((a.suites or "revision,tool_use").split(","))})
+        if _isolation_refusal(cfg, f"generation {a.gen}") is not None:  # the box evaluates (eval_isolation.sh compare)
+            return _generation_request(rt, cfg, a, models, sizes)
+        served = rt.lineage.checkpoint(cand).served_hash
+        seed = common_seed({"run": lineage_id(root), "gen": a.gen, "served": [served]})
         out_dir = Path(a.out) if a.out else root / "pipeline" / "compare" / f"gen_{a.gen:04d}" / seed.commitment[:16]
         serving = Serving(rt.urls, cfg.base_model, max_loras=rt.max_loras, list_models=rt.list_models,
                           load=rt.load_adapter, unload=rt.unload_adapter)
@@ -1037,6 +1373,39 @@ def _generation_cmd(a: argparse.Namespace) -> int:
     _write(out_dir / "report.json", json.dumps(report, indent=1, sort_keys=True).encode())
     print(json.dumps(_headline(report), indent=1))
     return 0
+
+
+def _generation_request(rt: Any, cfg: Any, a: argparse.Namespace, models: Sequence[Model], sizes: Sizes) -> int:
+    """Dev side of the generation comparison of an isolated run: the request for the eval box (public facts:
+    checkpoints, served hashes, where the served adapter files are, the run's configuration). Exit
+    `EXIT_BOXED` with the request's path on stdout; `scripts/eval_isolation.sh compare` runs the box and
+    `fetch` (`box_generation`)."""
+    from rsi.eval.isolation import result_config
+    from rsi.pipeline.evaluate import lineage_id
+
+    urls = [u.strip() for u in (os.environ.get("RSI_EVAL_REPLICA_URLS") or "").split(",") if u.strip()] \
+        or list(cfg.eval.isolation.replica_urls or [])
+    if not urls:
+        print(f"rsi.eval.compare: generation {a.gen} evaluates in the eval box, on evaluation replicas of their own: "
+              "name them in RSI_EVAL_REPLICA_URLS (or eval.isolation.replica_urls)", file=sys.stderr)
+        return 1
+    entries = []
+    for m in models:
+        ck = rt.lineage.checkpoint(m.ckpt)
+        entries.append({"label": m.label, "ckpt": m.ckpt, "served_hash": ck.served_hash,
+                        "path": None if ck.adapter_hash is None else str((rt.adapter_dir(ck.adapter_hash) / "vllm")
+                                                                         .resolve())})
+    top = Path(a.out) if a.out else rt.root / "pipeline" / "compare" / f"gen_{a.gen:04d}"
+    request = {"v": REQUEST_VERSION, "kind": "generation", "lineage": lineage_id(rt.root), "gen": a.gen,
+               "config": result_config(cfg), "models": entries,
+               "sizes": {k: v for k, v in sizes_json(sizes).items() if k != "max_tool_calls"},
+               "replica_urls": urls, "out": str(top)}
+    path = generation_request_path(rt.root, a.gen)
+    _write(path, json.dumps(request, indent=1, sort_keys=True).encode())
+    print(f"rsi.eval.compare: generation {a.gen} evaluates in the eval box; request {path} "
+          "(scripts/eval_isolation.sh compare runs the box and fetches its report)", file=sys.stderr)
+    print(f"request {path}")
+    return EXIT_BOXED
 
 
 def _report_cmd(a: argparse.Namespace) -> int:
@@ -1074,6 +1443,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--serve-root", default=SERVE_ROOT, help="<data root>/ckpt as the replicas see it")
     sp.add_argument("--allow-incomplete", action="store_true", help="evaluate the finished arm runs only")
     sp.add_argument("--dry-run", action="store_true", help="say what would be evaluated; evaluate nothing")
+    sp.add_argument("--teacher-passes", type=int, default=None,
+                    help="Track B: the arms with an N-pass teacher and the base model at N passes on the same items "
+                         "(non-inferiority per teacher condition; rsi/eval/trackb_compare.py)")
     sizes(sp)
     sp = sub.add_parser("generation", help="parent and candidate of one generation, paired")
     sp.add_argument("--gen", type=int, required=True)

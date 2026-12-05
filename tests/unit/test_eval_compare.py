@@ -474,12 +474,16 @@ def test_arm_vs_arm_experiments_are_formal_and_end_with_the_common_evaluation(mo
         for name in spec.all_arms():  # every arm's gate runs in the eval box
             assert "eval.isolation.enabled=true" in spec.arm_overrides(name), (exp_id, name)
         cmds = cli.experiment_commands(spec, seeds=1)
-        assert cmds[0] == cli.FORMAL_PREFLIGHT
+        assert cmds[0] == cli.FORMAL_PREFLIGHT and cmds[1][:3] == cli.REPLICA_PREFLIGHT
         assert cmds[-1] == ["host", "scripts/experiments/common_eval.sh", exp_id, "--seeds", "1"]
         assert cli.experiment_commands(spec)[-1] == ["host", "scripts/experiments/common_eval.sh", exp_id]
         one = next(iter(spec.all_arms()))
         assert not any("common_eval.sh" in c[1] for c in cli.experiment_commands(spec, one, seeds=1))
-    assert load_experiment("E0").common_eval is None and load_experiment("E8").common_eval is None
+    assert load_experiment("E0").common_eval is None and load_experiment("E9").common_eval is None
+    # E8 ends with the common evaluation of its lineage's final model and the single-generation control
+    e8 = load_experiment("E8")
+    assert e8.common_eval.arms == ("lineage", "single-generation") and e8.common_eval.retention
+    assert cli.experiment_commands(e8)[-1] == ["host", "scripts/experiments/common_eval.sh", "E8"]
     with pytest.raises(ValueError, match="common_eval names arms"):
         ExperimentSpec.model_validate(dict(EXPERIMENT, common_eval={"arms": ["zzz"]}))
 
@@ -560,3 +564,208 @@ def test_a_generation_pairs_parent_and_candidate_on_the_multi_turn_suites(tmp_pa
     assert len(by_model) == 2 and len({frozenset(v) for v in by_model.values()}) == 1
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["models"][1]["ckpt"] == res.candidate_ckpt and manifest["kind"] == "generation"
+
+
+# ------------------------------------------------------------------ E8's end point and comparisons in the eval box
+# (review 4810811482: a lineage's final model, the single-generation control and the base model on one common
+# isolated set; the generation comparison of an isolated run goes through the box instead of exiting 1)
+
+LINEAGE_EXPERIMENT = {
+    "id": "X8", "title": "t", "phase": 5, "hypothesis": "h", "control": "c", "metrics": ["m"],
+    "independent_variables": [{"name": "generations", "values": [1, 2]}], "budget_gpu_hours": 1, "seeds": 1,
+    "success": "s", "stop": ["budget spent"], "driver": "lineage", "formal": True,
+    "arms": {"lineage": {"args": ["--gens", "2"]}, "single-generation": {"driver": "generation", "control": True},
+             "self-gain": {"driver": "host", "args": ["scripts/experiments/l2_self_gain.sh"]}},
+    "common_eval": {"arms": ["lineage", "single-generation"], "items_per_domain": 3, "inference_seeds": 2,
+                    "revision_items_per_domain": 2, "revision_turns": 2, "tool_per_template": 1, "retention": True},
+}
+
+
+def make_lineage(root, name, gens, script=None):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_orch", REPO / "tests" / "unit" / "test_orchestrator.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    runner, _ = mod.make(root / "pipeline" / name, script)
+    out = [runner.run(g) for g in range(gens)]
+    runner.registry.close()
+    return out
+
+
+class FakeBenchItem:
+    def __init__(self, item_id):
+        self.item_id, self.n_attempts = item_id, 1
+
+
+def fake_retention(monkeypatch, calls):
+    """Two public benchmarks' gate halves stand in for the fetched ones (rsi.eval.public_veto.plan); each
+    model is scored by a stub of the benchmark runner that records who answered what."""
+    from rsi.eval import public_veto
+    from rsi.eval.benchmarks import runner
+
+    def plan(root=None, *, names=None, seeds_per_item=1, max_requests, half="gate", sandbox_ok=None, n_models=2):
+        items = {"aime_2024": [FakeBenchItem(f"aime-{i}") for i in range(3)], "arc_agi_2": [FakeBenchItem("arc-0")]}
+        return public_veto.VetoPlan(items, {"gpqa_diamond": "not fetched"}, seeds_per_item, 8, 8)
+
+    async def evaluate_bench(solver, items, config, seeds, ckpt, *, concurrency=32, sandbox_workers=8):
+        out = []
+        for it in items:
+            for s in seeds:
+                att = await solver.complete(task_id=it.item_id, prompt="bench", config=config, seed=s, ckpt=ckpt)
+                calls.append((ckpt, it.item_id, s))
+                out.append(ItemResult(task_id=it.item_id, domain=it.item_id.split("-")[0], cluster=it.item_id,
+                                      difficulty=None, ckpt=ckpt, seed=s, correct=att.text.endswith("1"),
+                                      out_tokens=att.out_tokens, wall_s=att.wall_s))
+        return out
+
+    monkeypatch.setattr(public_veto, "plan", plan)
+    monkeypatch.setattr(runner, "evaluate_bench", evaluate_bench)
+
+
+def test_e8_end_point_compares_the_lineage_and_the_control_on_one_isolated_set(tmp_path, monkeypatch, capsys):
+    from rsi.eval import l2
+    from rsi.eval.adapter_check import AdapterSpec, synthesize
+    from rsi.eval.isolation import BoxServing, ProtectedStore, read_outbox
+
+    root = tmp_path / "data"
+    lin = make_lineage(root, "X8-lineage", 2, FakeScript(usage={"TRAIN": [100.0, 0]}))
+    single = make_run(root, "X8-single-generation-s0", FakeScript(usage={"TRAIN": [600.0, 0]}))
+    path = tmp_path / "X8.yaml"
+    path.write_text(yaml.safe_dump(LINEAGE_EXPERIMENT))
+    monkeypatch.setenv("RSI_EVAL_REPLICA_URLS", "http://eval/v1")
+    # the formal path: `rsi experiment` ends with the common evaluation, which writes the box request
+    spec = ExperimentSpec.model_validate(LINEAGE_EXPERIMENT)
+    assert cli.common_eval_command(spec)[:2] == ["host", "scripts/experiments/common_eval.sh"]
+    assert cmp.main(["experiment", str(path), "--data-root", str(root)]) == cmp.EXIT_BOXED
+    req = json.loads((root / "experiments" / "X8" / "common_eval" / "request.json").read_text())
+    by = {m["run"]: m for m in req["models"]}
+    assert set(by) == {"X8-lineage", "X8-single-generation-s0"}  # the host arm builds no model
+    final = by["X8-lineage"]
+    assert final["driver"] == "lineage" and final["gen"] == 1 and final["ckpt"] == lin[-1].current_ckpt
+    assert by["X8-single-generation-s0"]["ckpt"] == single.candidate_ckpt and req["arms"]["single-generation"]["control"]
+    spent = l2.run_gpu_seconds(root / "pipeline" / "X8-lineage")["gpu_s"]
+    assert final["gpu_s"] == spent >= 200.0  # every generation of the lineage, as its ledgers have it
+    assert by["X8-single-generation-s0"]["gpu_s"] >= 600.0 and req["sizes"]["retention"] is True
+    # a lineage whose generations are not all over has no final model yet: the step waits for both hashes
+    path.write_text(yaml.safe_dump({**LINEAGE_EXPERIMENT, "arms": {**LINEAGE_EXPERIMENT["arms"],
+                                                                   "lineage": {"args": ["--gens", "3"]}}}))
+    assert cmp.main(["experiment", str(path), "--data-root", str(root)]) == 2
+    assert "X8-lineage: missing - 2 of 3 generations are over" in capsys.readouterr().err
+
+    # the box: M0, the control and G_N on the same items, seeds and inference; general retention too
+    store = ProtectedStore(tmp_path / "evalbox", create=True)
+    aspec = AdapterSpec(rank=2, layers=2, modules=(("wk_dv", 4, 2), ("wq_du", 4, 6)))
+    cfg = cmp.standard_inference()[1]
+    for i, run in enumerate(by):
+        src = tmp_path / "ckpt" / "pipeline" / run / "adapters" / "x" / "vllm"
+        synthesize(src, aspec, fill=0.1 * (i + 1))
+        by[run].update(path=str(src), served_hash=hashlib.sha256((src / "adapter_model.safetensors").read_bytes())
+                       .hexdigest())
+    served, asked, bench = {cfg.base_model}, [], []
+    serving = BoxServing(("http://eval/v1",), tmp_path / "ckpt" / "evalbox", "/ckpt/evalbox",
+                         list_models=lambda url: sorted(served), load_adapter=lambda url, n, p: served.add(n),
+                         unload_adapter=lambda url, n: served.discard(n))
+
+    def factory(model):
+        def reply(c):
+            asked.append((model, c["task_id"], c["seed"]))
+            return "Answer: 1" if model != cfg.base_model else "Answer: 0"
+        return Solver(reply, model=model)
+
+    fake_retention(monkeypatch, bench)
+    _, name = cmp.box_common(store, req, serving=serving, client_factory=factory, spec=aspec)
+    out = read_outbox(store.home, name)
+    assert out["seed_kind"] == "box" and set(out["suites"]) == {"standard", "revision", "tool_use", "retention"}
+    assert "lineage vs single-generation" in out["suites"]["standard"]["comparisons"]
+    assert {"lineage vs base", "single-generation vs base"} <= set(out["suites"]["retention"]["comparisons"])
+    table = out["table"]
+    assert table["target_suite"] == "standard" and table["retention"] == "measured"
+    rows = table["rows"]
+    assert set(rows) == {"base", "X8-lineage", "X8-single-generation-s0"}
+    for row in rows.values():  # one row per model, every number under the same conditions
+        assert row["target_accuracy"] is not None and row["retention_accuracy"] is not None
+        assert set(row["n_api_calls"]) == set(row["out_tokens"]) == set(row["wall_s"]) == set(out["suites"])
+    assert rows["base"]["gpu_s"] == 0.0 and rows["X8-lineage"]["gpu_s"] == spent and rows["X8-lineage"]["driver"] == "lineage"
+    assert rows["X8-lineage"]["gpu_h"] == round(spent / 3600, 4)
+    assert out["retention_items"]["skipped"] == {"gpqa_diamond": "not fetched"}
+    # every model answered the same cells of every suite, the public items included
+    cells = {}
+    for model, t, s in asked:
+        cells.setdefault(model, set()).add((t, s))
+    assert len(cells) == 3 and len({frozenset(v) for v in cells.values()}) == 1
+    assert {t for _, t, _ in bench} == {"aime-0", "aime-1", "aime-2", "arc-0"}
+    req_path = root / "experiments" / "X8" / "common_eval" / "request.json"
+    req_path.write_text(json.dumps(req))
+    assert cmp.main(["fetch", "--request", str(req_path), "--home", str(store.home)]) == 0
+    head = json.loads(capsys.readouterr().out)
+    assert head["per_model"]["retention"] == "measured" and head["per_model"]["X8-lineage"]["gpu_h"] is not None
+
+
+def test_without_public_benchmarks_retention_says_it_was_not_measured(tmp_path, monkeypatch):
+    monkeypatch.setenv("RSI_BENCH_ROOT", str(tmp_path / "no-bench"))
+    items, info = cmp.build_items(5, cmp.Sizes(items_per_domain=1, inference_seeds=1, suites=("standard",),
+                                                retention=True))
+    assert cmp.RETENTION not in items and info["retention"]["not_measured"]
+    table = cmp.model_table({"models": [{"label": "base", "status": "base"}], "items": info},
+                            {"standard": {"measures": {"base": cmp.measures([])}}})
+    assert table["retention"].startswith("not measured") and table["rows"]["base"]["retention_accuracy"] is None
+    # manifests of evaluations without the suite keep their old form
+    assert "retention" not in cmp.sizes_json(cmp.Sizes(items_per_domain=1, inference_seeds=1))
+
+
+def test_a_generation_of_an_isolated_run_is_compared_in_the_box(tmp_path, monkeypatch, capsys):
+    from rsi.eval.adapter_check import AdapterSpec, synthesize
+    from rsi.eval.isolation import BoxServing, ProtectedStore
+    from rsi.pipeline.runconfig import derive
+
+    run_root = tmp_path / "data" / "pipeline" / "R1"
+    res = make_run(tmp_path / "data", "R1")
+    conf = derive(REPO / "configs" / "base.yaml", tmp_path / "conf",
+                  ["eval.isolation.enabled=true", 'eval.isolation.replica_urls=["http://eval/v1"]'])
+    monkeypatch.delenv("RSI_EVAL_REPLICA_URLS", raising=False)
+    args = ["generation", "--gen", "0", "--config", str(conf), "--data-root", str(run_root), "--items-per-domain", "2",
+            "--inference-seeds", "1"]
+    assert cmp.main(args) == cmp.EXIT_BOXED  # it exited 1 under isolation before
+    req_path = cmp.generation_request_path(run_root, 0)
+    assert capsys.readouterr().out.strip() == f"request {req_path}"
+    req = json.loads(req_path.read_text())
+    assert req["kind"] == "generation" and req["lineage"] == "R1" and req["replica_urls"] == ["http://eval/v1"]
+    by = {m["label"]: m for m in req["models"]}
+    assert by["cand"]["ckpt"] == res.candidate_ckpt and by["parent"]["path"] is None  # the parent is the base model
+    assert not (run_root / "pipeline" / "compare").exists()  # nothing was evaluated on the dev side
+    # the box (its own adapter copy; the fake run's served file is replaced by a well-formed one)
+    store = ProtectedStore(tmp_path / "evalbox", create=True)
+    aspec = AdapterSpec(rank=2, layers=2, modules=(("wk_dv", 4, 2), ("wq_du", 4, 6)))
+    src = tmp_path / "ckpt" / "cand" / "vllm"
+    synthesize(src, aspec, fill=0.3)
+    by["cand"].update(path=str(src), served_hash=hashlib.sha256((src / "adapter_model.safetensors").read_bytes()).hexdigest())
+    cfg = cmp.standard_inference()[1]
+    served, asked = {cfg.base_model}, []
+    serving = BoxServing(("http://eval/v1",), tmp_path / "ckpt" / "evalbox", "/ckpt/evalbox",
+                         list_models=lambda url: sorted(served), load_adapter=lambda url, n, p: served.add(n),
+                         unload_adapter=lambda url, n: served.discard(n))
+
+    def factory(model):
+        return Solver(lambda c: asked.append((model, c["task_id"], c["seed"])) or "Answer: 2", model=model)
+
+    report, name = cmp.box_generation(store, req, serving=serving, client_factory=factory, spec=aspec)
+    assert name == "compare/R1/gen_0000.json" and report["kind"] == "generation" and report["seed_kind"] == "box"
+    assert set(report["suites"]) == {"revision", "tool_use"} and "cand vs parent" in report["suites"]["revision"]["comparisons"]
+    assert {m for m, _, _ in asked} == {cfg.base_model, f"rsieval-{by['cand']['served_hash'][:16]}"}
+    assert report["per_item"] == "kept in the eval box"
+    req_path.write_text(json.dumps(req))
+    assert cmp.main(["fetch", "--request", str(req_path), "--home", str(store.home)]) == 0
+    latest = json.loads((run_root / "pipeline" / "compare" / "gen_0000" / "latest.json").read_text())
+    assert latest["in_box"] and json.loads((Path(latest["dir"]) / "report.json").read_text())["gen"] == 0
+    # the host command that does the three steps
+    import subprocess
+    r = subprocess.run(["bash", "scripts/eval_isolation.sh", "compare", "--run", "R1", "--gen", "0", "--suites",
+                        "revision", "--dry-run"], check=False, cwd=REPO, capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "RSI_EVAL_UID": "64020", "HOME": "/tmp"})
+    dry = [x for x in r.stderr.splitlines() if x.startswith("DRY:")]
+    assert r.returncode == 0 and len(dry) == 3, r.stderr
+    assert "python -m rsi.eval.compare generation --gen 0 --config /data/pipeline/R1/config/base.yaml" in dry[0]
+    assert "evalbox python -m rsi.eval.compare box --request /data/pipeline/R1/evalbox/requests/compare_gen_0000.json" \
+        in dry[1]
+    assert "python -m rsi.eval.compare fetch --request /data/pipeline/R1/evalbox/requests/compare_gen_0000.json" in dry[2]

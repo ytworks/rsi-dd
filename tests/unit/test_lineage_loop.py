@@ -298,13 +298,22 @@ def test_run_meta_trials_dry_run():
 def test_l2_drivers_dry_run():
     code, _, err = sh("scripts/experiments/l2_self_gain.sh", "--run", "t1", "--gens", "0 2", "--budget-gpu-s", "100", "--dry-run")
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 1 + 2 * 3 + 1
+    assert code == 0 and len(lines) == 1 + 2 * 3 + 4
     # the plan is recorded before any sub-run starts
     assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2a --gens 0\\ 2 --seeds 1 --controls ''" in lines[0]
     assert "branch --to-run t1.l2a-g2-s0 --current gen:2 --strategy gen:2 --budget-gpu-s 100" in lines[4]
     assert "scripts/run_generation.sh --gen 0 --run t1.l2a-g2-s0 --config /data/pipeline/t1.l2a-g2-s0/branch/base.yaml --until BUILD" in lines[5]
     assert "eval --model before=current --model after=candidate --split gate --seed 20261207" in lines[6]
-    assert "--out-dir /data/pipeline/t1/l2/l2a/g2/s0" in lines[6] and "rsi.eval.l2 report --run-root /data/pipeline/t1" in lines[7]
+    assert "--out-dir /data/pipeline/t1/l2/l2a/g2/s0" in lines[6]
+    # once every sub-run is trained: an isolated run's eval box evaluates every model (request, box, fetch;
+    # `request` exits 0 and nothing more happens for a run that evaluates on the training side), then the report
+    assert "rsi.eval.l2 request --run-root /data/pipeline/t1 --measure l2a" in lines[7]
+    assert "--profile evalbox run" in lines[8]
+    assert "evalbox python -m rsi.eval.l2 box --request /data/pipeline/t1/l2/box/request-l2a.json" in lines[8]
+    assert "rsi.eval.l2 fetch --request /data/pipeline/t1/l2/box/request-l2a.json" in lines[9]
+    assert "rsi.eval.l2 report --run-root /data/pipeline/t1" in lines[10]
+    code, _, err = sh("scripts/experiments/l2_self_gain.sh", "--run", "t1", "--gens", "0", "--dry-run", "--accept-config")
+    assert code == 0 and "box --request /data/pipeline/t1/l2/box/request-l2a.json --accept-config" in err
 
     code, _, err = sh("scripts/experiments/l2_improver.sh", "--run", "t1", "--gens", "3", "--seeds", "2", "--max-mult", "1", "--dry-run")
     text = "\n".join(ln for ln in err.splitlines() if ln.startswith("DRY:"))
@@ -330,6 +339,11 @@ def test_l2_drivers_dry_run():
     assert "branch --to-run t1.l2c-g0-s0-evolved --current gen:0 --strategy gen:0 --budget-gpu-s 90000" in text
     assert "branch --to-run t1.l2c-g4-s0-random --current gen:4 --strategy random:4" in text
     assert "eval --model gen0=candidate" in text and "--out-dir /data/pipeline/t1/l2/l2c/g4/s0" in text
+    # M_g itself on the same items (the sub-runs' current checkpoint): each strategy's improvement over it
+    (start,) = [ln for ln in text.splitlines() if "eval --model start=current" in ln and "/l2c/g4" in ln]
+    assert "--split gate --seed 20261209" in start and start.endswith("--out-dir /data/pipeline/t1/l2/l2c/g4")
+    assert "-e RSI_CKPT_DIR=/data/ckpt/pipeline/t1.l2c-g4-s0-gen0 " in start
+    assert "rsi.eval.l2 box --request /data/pipeline/t1/l2/box/request-l2c.json" in text
     assert "same-condition control" in err
     assert sh("scripts/experiments/l2_branch.sh", "--run", "t1", "--gens", "x", "--dry-run")[0] == 64
     # by default the six branch points after a strategy update, g = 1 .. 6, two seeds; the evolved arm of
@@ -350,19 +364,22 @@ def test_run_experiment_dry_run():
     code, out, err = sh("scripts/run_experiment.sh", "E9", "--dry-run",
                         env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 4
+    assert code == 0 and len(lines) == 5
     assert lines[0] == "DRY: scripts/eval_isolation.sh probe"  # the eval box is locked, or nothing starts
-    assert lines[1].startswith("DRY: scripts/run_lineage.sh --run E9-evolving --gens 6 --set eval.isolation.enabled=true "
+    # and the evaluation servers are other server instances than the training side's (rsi.serve.identity)
+    assert lines[1].startswith("DRY: scripts/eval_isolation.sh replicas --eval http://e:9/v1 --train ")
+    assert lines[2].startswith("DRY: scripts/run_lineage.sh --run E9-evolving --gens 6 --set eval.isolation.enabled=true "
                                "--set strategy.meta.enabled=true")
-    assert "eval.isolation.replica_urls=" in lines[1] and "http://e:9/v1" in lines[1] and "http://e:9/v1" in lines[2]
-    assert lines[3].startswith("DRY: scripts/experiments/l2_branch.sh --run E9-evolving --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6")
-    assert "replica_urls" not in lines[3]  # the host arm runs no gate
+    assert "eval.isolation.replica_urls=" in lines[2] and "http://e:9/v1" in lines[2] and "http://e:9/v1" in lines[3]
+    assert lines[4].startswith("DRY: scripts/experiments/l2_branch.sh --run E9-evolving --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6")
+    assert "replica_urls" not in lines[4]  # the host arm runs no gate
     # E2 is formal as well (its conclusion is the common evaluation of its arms): lock check, arms in the box
     code, out, err = sh("scripts/run_experiment.sh", "E2", "--arm", "n1000", "--seeds", "2", "--dry-run",
                         env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 3 and lines[0] == "DRY: scripts/eval_isolation.sh probe"
-    for s, line in zip((0, 1), lines[1:]):
+    assert code == 0 and len(lines) == 4 and lines[0] == "DRY: scripts/eval_isolation.sh probe"
+    assert lines[1].startswith("DRY: scripts/eval_isolation.sh replicas --eval http://e:9/v1")
+    for s, line in zip((0, 1), lines[2:]):
         assert line.startswith(f"DRY: scripts/run_generation.sh --gen {s} --run E2-n1000-s{s} --set "
                                "eval.isolation.enabled=true --set strategy.curriculum.n_tasks=1000 "
                                "--set strategy.select.min_experiences=125 --set eval.isolation.replica_urls=")
@@ -370,6 +387,12 @@ def test_run_experiment_dry_run():
                         env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
     assert code == 0 and lines[-1] == "DRY: scripts/experiments/common_eval.sh E2"  # last: the common evaluation
+    # E8 ends with its end point: the lineage's final model, the single-generation control and the base model
+    code, out, err = sh("scripts/run_experiment.sh", "E8", "--dry-run",
+                        env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
+    lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
+    assert code == 0 and lines[-1] == "DRY: scripts/experiments/common_eval.sh E8"
+    assert lines[1].startswith("DRY: scripts/eval_isolation.sh replicas --eval http://e:9/v1")
     code, out, err = sh("scripts/run_experiment.sh", "E0", "--arm", "effort-0.7", "--seeds", "1", "--dry-run",
                         env={"RSI_REPLICA_URLS": "http://h:1/v1"})
     assert code == 0 and "run --rm -T -e RSI_REPLICA_URLS=http://h:1/v1 dev python scripts/run_eval.py --base http://h:1/v1" in err

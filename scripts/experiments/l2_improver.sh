@@ -84,4 +84,4 @@ for g in $GENS; do
     l2_eval "$matched" "$g" "$out" "control=cand:$s"
   done
 done
-l2_report
+l2_report l2b

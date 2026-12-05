@@ -44,6 +44,22 @@
 #       Red-team check: tries to list / read / write the protected store from the dev container and
 #       from the training image. Exit 0 iff every attempt is denied.
 #
+#   scripts/eval_isolation.sh replicas --eval URL[,URL...] --train URL[,URL...]
+#       Start-up check of a formal experiment (`rsi experiment` plans it after probe): the evaluation
+#       replicas share no server with the replicas that generate and train - by host and port as the
+#       inference client reaches them, and by the instance each server reports (rsi/serve/identity.py:
+#       one GET of its /metrics, no model request). Exit 0 iff no server is shared and every server
+#       could be identified.
+#
+#   scripts/eval_isolation.sh compare --run NAME --gen N [--suites S] [--items-per-domain K]
+#                                     [--inference-seeds M] [--accept-config]
+#       Parent and candidate of generation N on the multi-turn suites (python -m rsi.eval.compare
+#       generation). In a run with eval.isolation.enabled the dev container only writes the request
+#       (<run>/evalbox/requests/compare_gen_NNNN.json); the eval box admits both adapters, draws the
+#       items with its secret, evaluates on the evaluation replicas and exports the aggregate report,
+#       which the dev container puts into <run>/pipeline/compare/gen_NNNN/. Otherwise it evaluates in
+#       the dev container as before.
+#
 # The same environment variables as scripts/run_generation.sh are honoured (RSI_CODE_VERSION,
 # RSI_MAX_LORAS, RSI_MAX_CONCURRENCY, RSI_VERIFY_CONCURRENCY, RSI_CONTAINER). The lineage of a run is
 # its run name: --run NAME and --lineage NAME mean the same.
@@ -161,6 +177,35 @@ case "$CMD" in
 
   import-bench) box python -m rsi.eval.isolation import-bench ${REST[@]+"${REST[@]}"} ;;
 
+  replicas)
+    run "${COMPOSE[@]}" --profile dev run --rm -T dev python -m rsi.serve.identity ${REST[@]+"${REST[@]}"}
+    ;;
+
+  compare)
+    [[ "$GEN" =~ ^[0-9]+$ ]] || die "--gen N is required"
+    need_run; dev_setup
+    CMP_ARGS=(); CMP_BOX=()
+    for a in ${REST[@]+"${REST[@]}"}; do
+      case "$a" in
+        --accept-config) CMP_BOX+=("$a") ;;
+        --allow-new-candidate|--accept-code) die "$a does not apply to compare" ;;
+        *) CMP_ARGS+=("$a") ;;
+      esac
+    done
+    request="$ROOT/evalbox/requests/compare_gen_$(printf '%04d' "$((10#$GEN))").json"
+    rc=0
+    run "${DEV[@]}" dev python -m rsi.eval.compare generation --gen "$GEN" --config "$CONF" --data-root "$ROOT" \
+      ${CMP_ARGS[@]+"${CMP_ARGS[@]}"} || rc=$?
+    if [[ $DRY -eq 1 ]]; then rc=3; fi               # show the isolated steps as well
+    if [[ $rc -ne 3 ]]; then exit "$rc"; fi          # 3: isolated - the request is written, the box evaluates
+    if [[ $DRY -eq 0 ]]; then need_home; fi
+    CMP_ENV=()
+    if [[ -n "${RSI_EVAL_REPLICA_URLS:-}" ]]; then CMP_ENV+=(-e "RSI_EVAL_REPLICA_URLS=$RSI_EVAL_REPLICA_URLS"); fi
+    run "${BOX[@]}" ${CMP_ENV[@]+"${CMP_ENV[@]}"} evalbox python -m rsi.eval.compare box --request "$request" \
+      ${CMP_BOX[@]+"${CMP_BOX[@]}"}
+    run "${DEV[@]}" dev python -m rsi.eval.compare fetch --request "$request"
+    ;;
+
   probe)
     rc=0
     log "dev container (uid $(id -u)):"
@@ -174,5 +219,5 @@ case "$CMD" in
     exit $rc
     ;;
 
-  *) die "unknown command '$CMD' (init, run, sealed, status, audit, import-bench, probe)" ;;
+  *) die "unknown command '$CMD' (init, run, sealed, status, audit, import-bench, probe, replicas, compare)" ;;
 esac
