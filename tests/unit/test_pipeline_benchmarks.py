@@ -373,6 +373,8 @@ def test_a_configured_veto_benchmark_can_stop_a_candidate_that_wins_everything_e
         tid = call["task_id"]
         if call["model"].startswith("rsi-"):
             return tid.startswith("vet/")  # the candidate forgot the veto benchmark
+        if tid.startswith("mine/"):  # and won the designated target
+            return int(tid.split("q")[1]) % 2 == 0
         return "/" not in tid and int(tid[-1], 16) % 2 == 0
 
     h = harness(tmp_path, *entries, wrong=wrong)

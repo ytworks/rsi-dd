@@ -20,6 +20,14 @@ A target benchmark reaches the training loop through four narrow channels, each 
 ``sealed_items`` is the fifth door and leads nowhere automatic: sealed results are reported at
 milestones and no decision reads them.
 
+Required suites (``required_suites``, ``reserve``, ``target_report``): the ``use: main`` benchmarks are
+the designated target of a specialised model, and promotion rests on them independently of the
+general gate (``rsi.eval.promote``). A required suite names target benchmarks with minimum item and
+cluster counts and required skills (``benchmark_eval.gate.required`` of the run configuration, or a
+domain profile through the same fields); every other ``use: main`` benchmark is a suite of its own
+with the promotion config's floors. ``reserve`` takes the minimum of every suite and skill out of
+the request budget before anything else is thinned.
+
 The functions that take results check the role of every item they are given and raise
 ``RoleViolation`` rather than let a sealed or gate item steer, or a steer item gate.
 Nothing here calls a model: results come from ``runner.run_bench`` / ``evaluate_bench``.
@@ -43,16 +51,21 @@ import rsi.eval.benchmarks as _pkg
 from rsi.eval.benchmarks import dedup, plugins
 from rsi.eval.benchmarks.base import BenchItem, Benchmark, bench_root
 from rsi.eval.benchmarks.runner import public_bench_bound
-from rsi.eval.harness import ItemResult, pair
-from rsi.eval.promote import PublicBenchBound
-from rsi.eval.stats import Bound, paired_bounds
+from rsi.eval.harness import COST_METRICS, ItemResult, pair
+from rsi.eval.promote import (
+    TARGET_PREFIX,
+    PublicBenchBound,
+    SkillRequirement,
+    SuiteRequirement,
+)
+from rsi.eval.stats import Bound, TokenPair, paired_bounds, token_reduction_bound
 
 PROFILE_VERSION = 1
 MIN_GROUP_TASKS = 5  # a category / difficulty / format is named in the hint only with this many items
 MAX_NAMED = 3  # weak areas named in the hint
 MAX_SEALED_USES = 4  # PLAN §4.9: the sealed split is for milestones, four at most
 SEALED_LEDGER = "sealed_uses.jsonl"
-MAIN_DOMAIN_PREFIX = "target:"  # domain of main-evidence results: never collides with a procedural gate domain
+MAIN_DOMAIN_PREFIX = TARGET_PREFIX  # domain of main-evidence results: never collides with a procedural gate domain
 UNCATEGORISED = "uncategorised"
 MAX_DETAILS = 8  # distinct scorer flags kept per failure class
 # The classes of rsi.analyze.failure_taxonomy that a benchmark result can show, in its priority order.
@@ -647,6 +660,233 @@ def expected_power(n_items: int, *, discordance: float = 0.15, alpha: float = 0.
             "noninferiority_margin": z(1 - alpha) * se}
 
 
+# --- required suites: the designated target of a specialised model -----------------------------
+
+def skill_of(item: BenchItem, key: str = "skill") -> str:
+    """The skill label of an item: ``meta[key]``, else its category, else ``uncategorised``."""
+    return _label(item.meta.get(key) or item.meta.get("category"), UNCATEGORISED)
+
+
+def _as_mapping(entry: Any) -> Mapping[str, Any]:
+    if isinstance(entry, Mapping):
+        return entry
+    if hasattr(entry, "model_dump"):
+        return entry.model_dump(mode="json")
+    if dataclasses.is_dataclass(entry):
+        return dataclasses.asdict(entry)
+    raise TypeError(f"a required suite is a mapping, got {type(entry).__name__}")
+
+
+def suite_from(entry: Any) -> SuiteRequirement:
+    """A ``SuiteRequirement`` from a configuration entry (``RequiredSuiteConfig``, a mapping with the same
+    keys, or a ``SuiteRequirement``): name, benchmarks (default: the benchmark named ``name``),
+    min_items, min_clusters, skills ([{name, min_items, min_clusters}] or names) and skill_key."""
+    if isinstance(entry, SuiteRequirement):
+        return entry
+    d = _as_mapping(entry)
+    name = str(d["name"])
+    skills = []
+    for s in d.get("skills") or ():
+        s = {"name": s} if isinstance(s, str) else _as_mapping(s)
+        skills.append(SkillRequirement(str(s["name"]), int(s.get("min_items", 1)), int(s.get("min_clusters", 1))))
+    return SuiteRequirement(name=name, benchmarks=tuple(d.get("benchmarks") or (name,)),
+                            min_items=int(d.get("min_items", 1)), min_clusters=int(d.get("min_clusters", 1)),
+                            skills=tuple(skills), skill_key=str(d.get("skill_key") or "skill"))
+
+
+def configured_suites(config: Any) -> list[Any]:
+    """The required-suite entries of a run configuration: ``benchmark_eval.gate.required``, then the
+    suites of a domain profile when the configuration has one (``config.domain`` with a
+    ``required_suites`` attribute or method giving entries of the same shape)."""
+    gate = getattr(getattr(config, "benchmark_eval", None), "gate", None)
+    out = list(getattr(gate, "required", ()) or ())
+    domain = getattr(config, "domain", None)
+    hook = getattr(domain, "required_suites", None) if domain is not None else None
+    if hook is not None:
+        out += list(hook() if callable(hook) else hook)
+    return out
+
+
+def required_suites(entries: Sequence[Any], names: Sequence[str]) -> tuple[SuiteRequirement, ...]:
+    """The required suites of an evaluation of the configured benchmarks ``names``: the given entries
+    (``suite_from``) and, for every ``use: main`` benchmark no entry names, an implicit suite of its
+    own. A suite's benchmarks must be configured and ``use: main`` (the evidence a decision reads),
+    and a benchmark belongs to one suite at most; else ``ValueError``."""
+    suites = [suite_from(e) for e in entries]
+    seen: dict[str, str] = {}
+    problems = []
+    for s in suites:
+        if not s.benchmarks:
+            problems.append(f"required suite {s.name!r} names no benchmark")
+        for b in s.benchmarks:
+            if b in seen:
+                problems.append(f"benchmark {b!r} is in the required suites {seen[b]!r} and {s.name!r}")
+            seen[b] = s.name
+            if b not in names:
+                problems.append(f"required suite {s.name!r}: benchmark {b!r} is not configured (benchmarks)")
+            elif plugins.policy(b).use != "main":
+                problems.append(f"required suite {s.name!r}: benchmark {b!r} is configured as use: "
+                                f"{plugins.policy(b).use}; a required suite is main evidence (use: main)")
+    if len({s.name for s in suites}) != len(suites):
+        problems.append("two required suites have the same name")
+    if problems:
+        raise ValueError("; ".join(problems))
+    implicit = [SuiteRequirement(b, (b,), implicit=True) for b in names_for("main", list(names)) if b not in seen]
+    return tuple(suites + implicit)
+
+
+def spread(items: Sequence[BenchItem], salt: str = "") -> list[BenchItem]:
+    """``items`` in the order the minimum of a suite is reserved: clusters in a stable hash order, and
+    the k-th item of every cluster before the (k+1)-th of any, so a prefix covers as many clusters as
+    its length allows. The same order every generation."""
+    def key(s: str) -> bytes:
+        return hashlib.sha256(f"reserve:{salt}:{s}".encode()).digest()
+
+    by: dict[tuple[str, str], list[BenchItem]] = defaultdict(list)
+    for it in items:
+        by[(it.benchmark, it.cluster)].append(it)
+    clusters = sorted(by, key=lambda c: key(f"{c[0]}\0{c[1]}"))
+    for c in clusters:
+        by[c].sort(key=lambda it: key(it.item_id))
+    out: list[BenchItem] = []
+    for k in range(max((len(v) for v in by.values()), default=0)):
+        out += [by[c][k] for c in clusters if k < len(by[c])]
+    return out
+
+
+def _clusters(items: Sequence[BenchItem]) -> int:
+    return len({(it.benchmark, it.cluster) for it in items})
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """What the minimum of the required suites takes before the request budget is shared out."""
+
+    item_ids: frozenset[str]
+    counts: dict[str, Any]  # per suite: available / reserved items and clusters, minimums, per skill the same
+    insufficient: tuple[str, ...]  # minimums the gate data cannot meet
+    skill_of: dict[str, str]  # item id -> skill, for the items of suites with required skills
+
+
+def reserve(items: Mapping[str, Sequence[BenchItem]], suites: Sequence[SuiteRequirement], *, floor_items: int = 1,
+            floor_clusters: int = 1, salt: str = "") -> Reservation:
+    """The smallest set of gate items (``spread`` order) that gives every required skill and then every
+    suite max(its minimum, the floor) items in as many clusters. ``items``: benchmark -> its gate items.
+    A minimum the data cannot meet is named in ``insufficient`` (counts only, never an item)."""
+    ids: set[str] = set()
+    counts: dict[str, Any] = {}
+    insufficient: list[str] = []
+    skills: dict[str, str] = {}
+
+    def take(pool: Sequence[BenchItem], need_i: int, need_c: int, what: str) -> dict[str, Any]:
+        chosen = [it for it in pool if it.item_id in ids]
+        have_c = {(it.benchmark, it.cluster) for it in chosen}
+        for it in spread(pool, salt):
+            if len(chosen) >= need_i and len(have_c) >= need_c:
+                break
+            if it.item_id not in ids:
+                ids.add(it.item_id)
+                chosen.append(it)
+                have_c.add((it.benchmark, it.cluster))
+        ok = len(chosen) >= need_i and len(have_c) >= need_c
+        if not ok:
+            insufficient.append(f"{what} has {len(pool)} gate item(s) in {_clusters(pool)} cluster(s); at least "
+                                f"{need_i} item(s) in {need_c} cluster(s) are required")
+        return {"available_items": len(pool), "available_clusters": _clusters(pool), "min_items": need_i,
+                "min_clusters": need_c, "reserved_items": len(chosen), "reserved_clusters": len(have_c), "met": ok}
+
+    for suite in suites:
+        pool = [it for b in suite.benchmarks for it in items.get(b, ())]
+        row: dict[str, Any] = {"benchmarks": list(suite.benchmarks), "implicit": suite.implicit, "skills": {}}
+        for skill in suite.skills:
+            mine = [it for it in pool if skill_of(it, suite.skill_key) == skill.name]
+            row["skills"][skill.name] = take(mine, max(skill.min_items, floor_items),
+                                             max(skill.min_clusters, floor_clusters),
+                                             f"required suite {suite.name!r}, skill {skill.name!r}")
+        if suite.skills:
+            skills.update({it.item_id: skill_of(it, suite.skill_key) for it in pool})
+        row.update(take(pool, max(suite.min_items, floor_items), max(suite.min_clusters, floor_clusters),
+                        f"required suite {suite.name!r}"))
+        counts[suite.name] = row
+    return Reservation(frozenset(ids), counts, tuple(insufficient), skills)
+
+
+def _rate(values: Sequence[float], n: int, digits: int = 6) -> float | None:
+    return round(sum(values) / n, digits) if n else None
+
+
+def target_measures(results: Sequence[ItemResult]) -> dict[str, Any]:
+    """One model on the target, side by side with the others: solve rate (Pass@1: one attempt per (item,
+    seed) cell), and API calls, generated tokens and seconds per attempt and per solved cell, with the
+    rates of truncation, failed requests and timeouts (failed requests whose error names a timeout)."""
+    n = len(results)
+    solved = [r for r in results if r.correct]
+    out: dict[str, Any] = {"cells": n, "items": len({r.task_id for r in results}), "solved": len(solved),
+                           "solve_rate": _rate([1.0] * len(solved), n)}
+    for metric in COST_METRICS:
+        values = [float(getattr(r, metric)) for r in results]
+        out[metric] = {"mean": _rate(values, n), "mean_solved": _rate([float(getattr(r, metric)) for r in solved],
+                                                                       len(solved)),
+                       "per_solved": round(sum(values) / len(solved), 6) if solved else None}
+    out["truncated_rate"] = _rate([float(r.truncated) for r in results], n)
+    out["failed_rate"] = _rate([float(r.failed) for r in results], n)
+    out["timeout_rate"] = _rate([float(r.failed and "timeout" in r.error.lower()) for r in results], n)
+    return out
+
+
+def paired_costs(cand: Sequence[ItemResult], ref: Sequence[ItemResult], *, alpha: float, n_boot: int = 2000,
+                 seed: int = 0) -> dict[str, Any]:
+    """Per cost measure, on the (item, seed) cells both models solved: the mean per cell of both sides and
+    the relative saving 1 - cand / ref with its one-sided lower bound (clusters resampled, the seeds of
+    an item kept together; ``stats.token_reduction_bound``). Positive = the candidate is cheaper."""
+    by = {(r.task_id, r.seed): r for r in ref}
+    cells = [(c, by[(c.task_id, c.seed)]) for c in cand
+             if (c.task_id, c.seed) in by and c.correct and by[(c.task_id, c.seed)].correct]
+    out: dict[str, Any] = {"jointly_solved_cells": len(cells),
+                           "jointly_solved_items": len({c.task_id for c, _ in cells})}
+    for metric in COST_METRICS:
+        row: dict[str, Any] = {}
+        if cells:
+            row["cand_mean"] = round(sum(float(getattr(c, metric)) for c, _ in cells) / len(cells), 6)
+            row["ref_mean"] = round(sum(float(getattr(r, metric)) for _, r in cells) / len(cells), 6)
+            per_item: dict[str, list[float]] = {}
+            for c, r in cells:
+                acc = per_item.setdefault(c.task_id, [c.domain, c.cluster, 0.0, 0.0])
+                acc[2] += float(getattr(c, metric))
+                acc[3] += float(getattr(r, metric))
+            try:
+                b = token_reduction_bound([TokenPair(d, cl, x, y) for d, cl, x, y in per_item.values()],
+                                          alpha, n_boot, seed)
+                row["reduction"] = {"estimate": round(b.estimate, 6), "lower": round(b.lower, 6)}
+            except ValueError as e:
+                row["reduction"] = None
+                row["note"] = str(e)
+        out[metric] = row
+    return out
+
+
+def target_report(main: Mapping[str, Sequence[ItemResult]], *, alpha: float, n_boot: int = 2000,
+                  seed: int = 0) -> dict[str, Any]:
+    """The designated target side by side: ``main`` maps a model label ("cand", "parent", "ancestor",
+    "base") to its relabelled target results (``as_main_results``) on the same items and seeds.
+    Measures per model; candidate against parent (accuracy difference with its lower bound, solve
+    costs on jointly solved cells); and Level 1, the candidate against the base model M0 - reported,
+    never read by a decision."""
+    out: dict[str, Any] = {"models": {label: target_measures(res) for label, res in main.items()}}
+    cand, parent = main.get("cand") or [], main.get("parent") or []
+
+    def diff(ref: Sequence[ItemResult]) -> dict[str, Any] | None:
+        if not cand or not ref:
+            return None
+        macro, _per = paired_bounds(pair(list(cand), list(ref)), alpha, n_boot, seed)
+        return {"estimate": round(macro.estimate, 6), "lower": round(macro.lower, 6), "alpha": alpha,
+                "costs": paired_costs(cand, ref, alpha=alpha, n_boot=n_boot, seed=seed)}
+
+    out["vs_parent"] = diff(parent)
+    out["level1_vs_base"] = diff(main["base"]) if main.get("base") else None
+    return out
+
+
 # --- keeping benchmark content out of training data ------------------------------------------
 
 def _squeeze(text: str) -> str:
@@ -655,23 +895,23 @@ def _squeeze(text: str) -> str:
 
 @dataclass(frozen=True)
 class TrainingIndex:
-    """Near-duplicate index over every benchmark item this process can account for: hashes, never text.
+    """Near-duplicate index over every benchmark item this process can account for: hashes, never text
+    (sealed with a key on disk, see ``rsi.eval.benchmarks.dedup``), and the canaries as keyed hashes.
 
     ``is_near`` has the signature of ``dedup.PublicIndex.is_near``, so the index can be passed
     wherever one is taken (``rsi.eval.isolation.filter_training_tasks(tasks, index=...)``).
     """
 
     parts: tuple[dedup.PublicIndex, ...]
-    canaries: tuple[str, ...] = ()  # squeezed marker strings of user benchmarks
+    canaries: tuple[dedup.CanarySet, ...] = ()  # the canaries of user benchmarks, hashed
     coverage: Mapping[str, int] = field(default_factory=dict)  # benchmark -> documents indexed (counts only)
 
     def is_near(self, text: str, *, threshold: float = dedup.THRESHOLD,
                 min_item_hits: int = dedup.MIN_ITEM_HITS) -> bool:
-        if self.canaries:
-            squeezed = _squeeze(text)
-            if any(c in squeezed for c in self.canaries):
-                return True
-        return any(p.is_near(text, threshold=threshold, min_item_hits=min_item_hits) for p in self.parts)
+        if any(c.found_in(text) for c in self.canaries):
+            return True
+        q = dedup.Query(text)  # hashed once, looked up in every part
+        return any(p.is_near(q, threshold=threshold, min_item_hits=min_item_hits) for p in self.parts)
 
     def blocks(self, text: str) -> bool:
         """True if ``text`` must stay out of training data: near a benchmark item, or carrying a canary."""
@@ -679,32 +919,65 @@ class TrainingIndex:
 
 
 _INDEX_LOCK = threading.Lock()
-_INDEX_CACHE: dict[tuple[str, int], TrainingIndex] = {}
+_INDEX_CACHE: dict[tuple, TrainingIndex] = {}
+
+
+def _index_files(top: str) -> tuple:
+    """(name, size, mtime) of the index files and their metadata under a bench root: a benchmark the
+    admin import installs while this process runs is covered from its next call on."""
+    out = []
+    for d in (top, os.path.join(top, plugins.INDEX_DIR)):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.name.endswith((".idx", ".json", ".key")) and e.is_file():
+                        st = e.stat()
+                        out.append((e.path, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(sorted(out))
+
+
+def _load_index(path: str, what: str) -> dedup.PublicIndex:
+    """A hashed index file; ``FilterUnavailable`` when it cannot be used (unreadable, of the unkeyed
+    format, or its key is missing or another): a filter that checks against less than it should
+    must not pass anything as clean."""
+    try:
+        return dedup.PublicIndex.load(path)
+    except (OSError, ValueError) as e:  # dedup.StaleIndex and dedup.IndexKeyError are ValueErrors
+        raise FilterUnavailable(f"{what}: its hashed index {path} cannot be used here ({e}); training tasks cannot "
+                                "be checked against it") from None
 
 
 def training_index(root: str | os.PathLike[str] | None = None, *, refresh: bool = False) -> TrainingIndex:
     """The index ``training_filter`` uses, covering all items of all roles of
 
-    - the bundled benchmarks that are on disk (``near_public.idx`` when it was built, else the
-      adapters' data; a bundled benchmark that was never fetched has nothing to leak);
-    - every registered user benchmark: its items when this process can read them, else the
-      hashed index written by ``scripts/add_benchmark.py`` (``<bench root>/user_index/``);
+    - the bundled benchmarks that are on disk (``near_public.idx``, written by the fetch's prepare
+      step; without it the public data on this disk is hashed in memory; a bundled benchmark
+      that was never fetched has nothing to leak);
+    - every registered user benchmark: the hashed index the admin import wrote
+      (``scripts/add_benchmark.py``: ``<bench root>/user_index/<name>.idx``) - its items are then
+      not read; else, for a benchmark registered in this process from a spec or plug-in that
+      was never installed, its items hashed in memory (this process already holds them);
     - every other benchmark installed under the bench root, through its hashed index.
 
-    A registered user benchmark that can be covered neither way raises ``FilterUnavailable``.
+    Index files are sealed with a key (``rsi.eval.benchmarks.dedup``); canaries are kept as keyed
+    hashes. A registered user benchmark that can be covered neither way, or an index file that
+    cannot be used (unkeyed format, missing or other key), raises ``FilterUnavailable``.
     Cached per bench root until the registry changes; ``refresh`` rebuilds.
     """
     top = bench_root(root)
-    key = (os.path.abspath(top), plugins.registry_version())
+    key = (os.path.abspath(top), plugins.registry_version(), _index_files(top))
     with _INDEX_LOCK:
         if not refresh and key in _INDEX_CACHE:
             return _INDEX_CACHE[key]
     parts: list[dedup.PublicIndex] = []
     coverage: dict[str, int] = {}
-    canaries: list[str] = []
+    held = dedup.CanarySet()  # canaries this process meets as text (registrations, older metadata): hashed at once
+    canaries = [held]
     prebuilt = os.path.join(top, dedup.INDEX_FILE)
     if os.path.exists(prebuilt):
-        parts.append(dedup.PublicIndex.load(prebuilt))
+        parts.append(_load_index(prebuilt, "the bundled benchmarks"))
         coverage["(near_public.idx)"] = len(parts[-1])
     else:
         bundled, counts = dedup.build_public_index(top, sorted(_pkg.BUNDLED))
@@ -715,19 +988,19 @@ def training_index(root: str | os.PathLike[str] | None = None, *, refresh: bool 
         bench = plugins.get(name)
         canary = plugins.policy(name).canary
         if canary:
-            canaries.append(_squeeze(canary))
+            held.add(canary)
+        saved = plugins.index_path(name, top)
+        if os.path.isfile(saved):  # the admin import's hashed index: the items are not read
+            parts.append(_load_index(saved, f"benchmark {name!r}"))
+            coverage[name] = len(parts[-1])
+            continue
         try:
             items = bench.load(root)
         except (FileNotFoundError, PermissionError):
-            saved = plugins.index_path(name, top)
-            if not os.path.isfile(saved):
-                raise FilterUnavailable(
-                    f"benchmark {name!r} is registered but neither its data nor its hashed index ({saved}) can be "
-                    "read here: training tasks cannot be checked against it. Install it with "
-                    "scripts/add_benchmark.py, or make the index readable") from None
-            parts.append(dedup.PublicIndex.load(saved))
-            coverage[name] = len(parts[-1])
-            continue
+            raise FilterUnavailable(
+                f"benchmark {name!r} is registered but neither its data nor its hashed index ({saved}) can be "
+                "read here: training tasks cannot be checked against it. Install it with "
+                "scripts/add_benchmark.py, or make the index readable") from None
         mine = plugins.near_docs(items, bench.index_by_cluster)
         docs += mine
         coverage[name] = len(mine)
@@ -738,15 +1011,20 @@ def training_index(root: str | os.PathLike[str] | None = None, *, refresh: bool 
         name, ext = os.path.splitext(fname)
         if ext != ".idx" or name in coverage:
             continue
-        parts.append(dedup.PublicIndex.load(os.path.join(index_dir, fname)))
+        parts.append(_load_index(os.path.join(index_dir, fname), f"installed benchmark {name!r}"))
         coverage[name] = len(parts[-1])
         meta = os.path.join(index_dir, f"{name}.json")
         if os.path.isfile(meta):
             with open(meta, encoding="utf-8") as f:
-                canary = json.load(f).get("canary")
-            if canary:
-                canaries.append(_squeeze(canary))
-    index = TrainingIndex(tuple(parts), tuple(dict.fromkeys(canaries)), coverage)
+                data = json.load(f)
+            if data.get("canary"):  # metadata of the admin import that still names the canary as text
+                held.add(data["canary"])
+            if data.get("canary_hashes"):  # sealed with the key of the index directory (checked by _load_index)
+                sealed = dedup.CanarySet(dedup.filter_key(index_dir))  # type: ignore[arg-type]
+                for entry in data["canary_hashes"]:
+                    sealed.add_entry(entry)
+                canaries.append(sealed)
+    index = TrainingIndex(tuple(parts), tuple(c for c in canaries if len(c)), coverage)
     with _INDEX_LOCK:
         _INDEX_CACHE.clear()  # one bench root per process in practice: keep the latest only
         _INDEX_CACHE[key] = index

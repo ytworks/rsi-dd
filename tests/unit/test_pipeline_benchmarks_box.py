@@ -85,7 +85,9 @@ def test_the_box_evaluates_the_gate_role_by_use_and_only_aggregates_leave_it(tmp
     assert rep["decision"]["promote"] is True
     gdir = next((h.store.root / "gates" / LINEAGE).glob("gen_0000-*"))
     assert sorted(p.name for p in (gdir / "benchmarks").iterdir()) == [
-        "attempts-cand.jsonl", "attempts-parent.jsonl", "cand.jsonl", "parent.jsonl"]
+        "attempts-cand.jsonl", "attempts-parent.jsonl", "cand.jsonl", "manifest.json", "parent.jsonl"]
+    manifest = json.loads((gdir / "benchmarks" / "manifest.json").read_text())  # the digest each set was scored under
+    assert manifest == {"digest": bench["digest"], "labels": {"cand": bench["digest"], "parent": bench["digest"]}}
     assert (h.store.root / "pins" / "benchmark_code" / f"{LINEAGE}.json").is_file()
     out = json.dumps(rep)
     assert not any(i in out for i in asked) and "quarry" not in out and "900" not in out.replace("0.900", "")
