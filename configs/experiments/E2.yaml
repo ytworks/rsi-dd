@@ -22,7 +22,6 @@ arms:
     overrides: [strategy.curriculum.n_tasks=8000]
   any-solution:
     description: A random verified solution as the target instead of the shortest one.
-    overrides: [strategy.select.params.target=random]
-    needs: ["SELECT honouring select.params.target: rsi/pipeline/select.py writes one example per task and always takes the shortest answer that verified twice; the other verified answers are not in the selected set, so TRAIN cannot choose among them either"]
+    overrides: [strategy.select.params.target=any]
 analysis:
   - "rsi status on each run: the gate line (candidate, parent, self-gain) and the PROMOTE decision with its reasons"

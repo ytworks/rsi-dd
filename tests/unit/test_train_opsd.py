@@ -559,3 +559,65 @@ def test_train_opsd_with_the_jsd(no_gpu, monkeypatch, tmp_path):
                 {"divergence": "jsd", "jsd_beta": 1.0}, {"divergence": "jsd", "jsd_beta": -0.5}):
         with pytest.raises(ValueError):
             opsd.train_opsd(f, tmp_path / "x", **(kw | bad))
+
+
+# ---------------------------------------------------------------- function-calling episodes
+
+def _small_encode(text):
+    """Special tokens -> one id in 0..7, every other character -> an id in 8..VOCAB-1."""
+    import re
+
+    ids = []
+    for piece in re.split(r"(<\|[a-z_0-9]+\|>)", text):
+        if piece.startswith("<|") and piece.endswith("|>"):
+            ids.append(sum(piece.encode()) % 8)
+        else:
+            ids.extend(8 + ord(c) % (VOCAB - 8) for c in piece)
+    return ids
+
+
+def _episode(**kw):
+    turns = [{"role": "assistant", "content": "", "reasoning_content": "look",
+              "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file",
+                                                                           "arguments": '{"path": "/a"}'}}]},
+             {"role": "tool", "tool_call_id": "c1", "content": "x\ny"}]
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    return D.Rollout(**{"messages": [{"role": "user", "content": "Count the lines of /a."}],
+                        "teacher_messages": [{"role": "user", "content": "Count the lines of /a. (There are 2.)"}],
+                        "turns": turns, "tools": tools, "answer": "2", "reasoning_effort": "medium", "id": "ep", **kw})
+
+
+def test_opsd_loss_of_an_episode_is_taken_at_its_model_turns_on_both_sides(tmp_path):
+    torch = pytest.importorskip("torch")
+    from rsi.train.opsd import TeacherCache, kl_topk_tail, opsd_batch_loss
+
+    e = D.encode_rollout(_episode(), _small_encode)
+    assert e.student_positions is not None and len(e.student_pos) == len(e.teacher_pos) == e.n_output
+    model = _adapter_lm(torch)
+    loss, n_in, _ = opsd_batch_loss(model, [e, _batch()[0]], top_k=None)
+    with torch.no_grad():  # by hand: one forward per side, the KL at the positions of the model's tokens only
+        s = model(input_ids=torch.tensor([list(e.student_ids)])).logits[0]
+        with model.disable_adapter():
+            t = model(input_ids=torch.tensor([list(e.teacher_ids)])).logits[0]
+        kl_ep = kl_topk_tail(s[list(e.student_pos)], t[list(e.teacher_pos)], None)
+        other = _batch()[0]
+        s2 = model(input_ids=torch.tensor([list(other.student_ids)])).logits[0]
+        with model.disable_adapter():
+            t2 = model(input_ids=torch.tensor([list(other.teacher_ids)])).logits[0]
+        kl_other = kl_topk_tail(s2[list(other.student_pos)], t2[list(other.teacher_pos)], None)
+    assert loss.item() == pytest.approx(torch.cat([kl_ep, kl_other]).mean().item(), abs=1e-6)
+    assert n_in == len(e.student_ids) + len(e.teacher_ids) + len(other.student_ids) + len(other.teacher_ids)
+    # the tool result between the two model turns is never a predicted token: its positions are skipped
+    gaps = [b - a for a, b in zip(e.student_pos, e.student_pos[1:])]
+    assert max(gaps) == len(_small_encode('<|message_tool|>read_file<|content_text|>x\ny<|end_message|>')) + 1
+    # the teacher cache tells apart two episodes that differ only in where the model's tokens are, and keeps
+    # the file names of single replies (stored before positions were part of the name)
+    cache = TeacherCache(tmp_path, teacher="t", top_k=4)
+    a = D.EncodedRollout((1, 2, 3, 4, 5), (1, 2, 3, 4, 5), 2, 2, (3, 5), student_positions=(1, 3),
+                         teacher_positions=(1, 3))
+    b = D.EncodedRollout((1, 2, 3, 4, 5), (1, 2, 3, 4, 5), 2, 2, (3, 5), student_positions=(1, 3),
+                         teacher_positions=(1, 2))
+    assert cache.path(a) != cache.path(b)
+    single = _batch()[0]
+    key = json.dumps([TeacherCache.FORMAT, "t", 4, single.n_teacher_prompt, single.n_output, list(single.teacher_ids)])
+    assert cache.path(single).name == hashlib.sha256(key.encode()).hexdigest() + ".safetensors"

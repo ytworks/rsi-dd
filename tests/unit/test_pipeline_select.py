@@ -5,6 +5,7 @@ family through `RecordingClient`, so the records SELECT reads are the ones the p
 import asyncio
 import json
 import os
+import random
 import re
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from rsi.pipeline.testing import make_ctx
 from rsi.serve.client import Completion, attempt_id_for
 from rsi.store.artifacts import ArtifactStore
 from rsi.store.registry import Registry
-from rsi.store.schemas import Attempt, Experience, Role, Task, content_hash
+from rsi.store.schemas import Attempt, Experience, Role, Task, Verdict, content_hash, derive_seed
 from rsi.train import data as D
 from rsi.verify import toolsim
 
@@ -133,10 +134,11 @@ class World:
         (self.solved if p_s >= 1.0 else self.rows).append(row)
         return row
 
-    def select(self):
+    def select(self, **extra):
+        """SELECT on the candidates so far; `extra` are further keys of VERIFY's candidates file."""
         ctx = self.ctx()
         ref = self.rt.artifacts.put_bytes(json.dumps({"gen": 0, "candidates": self.rows, "solved": self.solved,
-                                                      "flagged_families": []}).encode())
+                                                      "flagged_families": [], **extra}).encode())
         out = sel.Select(self.rt)(ctx, SelectInput(candidate_refs=(ref,), min_experiences=1))
         summary = json.loads((ctx.work_dir / "select_summary.json").read_text())
         return ctx, out, summary, D.load_examples(self.rt.artifacts.get_path(out.selected_set_ref))
@@ -154,8 +156,8 @@ def test_a_verified_tool_episode_becomes_one_example_that_trains_every_model_tur
     ctx, out, summary, (ex,) = w.select()
     assert (out.n_candidates, out.n_selected, summary["n_tool_trace"]) == (1, 1, 0)
     assert summary["tool_traces"] == {"include": True, "n_rendered": 1, "left_out": {},
-                                      "reason": "default: train.params.loss=sft trains on the examples as SELECT "
-                                                "writes them"}
+                                      "reason": "default: every loss of TRAIN trains on a tool episode with the "
+                                                "tools that were offered and every model turn"}
     # the whole episode: the offered tools, both tool-call turns with what the model wrote, every result, the answer
     assert list(ex.tools) == toolsim.TOOL_SPECS and ex.train_turns == "all"
     assert [m["role"] for m in ex.messages] == ["user", "assistant", "tool", "assistant"] + ["tool"] * len(FILES)
@@ -214,13 +216,13 @@ def test_a_tool_episode_the_student_always_solves_is_kept_for_the_retain_set(tmp
 
 
 @pytest.mark.parametrize("overrides,include,why", [
-    ((), True, "default: train.params.loss=sft"),
-    (("strategy.train.params={loss: opsd}",), False, "default: train.params.loss=opsd builds prompt -> answer"),
-    (("strategy.train.params={loss: srt}",), False, "default: train.params.loss=srt"),
-    (("strategy.train.params={loss: sft_then_opsd}",), False, "default: train.params.loss=sft_then_opsd"),
+    ((), True, "default: every loss of TRAIN"),
+    (("strategy.train.params={loss: opsd}",), True, "default: every loss of TRAIN"),
+    (("strategy.train.params={loss: srt}",), True, "default: every loss of TRAIN"),
     (("strategy.train.params={loss: grpo}", "strategy.select.params={include_tool_traces: true}"), True,
      "select.params.include_tool_traces is true"),
-    (("strategy.select.params={include_tool_traces: false}",), False, "select.params.include_tool_traces is false"),
+    (("strategy.train.params={loss: opsd}", "strategy.select.params={include_tool_traces: false}"), False,
+     "select.params.include_tool_traces is false"),
 ])
 def test_whether_tool_episodes_are_included_follows_the_strategy_and_is_reported(tmp_path, overrides, include, why):
     w = World(tmp_path, overrides)
@@ -239,28 +241,171 @@ def test_whether_tool_episodes_are_included_follows_the_strategy_and_is_reported
         + summary["n_over_limit"] + summary["n_selected"]
 
 
-def test_the_default_follows_whether_train_trains_on_the_examples_as_written():
-    """Tool episodes are included by default exactly for the losses whose only training data is
-    SELECT's examples as written: no srt phase (it builds prompt -> answer records from an
-    experience) and no on-policy rounds (they send requests without tools)."""
+def test_tool_episodes_are_included_by_default_for_every_loss():
+    """Every loss of TRAIN trains on a tool episode with its tools and turns (the srt phase as a
+    generation and a revision example, the on-policy rounds through the family's loop), so the
+    default does not depend on the loss; an explicit value wins."""
     from rsi.orchestrator.config import load_strategy
     from rsi.pipeline import train
 
-    as_written = {loss for loss in train.LOSSES + train.EXTRA_LOSSES
-                  if loss in train.SFT_PHASE and loss not in train.SRT_PHASE and loss not in train.ROUND_TRAINER}
-    assert set(sel.TOOL_TRACE_LOSSES) == as_written == {"sft"}
     base = load_strategy(REPO / "configs" / "strategy" / "default.yaml")
     assert "loss" not in base.train.params and "include_tool_traces" not in base.select.params
-    assert sel.tool_trace_policy(base)[0] is True  # the default strategy trains on tool episodes
+    assert "target" not in base.select.params and sel.answer_target(base.select.params) == sel.SHORTEST
     for loss in train.LOSSES + train.EXTRA_LOSSES:
         spec = base.model_copy(update={"train": base.train.model_copy(update={"params": {"loss": loss}})})
         include, why = sel.tool_trace_policy(spec)
-        assert include is (loss in as_written) and why.startswith(f"default: train.params.loss={loss}")
-        # an explicit value wins; for a loss that does not train on the episodes as written the summary says so
-        forced = spec.model_copy(update={"select": spec.select.model_copy(update={"params": {"include_tool_traces": True}})})
-        include, why = sel.tool_trace_policy(forced)
-        assert include is True and why.startswith("select.params.include_tool_traces is true")
-        assert ("without the tools" in why) is (loss not in as_written)
+        assert include is True and why.startswith("default: every loss of TRAIN")
+        for value in (True, False):
+            forced = spec.model_copy(update={"select": spec.select.model_copy(
+                update={"params": {"include_tool_traces": value}})})
+            assert sel.tool_trace_policy(forced) == (value, f"select.params.include_tool_traces is {str(value).lower()}")
+
+
+def test_an_answer_without_tool_calls_to_a_tool_task_declares_the_tools(tmp_path):
+    """The server declared the tools to the model whether it called one or not: the example does too."""
+    w = World(tmp_path)
+    task, plain = w.tool_task(), w.plain_task("What is 3 + 3?")
+    att = w.answer(task, f"I know this one.\nAnswer: {TOTAL}")
+    w.candidate(task, att, family="tool_use")
+    w.candidate(plain, w.answer(plain, "6"))
+    _, _, summary, examples = w.select()
+    by_prompt = {ex.messages[0]["content"]: ex for ex in examples}
+    ex = by_prompt[task.prompt]
+    assert list(ex.tools) == toolsim.TOOL_SPECS and ex.messages == ({"role": "user", "content": task.prompt},)
+    assert ex.train_turns == "last" and ex.answer == att.text
+    assert ex.prompt_text().startswith(D.TOOL_DECLARE) and by_prompt[plain.prompt].tools is None
+    assert summary["n_tool_trace"] == 0 and summary["tool_traces"]["n_rendered"] == 0
+    # the family's loop answered without a call: the reasoning is that of its request (stored under that id)
+    loop = World(tmp_path / "loop")
+    looped = loop.tool_task()
+    att = loop.episode(looped, [{"reasoning": "no tool needed", "text": f"Answer: {TOTAL}"}])
+    assert not att.tool_calls and loop.rt.extras.load(0, [att.attempt_id]) == {}
+    loop.candidate(looped, att, family="tool_use")
+    (direct,) = loop.select()[3]
+    assert direct.reasoning == "no tool needed" and list(direct.tools) == toolsim.TOOL_SPECS and not direct.messages[1:]
+    # ... also with tool episodes left out: it is no episode
+    off = World(tmp_path / "off", ["strategy.select.params={include_tool_traces: false}"])
+    again = off.tool_task()
+    off.candidate(again, off.answer(again, f"Answer: {TOTAL}"), family="tool_use")
+    (kept,) = off.select()[3]
+    assert list(kept.tools) == toolsim.TOOL_SPECS
+
+
+class Pools:
+    """Tasks with several verified answers, and the attempt sets VERIFY names next to its candidates."""
+
+    def __init__(self, w, n_tasks=6, flaky=()):
+        self.w, self.student, self.teacher, self.recheck_failed = w, {"attempts": {}, "passed": {}}, {}, []
+        self.tasks, self.shortest, self.answers = [], {}, {}
+        for i in range(n_tasks):
+            task = w.plain_task(f"Question {i}: how many lighthouses stand on island number {7 * i + 3}?")
+            # student samples: right (30 tokens), wrong, right (20 tokens), right (40 tokens); the teacher's winner
+            atts = [w.answer(task, f"right {i}.{k}" + (" flaky" if (i, k) in flaky else ""), seed=100 + k,
+                             role=Role.student, level=0, out_tokens=n)
+                    for k, n in enumerate((30, 25, 20, 40))]
+            passed = [True, False, True, True]
+            winner = w.answer(task, f"right {i}.teacher", seed=200, role=Role.teacher, level=2, out_tokens=60)
+            self.student["attempts"][task.task_id] = [a.attempt_id for a in atts]
+            self.student["passed"][task.task_id] = passed
+            self.teacher[task.task_id] = {"winner": winner.attempt_id}
+            self.shortest[task.task_id] = atts[2]
+            self.answers[task.task_id] = [atts[0], atts[2], atts[3], winner]  # the verified ones
+            w.candidate(task, atts[2], p_s=0.75, family="azr")
+            w.rows[-1]["student_attempt_ids"] = self.student["attempts"][task.task_id]
+            self.tasks.append(task)
+
+    def refs(self):
+        art = self.w.rt.artifacts
+        return {"student_attempt_set_ref": art.put_bytes(json.dumps(self.student).encode()),
+                "teacher_attempt_set_ref": art.put_bytes(json.dumps({"results": self.teacher}).encode()),
+                "recheck_failed": self.recheck_failed}
+
+
+def test_target_any_draws_a_verified_answer_by_stage_seed_and_task(tmp_path):
+    w = World(tmp_path, ["strategy.select.params={target: any, max_similarity: 1.0}"])
+    pools = Pools(w, flaky={(1, 0)})  # the first answer of task 1 passed once and fails a second verification
+    checked = []
+
+    def verify(task, text, attempt_id=""):  # the second verification of SELECT; "flaky" answers fail it
+        checked.append(attempt_id)
+        return Verdict(attempt_id=attempt_id, passed=text.startswith("right") and "flaky" not in text,
+                       verifier_id="t", verifier_version="1", evidence_hash=content_hash(text))
+
+    w.rt.verify = verify
+    # one task's 40-token answer failed VERIFY's recheck: it is no candidate
+    t0, t1 = pools.tasks[0].task_id, pools.tasks[1].task_id
+    pools.recheck_failed.append(pools.answers[t0][2].attempt_id)
+    flaky = pools.answers[t1][0]
+    ctx, out, summary, examples = w.select(**pools.refs())
+    exps = {e.task_id: e for e in w.rt.registry.iter_records(Experience, 0)}
+    chosen = {tid: e.teacher_attempt_id for tid, e in exps.items()}
+    assert out.n_selected == len(examples) == 6
+    for task in pools.tasks:
+        tid = task.task_id
+        pool = sorted(a.attempt_id for a in pools.answers[tid] if a.attempt_id not in pools.recheck_failed)
+        order = list(pool)
+        random.Random(derive_seed(ctx.seed, "select-target", tid)).shuffle(order)
+        if tid == t1:
+            order = [a for a in order if a != flaky.attempt_id]  # failed its second verification
+        want = order[0]
+        assert chosen[tid] == want
+        att = w.rt.registry.get(Attempt, want)
+        e = exps[tid]
+        assert e.exp_id == content_hash([tid, want, ctx.input_hash]) and e.scores["solution_tokens"] == att.out_tokens
+        assert e.scores["from_student"] == float(att.role == Role.student)
+        ex = next(x for x in examples if x.id == e.exp_id)
+        assert ex.answer == att.text and ex.reasoning == "thought about it"
+    assert pools.answers[t0][2].attempt_id not in chosen.values() and flaky.attempt_id not in chosen.values()
+    # the shortest answer passed twice in VERIFY; every other one that was drawn was verified again here
+    shortest = {a.attempt_id for a in pools.shortest.values()}
+    assert not shortest & set(checked) and set(chosen.values()) - shortest <= set(checked)
+    assert summary["target"] == {"mode": "any", "n_tasks": 6, "n_verified_answers": 23,
+                                 "n_not_shortest": sum(c not in shortest for c in chosen.values()),
+                                 "n_rechecked": len(checked), "n_recheck_failed": int(flaky.attempt_id in checked)}
+    assert summary["target"]["n_not_shortest"] >= 3  # a draw, not the shortest answer in disguise
+    # experiences.jsonl keeps the length of the shortest answer for the brevity score
+    for ex, meta in sel.load_experiences(ctx.work_dir / sel.EXPERIENCES):
+        assert meta["shortest_tokens"] == 20 and meta["solved_by"] == w.rt.registry.get(
+            Attempt, exps[meta["task_id"]].teacher_attempt_id).role.value
+    # the draw depends on the stage seed and the task only: another input, the rows in another order
+    w.rows.reverse()
+    _, _, again, _ = w.select(**pools.refs())
+    assert {e.task_id: e.teacher_attempt_id for e in w.rt.registry.iter_records(Experience, 0)} == chosen
+    assert again["target"]["n_not_shortest"] == summary["target"]["n_not_shortest"]
+
+
+def test_target_shortest_is_the_default_and_unchanged(tmp_path):
+    outs = []
+    for name, params in (("default", ()), ("explicit", ("strategy.select.params={target: shortest}",))):
+        w = World(tmp_path / name, params)
+        pools = Pools(w, n_tasks=3)
+        w.rt.verify = lambda *a, **k: pytest.fail("target shortest verifies nothing again")
+        ctx, out, summary, _ = w.select(**pools.refs())
+        assert "target" not in summary
+        assert {e.task_id: e.teacher_attempt_id for e in w.rt.registry.iter_records(Experience, 0)} == \
+            {tid: att.attempt_id for tid, att in pools.shortest.items()}
+        outs.append((w.rt.artifacts.get_bytes(out.selected_set_ref), (ctx.work_dir / sel.EXPERIENCES).read_bytes()))
+    assert outs[0] == outs[1]
+
+
+def test_bad_targets_and_missing_attempt_sets_are_named(tmp_path):
+    w = World(tmp_path, ["strategy.select.params={target: random}"])
+    Pools(w, n_tasks=1)
+    with pytest.raises(StageFailure, match="select.params.target: expected one of shortest, any, got 'random'"):
+        w.select()
+    w = World(tmp_path / "any", ["strategy.select.params={target: any}"])
+    Pools(w, n_tasks=1)
+    with pytest.raises(StageFailure, match="target=any needs the attempt sets VERIFY names"):
+        w.select()
+    # a task carried over from the unsolved pool has one verified answer: the teacher's winner
+    w = World(tmp_path / "carried", ["strategy.select.params={target: any}"])
+    pools = Pools(w, n_tasks=2)
+    w.rows[0]["carried"] = True
+    w.rt.verify = lambda *a, **k: Verdict(attempt_id="x", passed=True, verifier_id="t", verifier_version="1",
+                                          evidence_hash="e")
+    w.select(**pools.refs())
+    chosen = {e.task_id: e.teacher_attempt_id for e in w.rt.registry.iter_records(Experience, 0)}
+    assert chosen[pools.tasks[0].task_id] == pools.shortest[pools.tasks[0].task_id].attempt_id
 
 
 def test_include_tool_traces_must_be_a_boolean(tmp_path):

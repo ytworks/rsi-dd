@@ -170,6 +170,65 @@ def test_encoding_puts_the_loss_on_the_models_turn():
     assert cut.output_ids == tuple(fake_encode("<|message_model|><|content_text|>4"))
 
 
+EP_TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {
+    "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+EP_TURNS = [  # one model turn with a call (the arguments as the server returns them) and its result
+    {"role": "assistant", "content": "", "reasoning_content": "look",
+     "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "/a"}'}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "x\ny"},
+]
+
+
+def test_an_episode_record_trains_its_model_turns_and_not_the_tool_results():
+    r = G.GRPORollout.from_dict(rec("e", "t", 1, answer="2", tools=EP_TOOLS, turns=EP_TURNS))
+    d = r.to_dict()
+    assert d["tools"] == EP_TOOLS and d["turns"][0]["tool_calls"][0]["function"]["arguments"] == {"path": "/a"}
+    assert G.GRPORollout.from_dict(json.loads(json.dumps(d))) == r
+    assert set(G.GRPORollout.from_dict(rec("p", "t", 1)).to_dict()) == {  # a plain record: as before
+        "group", "reward", "messages", "answer", "reasoning", "complete", "output_token_ids", "reasoning_effort", "id"}
+    e = G.encode_grpo(r, fake_encode, 0.7)
+    ids, idx = D.episode_tokens(r.rollout(), fake_encode)
+    assert list(e.input_ids) + [e.output_ids[-1]] == ids and [p + 1 for p in e.positions] == idx
+    assert e.output_ids == tuple(ids[j] for j in idx) and e.n_prompt == idx[0] and len(e) == len(ids) - 1
+    # the output is the model's turn with its call, then the final reply; the tool result between them is input
+    sft = D.encode_example(D.SFTExample(messages=[*MSGS, *EP_TURNS], answer="2", reasoning_effort="medium",
+                                        tools=EP_TOOLS, train_turns="all"), fake_encode)
+    assert list(sft.input_ids) == ids and [j for j, t in enumerate(sft.labels) if t != D.IGNORE_INDEX] == idx
+    result = fake_encode('<|message_tool|>read_file<|content_text|>x\ny<|end_message|>')
+    start = next(j for j in range(len(ids)) if ids[j:j + len(result)] == result)
+    assert not set(range(start, start + len(result))) & set(idx)
+    # an episode that ended after its tool results (no final reply) is a record too: its turn is the output
+    cut = G.encode_grpo(G.GRPORollout.from_dict(rec("c", "t", 0, answer="", tools=EP_TOOLS, turns=EP_TURNS)),
+                        fake_encode, -0.7)
+    assert cut.output_ids == e.output_ids[:len(cut.output_ids)] and cut.positions == e.positions[:len(cut.output_ids)]
+    with pytest.raises(ValueError, match="needs 'output_token_ids' or 'answer'"):
+        G.GRPORollout.from_dict(rec("x", "t", 0, answer=""))
+    with pytest.raises(ValueError, match="must end with the tool results"):
+        G.GRPORollout.from_dict(rec("x", "t", 0, turns=EP_TURNS[:1]))
+
+
+def test_token_logps_and_loss_of_an_episode_are_taken_at_its_model_turns():
+    torch = pytest.importorskip("torch")
+    model = _tiny_lm(torch)
+    ep = G.encode_grpo(G.GRPORollout.from_dict(rec("e", "t", 1, answer="2", tools=EP_TOOLS, turns=EP_TURNS)),
+                       fake_encode, 0.7)
+    plain = _enc([1, 2, 3], [4, 5, 6, 7], -0.4)
+    full = list(ep.input_ids) + [ep.output_ids[-1]]
+    with torch.no_grad():
+        want = []
+        for p, tok in zip(ep.positions, ep.output_ids):  # one forward per model-turn token, on what precedes it
+            logits = model(input_ids=torch.tensor([full[:p + 1]])).logits[0, -1].tolist()
+            m = max(logits)
+            want.append(logits[tok] - m - math.log(sum(math.exp(x - m) for x in logits)))
+        got = G.token_logps(model, [ep, plain])
+        assert got[:ep.n_output].tolist() == pytest.approx(want, abs=1e-5)
+        old = [G.token_logps(model, [x]) for x in (ep, plain)]
+    loss, _, _ = G.grpo_batch_loss(model, [ep, plain], old)
+    ref = G.grpo_loss_reference([(want, want, 0.7), (_ref_logps(torch, model, plain), _ref_logps(torch, model, plain),
+                                                    -0.4)])
+    assert loss.item() == pytest.approx(ref, abs=1e-5)  # the token mean over both rollouts' model-written tokens
+
+
 def test_step_batches_carry_the_token_count_of_their_optimiser_step():
     enc = [G.EncodedGRPO(tuple(range(3 + n - 1)), 3, tuple(range(n)), 0.0, str(n)) for n in (2, 5, 1, 4, 3)]
     old = [f"old{i}" for i in range(5)]

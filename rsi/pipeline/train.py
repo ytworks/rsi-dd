@@ -8,7 +8,10 @@ the unchanged base. What is trained is chosen by the strategy:
         sft            NLL on the verified solutions (`rsi.train.sft.train_sft`)
         srt            SD-Zero phase 1: generation + revision examples built from the student's
                        failed answers, the verifier's feedback and the verified solution
-                       (`rsi.train.srt.build_srt_examples`), trained with `train_sft`
+                       (`rsi.train.srt.build_srt_examples`), trained with `train_sft`. A
+                       tool-use experience keeps its tools and its episode in both examples;
+                       a failed episode is shown as the teacher ladder's revision request shows
+                       it, by its final reply
         opsd           on-policy rounds of `rsi.train.opsd.train_opsd`; the teacher is the
                        adapter the generation started from, shown the verified solution
         sft_then_opsd  sft, then the opsd rounds from its result
@@ -58,9 +61,13 @@ container that can do it; a completed one is never repeated:
                            With gradient_mode random the sub-step runs anywhere and only draws.
     sft           [train]  the sft / srt phase
     rN.rollouts   [dev]    round N: the current adapter is loaded into the replicas and samples
-                           the selected tasks at the standard config (`rsi.pipeline.rollout`).
-                           While the current adapter is still the one the STUDENT stage sampled
-                           with, that stage's samples are used and nothing is requested.
+                           the selected tasks at the standard config through their families
+                           (`rsi.pipeline.rollout`: a tool-use task's sample is a function-calling
+                           episode with the tool-call cap of `with_tool_calls`, trained as one
+                           sequence with its tools). While the current adapter is still the one
+                           the STUDENT stage sampled with, that stage's samples are used and
+                           nothing is requested. Samples that cannot become records are counted
+                           by reason (`left_out`) and named in the notes.
     rN.train      [train]  `steps_per_round` updates from the current adapter. A GRPO round in
                            which every task's samples have the same reward has nothing to learn
                            from and is skipped; the next round samples again.
@@ -93,6 +100,7 @@ import shutil
 import statistics
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -282,7 +290,8 @@ def reference_items(items: Sequence[ro.Item], limit: int) -> tuple[list[ro.Item]
 
 def retain_examples(rt: Runtime, gen: int, student_ckpt: str, effort: str, limit: int, seed: int) -> list[SFTExample]:
     """Verified answers to tasks the student solved in every sample of the STUDENT stage (the
-    shortest one per task), at most `limit` tasks, chosen by a seeded hash of the task id."""
+    shortest one per task that called no tool; it declares the tools its family offered), at
+    most `limit` tasks, chosen by a seeded hash of the task id."""
     if limit <= 0:
         return []
     verdicts = rt.verdict_index(gen)
@@ -300,10 +309,12 @@ def retain_examples(rt: Runtime, gen: int, student_ckpt: str, effort: str, limit
         if task is None:
             continue
         att = min((a for a, _ in by_task[tid]), key=lambda a: (a.out_tokens, a.attempt_id))
-        reasoning = rt.extras.load(gen, [att.attempt_id]).get(att.attempt_id, {}).get("reasoning") or None
+        req = (ro.recorded_requests(rt, att) or [att])[-1]  # a family loop's request keeps the reasoning
+        reasoning = rt.extras.load(gen, [req.attempt_id]).get(req.attempt_id, {}).get("reasoning") or None
         if att.text or reasoning:
             out.append(SFTExample(messages=({"role": "user", "content": task.prompt},), answer=att.text,
-                                  reasoning=reasoning, reasoning_effort=effort, id=f"retain:{tid}"))
+                                  reasoning=reasoning, reasoning_effort=effort, id=f"retain:{tid}",
+                                  tools=ro.task_tools(task)))
         if len(out) == limit:
             break
     return out
@@ -313,17 +324,26 @@ def srt_records(rt: Runtime, gen: int, items: Sequence[ro.Item], failures_per_ta
     """Records for `rsi.train.srt.build_srt_examples`: per experience up to `failures_per_task` of
     the student's failed answers, each with the revision instruction the teacher ladder would
     send for it, and the verified solution. A task without a usable failed answer gives a
-    record with the solution alone (generation objective only)."""
+    record with the solution alone (generation objective only).
+
+    A task whose family offers tools: the record carries them and the solution's episode
+    (`tools`, `solution_turns`), and a failed answer is the final reply of the failed attempt,
+    which is what the ladder's revision request shows of a function-calling episode. Of any
+    other task a failed answer is a single request without tool calls."""
     verdicts = rt.verdict_index(gen)
     out = []
     for item in items:
         base = {"task_prompt": item.task.prompt, "solution_answer": item.answer,
                 "solution_reasoning": item.reasoning}
+        if item.tools:
+            base["tools"] = [dict(t) for t in item.tools]
+        if item.turns:
+            base["solution_turns"] = [dict(m) for m in item.turns]
         failed = []
         for aid in item.student_attempt_ids:
             att, v = rt.registry.get(Attempt, aid), verdicts.get(aid)
-            if att is not None and v is not None and not v.passed and att.text.strip() and att.n_api_calls <= 1 \
-                    and not att.tool_calls:  # a tool trace cannot be rendered as the failed turn
+            if att is not None and v is not None and not v.passed and att.text.strip() \
+                    and (item.tools or (att.n_api_calls <= 1 and not att.tool_calls)):
                 failed.append((att, v))
         for j, (att, v) in enumerate(failed[:failures_per_task]):
             out.append({**base, "failed_answer": att.text, "feedback": ro.revision_feedback(item.task, v),
@@ -563,17 +583,22 @@ class _Execution:
         return int(json.loads((peft / "adapter_config.json").read_text())["r"])
 
     def _items(self, examples: Sequence[SFTExample]) -> list[ro.Item]:
-        """The examples that are experiences of the registry (their id is an `exp_id`)."""
+        """The examples that are experiences of the registry (their id is an `exp_id`), with the
+        tools they declare and the episode between the task prompt and the answer."""
         rt, out = self.rt, []
         for ex in examples:
             exp = rt.registry.get(Experience, ex.id) if ex.id else None
             task = rt.registry.get(Task, exp.task_id) if exp is not None else None
             if exp is None or task is None:
                 continue
+            if ex.messages[0] != {"role": "user", "content": task.prompt}:
+                raise StageFailure(f"example {ex.id} of the selected set does not start with the prompt of its "
+                                   f"task {task.task_id}")
             origin = exp.scores.get("from_student")
             out.append(ro.Item(exp_id=ex.id, task=task, answer=ex.answer, reasoning=ex.reasoning,
                                p_s=exp.scores.get("p_s"), from_student=None if origin is None else bool(origin),
-                               student_attempt_ids=tuple(exp.student_attempt_ids)))
+                               student_attempt_ids=tuple(exp.student_attempt_ids), tools=ex.tools,
+                               turns=tuple(ex.messages[1:])))
         return out
 
     # ---------------------------------------------------------------- trainers
@@ -846,23 +871,32 @@ class _Execution:
                 samples = ro.sample_rollouts(
                     rt, ctx, model=self._model(current), ckpt=self._label(current, start),
                     tasks=[it.task for it in items], k=cfg.rollouts_per_task, config=rt.standard,
-                    seed=derive_seed(ctx.seed, "round", r), verify=kind == "grpo", cache_dir=d / "samples")
+                    seed=derive_seed(ctx.seed, "round", r), verify=kind == "grpo", cache_dir=d / "samples",
+                    family_loop=True)
+            left: Counter[str] = Counter()
             if kind == "grpo":
                 lines = ro.grpo_rollouts(items, samples, effort=self.effort, round_no=r,
-                                         b_std=rt.standard.max_tokens, lambda_len=cfg.lambda_len)
+                                         b_std=rt.standard.max_tokens, lambda_len=cfg.lambda_len, left_out=left)
             else:
                 lines = [x.to_dict() for x in ro.opsd_rollouts(
-                    items, samples, effort=self.effort, round_no=r, privileged_reasoning=cfg.privileged_reasoning)]
+                    items, samples, effort=self.effort, round_no=r, privileged_reasoning=cfg.privileged_reasoning,
+                    left_out=left)]
             _write_lines(d / "rollouts.jsonl", lines)
             judged = [s for s in samples if s["passed"] is not None]
             return {"path": str((d / "rollouts.jsonl").relative_to(ctx.work_dir)), "n_rollouts": len(lines),
                     "n_samples": len(samples), "n_tasks": len({s["task_id"] for s in samples}),
                     "n_truncated": sum(not s["complete"] for s in samples),
+                    "n_episodes": sum(bool(s.get("turns")) for s in samples),
+                    "left_out": dict(sorted(left.items())),
                     "pass_rate": round(sum(s["passed"] for s in judged) / len(judged), 6) if judged else None,
                     "mixed_groups": ro.mixed_groups(lines) if kind == "grpo" else None,
                     "source": "student_stage" if reuse is not None else "sampled", "model": self._model(current)}
 
-        return self.steps.run(name, fn, container=None if reuse is not None else "dev")
+        res = self.steps.run(name, fn, container=None if reuse is not None else "dev")
+        if res.get("left_out"):
+            self.notes.append(f"round {r}: {sum(res['left_out'].values())} of {res['n_samples']} samples became no "
+                              f"{kind} record: " + ", ".join(f"{n} {why}" for why, n in res["left_out"].items()))
+        return res
 
     def _round_train(self, r: int, kind: str, roll: Mapping[str, Any], current: _Adapter | None,
                      start: _Adapter | None) -> dict:

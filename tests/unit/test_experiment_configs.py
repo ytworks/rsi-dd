@@ -14,6 +14,7 @@ from rsi.orchestrator.config import (
     load_config,
     load_experiment,
 )
+from rsi.pipeline import select as select_stage
 from rsi.pipeline import trackb
 from rsi.pipeline import train as train_stage
 from rsi.pipeline.runconfig import derive
@@ -23,7 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 BASE = REPO / "configs" / "base.yaml"
 IDS = [f"E{i}" for i in range(11)] + ["ablation"]
 # the arms today's pipeline cannot realise, and the file whose owner has to add the missing piece
-NEEDS = {("E2", "any-solution"): "rsi/pipeline/select.py"}
+NEEDS: dict[tuple[str, str], str] = {}
 
 
 def base_config(*arg_lists) -> Path:
@@ -89,12 +90,25 @@ def test_runnable_generation_arms_are_understood_by_the_stages(exp_id, tmp_path)
             assert base == BASE and cfg.track_b is None
             settings = train_stage.TrainSettings.from_spec(strategy)  # StageFailure for an unknown loss or mode
             assert settings.loss in train_stage.LOSSES + train_stage.EXTRA_LOSSES
+            # SELECT's answer target and tool-trace switch (StageFailure for a value SELECT does not have)
+            assert select_stage.answer_target(strategy.select.params) in select_stage.TARGETS
+            select_stage.tool_trace_policy(strategy)
             # train.params.opsd / grpo reach the trainer as keyword arguments: it must have them
             for kind, trainer in (("opsd", "rsi.train.opsd:train_opsd"), ("grpo", "rsi.train.grpo:train_grpo")):
                 module, _, fn = trainer.partition(":")
                 known = inspect.signature(getattr(importlib.import_module(module), fn)).parameters
                 unknown = set(strategy.train.params.get(kind) or {}) - set(known)
                 assert not unknown, f"{exp_id}/{name}: {trainer} has no argument {sorted(unknown)}"
+
+
+def test_the_any_solution_arm_of_e2_differs_from_the_control_in_the_target_only(tmp_path):
+    spec = load_experiment("E2")
+    _, strategy = load_config(derive(BASE, tmp_path / "any", list(spec.arm_overrides("any-solution"))))
+    _, control = load_config(derive(BASE, tmp_path / "control", list(spec.arm_overrides("n4000"))))
+    assert select_stage.answer_target(strategy.select.params) == select_stage.ANY
+    assert select_stage.answer_target(control.select.params) == select_stage.SHORTEST  # the default
+    assert {k: v for k, v in strategy.select.params.items() if k != "target"} == control.select.params
+    assert strategy.model_copy(update={"select": control.select}) == control
 
 
 def test_the_jsd_arm_of_e3_trains_with_the_jsd(tmp_path):
@@ -166,10 +180,13 @@ def test_commands_of_an_experiment(monkeypatch):
     cmds = cli.experiment_commands(e2, "n8000")
     assert cmds == [["host", "scripts/run_generation.sh", "--gen", str(s), "--run", f"E2-n8000-s{s}", "--set",
                      "strategy.curriculum.n_tasks=8000"] for s in range(3)]
-    assert len(cli.experiment_commands(e2)) == 9 and len(cli.experiment_commands(e2, seeds=1)) == 3  # 3 runnable arms
-    with pytest.raises(NotImplementedError, match="SELECT honouring"):
-        cli.experiment_commands(e2, "any-solution")
-    blocked = e2.model_copy(update={"arms": {"only": e2.arms["any-solution"].model_copy(update={"control": True})}})
+    assert len(cli.experiment_commands(e2)) == 12 and len(cli.experiment_commands(e2, seeds=1)) == 4  # every arm
+    (anyone,) = cli.experiment_commands(e2, "any-solution", seeds=1)
+    assert anyone[-2:] == ["--set", "strategy.select.params.target=any"]
+    blocked = e2.model_copy(update={"arms": {"only": e2.arms["any-solution"].model_copy(
+        update={"control": True, "needs": ("something SELECT lacks",)})}})
+    with pytest.raises(NotImplementedError, match="something SELECT lacks"):
+        cli.experiment_commands(blocked, "only")
     with pytest.raises(NotImplementedError, match="no arm"):
         cli.experiment_commands(blocked)
     e4 = cli.experiment_commands(load_experiment("E4"), "two-phase", seeds=1)[0]

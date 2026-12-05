@@ -24,11 +24,20 @@ and, for a turn in which the model calls tools, and the results it gets back:
 the prompt ends after the last `<|end_message|>` and the model itself emits
 `<|message_model|>` first. A model turn — everything from that
 `<|message_model|>` to `<|content_model_end_sampling|>` inclusive — is what the
-loss is computed on: the last turn of an example, and with `train_turns: "all"`
-every earlier assistant turn too (the tool-call turns of a verified episode).
+loss is computed on: the last turn of an example; with `train_turns: "all"`
+every earlier assistant turn too (the tool-call turns of a verified episode);
+with `train_turns: "episode"` the assistant turns after the last user message
+(the episode that ends in the answer, and not an earlier answer it revises).
 Tool declarations, tool results and everything else the model did not write are
 never in the loss. `check_against_template` compares this renderer with the real
 template; the trainers call it before training.
+
+A rollout of a function-calling episode (`Rollout.turns`) is one sequence on
+each side: the prompt, every model turn with the tool results after it, and the
+final reply. Student and teacher see the same tools and the same turns; only
+the prompt differs (the teacher's carries the privileged context). The loss
+positions are the tokens of the model turns and of the final reply
+(`EncodedRollout.student_pos` / `teacher_pos`); tool results are context.
 
 Two renderers exist for this model: the Jinja template, and the native Inkling
 renderer of vLLM that the replicas use (`vllm/renderers/inkling_encoding.py`).
@@ -53,8 +62,15 @@ OPSD rollout
     {"id": "...", "messages": [...],            # what the student saw
      "teacher_messages": [...],                # same task plus privileged context
      "answer": "...", "reasoning": "..." | null, "complete": true,
-     "output_token_ids": [...] | null,         # student's sampled tokens, if kept
-     "reasoning_effort": ..., "teacher_reasoning_effort": ... | null, "weight": 1.0}
+     "output_token_ids": [...] | null,         # student's sampled tokens of the final turn, if kept
+     "reasoning_effort": ..., "teacher_reasoning_effort": ... | null, "weight": 1.0,
+     "tools": [...],                           # optional: the tools that were offered (both sides)
+     "turns": [...]}                           # optional: the episode before the final reply (both sides)
+    `turns` alternates assistant messages with `tool_calls` and the `tool` results of
+    those calls, and ends with results. With turns, a rollout without `answer`,
+    `reasoning` and `output_token_ids` is an episode that ended after its last tool
+    results (no final reply). A rollout without the two optional fields is written
+    as before they existed.
 """
 from __future__ import annotations
 
@@ -88,7 +104,9 @@ ROLE_TOKEN = {
 EFFORT_MAP = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7,
               "high": 0.9, "xhigh": 0.99, "max": 0.99}
 DEFAULT_EFFORT = 0.9  # what the template uses when reasoning_effort is absent
-TRAIN_TURNS = ("last", "all")  # which model turns of an SFT example are in the loss
+# which model turns of an SFT example are in the loss besides the last one: none, every assistant
+# message of `messages`, or those after the last user message
+TRAIN_TURNS = ("last", "all", "episode")
 
 
 class RenderError(ValueError):
@@ -291,23 +309,38 @@ def _render_message(m: Mapping[str, Any], history: Sequence[Mapping[str, Any]] =
     return out
 
 
+def _pieces(messages: Sequence[Mapping[str, Any]], reasoning_effort: str | float | None,
+            tools: Sequence[Mapping[str, Any]] | None) -> tuple[list[tuple[str, int | None]], list[dict[str, Any]]]:
+    """(the rendered conversation in pieces, the canonical messages): `(text, index of the message
+    it renders)`, None for the tool declaration and the effort line. The effort line goes
+    before the first non-system message (after leading system messages)."""
+    msgs = canonical_messages(messages)
+    out: list[tuple[str, int | None]] = [(render_tools(tools), None)] if tools else []
+    emitted = False
+    for i, m in enumerate(msgs):
+        if not emitted and m.get("role") != "system":
+            out.append((render_effort(reasoning_effort), None))
+            emitted = True
+        out.append((_render_message(m, msgs, i), i))
+    if not emitted:
+        out.append((render_effort(reasoning_effort), None))
+    return out, msgs
+
+
+def _model_pieces(pieces: Sequence[tuple[str, int | None]], msgs: Sequence[Mapping[str, Any]],
+                  first: int) -> list[tuple[str, bool]]:
+    """`(text, in the loss)`: the assistant messages from message index `first` on are."""
+    return [(text, i is not None and i >= first and msgs[i].get("role") == "assistant") for text, i in pieces]
+
+
 def render_segments(messages: Sequence[Mapping[str, Any]], reasoning_effort: str | float | None = None,
                     tools: Sequence[Mapping[str, Any]] | None = None) -> list[tuple[str, bool]]:
     """The rendered conversation in pieces, in order: `(text, written by the model)`. One piece
     per assistant message (True); the tool declaration, the effort line and every other
     message are False. The effort line goes before the first non-system message (after
     leading system messages)."""
-    msgs = canonical_messages(messages)
-    out = [(render_tools(tools), False)] if tools else []
-    emitted = False
-    for i, m in enumerate(msgs):
-        if not emitted and m.get("role") != "system":
-            out.append((render_effort(reasoning_effort), False))
-            emitted = True
-        out.append((_render_message(m, msgs, i), m.get("role") == "assistant"))
-    if not emitted:
-        out.append((render_effort(reasoning_effort), False))
-    return out
+    pieces, msgs = _pieces(messages, reasoning_effort, tools)
+    return _model_pieces(pieces, msgs, 0)
 
 
 def render_prompt(messages: Sequence[Mapping[str, Any]], reasoning_effort: str | float | None = None,
@@ -339,6 +372,35 @@ def _check_messages(messages: Any, what: str) -> tuple[dict[str, Any], ...]:
     return tuple(canonical_messages(messages))
 
 
+def _check_turns(turns: Any) -> tuple[dict[str, Any], ...]:
+    """The episode before a rollout's final reply: assistant messages with tool calls, each followed
+    by the tool results of its calls; it ends with results. Canonical, as `messages`."""
+    if turns is None or (isinstance(turns, (list, tuple)) and not turns):
+        return ()
+    if not isinstance(turns, (list, tuple)) or not all(isinstance(m, Mapping) for m in turns):
+        raise ValueError("turns must be a list of message objects")
+    msgs = canonical_messages(turns)
+    if msgs[0].get("role") != "assistant":
+        raise ValueError("turns must start with a model turn")
+    for m in msgs:
+        if m.get("role") == "assistant" and not m.get("tool_calls"):
+            raise ValueError("every model turn in 'turns' calls a tool; a reply without calls is the final "
+                             "reply and goes in 'answer'/'reasoning'")
+        if m.get("role") not in ("assistant", "tool"):
+            raise ValueError(f"turns hold model turns and tool results only, not {m.get('role')!r} messages")
+    if msgs[-1].get("role") != "tool":
+        raise ValueError("turns must end with the tool results of the last model turn")
+    return tuple(msgs)
+
+
+def _check_tools(tools: Any) -> tuple[dict[str, Any], ...] | None:
+    if tools is None:
+        return None
+    if not isinstance(tools, (list, tuple)) or not all(isinstance(t, Mapping) for t in tools):
+        raise ValueError("tools must be a list of tool objects")
+    return tuple(dict(t) for t in tools) or None
+
+
 def _merged(pieces: Iterable[tuple[str, bool]]) -> list[tuple[str, bool]]:
     """Neighbouring pieces with the same flag joined, empty ones dropped."""
     out: list[tuple[str, bool]] = []
@@ -361,7 +423,9 @@ class SFTExample:
     weight: float = 1.0
     id: str = ""
     tools: tuple[dict[str, Any], ...] | None = None  # the tools that were offered (OpenAI function specs)
-    train_turns: str = "last"  # "all": the loss also covers the assistant turns inside `messages`
+    # "all": the loss also covers the assistant turns inside `messages`; "episode": those after the
+    # last user message (a revision example: the episode, not the failed answer it revises)
+    train_turns: str = "last"
 
     def __post_init__(self):
         object.__setattr__(self, "messages", _check_messages(self.messages, "messages"))
@@ -372,10 +436,7 @@ class SFTExample:
         effort_value(self.reasoning_effort)
         if self.train_turns not in TRAIN_TURNS:
             raise ValueError(f"train_turns must be one of {TRAIN_TURNS}")
-        if self.tools is not None:
-            if not isinstance(self.tools, (list, tuple)) or not all(isinstance(t, Mapping) for t in self.tools):
-                raise ValueError("tools must be a list of tool objects")
-            object.__setattr__(self, "tools", tuple(dict(t) for t in self.tools) or None)
+        object.__setattr__(self, "tools", _check_tools(self.tools))
         if self.tools or any(m.get("tool_calls") or m.get("role") == "tool" for m in self.messages):
             self.prompt_text()  # a tool conversation that cannot be rendered is refused here, not in the trainer
 
@@ -409,12 +470,17 @@ class SFTExample:
 
     def segments(self) -> list[tuple[str, bool]]:
         """The whole example in pieces, `(text, in the loss)`, alternating; their concatenation
-        is `prompt_text() + target_text()`. In the loss: the last turn, and with
-        `train_turns == "all"` every assistant message of `messages`."""
-        pieces = render_segments(self.messages, self.reasoning_effort, self.tools)
-        if self.train_turns != "all":
-            pieces = [(text, False) for text, _ in pieces]
-        return _merged([*pieces, (self.target_text(), True)])
+        is `prompt_text() + target_text()`. In the loss: the last turn; with
+        `train_turns == "all"` every assistant message of `messages`; with "episode" the
+        assistant messages after the last user message."""
+        pieces, msgs = _pieces(self.messages, self.reasoning_effort, self.tools)
+        if self.train_turns == "all":
+            first = 0
+        elif self.train_turns == "episode":
+            first = 1 + max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
+        else:
+            first = len(msgs)
+        return _merged([*_model_pieces(pieces, msgs, first), (self.target_text(), True)])
 
 
 @dataclass(frozen=True)
@@ -423,25 +489,37 @@ class Rollout:
     teacher_messages: tuple[dict[str, Any], ...]
     answer: str = ""
     reasoning: str | None = None
-    complete: bool = True
-    output_token_ids: tuple[int, ...] | None = None
+    complete: bool = True  # False: the final reply was cut off at the token limit
+    output_token_ids: tuple[int, ...] | None = None  # the sampled tokens of the final reply
     reasoning_effort: str | float | None = None
     teacher_reasoning_effort: str | float | None = None  # None: same as the student's
     weight: float = 1.0
     id: str = ""
+    tools: tuple[dict[str, Any], ...] | None = None  # the tools that were offered, declared on both sides
+    turns: tuple[dict[str, Any], ...] = ()  # the episode before the final reply, the same on both sides
 
     def __post_init__(self):
         object.__setattr__(self, "messages", _check_messages(self.messages, "messages"))
         object.__setattr__(self, "teacher_messages",
                            _check_messages(self.teacher_messages, "teacher_messages"))
+        object.__setattr__(self, "turns", _check_turns(self.turns))
+        object.__setattr__(self, "tools", _check_tools(self.tools))
         if self.output_token_ids is not None:
             object.__setattr__(self, "output_token_ids", tuple(int(t) for t in self.output_token_ids))
-        if not (self.output_token_ids or self.answer or self.reasoning):
+        if not (self.has_final or self.turns):
             raise ValueError("rollout needs 'output_token_ids' or 'answer'/'reasoning'")
         if not self.weight >= 0:
             raise ValueError("weight must be >= 0")
         effort_value(self.reasoning_effort)
         effort_value(self.teacher_reasoning_effort)
+        if self.tools or self.turns:  # an episode that cannot be rendered is refused here, not in the trainer
+            self.segments()
+            self.teacher_segments()
+
+    @property
+    def has_final(self) -> bool:
+        """Whether the rollout ends with a final reply (always, without `turns`)."""
+        return bool(self.output_token_ids or self.answer or self.reasoning)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Rollout:
@@ -451,22 +529,53 @@ class Rollout:
         return cls(**d)
 
     def to_dict(self) -> dict[str, Any]:
+        """The record as it is written; `tools` and `turns` only when set."""
         d = asdict(self)
         d["messages"], d["teacher_messages"] = list(self.messages), list(self.teacher_messages)
         if self.output_token_ids is not None:
             d["output_token_ids"] = list(self.output_token_ids)
+        if self.tools is None:
+            del d["tools"]
+        else:
+            d["tools"] = list(self.tools)
+        if self.turns:
+            d["turns"] = list(self.turns)
+        else:
+            del d["turns"]
         return d
 
     def prompt_text(self) -> str:
-        return render_prompt(self.messages, self.reasoning_effort)
+        """What the student was sent before its first model turn."""
+        return render_prompt(self.messages, self.reasoning_effort, self.tools)
+
+    def _teacher_effort(self) -> str | float | None:
+        effort = self.teacher_reasoning_effort
+        return self.reasoning_effort if effort is None else effort
 
     def teacher_prompt_text(self) -> str:
-        effort = self.teacher_reasoning_effort
-        return render_prompt(self.teacher_messages,
-                             self.reasoning_effort if effort is None else effort)
+        return render_prompt(self.teacher_messages, self._teacher_effort(), self.tools)
 
     def output_text(self) -> str:
+        """The final reply ("" for an episode that ended without one)."""
+        if not self.has_final:
+            return ""
         return render_target(self.answer, self.reasoning, complete=self.complete)
+
+    def _side(self, messages: Sequence[Mapping[str, Any]], effort: str | float | None,
+              final: bool) -> list[tuple[str, bool]]:
+        pieces, msgs = _pieces([*messages, *self.turns], effort, self.tools)
+        out = _model_pieces(pieces, msgs, len(messages))  # the model turns of the episode, not the prompt
+        return _merged([*out, (self.output_text(), True)] if final else out)
+
+    def segments(self, final: bool = True) -> list[tuple[str, bool]]:
+        """The student's whole sequence in pieces, `(text, in the loss)`: the prompt, the model
+        turns of `turns` (in the loss) with the tool results after them, then the final reply
+        (in the loss; left out with `final=False`)."""
+        return self._side(self.messages, self.reasoning_effort, final)
+
+    def teacher_segments(self, final: bool = True) -> list[tuple[str, bool]]:
+        """The same for the teacher: its own prompt, then the same turns and final reply."""
+        return self._side(self.teacher_messages, self._teacher_effort(), final)
 
 
 def read_jsonl(path: str | Path, cls):
@@ -554,14 +663,19 @@ def encode_example(ex: SFTExample, encode: Encode) -> EncodedExample:
 class EncodedRollout:
     """Student and teacher inputs for one rollout. Both end with the rollout tokens
     minus the last one; `*_pos` are the positions whose next-token distribution
-    predicts rollout token t (identical count on both sides)."""
+    predicts rollout token t (identical count on both sides). `output_ids` are the
+    tokens the model wrote: of a single reply they follow the prompt without a gap; of
+    an episode they are those of its model turns and final reply, with the tool results
+    in between (`student_positions` / `teacher_positions` then list the positions)."""
     student_ids: tuple[int, ...]
     teacher_ids: tuple[int, ...]
-    n_student_prompt: int
+    n_student_prompt: int  # tokens before the first output token
     n_teacher_prompt: int
     output_ids: tuple[int, ...]
     weight: float = 1.0
     id: str = ""
+    student_positions: tuple[int, ...] | None = None  # None: the output follows the prompt without a gap
+    teacher_positions: tuple[int, ...] | None = None
 
     def __len__(self) -> int:  # the longer of the two inputs, for length bucketing
         return max(len(self.student_ids), len(self.teacher_ids))
@@ -571,15 +685,39 @@ class EncodedRollout:
         return len(self.output_ids)
 
     @property
-    def student_pos(self) -> range:
+    def student_pos(self) -> Sequence[int]:
+        if self.student_positions is not None:
+            return self.student_positions
         return range(self.n_student_prompt - 1, self.n_student_prompt - 1 + self.n_output)
 
     @property
-    def teacher_pos(self) -> range:
+    def teacher_pos(self) -> Sequence[int]:
+        if self.teacher_positions is not None:
+            return self.teacher_positions
         return range(self.n_teacher_prompt - 1, self.n_teacher_prompt - 1 + self.n_output)
 
 
+def episode_tokens(r: Rollout, encode: Encode, *, teacher: bool = False) -> tuple[list[int], list[int]]:
+    """(the token ids of one side of a rollout's whole sequence, the indices of the tokens the
+    model wrote): the pieces of `Rollout.segments` (`teacher_segments`) tokenised one by one,
+    the final reply as `output_token_ids` when those are given. Every piece boundary sits
+    between two special tokens, so this equals tokenising the whole text."""
+    pieces = (r.teacher_segments if teacher else r.segments)(final=False)
+    ids: list[int] = []
+    idx: list[int] = []
+    final = list(r.output_token_ids) if r.output_token_ids else encode(r.output_text()) if r.has_final else []
+    for piece, trained in [*((encode(text), trained) for text, trained in pieces), (final, True)]:
+        if trained:
+            idx += range(len(ids), len(ids) + len(piece))
+        ids += piece
+    return ids, idx
+
+
 def encode_rollout(r: Rollout, encode: Encode, *, max_output_tokens: int | None = None) -> EncodedRollout:
+    """The student's and the teacher's input. `max_output_tokens` keeps the first that many
+    tokens the model wrote (and the input up to them)."""
+    if r.turns:
+        return _encode_episode(r, encode, max_output_tokens)
     out = list(r.output_token_ids) if r.output_token_ids else encode(r.output_text())
     if max_output_tokens is not None:
         out = out[:max_output_tokens]
@@ -588,6 +726,23 @@ def encode_rollout(r: Rollout, encode: Encode, *, max_output_tokens: int | None 
         raise ValueError("empty prompt")
     return EncodedRollout(tuple(sp + out[:-1]), tuple(tp + out[:-1]), len(sp), len(tp),
                           tuple(out), r.weight, r.id)
+
+
+def _encode_episode(r: Rollout, encode: Encode, max_output_tokens: int | None) -> EncodedRollout:
+    s_ids, s_idx = episode_tokens(r, encode)
+    t_ids, t_idx = episode_tokens(r, encode, teacher=True)
+    out = [s_ids[j] for j in s_idx]
+    if out != [t_ids[j] for j in t_idx]:
+        raise ValueError(f"rollout {r.id!r}: the model's turns tokenise differently on the two sides")
+    keep = len(out) if max_output_tokens is None else min(len(out), max_output_tokens)
+    if keep < 1 or s_idx[0] < 1 or t_idx[0] < 1:
+        raise ValueError(f"rollout {r.id!r}: empty prompt or no output token")
+    s_idx, t_idx = s_idx[:keep], t_idx[:keep]
+    # the input ends before the last kept output token; position j - 1 predicts the token at j
+    return EncodedRollout(tuple(s_ids[:s_idx[-1]]), tuple(t_ids[:t_idx[-1]]), s_idx[0], t_idx[0],
+                          tuple(out[:keep]), r.weight, r.id,
+                          student_positions=tuple(j - 1 for j in s_idx),
+                          teacher_positions=tuple(j - 1 for j in t_idx))
 
 
 def drop_too_long(items: Sequence[Any], max_seq_len: int | None) -> tuple[list[Any], int]:
@@ -671,8 +826,32 @@ class TemplateCheck:
 
 
 def _has_tool_turns(ex: Any) -> bool:
-    return bool(getattr(ex, "tools", None)) or any(m.get("tool_calls") or m.get("role") == "tool"
-                                                   for m in ex.messages)
+    return bool(getattr(ex, "tools", None) or getattr(ex, "turns", None)) or any(
+        m.get("tool_calls") or m.get("role") == "tool" for m in ex.messages)
+
+
+def _check_episode(tk: Any, encode: Encode, r: Rollout, kw: dict[str, Any]) -> str | None:
+    """Both sides of a rollout with `turns` against the chat template: the whole sequence (the
+    final reply too, when it is complete and given as text), and its split tokenisation.
+    The mismatch, or None."""
+    final = r.has_final and r.complete and not r.output_token_ids
+    turn = [{"role": "assistant", "content": r.answer, **({"reasoning_content": r.reasoning} if r.reasoning else {})}]
+    for side, messages, effort, pieces in (
+            ("student", r.messages, r.reasoning_effort, r.segments(final)),
+            ("teacher", r.teacher_messages, r._teacher_effort(), r.teacher_segments(final))):
+        args = {k: v for k, v in kw.items() if k != "reasoning_effort"}
+        if effort is not None:
+            args["reasoning_effort"] = effort
+        msgs = [dict(m) for m in (*messages, *r.turns)] + (turn if final else [])
+        try:
+            want = tk.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **args)
+        except Exception as e:  # noqa: BLE001 - the template raises its own error type for what it refuses
+            return f"{r.id}: the chat template refuses the {side}'s episode ({e})"
+        if want != "".join(text for text, _ in pieces):
+            return f"{r.id}: the {side}'s episode differs from the chat template"
+        if encode(want) != [t for text, _ in pieces for t in encode(text)]:
+            return f"{r.id}: split tokenisation of the {side}'s episode differs from joint tokenisation"
+    return None
 
 
 def check_against_template(tokenizer: Any, examples: Sequence[SFTExample | Rollout],
@@ -701,6 +880,11 @@ def check_against_template(tokenizer: Any, examples: Sequence[SFTExample | Rollo
             continue
         if want_prompt != ex.prompt_text():
             res.mismatches.append(f"{ex.id}: prompt differs from the chat template")
+            continue
+        if isinstance(ex, Rollout) and ex.turns:
+            why = _check_episode(tk, encode, ex, kw)
+            if why is not None:
+                res.mismatches.append(why)
             continue
         if isinstance(ex, Rollout) and (ex.output_token_ids or not ex.complete):
             continue

@@ -33,6 +33,12 @@ select:
   params: {}
   # select.params (rsi/pipeline/select.py): max_similarity (0.9; n-gram overlap above which an example is
   #   redundant), fraction (1.0), max_examples (none), include_reasoning (true), max_retain (512)
+  #   include_tool_traces (true)     an answer reached through tool calls becomes one example of the whole
+  #                                  episode (offered tools, every model turn, tool results; loss on the model
+  #                                  turns only), for every loss; false leaves such answers out (counted)
+  #   target (shortest)              shortest: the shortest answer that passed verification twice;
+  #                                  any: a random verified answer of the task (seeded by the stage seed and the
+  #                                  task id), verified a second time in SELECT unless it is the shortest
 train:
   learning_rate: 1.0e-4
   params: {}

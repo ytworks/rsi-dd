@@ -156,6 +156,38 @@ def test_build_examples_generation_and_revision():
     assert S.build_srt_examples([], reasoning_effort="low") == []
 
 
+TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+SOLUTION_TURNS = [
+    {"role": "assistant", "content": "", "reasoning_content": "look",
+     "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "/a"}'}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "x\ny"},
+]
+
+
+def test_a_tool_episode_is_the_solution_of_both_examples_with_its_tools():
+    rec = {"task_prompt": "How many lines has /a?", "solution_answer": "Answer: 2", "solution_reasoning": "two",
+           "failed_answer": "Answer: 3", "feedback": "Wrong.", "tools": TOOLS, "solution_turns": SOLUTION_TURNS,
+           "id": "tool"}
+    gen, rev = (D.SFTExample.from_dict(e) for e in S.build_srt_examples([rec], reasoning_effort="low"))
+    assert gen.id == "tool:gen" and rev.id == "tool:rev" and list(gen.tools) == list(rev.tools) == TOOLS
+    turns = D.canonical_messages(SOLUTION_TURNS)
+    assert list(gen.messages) == [{"role": "user", "content": rec["task_prompt"]}, *turns] and gen.train_turns == "all"
+    # the revision conversation the ladder sends at level 3, then the episode the family's loop continues it with
+    assert list(rev.messages) == [*S.revision_messages(rec["task_prompt"], "Answer: 3", "Wrong."), *turns]
+    assert rev.train_turns == "episode"
+    # the loss: the episode's model turn and the final reply in both; never the failed answer or the tool result
+    trained = [[t for t, ok in ex.segments() if ok] for ex in (gen, rev)]
+    assert trained[0] == trained[1] and len(trained[0]) == 2 and "Answer: 3" not in "".join(trained[1])
+    assert trained[0][0].startswith("<|message_model|><|content_thinking|>look") and "x\ny" not in "".join(trained[0])
+    assert gen.prompt_text().startswith(D.TOOL_DECLARE) and rev.prompt_text().startswith(D.TOOL_DECLARE)
+    # without them the records are what they were
+    plain = S.build_srt_examples([{k: v for k, v in rec.items() if k not in ("tools", "solution_turns")}],
+                                 reasoning_effort="low")
+    assert all("tools" not in e and "train_turns" not in e for e in plain)
+    with pytest.raises(ValueError, match="record 0: 'solution_turns' must be a list"):
+        S.build_srt_examples([{**rec, "solution_turns": "turns"}], reasoning_effort="low")
+
+
 @pytest.mark.parametrize("bad, message", [
     ({"task_prompt": "q", "solution_answer": "a", "failed_anwser": "x"}, "record 1: unknown fields"),
     ({"solution_answer": "a"}, "record 1: missing or empty"),

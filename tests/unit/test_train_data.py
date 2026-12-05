@@ -388,6 +388,125 @@ def test_rollout_alignment_between_student_and_teacher(tmp_path):
         D.Rollout(messages=[U], teacher_messages=[U])
 
 
+PRIVILEGED = {"role": "user", "content": "Hi there\n\n[Reference solution] Answer: 7"}
+
+
+def episode_rollout(**kw):
+    """The student's function-calling episode of `EPISODE` as an OPSD rollout: the same turns and final reply,
+    a teacher prompt with privileged context."""
+    return D.Rollout(**{"messages": [U], "teacher_messages": [PRIVILEGED], "turns": EPISODE[1:], "tools": TOOLS,
+                        "answer": "Answer: 7", "reasoning": "6+1", "reasoning_effort": "medium", "id": "ep-rollout",
+                        **kw})
+
+
+def test_an_episode_rollout_is_the_sequence_the_server_renders():
+    r = episode_rollout()
+    # the student's side is the SFT example's sequence, piece for piece: tools, prompt, turns, results, final reply
+    assert r.segments() == episode_example().segments() == [(t, trained) for trained, t in EPISODE_PIECES]
+    assert r.prompt_text() == D.render_prompt([U], "medium", TOOLS) and r.output_text() == EPISODE_PIECES[-1][1]
+    teacher = r.teacher_segments()
+    assert teacher[0] == (D.render_prompt([PRIVILEGED], "medium", TOOLS), False) and teacher[1:] == r.segments()[1:]
+    assert r.teacher_prompt_text() == teacher[0][0]
+    # stored canonically and read back; a rollout without turns and tools is written as before they existed
+    d = r.to_dict()
+    assert d["tools"] == TOOLS and d["turns"][0]["tool_calls"][0]["function"]["arguments"] == {"path": "/a.csv"}
+    assert D.Rollout.from_dict(json.loads(json.dumps(d))) == r
+    plain = D.Rollout(messages=[U], teacher_messages=[U], answer="a")
+    assert set(plain.to_dict()) == {"messages", "teacher_messages", "answer", "reasoning", "complete",
+                                    "output_token_ids", "reasoning_effort", "teacher_reasoning_effort", "weight", "id"}
+    assert plain.tools is None and plain.turns == () and plain.has_final
+    # an episode that ended after its tool results has no final reply; its turns are still the student's
+    cut = episode_rollout(answer="", reasoning=None)
+    assert not cut.has_final and cut.output_text() == "" and cut.segments() == r.segments()[:-1]
+
+
+@pytest.mark.parametrize("turns, match", [
+    (EPISODE[2:], "start with a model turn"),
+    (EPISODE[1:-1] + [{"role": "assistant", "content": "x", "tool_calls": [call("c4", "calc")]}], "must end with"),
+    (EPISODE[1:3] + [{"role": "assistant", "content": "a reply"}, EPISODE[5]], "every model turn in 'turns' calls"),
+    (EPISODE[1:4] + [U], "not 'user' messages"),
+    (EPISODE[1:3] + [{"role": "tool", "tool_call_id": "c1", "content": "again"}] + [
+        {"role": "assistant", "content": "", "tool_calls": [call("c1", "calc")]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r"}], "does not name exactly one"),
+    ([{"role": "assistant", "content": "", "tool_calls": [{"id": "b", "function": {"name": "f", "arguments": "{oops"}}]},
+      {"role": "tool", "tool_call_id": "b", "content": "r"}], "not valid JSON"),
+])
+def test_episode_rollouts_that_cannot_be_rendered_faithfully_are_refused(turns, match):
+    with pytest.raises(ValueError, match=match):
+        episode_rollout(turns=turns)
+
+
+def test_an_encoded_episode_puts_the_model_turns_and_only_them_at_the_loss_positions():
+    r = episode_rollout()
+    e = D.encode_rollout(r, fake_encode)
+    sft = D.encode_example(episode_example(), fake_encode)  # the same sequence, its labels are the model's turns
+    whole = fake_encode("".join(t for _, t in EPISODE_PIECES))
+    assert list(e.student_ids) + [e.output_ids[-1]] == list(sft.input_ids) == whole
+    trained = [j for j, t in enumerate(sft.labels) if t != D.IGNORE_INDEX]
+    assert [p + 1 for p in e.student_pos] == trained and list(e.output_ids) == [whole[j] for j in trained]
+    assert e.n_student_prompt == trained[0] == sft.n_prompt and e.student_pos[-1] == len(e.student_ids) - 1
+    # three model turns; no tool result and no declaration among the outputs
+    stop, tool = (fake_encode(t)[0] for t in (D.END_SAMPLING, "<|message_tool|>"))
+    assert e.output_ids.count(stop) == 3 and tool not in e.output_ids and e.student_ids.count(tool) == 3
+    # the teacher: its own prompt, then token for token the student's sequence, the same outputs at the same offsets
+    tp = len(fake_encode(r.teacher_prompt_text()))
+    assert e.teacher_ids[tp:] == e.student_ids[len(fake_encode(r.prompt_text())):]
+    assert [p - e.n_teacher_prompt for p in e.teacher_pos] == [p - e.n_student_prompt for p in e.student_pos]
+    for p, q, t in zip(e.student_pos[:-1], e.teacher_pos[:-1], e.output_ids):
+        assert e.student_ids[p + 1] == e.teacher_ids[q + 1] == t
+    assert len(e) == max(len(e.student_ids), len(e.teacher_ids))
+    # max_output_tokens keeps the first outputs and the input up to them (here: the first turn and a bit)
+    k = e.output_ids.index(stop) + 3
+    short = D.encode_rollout(r, fake_encode, max_output_tokens=k)
+    assert short.output_ids == e.output_ids[:k] and short.student_pos == e.student_pos[:k]
+    assert short.student_ids == e.student_ids[:short.student_pos[-1] + 1]
+    # sampled tokens of the final reply win over its text; an episode without a final reply ends with its last turn
+    tok = D.encode_rollout(episode_rollout(output_token_ids=[5, 6, 7]), fake_encode)
+    assert tok.output_ids[-3:] == (5, 6, 7) and tok.output_ids[:-3] == e.output_ids[:-len(fake_encode(r.output_text()))]
+    cut = D.encode_rollout(episode_rollout(answer="", reasoning=None), fake_encode)
+    assert cut.output_ids.count(stop) == 2 and cut.output_ids[-1] == stop
+    assert cut.output_ids == e.output_ids[:len(cut.output_ids)] and cut.student_ids == e.student_ids[:len(cut.student_ids)]
+    # an open final reply (cut off at the token limit) ends without its closing tokens
+    open_ = D.encode_rollout(episode_rollout(complete=False), fake_encode)
+    assert open_.output_ids == e.output_ids[:-2]
+    # a tool-free reply to a task with tools: the declaration is in the prompt, the reply follows it
+    offered = D.encode_rollout(D.Rollout(messages=[U], teacher_messages=[PRIVILEGED], answer="7", tools=TOOLS),
+                               fake_encode)
+    assert offered.student_positions is None and offered.student_ids[:3] == tuple(fake_encode(D.TOOL_DECLARE)[:3])
+
+
+def test_a_revision_of_an_episode_trains_the_episode_and_not_the_failed_answer():
+    failed = {"role": "assistant", "content": "Answer: 8"}
+    feedback = {"role": "user", "content": "Your previous answer was wrong."}
+    ex = D.SFTExample(messages=[U, failed, feedback, *EPISODE[1:]], answer="Answer: 7", reasoning="6+1",
+                      reasoning_effort="medium", tools=TOOLS, train_turns="episode")
+    enc = D.encode_example(ex, fake_encode)
+    stop = fake_encode(D.END_SAMPLING)[0]
+    assert enc.input_ids.count(stop) == 4 and enc.labels.count(stop) == 3  # the failed answer is context
+    in_loss = [text for text, trained in ex.segments() if trained]
+    assert in_loss == [t for trained, t in EPISODE_PIECES[1:] if trained]
+    # "all" would train the failed answer too; "last" only the final reply
+    assert D.encode_example(ex.__class__(**{**ex.__dict__, "train_turns": "all"}), fake_encode).labels.count(stop) == 4
+    assert D.encode_example(ex.__class__(**{**ex.__dict__, "train_turns": "last"}), fake_encode).labels.count(stop) == 1
+    assert ex.to_dict()["train_turns"] == "episode" and D.SFTExample.from_dict(ex.to_dict()) == ex
+
+
+def test_template_check_covers_both_sides_of_an_episode():
+    plain = [D.Rollout(messages=[U], teacher_messages=[U], answer=f"a{i}", id=f"p{i}") for i in range(10)]
+    exs = [*plain, episode_rollout(), episode_rollout(answer="", reasoning=None, id="no-final"),
+           episode_rollout(complete=False, id="open")]
+    res = D.check_against_template(TemplateTokenizer(), exs)
+    assert res.ok and res.n_checked == 11
+    # a template that writes tool calls differently: the prompt agrees (it has none), the episode does not
+    other = TemplateTokenizer(lambda text, tools: text.replace('"args":', '"arguments":'))
+    res = D.check_against_template(other, [episode_rollout()])
+    assert res.mismatches == ["ep-rollout: the student's episode differs from the chat template"]
+    # a teacher prompt the template renders differently is noticed on the teacher's side
+    shy = TemplateTokenizer(lambda text, tools: text.replace("[Reference solution]", "[Reference]"))
+    res = D.check_against_template(shy, [episode_rollout()])
+    assert res.mismatches == ["ep-rollout: the teacher's episode differs from the chat template"]
+
+
 def test_bucket_batches_partition_determinism_and_bucketing():
     lengths = [(i * 37) % 101 + 1 for i in range(203)]
     a = D.bucket_batches(lengths, 8, seed=3)
@@ -481,10 +600,11 @@ def real_examples():
     ]
 
 
-def test_rendering_matches_the_real_template_file():
-    """The renderer against thinkingmachines/Inkling-2-Mini/chat_template.jinja itself, compiled as
-    transformers compiles chat templates. Needs jinja2 and the model's files in the HF cache; the
-    tokenizer is not needed, so this runs in the dev image."""
+@pytest.fixture(scope="module")
+def real_template():
+    """thinkingmachines/Inkling-2-Mini/chat_template.jinja itself, compiled as transformers compiles chat
+    templates: (template, jinja2). Needs jinja2 and the model's files in the HF cache; the tokenizer is
+    not needed, so this runs in the dev image."""
     jinja2 = pytest.importorskip("jinja2")
     from jinja2.ext import Extension, loopcontrols
     from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -514,7 +634,12 @@ def test_rendering_matches_the_real_template_file():
         x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
     env.globals["raise_exception"] = raise_exception
     with open(found[-1], encoding="utf-8") as f:
-        template = env.from_string(f.read())
+        return env.from_string(f.read()), jinja2
+
+
+def test_rendering_matches_the_real_template_file(real_template):
+    """The renderer against the real template file (`real_template`)."""
+    template, jinja2 = real_template
 
     def render(messages, ex, effort):
         kw = {} if effort is None else {"reasoning_effort": effort}
@@ -575,3 +700,72 @@ def test_template_check_with_the_real_tokenizer():
         n_turns = sum(m["role"] == "assistant" for m in ex.messages) + 1
         in_loss = [tok.convert_ids_to_tokens(t) for t in enc.labels if t != D.IGNORE_INDEX]
         assert in_loss.count("<|content_model_end_sampling|>") == n_turns and "<|message_tool|>" not in in_loss, ex.id
+
+
+def tool_use_rollout(**kw):
+    """The built-in tool-use family's episode (`tool_use_episode`) as the student sampled it, for OPSD."""
+    ex = tool_use_episode()
+    return D.Rollout(**{"messages": ex.messages[:1], "turns": ex.messages[1:], "tools": ex.tools,
+                        "teacher_messages": [{"role": "user", "content": ex.messages[0]["content"] + "\n\nAnswer: 42"}],
+                        "answer": ex.answer, "reasoning": ex.reasoning, "reasoning_effort": "medium", "id": "tool_use",
+                        **kw})
+
+
+def episode_rollouts():
+    return [episode_rollout(), episode_rollout(answer="", reasoning=None, id="no-final"),
+            episode_rollout(messages=[SYS, U], reasoning_effort="high", teacher_reasoning_effort="low", id="sys"),
+            tool_use_rollout()]
+
+
+def test_episode_rollouts_render_as_the_real_template(real_template):
+    """Both sides of an OPSD / GRPO episode, tools block included, against the real template file."""
+    template, _ = real_template
+    for r in episode_rollouts():
+        final = [{"role": "assistant", "content": r.answer, **({"reasoning_content": r.reasoning} if r.reasoning else {})}]
+        for messages, effort, pieces in ((r.messages, r.reasoning_effort, r.segments()),
+                                         (r.teacher_messages, r._teacher_effort(), r.teacher_segments())):
+            msgs = [*messages, *r.turns] + (final if r.has_final else [])
+            assert template.render(messages=msgs, tools=list(r.tools), add_generation_prompt=False,
+                                   reasoning_effort=effort) == "".join(t for t, _ in pieces), r.id
+            assert template.render(messages=list(messages), tools=list(r.tools), add_generation_prompt=False,
+                                   reasoning_effort=effort) == pieces[0][0], r.id
+
+
+def test_encoded_episodes_with_the_real_tokenizer():
+    """An encoded tool-use episode (OPSD: both sides; GRPO) is the template's own tokenisation with the tools
+    block, and its loss positions are exactly the template's marking of the model's turns
+    (`{% generation %}`, the assistant mask). Training image only."""
+    transformers = pytest.importorskip("transformers")
+    from rsi.train.grpo import GRPORollout, encode_grpo
+
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini", local_files_only=True)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"tokenizer not available: {e}")
+    encode = D.make_encoder(tok)
+    rollouts = episode_rollouts()
+    res = D.check_against_template(tok, rollouts, limit=len(rollouts))
+    assert res.n_checked == len(rollouts) and res.ok, res.mismatches
+    for r in rollouts:
+        final = [{"role": "assistant", "content": r.answer, **({"reasoning_content": r.reasoning} if r.reasoning else {})}]
+        e = D.encode_rollout(r, encode)
+        sides = ((r.messages, r.reasoning_effort, e.student_ids, e.student_pos),
+                 (r.teacher_messages, r._teacher_effort(), e.teacher_ids, e.teacher_pos))
+        for messages, effort, ids, pos in sides:
+            marked = tok.apply_chat_template([*messages, *r.turns] + (final if r.has_final else []), tools=list(r.tools),
+                                             tokenize=True, return_dict=True, return_assistant_tokens_mask=True,
+                                             add_generation_prompt=False, reasoning_effort=effort)
+            # the input ends before the last token the model wrote (what follows it is never predicted:
+            # nothing, or the tool results after the last turn of an episode without a final reply)
+            n = len(ids) + 1
+            assert list(marked["input_ids"][:n]) == list(ids) + [e.output_ids[-1]], r.id
+            assert len(marked["input_ids"]) == n or not r.has_final, r.id
+            assert [j for j, m in enumerate(marked["assistant_masks"]) if m] == [p + 1 for p in pos], r.id
+        in_loss = tok.convert_ids_to_tokens(list(e.output_ids))
+        n_turns = sum(m["role"] == "assistant" for m in r.turns) + r.has_final
+        assert in_loss.count("<|content_model_end_sampling|>") == n_turns and "<|message_tool|>" not in in_loss
+        assert "<|message_system|>" not in in_loss
+        g = encode_grpo(GRPORollout(group="g", reward=1.0, messages=r.messages, turns=r.turns, tools=r.tools,
+                                    answer=r.answer, reasoning=r.reasoning, reasoning_effort=r.reasoning_effort,
+                                    id=r.id), encode, 0.5)
+        assert (g.input_ids, tuple(g.positions), g.output_ids) == (e.student_ids, tuple(e.student_pos), e.output_ids)

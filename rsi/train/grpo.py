@@ -28,7 +28,13 @@ one task share `group`:
     {"id": "...", "group": "task-17", "messages": [...],     # what the model saw
      "answer": "...", "reasoning": "..." | null, "reward": 1.0,
      "reasoning_effort": "medium",
-     "complete": true, "output_token_ids": [...] | null}     # optional, as in OPSD rollouts
+     "complete": true, "output_token_ids": [...] | null,     # optional, as in OPSD rollouts
+     "tools": [...], "turns": [...]}                         # optional: a function-calling episode
+
+A rollout with `turns` (as in `rsi.train.data.Rollout`) is one sequence: the prompt with the
+offered tools, every model turn with the tool results after it, the final reply. Its output
+tokens, the ones the ratio and the token mean are taken over, are those of the model turns and
+of the final reply; tool results are context.
 
     python scripts/train_grpo.py ROLLOUTS.jsonl OUT_DIR --steps 25
 """
@@ -48,6 +54,7 @@ from rsi.train.data import (
     Rollout,
     check_against_template,
     drop_too_long,
+    episode_tokens,
     epoch_batches,
     make_encoder,
     pad_batch,
@@ -159,6 +166,8 @@ class GRPORollout:
     output_token_ids: tuple[int, ...] | None = None
     reasoning_effort: str | float | None = None
     id: str = ""
+    tools: tuple[dict[str, Any], ...] | None = None  # the tools that were offered
+    turns: tuple[dict[str, Any], ...] = ()  # a function-calling episode before the final reply
 
     def __post_init__(self):
         if isinstance(self.group, bool) or not isinstance(self.group, (str, int)) or self.group == "":
@@ -167,9 +176,9 @@ class GRPORollout:
                 or not math.isfinite(self.reward):
             raise ValueError("'reward' must be a finite number")
         object.__setattr__(self, "reward", float(self.reward))
-        ro = self.rollout()  # validates messages, effort and that there is an output
-        object.__setattr__(self, "messages", ro.messages)
-        object.__setattr__(self, "output_token_ids", ro.output_token_ids)
+        ro = self.rollout()  # validates messages, tools, turns, effort and that there is an output
+        for name in ("messages", "output_token_ids", "tools", "turns"):
+            object.__setattr__(self, name, getattr(ro, name))
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GRPORollout:
@@ -182,10 +191,19 @@ class GRPORollout:
         return cls(**d)
 
     def to_dict(self) -> dict[str, Any]:
+        """The record as it is written; `tools` and `turns` only when set."""
         d = asdict(self)
         d["messages"] = list(self.messages)
         if self.output_token_ids is not None:
             d["output_token_ids"] = list(self.output_token_ids)
+        if self.tools is None:
+            del d["tools"]
+        else:
+            d["tools"] = list(self.tools)
+        if self.turns:
+            d["turns"] = list(self.turns)
+        else:
+            del d["turns"]
         return d
 
     def rollout(self) -> Rollout:
@@ -193,7 +211,7 @@ class GRPORollout:
         return Rollout(messages=self.messages, teacher_messages=self.messages, answer=self.answer,
                        reasoning=self.reasoning, complete=self.complete,
                        output_token_ids=self.output_token_ids,
-                       reasoning_effort=self.reasoning_effort, id=self.id)
+                       reasoning_effort=self.reasoning_effort, id=self.id, tools=self.tools, turns=self.turns)
 
 
 def load_grpo_rollouts(path: str | Path) -> list[GRPORollout]:
@@ -203,12 +221,15 @@ def load_grpo_rollouts(path: str | Path) -> list[GRPORollout]:
 @dataclass(frozen=True)
 class EncodedGRPO:
     """Model input of one rollout: prompt + output tokens minus the last one. The
-    logits at `positions` predict the output tokens."""
+    logits at `positions` predict the output tokens. Of an episode the output tokens are
+    those of its model turns and final reply (`output_positions`; tool results between
+    them are input only)."""
     input_ids: tuple[int, ...]
-    n_prompt: int
+    n_prompt: int  # tokens before the first output token
     output_ids: tuple[int, ...]
     advantage: float
     id: str = ""
+    output_positions: tuple[int, ...] | None = None  # None: the output follows the prompt without a gap
 
     def __len__(self) -> int:
         return len(self.input_ids)
@@ -218,12 +239,21 @@ class EncodedGRPO:
         return len(self.output_ids)
 
     @property
-    def positions(self) -> range:
+    def positions(self) -> Sequence[int]:
+        if self.output_positions is not None:
+            return self.output_positions
         return range(self.n_prompt - 1, self.n_prompt - 1 + self.n_output)
 
 
 def encode_grpo(r: GRPORollout, encode: Encode, advantage: float) -> EncodedGRPO:
     ro = r.rollout()
+    if ro.turns:
+        ids, idx = episode_tokens(ro, encode)
+        if not idx or idx[0] < 1:
+            raise ValueError(f"rollout {r.id!r}: empty prompt or output")
+        # the input ends before the last output token; position j - 1 predicts the token at j
+        return EncodedGRPO(tuple(ids[:idx[-1]]), idx[0], tuple(ids[j] for j in idx), float(advantage), r.id,
+                           tuple(j - 1 for j in idx))
     out = list(ro.output_token_ids) if ro.output_token_ids else encode(ro.output_text())
     prompt = encode(ro.prompt_text())
     if not prompt or not out:

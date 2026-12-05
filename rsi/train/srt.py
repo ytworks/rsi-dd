@@ -18,11 +18,20 @@ tests/unit/test_train_srt.py compares it with the ladder's requests. The
 ladder's level 4 (`rsi.teacher.search`) can show more than one earlier
 (answer, feedback) turn; such conversations are not represented here.
 
+A task answered through tool calls: the record carries the tools its family offers
+(`tools`) and, when the verified solution is a function-calling episode, that
+episode's model turns and tool results (`solution_turns`). Both examples then declare
+the tools, and the episode follows the task (generation) or the revision instruction
+(revision), as the family's loop continues either conversation. Every model turn of the
+episode is in the loss; the failed answer of a revision example is not (it is shown as
+the ladder shows it: the final reply of the failed attempt, without its tool turns).
+
 Record (one JSON object per line):
 
     {"task_prompt": "...", "solution_answer": "...", "solution_reasoning": "..." | null,
      "failed_answer": "..." | null, "feedback": "..." | ["...", ...] | null,
-     "id": "...", "weight": 1.0}                                  # last two optional
+     "id": "...", "weight": 1.0,                                  # optional
+     "tools": [...], "solution_turns": [...]}                     # optional
 
     python -m rsi.train.srt RECORDS.jsonl EXAMPLES.jsonl --reasoning-effort medium
     python scripts/train_sft.py EXAMPLES.jsonl OUT_DIR
@@ -47,7 +56,7 @@ DEFAULT_FEEDBACK = "The verifier rejected the answer."
 NO_ANSWER = "(no answer)"  # stands in for an empty failed answer, as in the ladder
 
 RECORD_REQUIRED = ("task_prompt", "solution_answer")
-RECORD_OPTIONAL = ("solution_reasoning", "failed_answer", "feedback", "id", "weight")
+RECORD_OPTIONAL = ("solution_reasoning", "failed_answer", "feedback", "id", "weight", "tools", "solution_turns")
 
 
 def revision_instruction(feedback: str | Sequence[str] | None) -> str:
@@ -92,6 +101,10 @@ def build_srt_examples(records: Iterable[dict[str, Any]], *,
     is not None, a revision example (`revision_messages` -> the same solution).
     Records that share task and solution (several failed answers of one task) give
     one generation example. Example ids are `<record id>:gen` / `<record id>:rev`.
+    With `solution_turns` the solution is that episode and its final reply: the
+    generation example trains every model turn (`train_turns` "all"), the revision
+    example those after the revision instruction ("episode"). `tools` are declared
+    in both.
     """
     out: list[dict[str, Any]] = []
     seen_generation: set[tuple[str, str, str | None]] = set()
@@ -109,18 +122,22 @@ def build_srt_examples(records: Iterable[dict[str, Any]], *,
             raise ValueError(f"record {n}: 'failed_answer' must be a string or null")
         if failed is None and feedback is not None:
             raise ValueError(f"record {n}: 'feedback' without a 'failed_answer'")
+        turns = rec.get("solution_turns") or ()
+        if not isinstance(turns, (list, tuple)):  # a bad record is a ValueError that names it, as above
+            raise ValueError(f"record {n}: 'solution_turns' must be a list of messages")  # noqa: TRY004
         rid = rec.get("id") or f"srt-{n}"
         target = {"answer": rec["solution_answer"], "reasoning": rec.get("solution_reasoning"),
-                  "reasoning_effort": reasoning_effort, "weight": rec.get("weight", 1.0)}
+                  "reasoning_effort": reasoning_effort, "weight": rec.get("weight", 1.0), "tools": rec.get("tools")}
         try:
             key = (task, target["answer"], target["reasoning"])
             if key not in seen_generation:
                 seen_generation.add(key)
-                out.append(SFTExample(messages=({"role": "user", "content": task},),
-                                      id=f"{rid}:gen", **target).to_dict())
+                out.append(SFTExample(messages=({"role": "user", "content": task}, *turns), id=f"{rid}:gen",
+                                      train_turns="all" if turns else "last", **target).to_dict())
             if failed is not None:
-                out.append(SFTExample(messages=tuple(revision_messages(task, failed, feedback)),
-                                      id=f"{rid}:rev", **target).to_dict())
+                out.append(SFTExample(messages=(*revision_messages(task, failed, feedback), *turns),
+                                      id=f"{rid}:rev", train_turns="episode" if turns else "last",
+                                      **target).to_dict())
         except (ValueError, TypeError) as e:
             raise ValueError(f"record {n}: {e}") from e
     return out

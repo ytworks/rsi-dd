@@ -256,7 +256,9 @@ class TeacherCache:
 
     def path(self, r: EncodedRollout) -> Path:
         key = json.dumps([self.FORMAT, self.teacher, self.top_k, r.n_teacher_prompt, r.n_output,
-                          list(r.teacher_ids)])
+                          list(r.teacher_ids)]
+                         # the positions of an episode's model turns (a single reply's follow from the above)
+                         + ([list(r.teacher_positions)] if r.teacher_positions is not None else []))
         return self.dir / f"{hashlib.sha256(key.encode()).hexdigest()}.safetensors"
 
     def has(self, r: EncodedRollout) -> bool:

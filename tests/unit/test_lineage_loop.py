@@ -270,8 +270,8 @@ def test_run_experiment_dry_run():
                         env={"RSI_REPLICA_URLS": "http://h:1/v1"})
     assert code == 0 and "run --rm -T -e RSI_REPLICA_URLS=http://h:1/v1 dev python scripts/run_eval.py --base http://h:1/v1" in err
     code, out, err = sh("scripts/run_experiment.sh", "E3", "--arm", "opsd-jsd", "--dry-run")
-    assert code == 1 and "cannot be run yet" in err
+    assert code == 0 and "strategy.train.params.opsd" in err
     code, out, err = sh("scripts/run_experiment.sh", "E3", "--list")
-    assert code == 0 and "hypothesis:" in out and "NOT RUNNABLE YET" in out
+    assert code == 0 and "hypothesis:" in out and "NOT RUNNABLE YET" not in out
     assert sh("scripts/run_experiment.sh", "--dry-run")[0] == 64
     assert yaml.safe_load((REPO / "configs" / "experiments" / "E9.yaml").read_text())["driver"] == "lineage"

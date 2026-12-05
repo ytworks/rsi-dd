@@ -4,25 +4,38 @@ everything TRAIN needs next to it.
 A task is kept when the student did not solve it every time (p_S < 1) and a verified answer
 exists (p_T > 0). The verified answer may be the teacher's or one of the student's own
 correct samples (an unstable task): the student's n samples plus the verifier are the same
-procedure as ladder level 2. The example's target is the shortest answer that passed
-verification twice, with the model's reasoning when it was recorded, rendered at the
-standard effort. Steps, in order:
+procedure as ladder level 2. Which verified answer becomes the example's target is
+`select.params.target`:
+
+    shortest (default)  the shortest answer that passed verification twice (VERIFY's recheck)
+    any                 a random one of the task's verified answers - the ones VERIFY rechecks:
+                        the student's correct samples and the teacher's winner (only the
+                        winner for a task carried over from the unsolved pool), without those
+                        that failed VERIFY's recheck. They are put in a random order drawn
+                        from the stage seed and the task id alone; going down that order, the
+                        first one that has passed twice is the target: VERIFY's shortest answer
+                        has, every other one is verified again here (through the task's family,
+                        its tool trace included). The retain set keeps the shortest answer.
+
+The target comes with the model's reasoning when it was recorded, rendered at the standard
+effort. Steps, in order:
 
 1. Tasks of a family whose verifier failed the false-positive probe of VERIFY are excluded.
-2. Tool traces. An answer that was reached through tool calls (`Attempt.tool_calls` holds the
-   trace of a family's function-calling loop) becomes ONE example that holds the whole
-   episode: the tools that were offered, every model turn with its calls (and its reasoning
-   and text when they were recorded), every tool result, and the final answer; the loss
-   covers the model's turns and never the tool results (`SFTExample.tools`,
-   `train_turns="all"`). The bare prompt -> answer pair is never written: it would teach the
-   model to answer without the tools. Such an answer is left out, and counted
-   (`n_tool_trace`, with the reasons under `tool_traces`), when
-   - `select.params.include_tool_traces` is false. Its default is true when TRAIN trains on
-     the examples as they are written here (`train.params.loss` in `TOOL_TRACE_LOSSES`: sft,
-     the default loss) and false otherwise: the srt phase and the on-policy rounds of TRAIN
-     build their own prompt -> answer records and requests without tools from an experience.
-     An explicit true wins for every loss; the summary's reason then says what TRAIN does
-     with the episodes;
+2. Tool traces. Every example of a task whose family offers tools in its function-calling
+   loop (`offered_tools`) declares those tools (`SFTExample.tools`), as the server declared
+   them to the model, also when the answer called none (its reasoning is then that of the
+   loop's request, `direct_reply_id`). An answer that was reached through
+   tool calls (`Attempt.tool_calls` holds the trace of the family's loop) becomes ONE example
+   that holds the whole episode: the tools, every model turn with its calls (and its
+   reasoning and text when they were recorded), every tool result, and the final answer;
+   the loss covers the model's turns and never the tool results (`train_turns="all"`). The
+   bare prompt -> answer pair is never written: it would teach the model to answer without
+   the tools. Every loss of TRAIN trains on such an episode with its tools and turns (sft as
+   written; the srt phase as a generation and a revision example of the episode; the
+   on-policy rounds of opsd and grpo sample new episodes through the family's loop and use
+   this one's answer as the teacher's privileged context). Such an answer is left out, and
+   counted (`n_tool_trace`, with the reasons under `tool_traces`), when
+   - `select.params.include_tool_traces` is false (default true, for every loss);
    - the tools its family offers are not known here (`offered_tools`);
    - the trace cannot be rendered exactly as the server renders it (`rsi.train.data` refuses
      it), or is not a trace of executed calls.
@@ -43,7 +56,8 @@ standard effort. Steps, in order:
    which applies both to the gradient-alignment score; they are not applied twice.
 
 `select.params` of the strategy: max_similarity (0.9; 1 turns the filter off), fraction (1.0),
-max_examples (none), include_reasoning (true), include_tool_traces (see 2), max_retain (512).
+max_examples (none), include_reasoning (true), include_tool_traces (true, see 2), max_retain (512),
+target (shortest | any, see above).
 `curriculum.params`: proposer_reward_threshold (0.2), lambda_rep (0.5).
 
 Outputs:
@@ -54,7 +68,8 @@ Outputs:
     in the stage's work directory (`ctx.work_dir`):
     experiences.jsonl          every task with a verified answer as an SFT example plus "meta":
                                label student_failed | student_unstable | student_solved, solved_by,
-                               p_s, frontier, selected, rank, ... . student_solved are tasks the
+                               p_s, frontier, selected, rank, shortest_tokens (of the task's
+                               shortest verified answer, whatever the target), ... . student_solved are tasks the
                                student solved every time (at most `max_retain`, for retain sets);
                                student_failed with solved_by "teacher" is the reference material.
     proposer_examples.jsonl    SFT examples whose target is a proposal of this generation with a
@@ -62,16 +77,19 @@ Outputs:
                                validity * mean((1 - p_S) * 1[p_T > 0]) - lambda_rep * redundancy)
     proposals.jsonl            the reward of every proposal call
     select_summary.json        counts, what happened to tool traces (`tool_traces`: include, reason,
-                               n_rendered, left_out), and the artifact digests of the three files above
+                               n_rendered, left_out), with target any how the targets were drawn
+                               (`target`), and the artifact digests of the three files above
 
 The gradient-alignment score of PLAN §4.6 (`rsi.select`) needs the training image; it is not
 computed here. This stage leaves what it needs: the labels above.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
+import random
 from collections import Counter
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
@@ -84,12 +102,11 @@ from rsi.curriculum.frontier import (
     proposal_reward,
 )
 from rsi.curriculum.proposer import jaccard, ngram_set
-from rsi.meta.strategy_schema import WHITELIST
 from rsi.orchestrator.config import StrategySpec
 from rsi.orchestrator.stages import SelectInput, SelectOutput, StageContext, StageFailure
-from rsi.pipeline.runtime import Runtime, family_registry
+from rsi.pipeline.runtime import Runtime, family_registry, verify_answer
 from rsi.serve.client import attempt_id_for
-from rsi.store.schemas import Attempt, Experience, content_hash, derive_seed
+from rsi.store.schemas import Attempt, Experience, Task, content_hash, derive_seed
 from rsi.train.data import SFTExample, served_effort_name
 
 PROPOSER_EXAMPLES = "proposer_examples.jsonl"
@@ -97,11 +114,8 @@ EXPERIENCES = "experiences.jsonl"
 PROPOSALS = "proposals.jsonl"
 ACCEPTED = "accepted"
 
-# Losses for which TRAIN trains on the selected examples exactly as SELECT writes them, tool turns
-# included. For the others (srt, and the on-policy rounds of opsd / sft_then_opsd / grpo) TRAIN
-# builds prompt -> answer records and tool-less requests from an experience (rsi/pipeline/train.py,
-# rsi/pipeline/rollout.py), so a tool episode is not included by default.
-TOOL_TRACE_LOSSES = ("sft",)
+SHORTEST, ANY = "shortest", "any"
+TARGETS = (SHORTEST, ANY)  # values of select.params.target
 
 
 @dataclass(frozen=True)
@@ -176,22 +190,21 @@ def _jsonl(lines: Sequence[dict]) -> bytes:
 def tool_trace_policy(strategy: StrategySpec) -> tuple[bool, str]:
     """(whether answers reached through tool calls become training examples, why)."""
     params = strategy.select.params
-    loss = strategy.train.params.get("loss", WHITELIST["train.loss"].default)
     if "include_tool_traces" in params:
         value = params["include_tool_traces"]
         if not isinstance(value, bool):
             raise StageFailure(f"strategy select.params.include_tool_traces: expected true or false, got {value!r}")
-        why = f"select.params.include_tool_traces is {str(value).lower()}"
-        if value and loss not in TOOL_TRACE_LOSSES:
-            why += (f" (train.params.loss={loss}: the srt phase and the on-policy rounds of TRAIN see an episode "
-                    "as its task prompt and final answer, without the tools)")
-        return value, why
-    if loss in TOOL_TRACE_LOSSES:
-        return True, f"default: train.params.loss={loss} trains on the examples as SELECT writes them"
-    return False, (f"default: train.params.loss={loss} builds prompt -> answer records and requests without "
-                   "tools from an experience, which would teach answering without the tools "
-                   f"(included by default only for loss in {', '.join(TOOL_TRACE_LOSSES)}; "
-                   "select.params.include_tool_traces: true overrides)")
+        return value, f"select.params.include_tool_traces is {str(value).lower()}"
+    return True, ("default: every loss of TRAIN trains on a tool episode with the tools that were offered "
+                  "and every model turn")
+
+
+def answer_target(params: Mapping[str, Any]) -> str:
+    """`select.params.target`: which verified answer of a task becomes its example's target."""
+    value = params.get("target", SHORTEST)
+    if value not in TARGETS:
+        raise StageFailure(f"strategy select.params.target: expected one of {', '.join(TARGETS)}, got {value!r}")
+    return value
 
 
 def offered_tools(family: str) -> tuple[dict[str, Any], ...] | None:
@@ -231,6 +244,17 @@ def final_turn_id(att: Attempt, turns: Sequence[Attempt | None]) -> str | None:
     k = len(turns)
     return attempt_id_for(task_id=f"{att.task_id}/turn{k}", ckpt=att.ckpt, role=att.role, config=cfg,
                           level=att.level, seed=derive_seed(att.seed, att.task_id, "turn", k))
+
+
+def direct_reply_id(rt: Runtime, att: Attempt) -> str | None:
+    """Attempt id of the request that gave an answer without tool calls inside a family's
+    function-calling loop (its first request, `final_turn_id` with no turns before it), when that
+    request is recorded with the same text; None for an attempt that is a request itself."""
+    if att.tool_calls or att.n_api_calls != 1:
+        return None
+    rid = final_turn_id(att, [])
+    req = rt.registry.get(Attempt, rid) if rid is not None and rid != att.attempt_id else None
+    return rid if req is not None and req.text == att.text and not req.tool_calls else None
 
 
 def episode_turns(recs: Sequence[Mapping[str, Any]], turn_attempts: Mapping[str, Attempt],
@@ -332,6 +356,7 @@ class Select:
         rt = self.rt
         strategy = rt.strategy(ctx)
         params = strategy.select.params
+        target = answer_target(params)
         rows: dict[str, dict] = {}
         solved: dict[str, dict] = {}
         flagged: set[str] = set()
@@ -352,42 +377,68 @@ class Select:
         retain = sorted((c for c in solved.values() if c.get("family") not in flagged and c["solution"]),
                         key=lambda c: content_hash([ctx.seed, c["task_id"]]))[:int(params.get("max_retain", 512))]
         proposals, rewarded, prompts = self._proposals(rounds, rows, flagged, strategy.curriculum.params)
-        solution_ids = [trusted[a.stats.task_id]["solution"]["attempt_id"] for a in part.keep]
+        tasks = {t.task_id: t for t in rt.tasks([a.stats.task_id for a in part.keep] + [c["task_id"] for c in retain])}
+        # the verified answer each kept task's example is built from (VERIFY's `solution` record shape)
+        solution = {a.stats.task_id: trusted[a.stats.task_id]["solution"] for a in part.keep}
+        drawn = None
+        if target == ANY:
+            solution, drawn = self._any_answers(ctx, rounds, {tid: trusted[tid] for tid in solution}, tasks)
+        solution_ids = [solution[a.stats.task_id]["attempt_id"] for a in part.keep]
         wanted = solution_ids + [c["solution"]["attempt_id"] for c in retain]
         attempts = {a.attempt_id: a for a in rt.attempts(wanted)}
         include_traces, trace_reason = tool_trace_policy(strategy)
         episodes = _Episodes(rt, [a for a in attempts.values() if a.tool_calls] if include_traces else [])
+        tools_of: dict[str, tuple[dict[str, Any], ...] | None] = {}
+
+        def family_tools(family: str) -> tuple[dict[str, Any], ...] | None:
+            if family not in tools_of:
+                tools_of[family] = offered_tools(family)
+            return tools_of[family]
+
+        # an answer a family's loop gave without calling a tool: its reasoning is that of the loop's request
+        replies: dict[str, str] = {}
+        for row, sol in [*((trusted[a.stats.task_id], solution[a.stats.task_id]) for a in part.keep),
+                         *((c, c["solution"]) for c in retain)]:
+            if family_tools(row.get("family", "")):
+                rid = direct_reply_id(rt, attempts[sol["attempt_id"]])
+                if rid is not None:
+                    replies[sol["attempt_id"]] = rid
         # one pass over the generation's reasoning file for everything that becomes an example
-        extra = (rt.extras.load(ctx.gen, wanted + [p["attempt_id"] for p in rewarded] + episodes.request_ids)
+        extra = (rt.extras.load(ctx.gen, wanted + [p["attempt_id"] for p in rewarded] + episodes.request_ids
+                                + list(replies.values()))
                  if params.get("include_reasoning", True) else {})
         reasoning = {aid: e["reasoning"] for aid, e in extra.items() if e.get("reasoning")}
-        tasks = {t.task_id: t for t in rt.tasks([a.stats.task_id for a in part.keep] + [c["task_id"] for c in retain])}
         effort = served_effort_name(rt.standard.reasoning_effort)
         left_out: Counter[str] = Counter()  # tool traces that do not become examples, by reason
 
-        def candidate(row: dict, score: float, p_s: float) -> Candidate | None:
-            """The example material of a task's verified answer; None for a tool trace that is left out."""
-            att = attempts[row["solution"]["attempt_id"]]
+        def candidate(row: dict, sol: dict, score: float, p_s: float) -> Candidate | None:
+            """The example material of the verified answer `sol` of a task; None for a tool trace that is
+            left out. An answer to a task whose family offers tools declares them, also without calls."""
+            att = attempts[sol["attempt_id"]]
+            family = row.get("family", "")
             cand = Candidate(row["task_id"], tasks[row["task_id"]].prompt, att.text,
-                             reasoning.get(att.attempt_id), att.out_tokens, score, p_s, row.get("family", ""),
-                             row.get("kind", ""))
+                             reasoning.get(replies.get(att.attempt_id, att.attempt_id)), att.out_tokens, score, p_s,
+                             family, row.get("kind", ""), tools=family_tools(family))
             if not att.tool_calls:
-                return cand
-            why, episode = ("not included", None) if not include_traces else episodes.build(att, cand, reasoning)
-            if episode is None:
-                left_out[why] += 1
-                return None
-            try:
-                episode.example(effort, "")  # the renderer refuses what it cannot write as the server does
-            except ValueError:
-                left_out["cannot be rendered as the server renders it"] += 1
-                return None
+                episode = cand
+            else:
+                why, episode = ("not included", None) if not include_traces else episodes.build(att, cand, reasoning)
+                if episode is None:
+                    left_out[why] += 1
+                    return None
+            if episode.tools:
+                try:
+                    episode.example(effort, "")  # the renderer refuses what it cannot write as the server does
+                except ValueError:
+                    left_out["cannot be rendered as the server renders it"] += 1
+                    return None
             return episode
 
-        retain = [(c, cand) for c in retain if (cand := candidate(c, 0.0, c["p_s"])) is not None]
+        retain = [(c, cand) for c in retain if (cand := candidate(c, c["solution"], 0.0, c["p_s"])) is not None]
         n_retain_left_out = sum(left_out.values())
         cands = [cand for a in part.keep  # best frontier score first
-                 if (cand := candidate(trusted[a.stats.task_id], a.score, a.stats.p_s)) is not None]
+                 if (cand := candidate(trusted[a.stats.task_id], solution[a.stats.task_id], a.score,
+                                       a.stats.p_s)) is not None]
         n_tool_trace = sum(left_out.values()) - n_retain_left_out
         n_built = len(cands)
         # silent: what this removes is not recorded anywhere; in the counts below it is part of n_redundant
@@ -410,13 +461,13 @@ class Select:
 
         selected, experiences = [], []
         for i, c in enumerate(cands):
-            row = trusted[c.task_id]
-            from_student = row["solution"]["role"] == "student"
+            row, sol = trusted[c.task_id], solution[c.task_id]
+            from_student = sol["role"] == "student"
             exp = Experience(
-                exp_id=content_hash([c.task_id, row["solution"]["attempt_id"], ctx.input_hash]),
+                exp_id=content_hash([c.task_id, sol["attempt_id"], ctx.input_hash]),
                 task_id=c.task_id, student_attempt_ids=tuple(row["student_attempt_ids"]),
                 # the verified answer the example is built from; a student sample when role is "student"
-                teacher_attempt_id=row["solution"]["attempt_id"],
+                teacher_attempt_id=sol["attempt_id"],
                 teacher_cost_tokens=row["teacher_cost_tokens"],
                 scores={"select": scores[i], "frontier": c.frontier_score, "p_s": c.p_s,
                         "solution_tokens": float(c.out_tokens), "from_student": float(from_student),
@@ -429,8 +480,9 @@ class Select:
                 selected.append((rank[i], ex.to_dict()))
             experiences.append({**ex.to_dict(), "meta": {
                 "task_id": c.task_id, "family": c.family, "domain": row["domain"], "kind": c.kind,
-                "label": _label(c.p_s), "solved_by": row["solution"]["role"], "level": row["solution"]["level"],
-                "p_s": c.p_s, "frontier": c.frontier_score, "shortest_tokens": c.out_tokens,
+                "label": _label(c.p_s), "solved_by": sol["role"], "level": sol["level"],
+                "p_s": c.p_s, "frontier": c.frontier_score,
+                "shortest_tokens": c.out_tokens if sol is row["solution"] else int(row["solution"]["out_tokens"]),
                 "teacher_cost_tokens": row["teacher_cost_tokens"], "carried": bool(row.get("carried")),
                 "select": scores[i], "redundancy": similarity.get(i, 0.0), "selected": i in rank,
                 "rank": rank.get(i)}})
@@ -475,9 +527,74 @@ class Select:
                    "n_proposals": len(proposals), "n_proposer_examples": len(proposer),
                    "mean_proposer_reward": round(sum(accepted) / len(accepted), 6) if accepted else None,
                    "files": {name: rt.put_blob(ctx, name, blob) for name, blob in files.items()}}
+        if drawn is not None:
+            summary["target"] = drawn
         (ctx.work_dir / "select_summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
         return SelectOutput(selected_set_ref=rt.put_blob(ctx, "selected.jsonl", data),
                             n_candidates=len(part.keep), n_selected=len(selected))
+
+    def _any_answers(self, ctx: StageContext, rounds: Sequence[dict], rows: Mapping[str, dict],
+                     tasks: Mapping[str, Task]) -> tuple[dict[str, dict], dict[str, Any]]:
+        """`select.params.target` any: per task of `rows` a random one of its verified answers that
+        passed verification twice, as VERIFY's `solution` record; and how they were drawn.
+
+        The verified answers are the ones VERIFY rechecks (`rsi.pipeline.verify`): from the attempt
+        sets its candidates name, the student's correct samples and, below p_S = 1, the teacher's
+        winner; of a task carried over from the unsolved pool the winner alone. Those that failed
+        VERIFY's recheck are not among them. The order in which they are tried is a shuffle seeded
+        by the stage seed and the task id only; VERIFY's shortest answer has passed twice already,
+        any other is verified again here through the task's family."""
+        rt = self.rt
+        pools: dict[str, list[str]] = {}
+        for data in rounds:
+            mine = [c for c in data["candidates"] if rows.get(c["task_id"]) is c]  # the row that is in `rows`
+            if not mine:
+                continue
+            refs = [data.get(k) for k in ("student_attempt_set_ref", "teacher_attempt_set_ref")]
+            if None in refs:
+                raise StageFailure("strategy select.params.target=any needs the attempt sets VERIFY names next to its "
+                                   "candidates (student_attempt_set_ref, teacher_attempt_set_ref); these candidates "
+                                   "name none, so the task's other verified answers are not known")
+            student, teacher = rt.get_json(refs[0]), rt.get_json(refs[1])["results"]
+            failed = set(data.get("recheck_failed") or ())
+            for c in mine:
+                tid, shortest = c["task_id"], c["solution"]["attempt_id"]
+                if c.get("carried"):
+                    pool = [shortest]
+                else:
+                    pool = [a for a, ok in zip(student["attempts"].get(tid, ()), student["passed"].get(tid, ())) if ok]
+                    winner = (teacher.get(tid) or {}).get("winner")
+                    if winner and c["p_s"] < 1.0:
+                        pool.append(winner)
+                pools[tid] = sorted((set(pool) - failed) | {shortest})
+        counts: Counter[str] = Counter()
+
+        async def main() -> list[dict]:
+            sem = asyncio.Semaphore(rt.verify_concurrency)
+
+            async def draw(tid: str) -> dict:
+                shortest = rows[tid]["solution"]
+                order = list(pools[tid])
+                random.Random(derive_seed(ctx.seed, "select-target", tid)).shuffle(order)
+                for aid in order:
+                    if aid == shortest["attempt_id"]:
+                        return shortest
+                    att = rt.registry.get(Attempt, aid)
+                    if att is None:
+                        raise StageFailure(f"verified answer {aid} of task {tid} is not in the registry")
+                    counts["n_rechecked"] += 1
+                    if (await verify_answer(rt, tasks[tid], att, sem)).passed:
+                        return {"attempt_id": aid, "role": att.role.value, "level": att.level,
+                                "out_tokens": att.out_tokens}
+                    counts["n_recheck_failed"] += 1
+                return shortest  # not reached: the shortest answer is in every pool
+
+            return await asyncio.gather(*[draw(tid) for tid in rows])
+
+        chosen = dict(zip(rows, asyncio.run(main())))
+        return chosen, {"mode": ANY, "n_tasks": len(rows), "n_verified_answers": sum(map(len, pools.values())),
+                        "n_not_shortest": sum(chosen[t] is not rows[t]["solution"] for t in rows),
+                        "n_rechecked": counts["n_rechecked"], "n_recheck_failed": counts["n_recheck_failed"]}
 
     def _proposals(self, rounds: Sequence[dict], rows: dict[str, dict], flagged: set[str],
                    params: dict) -> tuple[list[dict], list[dict], dict[str, list[dict]]]:
