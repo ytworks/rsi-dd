@@ -5,7 +5,7 @@ name: rsi
 x-vllm: &vllm
   # Inkling 2 Mini は vLLM 0.35.0 リリースまで nightly が必要（公式レシピ）。
   # 再現性のため、Phase 0 で動作確認した digest に固定すること（.env の VLLM_IMAGE）。
-  image: ${VLLM_IMAGE:-vllm/vllm-openai:nightly}
+  image: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}
   profiles: ["serve"]
   ipc: host
   # 公式レシピは --privileged を指定している。必要性は未確認のため既定は無効にし、

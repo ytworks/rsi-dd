@@ -39,7 +39,7 @@
 | `make build`（開発用・学習用イメージ） | ✅ |
 | `make test` | ✅（import 確認のみ） |
 | `make fetch-model` | ✅ |
-| vLLM イメージ | ローカルの `nightly` は 2026-09-30 作成で古かったため再取得中。取得後に digest を `.env.example` に固定する |
+| vLLM イメージ | ✅ nightly（2026-12-04 作成）を取得し digest で固定: `sha256:9224f65c…c9b2`。中身は vLLM `0.35.0rc1.dev208+g9bf392079`、PyTorch `2.14.0+cu130`（CUDA 13.0）。以前ローカルにあった `nightly` は 2026-09-30 作成で古かった |
 
 ## 未実施（GPUが必要）
 

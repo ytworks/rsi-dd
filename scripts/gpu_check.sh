@@ -12,7 +12,7 @@ if ! nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv;
 fi
 
 echo "== container nvidia-smi =="
-docker run --rm --gpus all --entrypoint nvidia-smi "${VLLM_IMAGE:-vllm/vllm-openai:nightly}" \
+docker run --rm --gpus all --entrypoint nvidia-smi "${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}" \
   --query-gpu=index,name,memory.total --format=csv || { echo "FAIL: container GPU access"; exit 1; }
 
 echo "OK"
