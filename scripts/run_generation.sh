@@ -53,6 +53,8 @@
 #   --train-gpu N         GPU index for training (train_sft uses one GPU)     [RSI_TRAIN_GPU, default: TRAIN_GPU of .env]
 #   --config PATH         base config, relative to the repo                   [RSI_BASE_CONFIG, configs/base.yaml]
 #   --until STATE         stop after this state
+#   --allow-drift         continue a generation although the code or its configuration changed since it
+#                         started (completed stages stay as recorded; passed to every `rsi run`)
 #   --fork-from RUN       start the generation from run RUN's completed SELECT when both were started under
 #                         the same pre-training conditions (`rsi fork`, rsi/orchestrator/fork.py); otherwise
 #                         (or when RUN has not completed SELECT) compute it as usual
@@ -91,6 +93,7 @@ SERVE_GPUS="${RSI_SERVE_GPUS:-0,1,2,3}"
 PORT_BASE="${RSI_PORT_BASE:-8100}"
 UNTIL=""
 FORK_FROM=""
+DRIFT=()
 KEEP=0
 DRY=0
 SETS=()
@@ -106,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --config) need "$@"; BASE_CONFIG="$2"; shift 2 ;;
     --until) need "$@"; UNTIL="$2"; shift 2 ;;
     --fork-from) need "$@"; FORK_FROM="$2"; shift 2 ;;
+    --allow-drift) DRIFT=(--allow-drift); shift ;;
     --dry-run) DRY=1; shift ;;
     --restart-servers) RESTART=1; shift ;;
     --serve-gpus) need "$@"; SERVE_GPUS="$2"; shift 2 ;;
@@ -167,9 +171,9 @@ HANDOFF=75  # rsi.orchestrator.state_machine.EXIT_NEEDS_CONTAINER: the same comm
 MAX_HOPS="${RSI_MAX_HOPS:-64}"
 
 # rsi_dev [--until STATE]: exit status 2 means the generation needs attention (and stops this script)
-rsi_dev() { run "${DEV[@]}" -e "RSI_REPLICA_URLS=$URLS" dev "${RSI[@]}" run --gen "$GEN" "$@"; }
+rsi_dev() { run "${DEV[@]}" -e "RSI_REPLICA_URLS=$URLS" dev "${RSI[@]}" run --gen "$GEN" ${DRIFT[@]+"${DRIFT[@]}"} "$@"; }
 rsi_train() {
-  TRAIN_GPUS="$TRAIN_GPU" run "${TRAIN[@]}" -e "RSI_ONLY_STATES=$TRAIN_STATES" train "${RSI[@]}" run --gen "$GEN" "$@"
+  TRAIN_GPUS="$TRAIN_GPU" run "${TRAIN[@]}" -e "RSI_ONLY_STATES=$TRAIN_STATES" train "${RSI[@]}" run --gen "$GEN" ${DRIFT[@]+"${DRIFT[@]}"} "$@"
 }
 
 # run_span CONTAINER [--until STATE]: `rsi run` starting in CONTAINER (dev | train), following a stage
@@ -350,6 +354,7 @@ if [[ $stop_rank -ge 9 && -z "$WAITING" ]]; then
   iso=(scripts/eval_isolation.sh run --gen "$GEN" --run "$RUN")
   if [[ -n "$URLS" ]]; then iso+=(--urls "$URLS"); fi
   if [[ $DRY -eq 1 ]]; then iso+=(--dry-run); fi
+  iso+=(${DRIFT[@]+"${DRIFT[@]}"})
   log "evaluation isolation: ${iso[*]}"
   rc=0; "${iso[@]}" || rc=$?
   if [[ $rc -ne 0 ]]; then

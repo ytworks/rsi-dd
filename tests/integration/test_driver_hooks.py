@@ -131,6 +131,14 @@ def test_dry_run_prints_the_isolated_evaluation(tmp_path):
     assert "-e RSI_CONTAINER=train -e RSI_ONLY_STATES=TRAIN train python -m rsi.cli" in dry[0]
 
 
+def test_allow_drift_reaches_every_state_machine_run(tmp_path):
+    rc, calls, err = run_driver(tmp_path, ["eval"], [], "--dry-run", "--allow-drift", isolation=True)
+    assert rc == 0, err
+    dry = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
+    assert [" --allow-drift" in ln for ln in dry] == [True, True, False, False, True, True]  # TRAIN, BUILD, apply, step 3
+    assert "evaluation isolation: scripts/eval_isolation.sh run --gen 3 --run t --dry-run --allow-drift" in err
+
+
 def test_track_b_teach_may_continue_in_the_train_container_during_step_one_only(tmp_path):
     # TEACH hands over for LoopCD (75), the train container hands back (75), then SELECT is reached
     rc, calls, err = run_driver(tmp_path, ["pre", "train"], [75, 75, 0, 0, 0], "--config", "configs/track_b.yaml",

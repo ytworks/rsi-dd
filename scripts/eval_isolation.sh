@@ -157,7 +157,7 @@ case "$CMD" in
     need_home
     log "generation $GEN, run '$RUN': BUILD (dev), then the gate in the eval box"
     run "${DEV[@]}" -e "RSI_ONLY_STATES=BUILD" dev python -m rsi.cli --config "$CONF" --data-root "$ROOT" \
-      run --gen "$GEN" --until BUILD
+      run --gen "$GEN" --until BUILD ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"}
     run "${DEV[@]}" dev python -m rsi.pipeline.evaluate --config "$CONF" --data-root "$ROOT" request --gen "$GEN"
     box python -m rsi.pipeline.evaluate box \
       --request "$ROOT/evalbox/requests/gen_$(printf '%04d' "$((10#$GEN))").json" ${BOX_ARGS[@]+"${BOX_ARGS[@]}"}
