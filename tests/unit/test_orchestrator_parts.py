@@ -292,8 +292,6 @@ def test_cli_non_ok_outcomes(rsi, monkeypatch):
     monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"selected_per_round": [0]}))
     code, out, _ = rsi("run", "--gen", "0")
     assert code == 2 and "insufficient_experiences" in out
-    code, _, err = rsi("run", "--gen", "1", stages="real")
-    assert code == 1 and "not wired yet" in err
     code, _, err = rsi("run", "--gen", "1", stages="nope")
     assert code == 1 and "unknown stage set" in err
     monkeypatch.setenv("RSI_CODE_VERSION", "changed")

@@ -29,14 +29,10 @@ def _fake(sv: Services) -> Stages:
 
 
 def _real(sv: Services) -> Stages:
-    # TODO(real stages): wire the implementations once rsi.analyze, rsi.curriculum, rsi.teacher,
-    # rsi.verify (stage wrapper), rsi.select, rsi.train, rsi.eval (stage wrapper) and rsi.meta expose
-    # callables matching rsi.orchestrator.stages. PROMOTE is ready: rsi.orchestrator.promoter.DecidePromoter.
-    # Import them inside this function so that the orchestrator stays importable without them.
-    raise NotImplementedError(
-        "the 'real' stage set is not wired yet (see TODO in rsi/orchestrator/factories.py); "
-        "use --stages fake for a dry run"
-    )
+    # Imported here so that the orchestrator stays importable without the stage packages.
+    from rsi.pipeline import build_real_stages
+
+    return build_real_stages(sv)
 
 
 STAGE_SETS: dict[str, Callable[[Services], Stages]] = {"fake": _fake, "real": _real}
