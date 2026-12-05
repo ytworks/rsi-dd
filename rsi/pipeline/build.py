@@ -132,11 +132,19 @@ def prepare(rt: Runtime, gen: int, adapter_hash: str, adapter_path: str, parent_
     cand = _module(rt, adapter_hash, "candidate")
     others = [m for m in lineage_modules(rt, [("parent", parent_ckpt), ("ancestor", best_ancestor_ckpt)])
               if m["name"] != cand["name"]]
+    from rsi.serve import binding
+
+    peft = rt.ckpt_dir / adapter_path
+    try:  # the candidate's binding (TRAIN wrote it; an adapter installed otherwise gets it here)
+        bound = binding.read(peft) or binding.write(peft.parent, rt.config, peft)
+    except binding.BindingError as e:
+        raise StageFailure(str(e)) from e
+    rt.check_bindings([adapter_hash])
     manifest = {
         "gen": gen, "base_model": rt.config.base_model, "candidate": cand["name"],
         "max_lora_rank": MAX_LORA_RANK, "lora_modules": [cand, *others],
         "required_models": sorted({cand["name"], rt.model_name(parent_ckpt), rt.model_name(best_ancestor_ckpt)}),
-        "served_hash": served_hash, "master_hash": master_hash,
+        "served_hash": served_hash, "master_hash": master_hash, "binding": bound,
     }
     write_json_atomic(manifest_path(rt.root, gen), manifest)
     return manifest
@@ -157,6 +165,15 @@ class Build:
         except (UnsupportedAdapter, FileNotFoundError) as e:
             raise StageFailure(f"cannot convert the adapter for serving: {e}") from e
         rt.ensure_served([inp.parent_ckpt], adapter_hashes=[inp.adapter_hash])
+        if not ctx.replay:  # what the served candidate does now, for `python -m rsi.serve.reproduce` later
+            from rsi.serve.reproduce import record_reference, serve_dir
+
+            try:
+                man["reference"] = record_reference(rt, ctx, inp.adapter_hash)
+            except StageFailure as e:  # the reference is a convenience of the operator's: BUILD stands
+                man["reference"] = {"error": str(e)[:500]}
+                write_json_atomic(serve_dir(rt.root, ctx.gen) / "reference_summary.json", man["reference"])
+            write_json_atomic(manifest_path(rt.root, ctx.gen), man)
         return BuildOutput(master_hash=man["master_hash"], served_hash=man["served_hash"],
                            served_path=rt.serve_path(inp.adapter_hash), quant_divergence=None)
 

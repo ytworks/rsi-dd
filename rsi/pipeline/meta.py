@@ -1105,6 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(collect_trial(rt, a.gen, a.trial, a.accept_failed)))
         elif a.cmd == "adapter":
             h = rt.lineage.checkpoint(resolve_ckpt(rt, a.ckpt)).adapter_hash
+            if h is not None:  # an adapter of another domain or base is refused, not served
+                rt.check_bindings([h])
             print("base" if h is None else rt.adapter_dir(h) / "vllm")
         elif a.cmd == "branch":
             _branch_cmd(rt, strategy, a)

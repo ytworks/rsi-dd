@@ -1060,6 +1060,7 @@ class _Train:
         """Checks on a completed training sub-step (from its recorded metrics), then the adapter
         under its hash, converted for vLLM."""
         from rsi.pipeline.build import convert_adapter
+        from rsi.serve import binding
         from rsi.train.adapter_convert import UnsupportedAdapter
 
         loss = m.get("loss_last")
@@ -1076,8 +1077,11 @@ class _Train:
                 peft = self.rt.ckpt_dir / adapter_rel(sha) / "peft"
                 install_adapter(src, peft)
                 convert_adapter(peft)
+                binding.write(peft.parent, self.rt.config, peft)  # rsi.serve.binding
         except (UnsupportedAdapter, FileNotFoundError) as e:
             raise StageFailure(f"cannot convert the trained adapter for serving: {e}") from e
+        except binding.BindingError as e:
+            raise StageFailure(str(e)) from e
         phases.append({"name": name, "adapter_hash": sha, "steps": int(m.get("steps") or 0),
                        "loss_last": None if loss is None else float(loss), "metrics": dict(m)})
         return _Adapter(sha, peft)

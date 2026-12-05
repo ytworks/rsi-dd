@@ -134,7 +134,9 @@ def test_with_isolation_on_the_dev_side_never_draws_a_gate(tmp_path, monkeypatch
             stages_eval(make_ctx(h.root, State.EVAL, parent=h.base, strategy_id="s"), inp)
     res = h.runner.run(0)
     assert res.status == GenStatus.failed and "never drawn in this container" in res.detail
-    assert not h.pool.calls and not (h.store.root / "gates").exists()
+    # the only requests on the dev side after BUILD are BUILD's reference answers on procedural dev-split tasks
+    # (rsi.serve.reproduce), never a gate item
+    assert all(c["task_id"].startswith("dev-") for c in h.pool.calls) and not (h.store.root / "gates").exists()
     assert ev.isolation_enabled(h.config) and isinstance(ev.promoter_for(h.rt), ev.BoxPromoter)
 
 

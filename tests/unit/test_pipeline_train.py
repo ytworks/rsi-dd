@@ -689,3 +689,32 @@ def test_track_b_goes_to_loop_self_distillation_and_track_a_never_does(tmp_path,
     ctx_b = dataclasses.replace(w.ctx("b", container="train"), track=Track.b)
     assert w.stage(ctx_b, w.inp()) == "B" and len(w.sft.calls) == 1
     assert seen == [(w.rt, Track.b, {"trainers": w.stage.trainers})]
+
+
+def test_build_records_a_reference_that_the_served_candidate_reproduces(tmp_path, monkeypatch):
+    """Dev instruction 1/2 step 6: what the candidate did when it was built is reproduced later from its file,
+    nothing reused; a server that answers otherwise does not reproduce it; another domain's adapter is refused."""
+    from rsi.serve import binding
+    from rsi.serve import reproduce as rp
+
+    w = World(tmp_path, monkeypatch=monkeypatch)
+    res = w.runner.run(0, until=State.BUILD)
+    assert res.status == GenStatus.paused, res.detail
+    d = rp.serve_dir(w.root, 0)
+    summary = json.loads((d / "reference_summary.json").read_text())
+    assert summary["set"] == "procedural:dev" and summary["n_tasks"] > 0
+    assert json.loads((d / "manifest.json").read_text())["reference"] == summary
+    rep = rp.reproduce(w.rt, "cand:0")
+    assert rep["reproduced"] and rep["agreement"] == 1.0 and rep["missing"] == 0, rep
+    assert any(p.name.startswith("reproduced-") for p in d.iterdir())
+    name = adapter_name(w.rt.lineage.checkpoint(rep["ckpt"]).adapter_hash)
+    w.probe_schedule[w.probe_models.index(name)] = 1.0 - summary["accuracy"]  # now it answers the others right
+    other = rp.reproduce(w.rt, "cand:0", tolerance=0.0)
+    assert not other["reproduced"] and other["agreement"] < 1.0
+    # an adapter bound to another domain is refused before anything is loaded
+    ck = w.rt.lineage.checkpoint(rep["ckpt"])
+    p = w.rt.adapter_dir(ck.adapter_hash) / binding.BINDING_FILE
+    b = json.loads(p.read_text())
+    p.write_text(json.dumps({**b, "domain": {"id": "other", "profile_hash": "x"}}))
+    with pytest.raises(StageFailure, match="trained for domain 'other'"):
+        rp.reproduce(w.rt, "cand:0")

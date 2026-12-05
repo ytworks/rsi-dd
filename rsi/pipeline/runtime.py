@@ -392,6 +392,18 @@ class Runtime:
 
     # ---------------------------------------------------------------- serving
 
+    def check_bindings(self, adapter_hashes: Iterable[str]) -> None:
+        """`StageFailure` for an adapter bound to another domain (or profile version) or another base model
+        than this run's (`rsi.serve.binding`): independent domains' lineages are never mixed up."""
+        from rsi.serve import binding
+
+        expected = {"base_model": self.config.base_model,
+                    "domain": self.config.domain_pin() if self.config.domain is not None else None}
+        for h in adapter_hashes:
+            bad = binding.problems(binding.read(self.adapter_dir(h)), expected)
+            if bad:
+                raise StageFailure(f"adapter {h[:16]} cannot be served in this run: {'; '.join(bad)}")
+
     def ensure_served(self, ckpt_ids: Iterable[str] = (), adapter_hashes: Iterable[str | None] = (),
                       base: bool = False) -> None:
         """Make every replica serve these checkpoints (and adapters given by hash), nothing else of ours.
@@ -409,6 +421,7 @@ class Runtime:
                 base = True
             else:
                 hashes.append(h)
+        self.check_bindings(hashes)
         want = {adapter_name(h): self.serve_path(h) for h in hashes}
         if len(want) > self.max_loras:
             raise ValueError(f"{len(want)} adapters wanted at once, the replicas hold {self.max_loras}")

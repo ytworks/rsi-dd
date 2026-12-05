@@ -1019,6 +1019,14 @@ def write_request(rt: Runtime, gen: int) -> Path:
 
 # ------------------------------------------------------------- box side: run
 
+def adapter_binding_problems(adapter_path: Path, request: dict, base_model: str) -> list[str]:
+    """Why an adapter the request names does not belong to the request's domain and base model
+    (`rsi.serve.binding`, read beside the adapter directory); [] when it does."""
+    from rsi.serve import binding
+
+    return binding.problems(binding.read(adapter_path), {"domain": request.get("domain"), "base_model": base_model})
+
+
 def box_domain_benchmark(store: Any, request: dict, cfg: Any, load: Callable[..., str | None]) -> str:
     """Register the target domain's evaluation package from the box's copy (`domains/<id>/<version>/`,
     put there by `import-domain`) for the data version and profile hash the request names."""
@@ -1102,6 +1110,9 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
         src = Path(e["path"]).resolve()
         if home == src or home in src.parents:
             raise iso.IsolationError("an adapter path inside the eval home is not a candidate")
+        bad = adapter_binding_problems(src, request, base_model)
+        if bad:  # rsi.serve.binding: an adapter of another domain (or base) is never evaluated for this one
+            raise iso.IsolationError(f"the {WHO[label]}'s adapter ({e.get('ckpt')}): {'; '.join(bad)}")
         admitted[label] = serving.admit(src, spec, base_model)
         # every adapter, not only the candidate's: a parent or ancestor file replaced after its BUILD would
         # be compared under its checkpoint id with weights that are not that checkpoint's

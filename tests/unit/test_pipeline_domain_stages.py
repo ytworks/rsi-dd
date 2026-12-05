@@ -439,3 +439,41 @@ def test_document_windows_cover_every_token_once():
     assert [len(x) for x in w] == [20, 20, 10, 10] and [x.id for x in w] == ["a#0", "a#1", "a#2", "b#0"]
     assert all(x.labels == x.input_ids and x.n_prompt == 0 for x in w)
     assert [len(x) for x in document_windows([("c", "z" * 23)], enc, 20, min_tokens=5)] == [20]
+
+
+# ---------------------------------------------------------------- binding: an adapter belongs to its domain
+
+def test_an_adapter_is_bound_to_its_domain_and_refused_elsewhere(env):
+    from rsi.pipeline.evaluate import adapter_binding_problems
+    from rsi.pipeline.testing import write_adapter
+    from rsi.serve import binding
+    from rsi.train import _runtime as rtr
+
+    peft = env.rt.ckpt_dir / "adapters" / "x" / "peft"
+    write_adapter(peft, fill=3)
+    b = binding.write(peft.parent, env.config, peft)
+    assert b["domain"]["id"] == "struct_convert" and b["domain"]["data_version"] == env.manifest.data_version
+    assert b["adapter"]["sha256"] == rtr.tensors_sha256(peft) and b["base_model"] == env.config.base_model
+    assert b["tools"] and b["standard_inference"]["max_tokens"] == 1000
+    assert binding.read(peft.parent / "vllm") == b  # found from the served directory too
+    here = {"domain": env.config.domain_pin(), "base_model": env.config.base_model}
+    assert binding.problems(b, here) == [] and binding.notes(b, here) == []
+    other = {**here, "domain": {**here["domain"], "id": "ja_procedures"}}
+    assert "trained for domain 'struct_convert'" in binding.problems(b, other)[0]
+    newer = {**here, "domain": {**here["domain"], "profile_hash": "f" * 64}}
+    assert "another version of domain" in binding.problems(b, newer)[0]
+    later = {**here, "domain": {**here["domain"], "data_version": "0" * 16}}
+    assert binding.problems(b, later) == [] and "data version" in binding.notes(b, later)[0]
+    assert binding.problems(None, here) and binding.problems(None, {"domain": None, "base_model": "m"}) == []
+    # the box refuses it for a request of another domain
+    assert adapter_binding_problems(peft.parent / "vllm", {"domain": other["domain"]}, env.config.base_model)
+    assert adapter_binding_problems(peft.parent / "vllm", {"domain": here["domain"]}, env.config.base_model) == []
+    # serving: an adapter bound to another domain is refused before anything is loaded
+    h = "ab" * 32
+    (env.rt.adapter_dir(h)).mkdir(parents=True)
+    (env.rt.adapter_dir(h) / binding.BINDING_FILE).write_text(json.dumps({**b, "domain": other["domain"]}))
+    with pytest.raises(StageFailure, match="cannot be served in this run: trained for domain 'ja_procedures'"):
+        env.rt.ensure_served(adapter_hashes=[h])
+    with pytest.raises(binding.BindingError, match="already bound elsewhere"):
+        write_adapter(env.rt.adapter_dir(h) / "peft", fill=4)
+        binding.write(env.rt.adapter_dir(h), env.config, env.rt.adapter_dir(h) / "peft")

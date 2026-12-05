@@ -136,6 +136,7 @@ from rsi.orchestrator.stages import (
 from rsi.pipeline import rollout as ro
 from rsi.pipeline.build import checkpoint_hashes, convert_adapter
 from rsi.pipeline.runtime import Runtime, adapter_name, adapter_rel, write_json_atomic
+from rsi.serve import binding
 from rsi.store.schemas import Attempt, DistillKind, Experience, Role, Task, Track, content_hash, derive_seed
 from rsi.train.adapter_convert import UnsupportedAdapter
 from rsi.train.data import SFTExample, load_examples, served_effort_name
@@ -736,8 +737,12 @@ class _Execution:
                 peft = self.rt.ckpt_dir / adapter_rel(sha) / "peft"
                 _install(src, peft)
                 convert_adapter(peft)
+                # what the adapter belongs to: domain and data version, base, template, tools, inference
+                binding.write(peft.parent, self.rt.config, peft)
         except (UnsupportedAdapter, FileNotFoundError) as e:
             raise StageFailure(f"cannot convert the trained adapter for serving: {e}") from e
+        except binding.BindingError as e:
+            raise StageFailure(str(e)) from e
         phases.append({"name": name, "adapter_hash": sha, "steps": int(m.get("steps") or 0),
                        "loss_last": None if loss is None else float(loss), "metrics": dict(m)})
         return _Adapter(sha, peft)
