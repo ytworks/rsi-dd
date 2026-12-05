@@ -223,12 +223,17 @@ async def test_concurrency_bound():
     assert sum(srv.chat_calls.values()) == 40
 
 
-async def test_gpu_s_divides_by_in_flight():
+async def test_gpu_s_shares_the_replicas_busy_time():
+    # four requests together on one replica: each pays about a quarter of its interval, and the
+    # costs add up to the time the replica was busy (rsi.serve.meter; tests/unit/test_serve_meter.py)
     srv = FakeServer(delay_s=0.05)
     async with srv.client(URLS[:1]) as c:
         atts = await asyncio.gather(*[call(c, seed=i) for i in range(4)])
+        busy = c._replicas[0].meter.snapshot()["busy_s"]
     assert all(a.gpu_s <= a.wall_s for a in atts)
-    assert min(a.gpu_s / a.wall_s for a in atts) == pytest.approx(0.25)
+    assert min(a.gpu_s / a.wall_s for a in atts) == pytest.approx(0.25, abs=0.05)
+    assert sum(a.gpu_s for a in atts) == pytest.approx(busy, rel=1e-9)
+    assert c.usage()["gpu_s"] == pytest.approx(busy, rel=1e-9) and c.usage()["n_ok"] == 4
 
 
 # ------------------------------------------------------------------ retry rules

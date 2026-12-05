@@ -9,6 +9,7 @@ result is NOT SERVABLE YET; it is there for offline comparisons only.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import math
@@ -99,14 +100,86 @@ def seed_everything(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+# The base kept by `load_model(reuse=True)` for the next call with the same settings in this process
+# (consecutive rounds): key, model, tokenizer, its load time, and the fresh adapter of each seed.
+_KEPT: dict[str, Any] = {}
+
+
+def lora_options(modules: Sequence[str] | None = None, layers: Sequence[int] | None = None,
+                 gradient_checkpointing: str | bool = "unsloth", reuse: bool = False) -> dict[str, Any]:
+    """The `load_model` keywords of these trainer options, only those that differ from the
+    defaults, so that a trainer called with its defaults makes the call it always made."""
+    out: dict[str, Any] = {}
+    if modules is not None:
+        out["lora_modules"] = [str(m) for m in modules]
+    if layers is not None:
+        out["lora_layers"] = [int(x) for x in layers]
+    if gradient_checkpointing != "unsloth":
+        out["gradient_checkpointing"] = gradient_checkpointing
+    if reuse:
+        out["reuse"] = True
+    return out
+
+
+def release_model() -> None:
+    """Forget the base kept by `load_model(reuse=True)`; its memory is freed once nothing else holds it."""
+    import gc
+    import sys
+
+    _KEPT.clear()
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _student_state(model: Any) -> dict[str, Any]:
+    from peft import get_peft_model_state_dict
+
+    return {k: v.detach().to("cpu", copy=True)
+            for k, v in get_peft_model_state_dict(model, adapter_name=STUDENT_ADAPTER).items()}
+
+
+def _reset_kept(model: Any, fresh: dict[str, Any] | None) -> None:
+    """A kept model as `get_peft_model` left it: only the student adapter (a frozen teacher of an
+    earlier call is deleted), trainable, no gradients; with `fresh`, the student's weights are set
+    to that state (the fresh adapter of the same seed)."""
+    from peft import set_peft_model_state_dict
+
+    if TEACHER_ADAPTER in getattr(model, "peft_config", {}):
+        model.delete_adapter(TEACHER_ADAPTER)
+    model.set_adapter(STUDENT_ADAPTER)
+    if fresh is not None:
+        set_peft_model_state_dict(model, fresh, adapter_name=STUDENT_ADAPTER)
+        if any(not v.equal(fresh[k].to(v.device, v.dtype)) for k, v in _student_state(model).items()):
+            raise RuntimeError("the fresh adapter of the kept base was not restored")
+    _set_trainable(model)
+    model.zero_grad(set_to_none=True)
+    model.train()
+
+
 def load_model(base: str = DEFAULT_BASE, *, max_seq_len: int, rank: int, alpha: int | None = None,
                attention_only: bool = True, seed: int = 0, init_adapter: str | Path | None = None,
-               gc_keep_layers: str | int | None = None) -> tuple[Any, Any, dict[str, Any]]:
+               gc_keep_layers: str | int | None = None, lora_modules: Sequence[str] | None = None,
+               lora_layers: Sequence[int] | None = None, gradient_checkpointing: str | bool = "unsloth",
+               reuse: bool = False) -> tuple[Any, Any, dict[str, Any]]:
     """Load the BF16 base once and attach a trainable LoRA adapter.
 
     `gc_keep_layers` sets UNSLOTH_GC_KEEP_LAYERS (0 = recompute every layer in the
     backward pass: lowest VRAM; unset = Unsloth keeps activations for as many layers
-    as fit in free VRAM). Returns (model, tokenizer, info).
+    as fit in free VRAM). `lora_modules` (Unsloth `target_modules`, e.g. the attention
+    projections to adapt), `lora_layers` (`layers_to_transform`: decoder layer indices) and
+    `gradient_checkpointing` (`use_gradient_checkpointing`: "unsloth", True, False) go to
+    `get_peft_model`; their defaults are the reference setup of docs/compat.md.
+
+    `reuse=True` keeps the loaded base in this process and hands it to the next `reuse=True` call
+    with the same settings instead of loading it again (consecutive rounds): the frozen teacher
+    adapter of the earlier call is deleted and the student adapter is set to `init_adapter`, or,
+    without one, to the fresh adapter `get_peft_model` made for the same seed (a fresh adapter of
+    another seed loads the base again, so the result never depends on the reuse). Any other load
+    drops the kept base first. `info` has `load_s` (base and LoRA attach; 0 when reused),
+    `adapter_load_s` (copying `init_adapter` in), `base_reused` and `base_load_s` (the kept base's
+    own load time). Returns (model, tokenizer, info).
     """
     if gc_keep_layers is not None:
         os.environ["UNSLOTH_GC_KEEP_LAYERS"] = str(gc_keep_layers)
@@ -125,21 +198,42 @@ def load_model(base: str = DEFAULT_BASE, *, max_seq_len: int, rank: int, alpha: 
         if cfg.get("lora_alpha") != alpha:
             raise ValueError(f"init_adapter has lora_alpha={cfg.get('lora_alpha')}, requested {alpha}")
     alpha = rank if alpha is None else alpha
+    options = lora_options(lora_modules, lora_layers, gradient_checkpointing)
+    key = json.dumps([base, max_seq_len, rank, alpha, attention_only, gc_keep_layers, options], default=str)
+    reusable = reuse and _KEPT.get("key") == key and (init_adapter is not None or seed in _KEPT["fresh"])
+    if _KEPT and not reusable:
+        release_model()
 
     t0 = time.perf_counter()
-    model, tok = FastModel.from_pretrained(
-        model_name=base, max_seq_length=max_seq_len, load_in_4bit=False, full_finetuning=False)
-    model = FastModel.get_peft_model(
-        model, finetune_vision_layers=False, finetune_language_layers=True,
-        finetune_attention_modules=True, finetune_mlp_modules=not attention_only,
-        r=rank, lora_alpha=alpha, lora_dropout=0, bias="none",
-        use_gradient_checkpointing="unsloth", random_state=seed)
-    info["load_s"] = round(time.perf_counter() - t0, 1)
+    if reusable:
+        model, tok = _KEPT["model"], _KEPT["tok"]
+        _reset_kept(model, None if init_adapter is not None else _KEPT["fresh"][seed])
+        info.update(load_s=0.0, base_reused=True, base_load_s=_KEPT["load_s"])
+    else:
+        peft_kw: dict[str, Any] = {}
+        if lora_modules is not None:
+            peft_kw["target_modules"] = options["lora_modules"]
+        if lora_layers is not None:
+            peft_kw["layers_to_transform"] = options["lora_layers"]
+        model, tok = FastModel.from_pretrained(
+            model_name=base, max_seq_length=max_seq_len, load_in_4bit=False, full_finetuning=False)
+        model = FastModel.get_peft_model(
+            model, finetune_vision_layers=False, finetune_language_layers=True,
+            finetune_attention_modules=True, finetune_mlp_modules=not attention_only,
+            r=rank, lora_alpha=alpha, lora_dropout=0, bias="none",
+            use_gradient_checkpointing=gradient_checkpointing, random_state=seed, **peft_kw)
+        info["load_s"] = round(time.perf_counter() - t0, 1)
+        if reuse:
+            _KEPT.update(key=key, model=model, tok=tok, load_s=info["load_s"], fresh={seed: _student_state(model)})
+            info.update(base_reused=False, base_load_s=info["load_s"])
+    info.update(options)
 
+    t1 = time.perf_counter()
     if init_adapter is not None:
         load_adapter_weights(model, init_adapter, STUDENT_ADAPTER)
         info["init_adapter"] = str(init_adapter)
         info["init_adapter_sha256"] = tensors_sha256(init_adapter)
+    info["adapter_load_s"] = round(time.perf_counter() - t1, 2)
 
     trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     if attention_only:
@@ -219,6 +313,116 @@ def teacher_mode(model: Any, frozen_adapter: bool) -> Iterator[None]:
         _set_trainable(model)
 
 
+# ------------------------------------------------------------------ resuming an interrupted optimisation
+#
+# `run_loop` inside `resumable(directory)` keeps a checkpoint of its optimisation: the trainable
+# weights, the optimiser state (AdamW moments and step counts), the position in the schedule and in
+# the data (the next optimiser step: the micro-batches are a deterministic function of the call's
+# seed, so the step index is the data position), the RNG states (python, numpy, torch, CUDA) and the
+# loss curve so far. It is written every `every_s` seconds and when the loop ends. Called again in
+# the same block after an interruption - the same trainer, data and arguments: `rsi.pipeline.metered`
+# keys the directory by the sub-step - the loop starts at the checkpointed step with everything
+# restored, and reports `resumed_from_step`, `steps_reused` and `steps_recomputed`. A checkpoint of
+# another optimisation (other step count, batch sizes, learning rate, parameter shapes) is ignored.
+# Each `run_loop` call of the block has its own slot (loop_000, loop_001, ...: a trainer with several
+# rounds calls it once per round, in a fixed order).
+
+RESUME_STATE = "state.pt"
+DEFAULT_CHECKPOINT_S = 600.0  # $RSI_TRAIN_CHECKPOINT_S overrides
+_RESUME: contextvars.ContextVar[dict | None] = contextvars.ContextVar("rsi_train_resume", default=None)
+
+
+@contextmanager
+def resumable(directory: str | Path, *, every_s: float | None = None) -> Iterator[None]:
+    """Checkpoint (and resume) every `run_loop` called in this block under `directory`."""
+    if every_s is None:
+        every_s = float(os.environ.get("RSI_TRAIN_CHECKPOINT_S") or DEFAULT_CHECKPOINT_S)
+    token = _RESUME.set({"dir": Path(directory), "n": 0, "every_s": float(every_s)})
+    try:
+        yield
+    finally:
+        _RESUME.reset(token)
+
+
+def _resume_slot() -> tuple[Path, float] | None:
+    ctx = _RESUME.get()
+    if ctx is None:
+        return None
+    slot = ctx["dir"] / f"loop_{ctx['n']:03d}"
+    ctx["n"] += 1
+    return slot, ctx["every_s"]
+
+
+def _to_cpu(obj: Any) -> Any:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_cpu(v) for v in obj)
+    return obj
+
+
+def _rng_state() -> dict[str, Any]:
+    import torch
+
+    out: dict[str, Any] = {"python": random.getstate(), "torch": torch.get_rng_state()}
+    try:
+        import numpy as np
+        out["numpy"] = np.random.get_state()
+    except ImportError:
+        pass
+    if torch.cuda.is_available():
+        out["cuda"] = torch.cuda.get_rng_state_all()
+    return out
+
+
+def _set_rng_state(state: dict[str, Any]) -> None:
+    import torch
+
+    random.setstate(state["python"])
+    torch.set_rng_state(state["torch"])
+    if "numpy" in state:
+        try:
+            import numpy as np
+            np.random.set_state(state["numpy"])
+        except ImportError:
+            pass
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _fingerprint(params: Sequence[Any], micro_batches: Sequence[Any], **settings: Any) -> str:
+    sizes = [len(mb) if hasattr(mb, "__len__") else None for mb in micro_batches]
+    blob = json.dumps({"settings": settings, "shapes": [list(p.shape) for p in params], "sizes": sizes},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _load_resume(slot: Path, fingerprint: str) -> dict[str, Any] | None:
+    import torch
+
+    path = slot / RESUME_STATE
+    if not path.is_file():
+        return None
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception:  # a torn or foreign file: start from the beginning
+        return None
+    return state if isinstance(state, dict) and state.get("fingerprint") == fingerprint else None
+
+
+def _save_resume(slot: Path, state: dict[str, Any]) -> None:
+    import torch
+
+    slot.mkdir(parents=True, exist_ok=True)
+    tmp = slot / f".{RESUME_STATE}.{os.getpid()}.tmp"
+    torch.save(state, tmp)
+    os.replace(tmp, slot / RESUME_STATE)
+
+
 def step_groups(n_micro: int, grad_accum: int) -> list[range]:
     """The micro-batch indices of each optimiser step: `grad_accum` consecutive ones, the last
     step takes what is left."""
@@ -231,9 +435,12 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
              *, lr: float, grad_accum: int = 1, warmup_steps: int = 0, schedule: str = "cosine",
              weight_decay: float = 0.0, max_grad_norm: float | None = 1.0,
              norm_fn: Callable[[Any], float] | None = None,
-             log_every: int = 10, log: Callable[[str], None] = print) -> dict[str, Any]:
+             log_every: int = 10, log: Callable[[str], None] = print,
+             after_step: Callable[[int], dict | None] | None = None) -> dict[str, Any]:
     """Optimise the trainable parameters. One optimiser step consumes `grad_accum`
     micro-batches; `loss_fn(batch)` returns (loss, n_tokens, extras-for-the-curve).
+    `after_step(n)` is called after optimiser step n (1-based), outside its `step_s`; a dict it
+    returns is added to that step's curve record (e.g. a diagnostic measured every k steps).
 
     With `norm_fn`, the loss of a step is a mean over everything in its micro-batches:
     `loss_fn(batch)` returns the batch's SUM (of weighted per-token losses, say) and
@@ -242,7 +449,11 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
     the extras are sums divided the same way. So splitting the same examples into more, smaller
     micro-batches gives the same gradient. Without it, each `loss_fn(batch)` is already a mean
     and the step averages the micro-batches equally (a micro-batch of one short example then
-    weighs as much as one of many long ones)."""
+    weighs as much as one of many long ones).
+
+    Inside `resumable(...)` the optimisation is checkpointed and an interrupted one resumes (see
+    above `resumable`); the result then also has `resumed_from_step`, `steps_reused` and
+    `steps_recomputed`, and `train_s` is the time of this call (`train_s_reused`: the earlier ones')."""
     import torch
 
     params = [p for p in model.parameters() if p.requires_grad]
@@ -255,7 +466,34 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
     model.train()
     torch.cuda.reset_peak_memory_stats()
     tokens_total, t_start = 0, time.perf_counter()
-    for step in range(n_steps):
+    slot = _resume_slot()
+    start, fingerprint, every_s, reused_s = 0, "", 0.0, 0.0
+    if slot is not None:
+        slot_dir, every_s = slot
+        fingerprint = _fingerprint(params, micro_batches, n_steps=n_steps, grad_accum=grad_accum, lr=lr,
+                                   warmup_steps=warmup_steps, schedule=schedule, weight_decay=weight_decay,
+                                   max_grad_norm=max_grad_norm, normalised=norm_fn is not None)
+        saved = _load_resume(slot_dir, fingerprint)
+        if saved is not None:
+            with torch.no_grad():
+                for p, v in zip(params, saved["params"], strict=True):
+                    p.copy_(v.to(device=p.device, dtype=p.dtype))
+            opt.load_state_dict(saved["opt"])
+            _set_rng_state(saved["rng"])
+            start, tokens_total, reused_s = int(saved["step"]), int(saved["tokens"]), float(saved["train_s"])
+            out["curve"] = list(saved["curve"])
+            log(f"resuming at step {start}/{n_steps} from {slot_dir}")
+        out.update(resumed_from_step=start, steps_reused=start, steps_recomputed=n_steps - start,
+                   train_s_reused=round(reused_s, 2))
+
+    def checkpoint(next_step: int) -> None:
+        _save_resume(slot_dir, {"fingerprint": fingerprint, "step": next_step, "tokens": tokens_total,
+                                "train_s": reused_s + time.perf_counter() - t_start,
+                                "params": [_to_cpu(p) for p in params], "opt": _to_cpu(opt.state_dict()),
+                                "rng": _rng_state(), "curve": out["curve"]})
+
+    last_save = time.perf_counter()
+    for step in range(start, n_steps):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         cur_lr = lr_at(step, n_steps, lr, warmup_steps, schedule)
@@ -291,9 +529,14 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
             rec["grad_norm"] = round(grad_norm, 5)
         rec.update({k: round(v, 6) for k, v in extras.items()})
         out["curve"].append(rec)
+        if after_step is not None:
+            rec.update(after_step(step + 1) or {})
         if log_every and (step % log_every == 0 or step == n_steps - 1):
             log(f"step {step + 1}/{n_steps} loss {rec['loss']:.4f} lr {cur_lr:.2e} "
                 f"{rec['step_s']:.2f}s tok {tokens}")
+        if slot is not None and (step == n_steps - 1 or time.perf_counter() - last_save >= every_s):
+            checkpoint(step + 1)  # also at the end: a stop before the adapter is saved repeats no step
+            last_save = time.perf_counter()
     times = sorted(r["step_s"] for r in out["curve"])
     out.update(tokens=tokens_total, train_s=round(time.perf_counter() - t_start, 2),
                step_s_median=times[len(times) // 2],

@@ -23,14 +23,37 @@ is not started again with the same limit (`GenerationBudget.open`).
 Ledger lines written by this version carry `"v": 2`. In a generation whose ledger
 holds older lines, stored responses cannot be told settled or not; they are taken
 as settled (the behaviour of the code that wrote them).
+
+A line may carry details of the spending under `"d"` (`BudgetLedger.append(detail=...)`):
+what kind of work it was (`kind`: request, train, select, loopcd), how it ended (`outcome`:
+ok, error, overrun, interrupted, reused, failed), wall time, reserved GPU time, queue wait,
+the share of failed tries, peak VRAM, bytes read and written, and for training how many
+optimiser steps a resume took over from a checkpoint (`steps_reused`) and how many it
+computed (`steps_recomputed`). Sums are always taken over `gpu_s` / `tokens`; the details
+never add to them.
+
+A GPU job of a stage (a training call: one GPU for its whole duration) is measured by
+`MeteredRun`: the pre-start check (`StageBudget.check_start`) refuses a job when the
+stage or the generation has nothing left; the job is settled under its own execution id
+when it ends - successfully, with an exception, or past the limit - so what it used is in
+the ledger before `BudgetExceeded` is raised. While it runs, a journal file under the
+stage's work directory holds its elapsed time (refreshed every `heartbeat_s`); a process
+that was killed leaves the journal behind, and the next job of the same execution settles
+it first (`outcome: interrupted`), so a hard kill loses at most one heartbeat interval.
 """
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
 import os
+import threading
 import time
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -71,12 +94,15 @@ class BudgetLedger:
     def __init__(self, path: Path):
         self.path = path
 
-    def append(self, state: str, input_hash: str, usage: Usage, key: str | None = None) -> None:
+    def append(self, state: str, input_hash: str, usage: Usage, key: str | None = None,
+               detail: Mapping[str, Any] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         line = {"ts": time.time(), "state": state, "input_hash": input_hash, "gpu_s": usage.gpu_s,
                 "tokens": usage.tokens, "v": LEDGER_VERSION}
         if key is not None:
             line["key"] = key
+        if detail:
+            line["d"] = json.loads(json.dumps(dict(detail), default=str))
         with open(self.path, "a+b") as f:
             if f.tell() > 0:  # a crash can leave an unterminated last line; do not glue onto it
                 f.seek(-1, os.SEEK_END)
@@ -136,6 +162,15 @@ class StageBudget:
             if limit is not None and spent + req[resource] > limit + _EPS:
                 raise BudgetExceeded(scope, resource, limit, spent, req[resource])
 
+    def check_start(self, *, gpu_s: float = 0.0) -> None:
+        """The pre-start check of a GPU job whose cost is known only when it ends: `check(gpu_s=...)`
+        for its estimate, and a refusal when a GPU-second limit is already used up (a job started
+        then could only pass it). What the job used is entered afterwards with `settle`."""
+        self.check(gpu_s=gpu_s)
+        for scope, resource, limit, spent in self._limits():
+            if resource == "gpu_s" and limit is not None and spent >= limit - _EPS:
+                raise BudgetExceeded(scope, resource, limit, spent, gpu_s)
+
     def charge(self, *, gpu_s: float = 0.0, tokens: int = 0) -> None:
         """Reserve spending. Call before the work is started; nothing is recorded if it is refused."""
         self.check(gpu_s=gpu_s, tokens=tokens)
@@ -150,12 +185,14 @@ class StageBudget:
         in a generation whose ledger was begun by code without keys (see the module docstring)."""
         return self._ledger is None or self._legacy or key in self._keys
 
-    def settle(self, key: str | None = None, *, gpu_s: float = 0.0, tokens: int = 0) -> None:
+    def settle(self, key: str | None = None, *, gpu_s: float = 0.0, tokens: int = 0,
+               detail: Mapping[str, Any] | None = None) -> None:
         """Enter spending that has already happened, whatever the limits say; then raise
         `BudgetExceeded` if this execution or the generation is now past a limit.
 
         With a `key`, the spending is entered once: a key that is in the ledger already is not
-        entered again (and nothing is raised for it). Without one, every call is entered."""
+        entered again (and nothing is raised for it). Without one, every call is entered.
+        `detail` goes with the line (module docstring); it does not change the sums."""
         if gpu_s < 0 or tokens < 0:
             raise ValueError("charges must be non-negative")
         if key is not None:
@@ -164,8 +201,8 @@ class StageBudget:
             self._keys.add(key)
         prior = list(self._limits())
         use = Usage(gpu_s, tokens)
-        if self._ledger is not None and (gpu_s or tokens or key is not None):
-            self._ledger.append(self.state, self.input_hash, use, key=key)
+        if self._ledger is not None and (gpu_s or tokens or key is not None or detail):
+            self._ledger.append(self.state, self.input_hash, use, key=key, detail=detail)
         self.spent = self.spent + use
         req = {"gpu_s": gpu_s, "tokens": tokens}
         for scope, resource, limit, spent in prior:
@@ -214,3 +251,186 @@ class GenerationBudget:
                 raise BudgetExceeded(f"stage {state}", resource, limit, used, 0)
         return StageBudget(state, input_hash, stage, self.generation, spent, self.ledger, stage_spent=mine,
                            keys=keys, legacy=legacy)
+
+
+# ------------------------------------------------------------------ GPU jobs (training calls)
+
+def _takes(fn: Any, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def settle_on(budget: Any, key: str | None, *, gpu_s: float = 0.0, tokens: int = 0,
+              detail: Mapping[str, Any] | None = None) -> None:
+    """`StageBudget.settle` on whatever budget a stage holds: a `StageBudget`, a wrapper that settles
+    without details (`rsi.meta.stage.TrialMeter`), or an older one that can only be charged (which
+    may refuse - then nothing is entered, as before)."""
+    settle = getattr(budget, "settle", None)
+    if settle is None:
+        budget.charge(gpu_s=gpu_s, tokens=tokens)
+    elif detail and _takes(settle, "detail"):
+        settle(key, gpu_s=gpu_s, tokens=tokens, detail=detail)
+    else:
+        settle(key, gpu_s=gpu_s, tokens=tokens)
+
+
+def check_start_on(budget: Any, *, gpu_s: float = 0.0) -> None:
+    """`StageBudget.check_start`, or `check` on a budget that does not have it."""
+    f = getattr(budget, "check_start", None)
+    if f is not None:
+        f(gpu_s=gpu_s)
+    else:
+        budget.check(gpu_s=gpu_s)
+
+
+def process_io() -> dict[str, int] | None:
+    """Bytes this process read from and wrote to storage so far (Linux /proc/self/io), else None."""
+    try:
+        text = Path("/proc/self/io").read_text()
+    except OSError:
+        return None
+    vals = dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
+    try:
+        return {"read_bytes": int(vals.get("read_bytes", 0)), "write_bytes": int(vals.get("write_bytes", 0))}
+    except ValueError:
+        return None
+
+
+JOURNAL_DIR = "gpu_jobs"  # under the stage execution's work directory
+_clock = time.monotonic  # the job clock; tests replace it
+
+
+def _write_atomic(path: Path, obj: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(dict(obj), default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def recover_jobs(budget: Any, work_dir: Path) -> list[dict]:
+    """Settle the GPU jobs of this execution that a killed process left unsettled (their journals),
+    with the elapsed time their last heartbeat recorded. A job that was settled already (the
+    process stopped between settling and removing its journal) is not entered again: settlement
+    is keyed by the execution id. Returns the journals found. May raise `BudgetExceeded` once
+    they are entered."""
+    d = Path(work_dir) / JOURNAL_DIR
+    found = []
+    for p in sorted(d.glob("*.json")) if d.is_dir() else ():
+        try:
+            j = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        found.append(j)
+        gpu_s = float(j.get("wall_s") or 0.0) * int(j.get("gpus") or 1)
+        detail = {"kind": j.get("kind"), "exec_id": j.get("exec_id"), "outcome": "interrupted",
+                  "wall_s": round(float(j.get("wall_s") or 0.0), 3), "gpus": int(j.get("gpus") or 1),
+                  "reserved_gpu_s": gpu_s, "pid": j.get("pid"), "started": j.get("started"),
+                  "note": "the process was killed; elapsed time up to its last heartbeat"}
+        try:
+            settle_on(budget, j.get("exec_id"), gpu_s=gpu_s, detail=detail)
+        finally:
+            p.unlink(missing_ok=True)
+    return found
+
+
+class MeteredRun:
+    """One GPU job of a stage execution (module docstring), as a context manager:
+
+        with MeteredRun(ctx.budget, ctx.work_dir, "sft", est_gpu_s=est) as job:
+            metrics = trainer(...)
+            job.note(peak_vram_gb=metrics.get("peak_vram_gb"))
+
+    `gpus` GPUs are held for the whole job, so it costs wall time x gpus (also its reserved
+    GPU time: a training GPU is not shared). Entering settles what killed processes of the same
+    execution left behind (`recover_jobs`), then runs the pre-start check with `est_gpu_s`.
+    Leaving settles the job under `exec_id` whatever happened: success, an exception (`error`),
+    a pass over the limit (`overrun`; `BudgetExceeded` is raised after the line is written), or
+    a `BaseException` such as an interrupt or a container hand-over (`interrupted`; that one
+    goes on, the spending is entered). `elapsed` is the job's wall time once it has ended."""
+
+    def __init__(self, budget: Any, work_dir: Path, kind: str, *, est_gpu_s: float = 0.0, gpus: int = 1,
+                 heartbeat_s: float | None = 30.0, tokens: int = 0, detail: Mapping[str, Any] | None = None):
+        self.budget, self.work_dir, self.kind = budget, Path(work_dir), kind
+        self.est_gpu_s, self.gpus, self.heartbeat_s, self.tokens = est_gpu_s, gpus, heartbeat_s, tokens
+        self.exec_id = f"{kind}:{uuid.uuid4().hex}"
+        self.extra: dict[str, Any] = dict(detail or {})
+        self.elapsed = 0.0
+        self.outcome: str | None = None
+        self._t0 = 0.0
+        self._started = 0.0
+        self._io0: dict[str, int] | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def journal(self) -> Path:
+        return self.work_dir / JOURNAL_DIR / f"{self.exec_id.replace(':', '_')}.json"
+
+    def note(self, **fields: Any) -> None:
+        """Details for the ledger line (peak VRAM, steps taken over from a checkpoint, ...)."""
+        self.extra.update({k: v for k, v in fields.items() if v is not None})
+
+    def so_far(self) -> float:
+        """GPU seconds of the job up to now (it is still running)."""
+        return max(0.0, _clock() - self._t0) * self.gpus
+
+    def _journal(self, wall_s: float) -> None:
+        _write_atomic(self.journal, {"exec_id": self.exec_id, "kind": self.kind, "gpus": self.gpus,
+                                     "wall_s": wall_s, "started": self._started, "pid": os.getpid(),
+                                     "heartbeat": time.time()})
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.heartbeat_s):
+            with contextlib.suppress(OSError):
+                self._journal(max(0.0, _clock() - self._t0))
+
+    def __enter__(self) -> MeteredRun:
+        recover_jobs(self.budget, self.work_dir)
+        check_start_on(self.budget, gpu_s=self.est_gpu_s)
+        self._io0 = process_io()
+        self._started = time.time()
+        self._t0 = _clock()
+        self._journal(0.0)
+        if self.heartbeat_s:
+            self._thread = threading.Thread(target=self._beat, name=f"metered-{self.kind}", daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self.elapsed = max(0.0, _clock() - self._t0)
+        gpu_s = self.elapsed * self.gpus
+        if exc_type is None:
+            self.outcome = "ok"
+        elif issubclass(exc_type, Exception):
+            self.outcome = "error"
+        else:
+            self.outcome = "interrupted"
+        if self.outcome == "ok":
+            try:
+                self.budget.check(gpu_s=gpu_s)
+            except BudgetExceeded:
+                self.outcome = "overrun"
+        detail: dict[str, Any] = {"kind": self.kind, "exec_id": self.exec_id, "outcome": self.outcome,
+                                  "wall_s": round(self.elapsed, 3), "gpus": self.gpus, "reserved_gpu_s": gpu_s,
+                                  "started": self._started}
+        io1 = process_io()
+        if self._io0 is not None and io1 is not None:
+            detail |= {"io_read_bytes": io1["read_bytes"] - self._io0["read_bytes"],
+                       "io_write_bytes": io1["write_bytes"] - self._io0["write_bytes"]}
+        if exc is not None:
+            detail["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        detail |= self.extra
+        try:
+            settle_on(self.budget, self.exec_id, gpu_s=gpu_s, tokens=self.tokens, detail=detail)
+        except BudgetExceeded as e:
+            self.journal.unlink(missing_ok=True)
+            if self.outcome == "interrupted":
+                return False  # the interrupt goes on; what the job used is entered
+            raise e from exc
+        self.journal.unlink(missing_ok=True)
+        return False

@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi.curriculum import azr_tasks
-from rsi.orchestrator.budget import BudgetExceeded
+from rsi.orchestrator.budget import BudgetExceeded, settle_on
 from rsi.orchestrator.config import RunConfig, StrategySpec, StrategyStore
 from rsi.orchestrator.generation import Lineage
 from rsi.orchestrator.stages import StageContext, StageFailure
@@ -479,11 +479,17 @@ class RecordingClient:
                   messages=messages, tools=tools)
         self.n_requests += 1
         reasoning, finish = "", None
-        if hasattr(self.inner, "complete_full"):
-            full = await self.inner.complete_full(**kw)
-            att, reasoning, finish = full.attempt, full.reasoning, full.finish_reason
-        else:
-            att = await self.inner.complete(**kw)
+        detail = None
+        try:
+            if hasattr(self.inner, "complete_full"):
+                full = await self.inner.complete_full(**kw)
+                att, reasoning, finish = full.attempt, full.reasoning, full.finish_reason
+                detail = _request_detail(full)
+            else:
+                att = await self.inner.complete(**kw)
+        except Exception as e:  # a request that failed for good still occupied the replica
+            self._settle_failed(e)
+            raise
         if att.attempt_id in self._full:  # complete_full's request: it hands the reasoning on
             self._full[att.attempt_id] = (reasoning, finish)
         self.tokens += att.out_tokens
@@ -491,7 +497,7 @@ class RecordingClient:
             if reasoning or finish:
                 self.rt.extras.append(self.ctx.gen, att.attempt_id, reasoning, finish)
             self.rt.registry.put(att, gen=self.ctx.gen)
-        self._settle(att, reused=False)
+        self._settle(att, reused=False, detail=detail)
         return att
 
     async def complete_full(self, *, task_id: str, prompt: str, config: InferenceConfig, seed: int,
@@ -521,10 +527,11 @@ class RecordingClient:
         e = self._stored_extras[attempt_id]
         return e.get("reasoning") or "", e.get("finish_reason")
 
-    def _settle(self, att: Attempt, *, reused: bool) -> None:
+    def _settle(self, att: Attempt, *, reused: bool, detail: dict | None = None) -> None:
         """Enter what `att` consumed (see the class docstring); a reused response only when the
         ledger does not hold it yet. A budget without settlement (one that only knows `charge`)
-        is charged for new responses only, as before."""
+        is charged for new responses only, as before. `detail`: the request's queue wait and
+        failed tries (`rsi.serve.client.Completion`), for the ledger line."""
         budget = self.ctx.budget
         try:
             if not hasattr(budget, "settle"):
@@ -534,10 +541,31 @@ class RecordingClient:
             key = att.attempt_id if self.store else None
             if reused and budget.settled(att.attempt_id):
                 return
-            budget.settle(key, tokens=att.out_tokens, gpu_s=att.gpu_s)
+            settle_on(budget, key, tokens=att.out_tokens, gpu_s=att.gpu_s, detail=detail)
         except BudgetExceeded as e:
             self.exceeded = e
             raise
+
+    def _settle_failed(self, err: Exception) -> None:
+        """Enter what a request that failed for good cost (`ServeError.gpu_s`: its tries on the
+        replicas). The request's own exception goes on; a limit it passes is remembered."""
+        cost = float(getattr(err, "gpu_s", 0.0) or 0.0)
+        if cost <= 0:
+            return
+        try:
+            settle_on(self.ctx.budget, None, gpu_s=cost, detail={
+                "kind": "request", "outcome": "failed", "error": f"{type(err).__name__}: {err}"[:200]})
+        except BudgetExceeded as e:
+            self.exceeded = e
+
+
+def _request_detail(full: Any) -> dict | None:
+    """The ledger details of a request (`rsi.serve.client.Completion`): queue wait, failed tries."""
+    out = {"wait_s": round(float(getattr(full, "wait_s", 0.0) or 0.0), 3),
+           "gpu_s_failed": round(float(getattr(full, "gpu_s_failed", 0.0) or 0.0), 6),
+           "tries": int(getattr(full, "n_http_tries", 1) or 1)}
+    out = {k: v for k, v in out.items() if (v > 1 if k == "tries" else v > 0)}
+    return out or None
 
 
 def write_json_atomic(path: Path, obj: Any) -> None:

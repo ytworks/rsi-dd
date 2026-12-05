@@ -8,17 +8,27 @@ to execute (`config.max_tool_calls` is the caller's budget).
 Requests go to the replica with the fewest in-flight requests, total
 concurrency is bounded by a semaphore, and connection errors / 5xx are retried
 with exponential backoff on another replica. 4xx is never retried.
+
+GPU time: every HTTP try is metered on its replica's clock (`rsi.serve.meter`: the replica's busy
+time shared out among the requests in flight on it, across clients and processes). An attempt's
+`gpu_s` is the cost of all its tries, failed ones included (`Completion.gpu_s_failed` is their
+part); `Completion.wait_s` is the time it waited for a free slot of this client. A request that
+fails for good raises a `ServeError` whose `gpu_s` is what its tries cost. `Client.usage()` sums it all.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import random
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from rsi.serve import meter as _meter
 from rsi.store.schemas import Attempt, InferenceConfig, Role, content_hash
 
 # vLLM rejects numeric reasoning_effort (HTTP 400); it wants one of these names.
@@ -62,7 +72,10 @@ def attempt_id_for(
 
 
 class ServeError(Exception):
-    """Base class for every failure raised by `Client`."""
+    """Base class for every failure raised by `Client`. `gpu_s`: what the request's tries cost on
+    the replicas (`rsi.serve.meter`), set by the client when it raises."""
+
+    gpu_s: float = 0.0
 
 
 class RequestRejected(ServeError):
@@ -88,6 +101,28 @@ class BadResponse(ServeError):
     """The server answered 2xx but the body is not a usable chat completion."""
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def normalize_url(url: str) -> str:
+    """A replica's base URL as `Client` keeps it: surrounding blanks and trailing slashes removed.
+    Every request goes to `<base>/<endpoint>`, so `http://h:8000/v1` and `http://h:8000/v1/` are one
+    replica for the client; `endpoint` says where such a base URL leads."""
+    return url.strip().rstrip("/")
+
+
+def endpoint(url: str) -> tuple[str, str, int, str]:
+    """(scheme, host, port, path) that the client's requests to the base URL `url` reach: the
+    normalised base as httpx parses it (scheme and host in lower case, dot segments resolved), the
+    scheme's default port filled in. Equal tuples are the same endpoint for the client. The converse
+    does not hold: another name or address of the same server (`localhost` / `127.0.0.1`) gives
+    another tuple - `rsi.serve.identity` asks the server who it is."""
+    u = httpx.URL(normalize_url(url))
+    if u.scheme not in DEFAULT_PORTS or not u.host:
+        raise ValueError(f"not an http(s) replica URL: {url!r}")
+    return u.scheme, u.host.lower(), u.port or DEFAULT_PORTS[u.scheme], u.path.rstrip("/")
+
+
 @dataclass(frozen=True)
 class Completion:
     """An `Attempt` plus the parts of the response the record schema does not hold."""
@@ -99,6 +134,8 @@ class Completion:
     usage: dict[str, Any] = field(default_factory=dict)
     replica: str = ""
     n_http_tries: int = 1
+    gpu_s_failed: float = 0.0  # the part of attempt.gpu_s that failed tries cost
+    wait_s: float = 0.0  # waiting for a free slot of the client (its max_concurrency)
 
 
 @dataclass
@@ -108,6 +145,7 @@ class _Replica:
     dispatched: int = 0
     model: str | None = None
     model_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    meter: Any = None  # rsi.serve.meter.ReplicaMeter
 
 
 # Read timeouts are not retried: with an hour-long timeout a retry would just
@@ -138,16 +176,31 @@ class Client:
         backoff_max_s: float = 30.0,
         model: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        meter_dir: str | os.PathLike[str] | None | bool = None,
     ):
         """`model` overrides the id discovered from GET /models (first entry).
 
-        `transport` is for tests (httpx.MockTransport).
+        `transport` is for tests (httpx.MockTransport). `meter_dir`: where the replicas' clocks
+        are shared between processes (`rsi.serve.meter`); None: the default
+        ($RSI_REPLICA_METER_DIR, else <$RSI_DATA_ROOT>/meter/replicas), False: per process.
         """
         if not base_urls:
             raise ValueError("base_urls must not be empty")
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
-        self._replicas = [_Replica(url=u.rstrip("/"), model=model) for u in base_urls]
+        self._replicas = [_Replica(url=normalize_url(u), model=model) for u in base_urls]
+        mdir = None if meter_dir is False else (_meter.default_dir() if meter_dir in (None, True) else Path(meter_dir))
+        client_id = os.urandom(6).hex()
+        for r in self._replicas:
+            try:
+                scheme, host, port, _ = endpoint(r.url)
+                key = _meter.replica_key(scheme, host, port)
+            except ValueError:
+                key = _meter.replica_key("url", r.url, 0)
+            r.meter = _meter.ReplicaMeter(key, mdir, client=client_id)
+        self.timeout_s = timeout_s
+        self._usage = {"gpu_s": 0.0, "gpu_s_failed": 0.0, "wait_s": 0.0, "n_requests": 0, "n_ok": 0,
+                       "n_failed": 0, "n_tries": 0}
         self._sem = asyncio.Semaphore(max_concurrency)
         self.max_retries = max_retries
         self.backoff_s = backoff_s
@@ -169,6 +222,12 @@ class Client:
 
     def in_flight(self) -> dict[str, int]:
         return {r.url: r.in_flight for r in self._replicas}
+
+    def usage(self) -> dict[str, Any]:
+        """What this client's requests cost so far: GPU seconds of every try (`gpu_s`, of which
+        failed tries `gpu_s_failed`), time waited for a free slot, requests that succeeded or failed,
+        HTTP tries, and where the replicas' clocks are kept (`meter`: shared / process)."""
+        return {**self._usage, "meter": sorted({r.meter.source for r in self._replicas})}
 
     async def complete(
         self,
@@ -220,19 +279,29 @@ class Client:
         if extra_body:
             body.update(extra_body)
 
-        async with self._sem:
-            data, replica, wall_s, share, tries = await self._post_with_retry(body)
-
+        t_wait = time.perf_counter()
+        self._usage["n_requests"] += 1
         try:
-            choice = data["choices"][0]
-            msg = choice["message"]
-            text = msg.get("content") or ""
-            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-            tool_calls = tuple(msg.get("tool_calls") or ())
-            usage = data.get("usage") or {}
-            out_tokens = int(usage.get("completion_tokens") or 0)
-        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
-            raise BadResponse(f"unexpected completion body from {replica.url}: {e!r}") from e
+            async with self._sem:
+                wait_s = time.perf_counter() - t_wait
+                self._usage["wait_s"] += wait_s
+                data, replica, wall_s, gpu_s, failed_s, tries = await self._post_with_retry(body)
+            try:
+                choice = data["choices"][0]
+                msg = choice["message"]
+                text = msg.get("content") or ""
+                reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                tool_calls = tuple(msg.get("tool_calls") or ())
+                usage = data.get("usage") or {}
+                out_tokens = int(usage.get("completion_tokens") or 0)
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
+                err = BadResponse(f"unexpected completion body from {replica.url}: {e!r}")
+                err.gpu_s = gpu_s
+                raise err from e
+        except ServeError:
+            self._usage["n_failed"] += 1
+            raise
+        self._usage["n_ok"] += 1
 
         attempt = Attempt(
             attempt_id=attempt_id_for(
@@ -248,9 +317,8 @@ class Client:
             n_api_calls=1,
             out_tokens=out_tokens,
             wall_s=wall_s,
-            # Approximation: the replica's GPU is shared evenly by the requests
-            # in flight on it when this one finished.
-            gpu_s=wall_s / share,
+            # the replica's busy time shared out among its requests (rsi.serve.meter), every try
+            gpu_s=gpu_s,
             seed=seed,
         )
         return Completion(
@@ -261,6 +329,8 @@ class Client:
             usage=usage,
             replica=replica.url,
             n_http_tries=tries,
+            gpu_s_failed=failed_s,
+            wait_s=wait_s,
         )
 
     # ------------------------------------------------------------------ internals
@@ -291,10 +361,13 @@ class Client:
 
     async def _post_with_retry(
         self, body: dict[str, Any]
-    ) -> tuple[dict[str, Any], _Replica, float, int, int]:
+    ) -> tuple[dict[str, Any], _Replica, float, float, float, int]:
+        """(body, replica, wall seconds of the try that answered, GPU seconds of all tries, of which
+        failed tries, number of tries). A failure for good raises with `gpu_s` set."""
         last_error = ""
         avoid: _Replica | None = None
         n_tries = self.max_retries + 1
+        gpu_s = failed_s = 0.0
         for i in range(n_tries):
             if i:
                 delay = min(self.backoff_max_s, self.backoff_s * 2 ** (i - 1))
@@ -302,27 +375,60 @@ class Client:
             rep = self._pick(avoid)
             rep.in_flight += 1
             rep.dispatched += 1
-            share = 1
+            ticket, status, pending = None, "failed", None
             try:
                 model = await self._model_id(rep)
-                t0 = time.perf_counter()
+                self._usage["n_tries"] += 1
+                ticket = rep.meter.start(self.timeout_s)
                 r = await self._http.post(f"{rep.url}/chat/completions", json={"model": model, **body})
-                wall_s = time.perf_counter() - t0
                 self._check_status(r)
+                status = "ok"
             except _RETRYABLE as e:
                 last_error = f"{type(e).__name__} from {rep.url}: {e}"
+                status = "retry"
                 avoid = rep
                 continue
             except _Retry as e:
                 last_error = str(e)
+                status = "retry"
                 avoid = rep
                 continue
+            except RequestRejected as e:
+                status = "rejected"
+                raise self._failed(e, gpu_s, failed_s, rep, ticket, status) from None
+            except BaseException as e:  # a timeout, a cancellation: the try still occupied the replica
+                status, pending = "cancelled", e
+                raise
             finally:
-                share = rep.in_flight
                 rep.in_flight -= 1
+                if ticket is not None and status != "rejected":
+                    cost = rep.meter.end(ticket, status)
+                    gpu_s += cost
+                    self._usage["gpu_s"] += cost
+                    if status != "ok":
+                        failed_s += cost
+                        self._usage["gpu_s_failed"] += cost
+                if isinstance(pending, Exception):
+                    with contextlib.suppress(AttributeError):
+                        pending.gpu_s = gpu_s  # read by rsi.pipeline.runtime.RecordingClient
             try:
                 data = r.json()
             except ValueError as e:
-                raise BadResponse(f"non-JSON body from {rep.url}: {r.text[:200]!r}") from e
-            return data, rep, wall_s, share, i + 1
-        raise ServerUnavailable(n_tries, last_error)
+                err = BadResponse(f"non-JSON body from {rep.url}: {r.text[:200]!r}")
+                err.gpu_s = gpu_s
+                raise err from e
+            return data, rep, ticket.wall_s, gpu_s, failed_s, i + 1  # wall: the try's interval on the replica
+        err = ServerUnavailable(n_tries, last_error)
+        err.gpu_s = gpu_s
+        raise err
+
+    def _failed(self, e: ServeError, gpu_s: float, failed_s: float, rep: _Replica, ticket: Any,
+                status: str) -> ServeError:
+        """`e` with what the request's tries cost, the last one (`ticket`) taken off its replica."""
+        if ticket is not None:
+            cost = rep.meter.end(ticket, status)
+            self._usage["gpu_s"] += cost
+            self._usage["gpu_s_failed"] += cost
+            gpu_s += cost
+        e.gpu_s = gpu_s
+        return e
