@@ -61,10 +61,13 @@ from typing import Any
 from rsi.orchestrator.budget import BudgetLedger
 
 LEDGER_FILE = "ledger.jsonl"
-# Measured values (docs/OPERATIONS.md §10.2, compat.md "ベースライン"): the mean output of the E0 baseline
-# and one replica's throughput on long outputs. Used only where an experiment file gives no reservation.
+# Measured values (docs/OPERATIONS.md §10.2, compat.md "ベースライン", "4枚の実測"): the mean output of the
+# E0 baseline, and one replica's throughput on long outputs as the pipeline runs them - a served adapter,
+# 64 requests per replica (256 in flight over 4), 8,192-token outputs: 1,424-1,620 tok/s (2026-12-06; the
+# base model at ~200 concurrent with natural lengths gave 1,900 in E0). Used only where an experiment
+# file gives no reservation.
 EST_OUTPUT_TOKENS = 6554
-EST_TOK_PER_S = 1900.0
+EST_TOK_PER_S = 1500.0
 TRAIN_KINDS = ("train", "select", "loopcd")  # ledger lines of jobs on the training GPU
 EXIT_REFUSED, EXIT_SKIP = 4, 5
 _EPS = 1e-6
