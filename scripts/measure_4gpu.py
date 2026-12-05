@@ -16,8 +16,11 @@ and, with `--adapter NAME=PATH`, the time to unload and load that adapter on eve
 of a new candidate; PCIe transfer included).
 
 Long outputs are measured as long outputs: the 4,000 tok/s of short answers is not a figure for 8,192-token
-ones (`--max-tokens` takes several caps). Speculative decoding, more replicas or other queues are adopted
-only when this measurement, with the target adapter and the production lengths, shows a lower cost.
+ones (`--max-tokens` takes several caps), and every request generates up to its cap (`ignore_eos`; off with
+`--natural-length`). Every request has its own prompt (a unique first line), so the prefix cache does not
+share more than the chat template across requests; the first token is the first streamed piece of any
+kind (reasoning included). Speculative decoding, more replicas or other queues are adopted only when this
+measurement, with the target adapter and the production lengths, shows a lower cost.
 
     python scripts/measure_4gpu.py --urls http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1 \\
         --model thinkingmachines/Inkling-2-Mini --prompt-tokens 512,4096 --max-tokens 1024,8192 \\
@@ -66,9 +69,9 @@ def metrics(url: str) -> dict[str, float]:
         text = httpx.get(root(url) + "/metrics", timeout=30).text
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[:200]}  # type: ignore[dict-item]
-    for line in text.splitlines():
-        if line.startswith("#") or not re.search(r"prefix_cache|preempt|num_requests|generation_tokens|prompt_tokens",
-                                                 line):
+    for line in text.splitlines():  # counters only (a histogram's buckets are not)
+        if line.startswith("#") or "_bucket{" in line or not re.search(
+                r"prefix_cache|preempt|num_requests|generation_tokens|prompt_tokens", line):
             continue
         name, _, value = line.rpartition(" ")
         try:
@@ -104,20 +107,46 @@ class GpuSampler(threading.Thread):
                 for i, v in sorted(self.samples.items()) if v}
 
 
-async def one(client: Any, url: str, model: str, prompt: str, max_tokens: int) -> dict[str, Any]:
+STREAM_KEYS = ("content", "reasoning_content", "reasoning", "tool_calls")  # what a streamed delta may carry
+
+
+def first_piece(chunk: dict) -> bool:
+    """Whether a streamed chunk carries generated text of any kind (vLLM streams the reasoning under
+    `reasoning` or `reasoning_content`, depending on the version)."""
+    return any((c.get("delta") or {}).get(k) for c in chunk.get("choices") or () for k in STREAM_KEYS)
+
+
+def summed(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+    """Counter deltas summed over labels: prefix-cache queries / hits and their rate, preemptions."""
+    def total(m: dict[str, float], pat: str) -> float:
+        return sum(v for k, v in m.items() if re.search(pat, k.split("{")[0]))
+
+    out = {k: total(after, p) - total(before, p) for k, p in (
+        ("prefix_cache_queries", r"prefix_cache_queries"), ("prefix_cache_hits", r"prefix_cache_hits"))}
+    counter = r"(^|:)num_preemptions(_total)?$"  # the engine's counter; else the per-request histogram's sum
+    pat = counter if any(re.search(counter, k.split("{")[0]) for k in after) else r"request_num_preemptions_sum$"
+    out["preemptions"] = total(after, pat) - total(before, pat)
+    out["prefix_cache_hit_rate"] = round(out["prefix_cache_hits"] / out["prefix_cache_queries"], 4) \
+        if out["prefix_cache_queries"] else None
+    return out
+
+
+async def one(client: Any, url: str, model: str, prompt: str, max_tokens: int, natural: bool = False
+              ) -> dict[str, Any]:
     t0 = time.perf_counter()
     first = None
     usage: dict[str, Any] = {}
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
             "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.7}
+    if not natural:
+        body["ignore_eos"] = True  # vLLM: generate to the cap, so a long-output cell measures long outputs
     async with client.stream("POST", url + "/chat/completions", json=body, timeout=3600) as r:
         r.raise_for_status()
         async for line in r.aiter_lines():
             if not line.startswith("data: ") or line == "data: [DONE]":
                 continue
             d = json.loads(line[6:])
-            if first is None and d.get("choices") and any(
-                    (c.get("delta") or {}).get(k) for c in d["choices"] for k in ("content", "reasoning_content")):
+            if first is None and first_piece(d):
                 first = time.perf_counter()
             if d.get("usage"):
                 usage = d["usage"]
@@ -128,17 +157,24 @@ async def one(client: Any, url: str, model: str, prompt: str, max_tokens: int) -
             "prefill_tok_s": pt / max(first - t0, 1e-6), "decode_tok_s": ct / max(t1 - first, 1e-6), "url": url}
 
 
-async def cell(urls: list[str], model: str, prompt_tokens: int, max_tokens: int, concurrency: int, n: int
-               ) -> dict[str, Any]:
+def prompt_for(i: int, prompt_tokens: int, tag: str) -> str:
+    """Request i's prompt: a unique first line, so that requests share no prefix beyond the chat template."""
+    return f"Report {tag}-{i:05d}.\n" + FILLER * max(1, prompt_tokens // 25) + \
+        f"\nSummarise the report above ({prompt_tokens})."
+
+
+async def cell(urls: list[str], model: str, prompt_tokens: int, max_tokens: int, concurrency: int, n: int,
+               natural: bool = False) -> dict[str, Any]:
     import httpx
 
-    prompt = FILLER * max(1, prompt_tokens // 25) + f"\nSummarise the report above ({prompt_tokens})."
+    tag = f"{prompt_tokens}-{max_tokens}-{concurrency}-{time.time_ns()}"
     sem = asyncio.Semaphore(concurrency)
     async with httpx.AsyncClient() as client:
         async def run(i: int) -> dict[str, Any]:
             async with sem:
                 try:
-                    return await one(client, urls[i % len(urls)], model, prompt, max_tokens)
+                    return await one(client, urls[i % len(urls)], model, prompt_for(i, prompt_tokens, tag),
+                                     max_tokens, natural)
                 except Exception as e:  # noqa: BLE001
                     return {"error": f"{type(e).__name__}: {e}"[:200]}
 
@@ -185,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--concurrency", default="8,32")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--adapter", default=None, help="NAME=PATH of an adapter to time its reload")
+    ap.add_argument("--natural-length", action="store_true", help="let requests stop at end of sequence")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     urls = [u.strip().rstrip("/") for u in a.urls.split(",") if u.strip()]
@@ -197,12 +234,14 @@ def main(argv: list[str] | None = None) -> int:
     sampler = GpuSampler()
     sampler.start()
     try:
-        report["cells"] = [asyncio.run(cell(urls, a.model, p, m, c, a.n))
+        report["cells"] = [asyncio.run(cell(urls, a.model, p, m, c, a.n, a.natural_length))
                            for p in ints(a.prompt_tokens) for m in ints(a.max_tokens) for c in ints(a.concurrency)]
     finally:
         sampler.stop.set()
         sampler.join(timeout=5)
     report["metrics_after"] = {u: metrics(u) for u in urls}
+    report["counters"] = {u: summed(report["metrics_before"][u], report["metrics_after"][u]) for u in urls}
+    report["ignore_eos"] = not a.natural_length
     report["gpus"] = sampler.report()
     text = json.dumps(report, indent=1, sort_keys=True)
     print(text, flush=True)  # first: an hour of measurement is not lost to an unwritable file
