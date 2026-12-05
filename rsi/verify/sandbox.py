@@ -210,6 +210,33 @@ def _classify(exit_status: int, stderr: str) -> str | None:
     return None
 
 
+_RESERVED_TOP = frozenset({"usr", "lib", "lib64", "bin", "sbin", "etc", "dev", "tmp", "sandbox", "proc", "sys"})
+
+
+def _extra_mounts(ro_binds: Mapping[str, str] | None, rw_files: Mapping[str, str] | None) -> list[str]:
+    """bubblewrap arguments for the optional extra mounts of `run_python`.
+
+    Every extra mount gets a top-level directory of its own that is none of the
+    sandbox's standard paths, so it can neither shadow one nor nest in another.
+    """
+    args: list[str] = []
+    tops: set[str] = set()
+    for flag, mapping in (("--ro-bind", ro_binds), ("--bind", rw_files)):
+        for dest, src in (mapping or {}).items():
+            parts = dest.split("/")
+            if (not dest.startswith("/") or os.path.normpath(dest) != dest or len(parts) < 2
+                    or not parts[1] or parts[1] in _RESERVED_TOP or parts[1] in tops):
+                raise ValueError(f"invalid sandbox mount point: {dest!r}")
+            if flag == "--ro-bind":
+                if not os.path.isdir(src):
+                    raise ValueError(f"ro_binds source is not a directory: {src!r}")
+            elif len(parts) < 3 or os.path.islink(src) or not os.path.isfile(src):
+                raise ValueError(f"rw_files needs /<dir>/<name> and an existing regular file: {dest!r} <- {src!r}")
+            tops.add(parts[1])
+            args += [flag, os.path.abspath(src), dest]
+    return args
+
+
 def run_python(
     code: str,
     *,
@@ -218,9 +245,20 @@ def run_python(
     argv: Sequence[str] = (),
     hash_seed: int = 0,
     stdin: bytes = b"",
+    ro_binds: Mapping[str, str] | None = None,
+    rw_files: Mapping[str, str] | None = None,
 ) -> SandboxResult:
-    """Run ``code`` as ``/sandbox/main.py``. ``files`` appear read-only under ``/sandbox``."""
+    """Run ``code`` as ``/sandbox/main.py``. ``files`` appear read-only under ``/sandbox``.
+
+    Optional extra mounts (none by default): ``ro_binds`` maps a sandbox directory
+    to a host directory shown there read-only (large inputs that should not be
+    copied); ``rw_files`` maps a sandbox file path to an existing host file that is
+    writable inside. Such a file is the only thing outside the sandbox the code can
+    change, and it cannot grow beyond ``limits.fsize_mb``; treat its content as
+    untrusted output.
+    """
     bwrap = _bwrap_path()
+    extra_mounts = _extra_mounts(ro_binds, rw_files)
     with tempfile.TemporaryDirectory(prefix="rsi-sbx-") as work:
         indir = os.path.join(work, "in")
         os.mkdir(indir, 0o755)
@@ -254,6 +292,7 @@ def run_python(
                 "--dev-bind", "/dev/urandom", "/dev/urandom",
                 "--size", str(limits.tmp_mb << 20), "--tmpfs", "/tmp",
                 "--ro-bind", indir, "/sandbox",
+                *extra_mounts,
                 "--remount-ro", "/",
                 "--chdir", "/tmp",
                 "--seccomp", str(seccomp_fd),

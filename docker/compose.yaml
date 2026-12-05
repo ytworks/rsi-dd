@@ -88,6 +88,11 @@ services:
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
     working_dir: /workspace
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRAIN_GPUS:-0}"]}]}}}
+    # rsi/edit/runner.py はモデルが書いた編集プログラムを bubblewrap のサンドボックスで実行する
+    # （dev と同じ理由で両方を外す。下の dev のコメントを参照）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     command: ["sleep", "infinity"]
 
   # GPU不要の開発・テスト・モデル取得用。
@@ -111,3 +116,86 @@ services:
       - seccomp=unconfined
       - apparmor=unconfined
     command: ["sleep", "infinity"]
+
+  # 評価専用（docs/PLAN.md §4.9「評価への漏洩対策」、rsi/eval/isolation.py）。dev / train とは別の
+  # uid で動き、gate の問題・項目別結果・sealed データ・評価側の設定の写しを
+  # ${RSI_DATA_ROOT}/evalbox/private（その uid 所有、mode 700）に置く。dev / train は同じ場所を
+  # /data/evalbox として見るが、uid が違うので読めない。データ全体とコードは読み取り専用で見せ、
+  # 書けるのは評価用ホームと、検査済みアダプタの写しを置く ckpt/evalbox（vLLM からは /ckpt/evalbox）だけ。
+  # 2つのディレクトリは scripts/eval_isolation.sh init が作る（先に実行すること）。
+  evalbox:
+    profiles: ["evalbox"]
+    image: rsi-dev:local
+    user: "${RSI_EVAL_UID:-64020}:${RSI_EVAL_GID:-64020}"
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      RSI_DATA_ROOT: /data
+      RSI_EVAL_HOME: /data/evalbox
+      RSI_EVAL_SERVE_DIR: /data/ckpt/evalbox
+      RSI_EVAL_SERVE_PREFIX: /ckpt/evalbox
+    volumes:
+      - ..:/workspace:ro
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data:ro
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/evalbox:/data/evalbox
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt/evalbox:/data/ckpt/evalbox
+    working_dir: /workspace
+    network_mode: host
+    # 公開ベンチの採点は候補の出力したコードを bubblewrap で実行する（dev と同じ理由）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    command: ["python", "-m", "rsi.eval.isolation", "status"]
+
+  # Track B（rsi/pipeline/trackb.py、configs/track_b.yaml）: 可変ループの研究用チェックポイントのレプリカ。
+  # vLLM はパス数をサーバー起動時に固定するため（--hf-overrides）、生徒のパス数と教師のパス数で
+  # レプリカを分ける。ポートは 8010〜8011（生徒、既定1パス）と 8012〜8013（教師、既定3パス）。
+  # アダプタの動的ロードの設定（--enable-lora、VLLM_ALLOW_RUNTIME_LORA_UPDATING）は vllm0〜3 と同じ。
+  # 起動・停止は scripts/serve_trackb.sh（GPU は TRACKB_S0_GPU などで指定）。別プロファイルなので
+  # `make serve` / `make stop` には巻き込まれない。
+  vllm-b-s0:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8010:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_S0_GPU:-4}"]}]}}}
+    command: &varloop-student
+      - ${RSI_VARLOOP_MODEL:-thinkingmachines/TML-d24-varloop-research}
+      - --tensor-parallel-size=1
+      - --reasoning-parser=inkling
+      - --tool-call-parser=inkling
+      - --enable-auto-tool-choice
+      - --seed=0
+      - --enable-lora
+      - --max-lora-rank=64
+      - --max-loras=4
+      - --hf-overrides
+      - '{"text_config": {"loop_num_passes": ${TRACKB_STUDENT_PASSES:-1}, "loop_share_cache": true}}'
+  vllm-b-s1:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8011:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_S1_GPU:-5}"]}]}}}
+    command: *varloop-student
+  vllm-b-t0:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8012:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_T0_GPU:-6}"]}]}}}
+    command: &varloop-teacher
+      - ${RSI_VARLOOP_MODEL:-thinkingmachines/TML-d24-varloop-research}
+      - --tensor-parallel-size=1
+      - --reasoning-parser=inkling
+      - --tool-call-parser=inkling
+      - --enable-auto-tool-choice
+      - --seed=0
+      - --enable-lora
+      - --max-lora-rank=64
+      - --max-loras=4
+      - --hf-overrides
+      - '{"text_config": {"loop_num_passes": ${TRACKB_TEACHER_PASSES:-3}, "loop_share_cache": true}}'
+  vllm-b-t1:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8013:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_T1_GPU:-7}"]}]}}}
+    command: *varloop-teacher

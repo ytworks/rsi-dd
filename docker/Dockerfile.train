@@ -17,4 +17,9 @@ COPY pyproject.toml ./
 COPY rsi ./rsi
 RUN pip install --no-cache-dir -e ".[dev]"
 
+# bubblewrap: sandbox for model-written weight-edit programs (rsi/edit/runner.py via
+# rsi/verify/sandbox.py). Kept as the last layer so the pip layers above stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
+
 USER rsi
