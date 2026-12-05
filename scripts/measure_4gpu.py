@@ -157,6 +157,14 @@ async def one(client: Any, url: str, model: str, prompt: str, max_tokens: int, n
             "prefill_tok_s": pt / max(first - t0, 1e-6), "decode_tok_s": ct / max(t1 - first, 1e-6), "url": url}
 
 
+def client_limits(concurrency: int) -> Any:
+    """Connections for `concurrency` requests at once: httpx's default pool holds 100, and a request
+    beyond it waits for a whole generation before it is sent (measured as time to the first token)."""
+    import httpx
+
+    return httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
+
+
 def prompt_for(i: int, prompt_tokens: int, tag: str) -> str:
     """Request i's prompt: a unique first line, so that requests share no prefix beyond the chat template."""
     return f"Report {tag}-{i:05d}.\n" + FILLER * max(1, prompt_tokens // 25) + \
@@ -169,7 +177,7 @@ async def cell(urls: list[str], model: str, prompt_tokens: int, max_tokens: int,
 
     tag = f"{prompt_tokens}-{max_tokens}-{concurrency}-{time.time_ns()}"
     sem = asyncio.Semaphore(concurrency)
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(limits=client_limits(concurrency)) as client:
         async def run(i: int) -> dict[str, Any]:
             async with sem:
                 try:

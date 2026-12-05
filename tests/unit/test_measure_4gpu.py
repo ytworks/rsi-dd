@@ -51,3 +51,8 @@ def test_counters_skip_histogram_buckets_and_sum_over_labels(monkeypatch):
     assert got["prefix_cache_hit_rate"] == 0.4 and got["preemptions"] == 3  # the counter, not counted twice
     no_counter = {k: v for k, v in after.items() if not k.startswith("vllm:num_preemptions")}
     assert m.summed({k: 0.0 for k in no_counter}, no_counter)["preemptions"] == 3  # the histogram's sum
+
+
+def test_the_connection_pool_holds_every_concurrent_request():
+    m = load()
+    assert m.client_limits(128).max_connections == 128  # httpx's default of 100 held 28 requests back
