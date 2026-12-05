@@ -94,7 +94,7 @@
 | expert を含む LoRA（1.6GB）→ vLLM | ❌ そのままでは不可。vLLM 側は expert LoRA の実装を持つが、テンソルの形（expert ごとの3次元）が Unsloth の出力と違い、かつ BF16 の expert を要求する |
 
 - アダプタの名前の違い: Transformers は `self_attn.q_proj.linear` など、vLLM はチェックポイントの名前（`model.llm.layers.N.attn.wq_du` など）を期待する。形状は一致するため `rsi/train/adapter_convert.py` で名前だけ付け替える。
-- LoRA 付きの vLLM は起動に約20分かかった（LoRA なしは約6分）。
+- LoRA 付きの vLLM は起動に約8分かかった（LoRA なしは約6分）。
 - チャットテンプレートは effort を system 行（`Thinking effort level: 0.9`）として埋め込む。
 
 ## 推論予算と精度（自動生成の数学50問 × seed 4 = 200件、出力上限 24,000 トークン）
