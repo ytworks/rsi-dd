@@ -55,6 +55,16 @@ services:
     ports: ["127.0.0.1:8003:8000"]
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["3"]}]}}}
 
+  # 任意のチェックポイントを任意のGPUで配信する（候補モデルの評価など）。
+  # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand
+  vllm-adhoc:
+    <<: *vllm
+    volumes:
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/cache/vllm:/root/.cache
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt:/ckpt:ro
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${VLLM_GPU:-0}"]}]}}}
+
   # 学習（Unsloth / PEFT / TRL）。使うGPUは TRAIN_GPUS で指定。
   train:
     profiles: ["train"]
@@ -86,4 +96,10 @@ services:
       - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
     working_dir: /workspace
     network_mode: host
+    # rsi/verify/sandbox.py は bubblewrap で非特権ユーザー名前空間を作る。Docker 既定の
+    # seccomp は unshare(CLONE_NEWUSER) を、docker-default の AppArmor は mount を拒否する
+    # ため両方を外す（コンテナは非 root・追加 capability なしのまま）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     command: ["sleep", "infinity"]
