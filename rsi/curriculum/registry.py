@@ -22,9 +22,11 @@ from __future__ import annotations
 from rsi.curriculum.families.azr import AzrFamily
 from rsi.curriculum.families.base import FamilyBatch, TaskFamily
 from rsi.curriculum.families.bugfix import BugfixFamily
+from rsi.curriculum.families.doc_qa import DocQaFamily
 from rsi.curriculum.families.lean import LeanFamily
 from rsi.curriculum.families.logic_z3 import LogicZ3Family
 from rsi.curriculum.families.math_sympy import MathSympyFamily
+from rsi.curriculum.families.struct_transform import StructTransformFamily
 from rsi.curriculum.families.tool_use import ToolUseFamily
 from rsi.store.schemas import Task
 
@@ -70,6 +72,9 @@ def family_for(task: Task) -> TaskFamily:
 
 def _register_builtin() -> None:
     for family in (AzrFamily(), BugfixFamily(), LogicZ3Family(), MathSympyFamily(), ToolUseFamily(), LeanFamily()):
+        register(family)
+    # domain families (dev instruction 1/2, step 3): their `propose` also takes profile / manifest / skill_quotas
+    for family in (DocQaFamily(), StructTransformFamily()):
         register(family)
 
 

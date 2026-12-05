@@ -423,3 +423,178 @@ def parse_openai_call(tool_call):
     if not isinstance(args, dict):
         return call_id, name, None, "arguments are not a JSON object"
     return call_id, name, args, ""
+
+
+# --- a stateful record store (procedural domain tasks) -------------------------
+#
+# Used by the `struct_transform` family (rsi.curriculum.families.struct_transform): a task fixes the
+# initial state, the tools a solver may call, a required call order and forbidden tools, and the
+# state the store must end in. Separate from `World` / `ToolSim` (whose VERSION the tool_use tasks
+# pin); it never runs model code: calls are JSON data, applied by this class.
+
+STATE_VERSION = "1.0.0"
+STATE_TOOL_NAMES = ("lookup_code", "list_records", "get_record", "validate_record", "put_record", "delete_record",
+                    "commit")
+MAX_RECORD_CHARS = 4_000
+MAX_TABLE_RECORDS = 500
+
+_STATE_SCHEMAS = {
+    "lookup_code": {"table": (str, True), "code": (str, True)},
+    "list_records": {"table": (str, True)},
+    "get_record": {"table": (str, True), "key": (str, True)},
+    "validate_record": {"table": (str, True), "record": (dict, True)},
+    "put_record": {"table": (str, True), "key": (str, True), "record": (dict, True)},
+    "delete_record": {"table": (str, True), "key": (str, True)},
+    "commit": {},
+}
+_STATE_DESCRIPTIONS = {
+    "lookup_code": "Look up the value of a code in a read-only code table.",
+    "list_records": "List the keys of the records stored in a table.",
+    "get_record": "Return the record stored under a key of a table.",
+    "validate_record": "Check a record against the table's required fields; returns valid and the missing fields.",
+    "put_record": "Store a record (a JSON object) under a key of a table, replacing any record stored there.",
+    "delete_record": "Delete the record stored under a key of a table.",
+    "commit": "Commit all changes. After a commit nothing can be written any more.",
+}
+_STATE_ARG_DESCRIPTIONS = {
+    "table": "Table name", "code": "Code to look up", "key": "Record key", "record": "The record, a JSON object",
+}
+_JSON_TYPES = {str: "string", int: "integer", dict: "object"}
+
+
+def _json_copy(value):
+    return json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True))
+
+
+def state_tool_specs(names=STATE_TOOL_NAMES):
+    """OpenAI function specs of the record-store tools in ``names`` (in the order of STATE_TOOL_NAMES)."""
+    out = []
+    for name in STATE_TOOL_NAMES:
+        if name not in names:
+            continue
+        props, required = {}, []
+        for arg, (typ, req) in _STATE_SCHEMAS[name].items():
+            props[arg] = {"type": _JSON_TYPES[typ], "description": _STATE_ARG_DESCRIPTIONS[arg]}
+            if req:
+                required.append(arg)
+        out.append({"type": "function", "function": {
+            "name": name, "description": _STATE_DESCRIPTIONS[name],
+            "parameters": {"type": "object", "properties": props, "required": required,
+                           "additionalProperties": False}}})
+    return out
+
+
+class RecordStore:
+    """Tables of JSON records (mutable), read-only code tables and a commit flag.
+
+    ``initial`` is ``{"tables": {table: {key: record}}, "codes": {table: {code: value}},
+    "required_fields": {table: [field, ...]}}``. ``allowed`` limits the tools that may be called
+    (a call of any other tool is rejected). ``state()`` is the comparable final state: the
+    tables and whether a commit happened.
+    """
+
+    def __init__(self, initial=None, allowed=STATE_TOOL_NAMES):
+        initial = initial or {}
+        self.tables = {str(t): {str(k): _json_copy(r) for k, r in recs.items()}
+                       for t, recs in (initial.get("tables") or {}).items()}
+        self.codes = {str(t): {str(k): v for k, v in recs.items()} for t, recs in (initial.get("codes") or {}).items()}
+        self.required_fields = {str(t): [str(f) for f in fs] for t, fs in (initial.get("required_fields") or {}).items()}
+        self.allowed = tuple(n for n in allowed if n in _STATE_SCHEMAS)
+        self.committed = False
+        self.trace = []      # (name, status) per call, in order
+
+    def state(self):
+        return {"tables": {t: {k: recs[k] for k in sorted(recs)} for t, recs in sorted(self.tables.items())},
+                "committed": self.committed}
+
+    def call(self, name, arguments):
+        result = self._call(name, arguments)
+        self.trace.append((name if isinstance(name, str) else "?", result.status))
+        return result
+
+    def _call(self, name, arguments):
+        if not isinstance(name, str) or name not in _STATE_SCHEMAS or name not in self.allowed:
+            return ToolResult("rejected", error="unknown tool")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return ToolResult("rejected", error="arguments must be an object")
+        schema = _STATE_SCHEMAS[name]
+        for arg in arguments:
+            if arg not in schema:
+                return ToolResult("rejected", error=f"unknown argument for {name}")
+        for arg, (typ, required) in schema.items():
+            if arg not in arguments:
+                if required:
+                    return ToolResult("rejected", error=f"missing argument: {arg}")
+                continue
+            if type(arguments[arg]) is not typ:
+                return ToolResult("rejected", error=f"argument {arg} must be of type {_JSON_TYPES[typ]}")
+            if typ is str and len(arguments[arg]) > MAX_ARG_CHARS:
+                return ToolResult("rejected", error=f"argument {arg} is too long")
+        return getattr(self, "_" + name)(**arguments)
+
+    def _table(self, table):
+        return self.tables.get(table)
+
+    def _lookup_code(self, table, code):
+        if table not in self.codes:
+            return ToolResult("error", error="no such code table")
+        if code not in self.codes[table]:
+            return ToolResult("error", error="no such code")
+        return ToolResult("ok", self.codes[table][code])
+
+    def _list_records(self, table):
+        recs = self._table(table)
+        if recs is None:
+            return ToolResult("error", error="no such table")
+        return ToolResult("ok", sorted(recs)[:MAX_KEYS])
+
+    def _get_record(self, table, key):
+        recs = self._table(table)
+        if recs is None:
+            return ToolResult("error", error="no such table")
+        if key not in recs:
+            return ToolResult("error", error="no such record")
+        return ToolResult("ok", _json_copy(recs[key]))
+
+    def _validate_record(self, table, record):
+        if table not in self.tables:
+            return ToolResult("error", error="no such table")
+        missing = [f for f in self.required_fields.get(table, ()) if record.get(f) in (None, "")]
+        return ToolResult("ok", {"valid": not missing, "missing": missing})
+
+    def _put_record(self, table, key, record):
+        recs = self._table(table)
+        if recs is None:
+            return ToolResult("error", error="no such table")
+        if self.committed:
+            return ToolResult("error", error="already committed")
+        try:
+            text = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            return ToolResult("rejected", error="the record is not JSON")
+        if len(text) > MAX_RECORD_CHARS:
+            return ToolResult("error", error="the record is too large")
+        if key not in recs and len(recs) >= MAX_TABLE_RECORDS:
+            return ToolResult("error", error="the table is full")
+        created = key not in recs
+        recs[key] = json.loads(text)
+        return ToolResult("ok", {"key": key, "created": created})
+
+    def _delete_record(self, table, key):
+        recs = self._table(table)
+        if recs is None:
+            return ToolResult("error", error="no such table")
+        if self.committed:
+            return ToolResult("error", error="already committed")
+        if key not in recs:
+            return ToolResult("error", error="no such record")
+        del recs[key]
+        return ToolResult("ok", {"key": key, "deleted": True})
+
+    def _commit(self):
+        if self.committed:
+            return ToolResult("error", error="already committed")
+        self.committed = True
+        return ToolResult("ok", {"committed": True})

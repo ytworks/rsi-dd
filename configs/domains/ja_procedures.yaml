@@ -1,0 +1,63 @@
+# 領域プロファイルの例 1/2：日本語の手順照会（知識型）。読み込みと検査は rsi/domain/profile.py、手引きは docs/DOMAINS.md。
+# データ（ja_procedures/data/）はすべて合成。架空の会社の架空の手続きで、実在の組織・規程とは関係ない。
+id: ja_procedures
+version: 1
+title: 日本語の手順照会
+purpose: >-
+  版管理された社内手続き文書だけを根拠に、手順・期限・必要書類についての照会に答える。
+  回答には出典の文書ID・版・根拠箇所（文書からの引用）を添え、根拠が文書にないときは回答を保留する。
+out_of_scope:
+  - 文書に書かれていない手続きを推測や一般論で案内すること
+  - 個別案件の可否や法的な判断
+  - 旧版の手順を現行の手順として案内すること
+language: ja
+io:
+  input: text
+  output: text
+  answer_contract: >-
+    最終行を「回答: <値> | 出典: <文書ID> 第<版>版 | 根拠: 「<文書からの引用>」」とする。
+    根拠が文書にないときは最終行を「回答: 保留」とする。
+  abstain: 保留
+skills:
+  - {id: lookup_step, description: 手順の何番目に何をするかを答える, important: true, min_eval_items: 50, min_train_items: 20}
+  - {id: deadline, description: 期限や日数を答える, important: true, min_eval_items: 50, min_train_items: 20}
+  - {id: required_docs, description: 必要な書類や入力項目を答える, min_eval_items: 30, min_train_items: 10}
+  - {id: version_diff, description: 改版で変わった点を、どの版の記述かを区別して答える, min_eval_items: 20, min_train_items: 10}
+  - {id: abstain, description: 文書に根拠がない照会には保留で答える, important: true, min_eval_items: 30, min_train_items: 10}
+sources:
+  - id: manual
+    kind: document
+    path: data/manual.jsonl
+    version: "2026-11"
+    license: 合成データ（学習・評価とも可）
+    trainable: true
+    roles: [train, steer, train_dev, meta_dev, gate, sealed]
+    group_by: [doc_id]          # 同じ文書の改版は同じ分割に入る
+    time_field: published_at
+    purpose: 手続き文書（改版・表記ゆれ・写しを含む）。出題の資料、および評価用の未見文書
+  - id: faq_eval
+    kind: benchmark
+    path: data/faq_eval.jsonl
+    version: "2026-11"
+    license: 合成データ（評価専用）
+    trainable: false
+    roles: [gate, sealed]
+    group_by: [doc_id]          # 照会は根拠の文書と同じ分割に入る（その文書は学習に使われない）
+    canary: RSI-CANARY-ja_procedures-7f3a9c2e
+    purpose: 運用者が書いた照会と正解（出典・版・根拠）。昇格判定と節目の報告だけに使う
+splits:
+  train: 0.45
+  steer: 0.05
+  train_dev: 0.10
+  meta_dev: 0.05
+  gate: 0.20
+  sealed: 0.15
+  time_cutoff: "2026-10-01"     # これより後に公開された文書は gate / sealed にだけ入る
+tools: []
+families: {doc_qa: 1.0}
+scorer: doc_grounded
+required:
+  primary_metric: solve_rate
+  min_clusters: 20
+retain:
+  - {suite: procedural_gate, margin_pp: 2.0}

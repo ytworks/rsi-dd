@@ -30,14 +30,15 @@ def azr_proposal(program=RUNLEN, calls=CALLS, description="Run-length encodes a 
     return f"### Program\n```python\n{program}```\n### Inputs\n" + "\n".join(calls) + f"\n### Description\n{description}\n"
 
 
-def test_registry_holds_the_six_families_with_distinct_kinds():
-    assert set(registry.FAMILIES) == {"azr", "bugfix", "logic_z3", "math_sympy", "tool_use", "lean"}
+def test_registry_holds_the_eight_families_with_distinct_kinds():
+    assert set(registry.FAMILIES) == {"azr", "bugfix", "logic_z3", "math_sympy", "tool_use", "lean",
+                                      "doc_qa", "struct_transform"}  # the last two serve domain profiles
     kinds = [k for f in registry.FAMILIES.values() for k in f.kinds]
-    assert len(kinds) == len(set(kinds)) == 9
+    assert len(kinds) == len(set(kinds)) == 11
     assert registry.get("azr").kinds == azr_tasks.KINDS and registry.get("azr").domain == "code"
     assert {f.name: f.domain for f in registry.FAMILIES.values()} == {
         "azr": "code", "bugfix": "bugfix", "logic_z3": "logic", "math_sympy": "math", "tool_use": "tool_use",
-        "lean": "lean"}
+        "lean": "lean", "doc_qa": "doc_qa", "struct_transform": "struct_transform"}
     for name, fam in registry.FAMILIES.items():
         assert fam.name == name and isinstance(fam, registry.TaskFamily)
         for kind in fam.kinds:
@@ -51,17 +52,25 @@ def test_registry_holds_the_six_families_with_distinct_kinds():
                                  proposer_ckpt="c", seed=0))
 
 
+DOMAIN_FAMILIES = ("doc_qa", "struct_transform")
+
+
 def test_every_family_has_the_agreed_signatures():
     def params(fn):
         return [(p.name, p.kind.name, None if p.default is inspect.Parameter.empty else p.default)
                 for p in inspect.signature(fn).parameters.values()]
 
+    common = [
+        ("client", "POSITIONAL_OR_KEYWORD", None), ("n_calls", "POSITIONAL_OR_KEYWORD", None),
+        ("gen", "KEYWORD_ONLY", None), ("ckpt", "KEYWORD_ONLY", None), ("seed", "KEYWORD_ONLY", None),
+        ("difficulty", "KEYWORD_ONLY", None), ("state_dir", "KEYWORD_ONLY", None),
+        ("inference", "KEYWORD_ONLY", None), ("capability_hint", "KEYWORD_ONLY", "")]
+    # the domain families take the profile, its data manifest, the materials and ANALYZE's skill quotas
+    domain_extra = [("profile", "KEYWORD_ONLY", None), ("manifest", "KEYWORD_ONLY", None),
+                    ("materials", "KEYWORD_ONLY", None), ("skill_quotas", "KEYWORD_ONLY", None)]
     for fam in registry.FAMILIES.values():
-        assert params(fam.propose) == [
-            ("client", "POSITIONAL_OR_KEYWORD", None), ("n_calls", "POSITIONAL_OR_KEYWORD", None),
-            ("gen", "KEYWORD_ONLY", None), ("ckpt", "KEYWORD_ONLY", None), ("seed", "KEYWORD_ONLY", None),
-            ("difficulty", "KEYWORD_ONLY", None), ("state_dir", "KEYWORD_ONLY", None),
-            ("inference", "KEYWORD_ONLY", None), ("capability_hint", "KEYWORD_ONLY", "")], fam.name
+        want = common + (domain_extra if fam.name in DOMAIN_FAMILIES else [])
+        assert params(fam.propose)[:len(want)] == want and len(params(fam.propose)) == len(want), fam.name
         assert params(fam.attempt) == [
             ("client", "POSITIONAL_OR_KEYWORD", None), ("task", "POSITIONAL_OR_KEYWORD", None),
             ("config", "KEYWORD_ONLY", None), ("seed", "KEYWORD_ONLY", None), ("ckpt", "KEYWORD_ONLY", None),
@@ -73,9 +82,11 @@ def test_every_family_has_the_agreed_signatures():
         assert [p[0] for p in params(fam.feedback)] == ["verdict"]
         assert inspect.iscoroutinefunction(fam.propose) and inspect.iscoroutinefunction(fam.attempt)
         assert not inspect.iscoroutinefunction(fam.verify)
-    # only the tool family extends verify, with an optional trace
-    assert [p[0] for p in params(registry.get("tool_use").verify)[3:]] == ["tool_calls"]
-    assert all(len(params(f.verify)) == 3 for n, f in registry.FAMILIES.items() if n != "tool_use")
+    # only the families that run tools extend verify, with an optional trace
+    for name in ("tool_use", "struct_transform"):
+        assert [p[0] for p in params(registry.get(name).verify)[3:]] == ["tool_calls"], name
+    assert all(len(params(f.verify)) == 3 for n, f in registry.FAMILIES.items()
+               if n not in ("tool_use", "struct_transform"))
 
 
 def test_register_refuses_name_and_kind_collisions():
