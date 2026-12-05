@@ -872,6 +872,8 @@ EVAL は、評価するチェックポイントごとに gate の全問を全 se
 
 ### 11.2 そのほか
 
+- `... cannot be used here (... was built by an older version (unkeyed, without character n-grams) ...)` で PROPOSE や SELECT が止まる：ベンチマークの近似重複索引が古い形式。dev コンテナで `python scripts/fetch_benchmarks.py --reindex` を一度実行すると、取得済みのデータから索引を作り直し、保存済みの自分のベンチマークの索引とカナリアのハッシュも封じ直す（ダウンロードはしない）。学習側のフィルタは古い形式の索引では何も通さない。
+
 | 症状・メッセージ | 対処 |
 |---|---|
 | vLLM の起動に時間がかかる | 正常。アダプタ対応を有効にした既定構成で約7分半（重みのロード自体は数秒、残りは自動調整とグラフ構築）。調整結果は `<データ置き場>/cache/vllm` に残す |

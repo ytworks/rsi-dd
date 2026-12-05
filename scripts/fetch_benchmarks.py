@@ -3,6 +3,12 @@
     python scripts/fetch_benchmarks.py                      # everything
     python scripts/fetch_benchmarks.py --only arc_agi_2,aime_2024 --no-prepare
     python scripts/fetch_benchmarks.py --verify             # re-check sha256 of what is on disk
+    python scripts/fetch_benchmarks.py --reindex            # rebuild the hashed indexes only (no download)
+
+`--reindex` rebuilds, from the data already on disk, the keyed near-duplicate index of the bundled
+benchmarks (`near_public.idx`) and re-seals every installed user benchmark's index and canary hashes
+(`user/<name>` -> `user_index/<name>.idx/.json`, roles and data unchanged). Needed once after an index
+format change: the training-side filter refuses an index of an older format rather than pass anything.
 
 Run it in the dev container (it needs the network, and the sandbox for the
 EvalPlus reference outputs). Data goes to ``$RSI_DATA_ROOT/bench/<name>/``;
@@ -29,7 +35,10 @@ def main() -> int:
     ap.add_argument("--no-prepare", action="store_true", help="skip index / reference-output building")
     ap.add_argument("--verify", action="store_true", help="only verify sha256 of the fetched files")
     ap.add_argument("--workers", type=int, default=8, help="sandbox workers for the EvalPlus reference outputs")
+    ap.add_argument("--reindex", action="store_true", help="only rebuild the hashed indexes from what is on disk")
     a = ap.parse_args()
+    if a.reindex:
+        return reindex(bench_root(a.root))
 
     names = a.only.split(",") if a.only else list(fetch.SOURCES)
     unknown = [n for n in names if n not in fetch.SOURCES]
@@ -53,6 +62,25 @@ def main() -> int:
         for n, m in top["benchmarks"].items()
     }
     print(json.dumps(summary, indent=1))
+    return 0
+
+
+def reindex(root: str) -> int:
+    import os
+
+    from rsi.eval.benchmarks import dedup, plugins
+
+    index, counts = dedup.build_public_index(root)
+    index.save(os.path.join(root, dedup.INDEX_FILE))
+    out = {"near_public": counts, "user": {}}
+    for name in plugins.list_installed(root):
+        man = plugins.read_manifest(name, root) or {}
+        spec = plugins.installed_spec(name, root)
+        data = os.path.join(plugins.user_dir(name, root), plugins.DATA_FILE)
+        new = plugins.install(spec, data, root, update=True, private=bool(man.get("private")),
+                              source=(man.get("source") or {}).get("spec"))
+        out["user"][name] = new["near_index"]
+    print(json.dumps(out, indent=1))
     return 0
 
 
