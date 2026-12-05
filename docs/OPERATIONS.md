@@ -219,7 +219,7 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 
 | 表示 | 原因 | 対処 |
 |---|---|---|
-| `generation N was started with different inputs: code version … -> …` | 世代の途中でリポジトリのコミットが進んだ | 長い実行は最初から `RSI_CODE_VERSION=<固定ラベル>` を付ける（`shake.sh`・`g0a.sh` はそうしている）。起きた後なら、`manifest.json` の `code_version` の値を `RSI_CODE_VERSION` に指定して同じコマンドを実行 |
+| `generation N was started with different inputs: code version … -> …` | 世代の途中でリポジトリのコミットが進んだ | 長い実行は最初から `RSI_CODE_VERSION=<固定ラベル>` を付ける（`shake.sh`・`g0a.sh` はそうしている）。起きた後なら、コードを戻すか、変更を承知で `--allow-drift` を付けて同じコマンドを実行 |
 | `… track / base model / inference / gate / promotion settings changed` | 世代の途中で結果に影響する設定を変えた（`roles`、`track_b`、`benchmarks` 系、`diagnostic`、`tool_use` も含む） | 引数を元に戻す |
 | `… strategy file changed` | 世代の途中で戦略を変えた | 引数を元に戻す。変えるのはその世代を終えてから |
 | `… not started: generation budget exceeded …` | 予算切れ | 予算を上げて再実行（§10）。予算の変更はドリフトにならない |
@@ -228,7 +228,7 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 | `X is not allowed in this container` | ステージを担当外のコンテナで実行した | `rsi run` を直接呼ばず `scripts/run_generation.sh` を使う |
 | 終了コード 75 | ステージが別のコンテナでの続きを要求した | `run_generation.sh` 経由なら自動で処理される |
 
-`rsi run` には `--allow-drift`（完了済みステージをそのまま残して続行）があるが、`run_generation.sh` からは渡せない（`scripts/eval_isolation.sh run` は渡せる）。
+コードを直してから同じ世代を続けるときは `--allow-drift` を付ける（`run_generation.sh`・`scripts/eval_isolation.sh run` とも。完了済みステージはその記録のまま残り、以降のステージは新しいコードで走る。`manifest.json` の `code_version` は開始時の値のままなので、どのコミットで続けたかは実行ログに残す）。
 系譜ループが attention で止まったら、`$RSI status --gen N` で理由を見て原因を直し、`scripts/run_lineage.sh … --retry` で再開する。
 
 ## 6. ロールバック
