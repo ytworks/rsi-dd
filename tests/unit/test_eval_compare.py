@@ -772,3 +772,17 @@ def test_a_generation_of_an_isolated_run_is_compared_in_the_box(tmp_path, monkey
     assert "evalbox python -m rsi.eval.compare box --request /data/pipeline/R1/evalbox/requests/compare_gen_0000.json" \
         in dry[1]
     assert "python -m rsi.eval.compare fetch --request /data/pipeline/R1/evalbox/requests/compare_gen_0000.json" in dry[2]
+
+
+async def test_the_revision_suites_first_answers_are_the_standard_suites():
+    """Dev instruction 2/2 item 2: a revision episode's first turn is the standard request; it is answered once."""
+    tasks = holdout(4)
+    inner = Solver(lambda call: "Answer: 0")
+    shared = cmp.SharedResponses(inner)
+    std = await cmp.evaluate_suite(shared, "standard", tasks, STD, [1, 2], "ck")
+    rev = await cmp.evaluate_suite(shared, "revision", tasks, STD, [1, 2], "ck", max_turns=2)
+    first = [c for c in inner.calls if "/revision" not in c["task_id"]]
+    assert len(first) == len(tasks) * 2  # the standard requests only: the revision first turns were reused
+    assert shared.usage()["shared_responses"] == len(tasks) * 2
+    assert all(r.n_api_calls == 2 for r in rev if not r.correct) and any(r.correct for r in std)
+    assert [r.correct for r in rev if r.n_api_calls == 1] == [r.correct for r in std if r.correct]

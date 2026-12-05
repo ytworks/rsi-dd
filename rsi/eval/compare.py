@@ -440,6 +440,57 @@ def load_results(path: Path) -> list[ItemResult]:
 SPEND_LOG = "spend.jsonl"  # what every evaluated chunk cost (rsi.orchestrator.ledger reads it)
 
 
+class SharedResponses:
+    """A model client that answers a request it already answered under the same conditions - the same item,
+    prompt, inference config, seed, role and level, a first turn without earlier messages or tools - from
+    memory instead of asking again (dev instruction 2/2 item 2). In a common evaluation the revision items
+    are a subset of the standard items and a revision episode's first turn is exactly the standard request,
+    so its first answers are the standard suite's. Physical requests come from the inner client's `usage`;
+    `shared_responses` counts the answers reused (an episode's `n_api_calls` still counts them: the calls
+    the model needed). Only within one evaluation pass of one model: nothing is reused across models,
+    conditions or after an update."""
+
+    def __init__(self, inner: Any):
+        self.inner = inner
+        self._memo: dict[tuple, Any] = {}
+        self.shared = 0
+
+    @staticmethod
+    def _key(kw: Mapping[str, Any]) -> tuple | None:
+        if kw.get("messages") or kw.get("tools"):
+            return None
+        cfg = kw["config"]
+        return (kw["task_id"], kw["prompt"], json.dumps(cfg.model_dump(mode="json"), sort_keys=True), kw["seed"],
+                str(kw.get("role")), kw.get("level", 0), kw.get("ckpt", ""))
+
+    async def complete(self, **kw: Any) -> Any:
+        key = self._key(kw)
+        if key is not None and key in self._memo:
+            self.shared += 1
+            return self._memo[key]
+        att = await self.inner.complete(**kw)
+        if key is not None:
+            self._memo[key] = att
+        return att
+
+    async def complete_full(self, **kw: Any) -> Any:
+        """Passed through (a tool episode's turns carry tools and earlier messages: never reused)."""
+        from rsi.serve.client import Completion
+
+        full = getattr(self.inner, "complete_full", None)
+        if full is None:
+            return Completion(attempt=await self.complete(**kw))
+        return await full(**kw)
+
+    def usage(self) -> dict[str, Any]:
+        f = getattr(self.inner, "usage", None)
+        return {**(dict(f()) if callable(f) else {}), "shared_responses": self.shared}
+
+    async def aclose(self) -> None:
+        if (close := getattr(self.inner, "aclose", None)) is not None:
+            await close()
+
+
 def _usage(client: Any) -> dict | None:
     f = getattr(client, "usage", None)
     return dict(f()) if callable(f) else None
@@ -453,7 +504,8 @@ def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | No
         return
     line = {"ts": time.time(), "suite": suite, "model": m.name, "chunk": k, "kept": kept,
             **{key: after[key] - before[key] for key in ("gpu_s", "gpu_s_failed", "wait_s", "n_requests", "n_failed",
-                                                          "n_tries") if key in after and key in before}}
+                                                          "n_tries", "shared_responses")
+               if key in after and key in before}}
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / SPEND_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(line) + "\n")
@@ -461,7 +513,8 @@ def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | No
 
 def spend_totals(out_dir: Path) -> dict:
     """The sums of `SPEND_LOG` (what an evaluation directory's requests cost, chunks not kept included)."""
-    tot = {"gpu_s": 0.0, "gpu_s_discarded": 0.0, "n_chunks": 0, "n_chunks_discarded": 0, "n_requests": 0}
+    tot = {"gpu_s": 0.0, "gpu_s_discarded": 0.0, "n_chunks": 0, "n_chunks_discarded": 0, "n_requests": 0,
+           "shared_responses": 0}
     p = out_dir / SPEND_LOG
     for line in p.read_text(encoding="utf-8").splitlines() if p.is_file() else ():
         with contextlib.suppress(ValueError, KeyError):
@@ -469,6 +522,7 @@ def spend_totals(out_dir: Path) -> dict:
             tot["gpu_s"] += float(x["gpu_s"])
             tot["n_chunks"] += 1
             tot["n_requests"] += int(x.get("n_requests") or 0)
+            tot["shared_responses"] += int(x.get("shared_responses") or 0)
             if not x.get("kept", True):
                 tot["gpu_s_discarded"] += float(x["gpu_s"])
                 tot["n_chunks_discarded"] += 1
@@ -514,7 +568,8 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
             _record_spend(out_dir, suite, m, k, before, client, kept)
 
     async def run(group: list[Model]) -> None:
-        clients = {m.name: client_factory(m.name) for m in group}
+        # the revision suite's first turns are the standard suite's requests: answered once (`SharedResponses`)
+        clients = {m.name: SharedResponses(client_factory(m.name)) for m in group}
         try:
             for suite, chunks in chunked.items():
                 for k, chunk in enumerate(chunks):
