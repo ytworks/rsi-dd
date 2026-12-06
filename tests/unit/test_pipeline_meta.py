@@ -614,6 +614,9 @@ def test_branch_makes_a_sub_run_with_roles_strategy_and_budget(tmp_path, capsys)
         rand = pm.resolve_strategy(env.rt, "random:3", env.strategy)
         assert spec.curriculum.n_tasks == 2 * rand.curriculum.n_tasks and pm.strategy_of(rand) != pm.strategy_of(env.strategy)
         assert pm.resolve_strategy(env.rt, "config", env.strategy) is env.strategy
+        small = env.strategy.model_copy(update={"curriculum": env.strategy.curriculum.model_copy(update={"n_tasks": 8})})
+        with pytest.raises(ValueError, match="random:3: a random-search strategy .* outside the strategy space"):
+            pm.resolve_strategy(env.rt, "random:3", small)  # found on the real host: Level 2 on a tiny lineage
         assert pm.main([*args, "adapter"]) == 0 and capsys.readouterr().out.strip() == "base"
         assert pm.main([*args, "branch", "--to-run", "x", "--current", "gen:9"]) == 1
         assert "never started" in capsys.readouterr().err

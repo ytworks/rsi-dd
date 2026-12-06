@@ -752,7 +752,12 @@ def resolve_strategy(rt: Runtime, spec: str, default: StrategySpec) -> StrategyS
     if kind == "gen" and arg.isdigit():
         return rt.strategies.get(next_strategy_id(rt, int(arg)))
     if kind == "random" and arg.lstrip("-").isdigit():
-        return spec_with(default, SPACE.sample(random.Random(derive_seed("random-strategy", int(arg)))))
+        try:
+            return spec_with(default, SPACE.sample(random.Random(derive_seed("random-strategy", int(arg)))))
+        except SchemaError as e:
+            raise ValueError(f"{spec}: a random-search strategy is drawn on top of the run's initial strategy, which is "
+                             f"outside the strategy space ({e}); give the run a strategy inside it "
+                             "(rsi.meta.strategy_schema: e.g. at least 250 proposal calls)") from None
     if kind == "file" and arg:
         return load_strategy(arg)
     raise ValueError(f"unknown strategy {spec!r}; use config, gen:G, random:SEED or file:PATH")
