@@ -1,0 +1,66 @@
+id: E4
+title: Training the reviser (SD-Zero, two phases)
+phase: 3
+hypothesis: Training the revision role first (Revision-SD), then distilling on-policy, beats OPSD alone.
+control: E3 - OPSD without the revision phase.
+independent_variables:
+  - {name: what is trained, values: [opsd, srt, srt_then_opsd], key: strategy.train.params.loss}
+  # null: the teacher stays the adapter the generation started from (the control); otherwise the OPSD
+  # teacher becomes the student as it is every this many optimiser updates (rsi/pipeline/train.py)
+  - {name: optimiser updates between teacher syncs, values: [null, 100, 200, 400], key: strategy.train.params.teacher_sync_steps}
+metrics: [paired gate difference against E3, self-correction success rate of the teacher ladder level 3]
+budget_gpu_hours: 200
+seeds: 3
+success: The lower bound of the difference to E3 is above 0 and the self-correction rate rises.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+# formal: the conclusion is the arms' paired difference on the common evaluation, an independent
+# evaluation (PLAN §4.9) - so every arm's gate and the common evaluation run in the eval box, on
+# evaluation replicas of their own (RSI_EVAL_REPLICA_URLS); `rsi experiment E4` refuses to start
+# otherwise. A smoke run of an arm goes through scripts/run_generation.sh directly.
+formal: true
+# Every arm with on-policy rounds makes the same number of optimiser updates (8 rounds x 100) with the
+# same rollout refresh (every 100 updates) and no early stop (patience 8 = the rounds), so the sync arms
+# differ in the teacher sync interval only, not in updates or rollouts. The probe still picks the best
+# round's adapter. srt has no rounds; it trains its sft phase as in E3.
+overrides:
+  - eval.isolation.enabled=true   # every arm (formal)
+  - strategy.train.params.steps_per_round=100
+  - strategy.train.params.rounds=8
+  - strategy.stop.params.patience=8
+arms:
+  opsd:
+    control: true
+    description: E3's OPSD - the teacher is the adapter the generation started from throughout.
+    overrides: [strategy.train.params.loss=opsd]
+  srt:
+    description: SD-Zero phase 1 alone - generation and revision examples from the student's failed answers, the verifier's feedback and the verified solution.
+    overrides: [strategy.train.params.loss=srt]
+  two-phase:
+    description: Phase 1 (srt), then the OPSD rounds from its result; the rounds' teacher is the adapter the generation started from.
+    overrides: [strategy.train.params.loss=srt_then_opsd]
+  opsd-sync100:
+    description: OPSD whose teacher is replaced by the current student every 100 updates (every round).
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.teacher_sync_steps=100]
+  opsd-sync200:
+    description: The same every 200 updates (every second round).
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.teacher_sync_steps=200]
+  opsd-sync400:
+    description: The same every 400 updates (once, after round 4).
+    overrides: [strategy.train.params.loss=opsd, strategy.train.params.teacher_sync_steps=400]
+  grpo:
+    description: GRPO / DAPO with the same rounds and updates.
+    overrides: [strategy.train.params.loss=grpo]
+# The arms' gates cannot be paired (each gate is drawn from its own candidate's hash). After the last
+# arm, `rsi experiment` runs the common evaluation: every arm's candidate and the base model on one
+# problem set drawn once all candidates are fixed, same inference seeds, inference.standard of the
+# experiment (not of an arm), standard + self-revision + tool-use suites (rsi/eval/compare.py). The
+# self-revision suite measures what the reviser phase is for: API calls until solved.
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
+analysis:
+  - "common evaluation (the last step; scripts/run_experiment.sh E4 --common-eval runs it alone): <data root>/experiments/E4/common_eval/latest.json -> report.json - accuracy, API calls, tokens and time of every arm and the base model on the same items, every arm against opsd and against the base model (lower bounds pooled over training seeds); per-item files <suite>/<run>.jsonl for scripts/experiments/compare_runs.py"
+  - "<data root>/ckpt/pipeline/<run>/adapters/<hash16>/train_record.json: rounds.teacher_sync_steps and, per round, the teacher adapter it trained against"

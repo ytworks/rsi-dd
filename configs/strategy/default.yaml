@@ -1,0 +1,75 @@
+# Initial strategy (pi_0). This is what the MetaController may change; the retry,
+# loop and stop rules of PLAN §5 are constants in rsi/orchestrator/state_machine.py.
+# `params` of each section is passed through to the stage implementation unchanged.
+# All numbers are placeholders until Phase 0.
+
+parent_id: null
+curriculum:
+  n_tasks: 4000
+  difficulty: 0.5
+  fallback_difficulty: 0.3    # used by the single PROPOSE retry when the valid rate is < 20%
+  params: {}
+  # curriculum.params read by the rollout stages (defaults in brackets; see rsi/pipeline/propose.py,
+  # analyze.py and select.py):
+  #   families ({azr: 1})            task family -> weight of the proposal calls (rsi.curriculum.registry)
+  #   n_proposals (n_tasks)          proposal calls per round
+  #   kinds, mix_deduction / mix_abduction / mix_induction   AZR: task kinds and their relative weights
+  #   adaptive_difficulty (true)     per-family difficulty knob carried between generations, moved so that
+  #   pass_rate_low (0.2), pass_rate_high (0.6)   the mean p_S of new tasks stays inside this band
+  #   difficulty_gain (0.5), difficulty_min_step (0.02), difficulty_min_tasks (4)
+  #   pool_max (256), pool_max_tries (3)          the unsolved pool carried into the next TEACH
+  #   proposer_reward_threshold (0.2), lambda_rep (0.5)   which proposals become proposer training examples
+student:
+  n_attempts: 8
+teacher:
+  b_max_tokens: 200000        # B_max per task
+  params: {}
+  # teacher.params (rsi/pipeline/teach.py): start_level (2), max_level (3; 4 = verifier-guided search),
+  #   l2_samples (16) or k_schedule, l3_revisions (3) or max_revisions, search_children (3), search_beam (4),
+  #   search_expansions (6), search_depth (3), search_history (2), adaptive_start (true), cost_min_runs (8),
+  #   retry_pool (true), reasoning_effort, max_tokens, max_parallel (16), task_concurrency (32)
+select:
+  min_experiences: 500        # below this SELECT loops back to PROPOSE (at most twice)
+  params: {}
+  # select.params (rsi/pipeline/select.py): max_similarity (0.9; n-gram overlap above which an example is
+  #   redundant), fraction (1.0), max_examples (none), include_reasoning (true), max_retain (512)
+  #   include_tool_traces (true)     an answer reached through tool calls becomes one example of the whole
+  #                                  episode (offered tools, every model turn, tool results; loss on the model
+  #                                  turns only), for every loss; false leaves such answers out (counted)
+  #   target (shortest)              shortest: the shortest answer that passed verification twice;
+  #                                  any: a random verified answer of the task (seeded by the stage seed and the
+  #                                  task id), verified a second time in SELECT unless it is the shortest
+train:
+  learning_rate: 1.0e-4
+  params: {}
+  # train.params (rsi/pipeline/train.py; defaults in brackets):
+  #   loss (sft)                     sft | opsd | sft_then_opsd | srt | grpo
+  #   rank or lora_rank (16)         LoRA rank of a new adapter (a continued adapter keeps its rank)
+  #   epochs, max_steps, batch_size, grad_accum, max_batch_tokens, max_seq_len, warmup_steps, schedule,
+  #   weight_decay, max_grad_norm, gc_keep_layers, base, alpha     arguments of train_sft (sft / srt phase)
+  #   rounds (3), steps_per_round (200), top_k (256)               the on-policy rounds of opsd / grpo
+  #   teacher_sync_steps (none)      opsd rounds: the teacher becomes the current student every this many
+  #                                  updates (a multiple of steps_per_round); none: the generation's start adapter
+  #   rollouts_per_task (opsd 1, grpo 4), lambda_len (0.1), privileged_reasoning (false), teacher_cache (false)
+  #   opsd: {...}, grpo: {...}       further arguments of train_opsd / train_grpo for the rounds
+  #   probe_items_per_template (2), probe_seeds (1)                the dev-split probe between rounds
+  #   train_proposer (false)         also train on SELECT's proposer_examples.jsonl
+  #   srt_failures_per_task (1), est_gpu_s
+  # select.params read by TRAIN: gradient_mode (none | lora | last4_layers | random_projection), fraction,
+  #   max_examples, w_align, w_novelty, w_brevity, w_redundancy, w_harm, sketch_dim, fallback_modes,
+  #   reference_max (64), retain_max (32)
+stop:
+  params: {}
+  # stop.params: patience (2)  on-policy rounds without a better dev-probe score before TRAIN stops
+meta:                         # how META searches from this strategy (PLAN §4.8); not searchable itself
+  enabled: false              # false: META carries the strategy forward. true: the stage plans strategy trials,
+                              # scripts/run_meta_trials.sh runs them on the host, the stage then decides
+  k: 4                        # candidates asked from the current model
+  budget_fraction: 0.10       # of the generation budget for all trials together (at most 0.10), split evenly
+                              # between the incumbent, the model's candidates and one random-search strategy
+  alpha: 0.05                 # one-sided level of the adoption test (bootstrap lower bound above 0)
+  max_queries: 16             # meta_dev queries per generation (aggregates only, rounded to 0.5 pp)
+  trial_scale: null           # size of a trial relative to a generation; null: budget_fraction / number of trials
+  dev_items_per_template: 6   # meta_dev tasks per generator template
+  dev_seeds: 1                # inference seeds per meta_dev task
+  use_bandit: false           # bias the random-search baseline with earlier generations' trials

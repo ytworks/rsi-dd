@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi"
+version = "0.0.1"
+description = "Local recursive self-improvement system for Inkling 2 Mini"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2",
+    "pyyaml",
+    "httpx",
+    "huggingface_hub",
+    "sympy",
+    "z3-solver",
+]
+
+[project.scripts]
+rsi = "rsi.cli:main"
+
+[project.optional-dependencies]
+# pytest-xdist: `make test` runs the suite in parallel. jinja2: the tests render the model's real chat
+# template (tests/unit/test_train_data.py); the package itself does not need it.
+dev = ["pytest", "pytest-asyncio", "pytest-xdist", "hypothesis", "ruff", "jinja2"]
+
+[tool.setuptools.packages.find]
+include = ["rsi*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

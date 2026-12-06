@@ -1,0 +1,214 @@
+# RSI 実行環境。すべてのデータは ${RSI_DATA_ROOT}（既定 /mnt/nvme/rsi-dd）に置く。
+# 使い方は Makefile を参照。
+# GPU の割り当ては .env の INFER_GPUS / TRAIN_GPU の1か所で決める（scripts/runs/layout.sh、
+# docs/OPERATIONS.md §1）。推論レプリカは `make serve` で起動すること。make が INFER_GPUS から
+# INFER_GPU_0.. を作って渡す。compose を直接使うとそれが無く、vllm<i> は GPU i になる。
+name: rsi
+
+x-vllm: &vllm
+  # Inkling 2 Mini は vLLM 0.35.0 リリースまで nightly が必要（公式レシピ）。
+  # 再現性のため、Phase 0 で動作確認した digest に固定すること（.env の VLLM_IMAGE）。
+  image: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}
+  profiles: ["serve"]
+  ipc: host
+  # 公式レシピは --privileged を指定している。必要性は未確認のため既定は無効にし、
+  # 起動に失敗する場合のみ .env で VLLM_PRIVILEGED=true にする。
+  privileged: ${VLLM_PRIVILEGED:-false}
+  environment:
+    HF_HOME: /hf
+    HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+    # 起動中のサーバーに /v1/load_lora_adapter でアダプタを載せ替えられるようにする。
+    # 認証のない管理APIなので、ポートは必ず 127.0.0.1 にだけ公開すること。
+    VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+  volumes:
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+    # FlashInfer の自動調整結果などを残し、2回目以降の起動を速くする
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/cache/vllm:/root/.cache
+    # 学習済みアダプタ（vLLM 用に変換済みのもの）を読み取り専用で見せる
+    - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt:/ckpt:ro
+  command:
+    - ${RSI_MODEL:-thinkingmachines/Inkling-2-Mini}
+    - --tensor-parallel-size=1
+    - --reasoning-parser=inkling
+    - --tool-call-parser=inkling
+    - --enable-auto-tool-choice
+    - --seed=0
+    # 世代はベース重みの上の LoRA アダプタで表す。候補・親・最良祖先を同時に評価できるよう4枠。
+    - --enable-lora
+    - --max-lora-rank=64
+    - --max-loras=4
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+    interval: 20s
+    timeout: 5s
+    retries: 60
+    start_period: 300s
+
+x-gpu: &gpu
+  driver: nvidia
+  capabilities: [gpu]
+
+services:
+  # GPU 1枚に TP1 のレプリカを1つ（レシピが TP1 を推奨）。vllm<i> はポート 800<i> で、GPU は
+  # INFER_GPUS の i 番目（make が INFER_GPU_<i> として渡す）。既定の4枚構成（INFER_GPUS=0,1,2）では
+  # vllm0〜2 だけを起動し、vllm3 は使わない（GPU 3 は学習用）。
+  vllm0:
+    <<: *vllm
+    ports: ["127.0.0.1:8000:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_0:-0}"]}]}}}
+  vllm1:
+    <<: *vllm
+    ports: ["127.0.0.1:8001:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_1:-1}"]}]}}}
+  vllm2:
+    <<: *vllm
+    ports: ["127.0.0.1:8002:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_2:-2}"]}]}}}
+  vllm3:
+    <<: *vllm
+    ports: ["127.0.0.1:8003:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_3:-3}"]}]}}}
+
+  # 任意のチェックポイントを任意のGPUで配信する（候補モデルの評価など）。
+  # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand
+  vllm-adhoc:
+    <<: *vllm
+    # 別プロファイルにして、`--profile serve up` で巻き込まれて起動しないようにする
+    # （`run vllm-adhoc` と明示すれば自動で有効になる）。
+    profiles: ["adhoc"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${VLLM_GPU:-0}"]}]}}}
+
+  # 学習（Unsloth / PEFT / TRL）。GPU は .env の TRAIN_GPU（1枚）。scripts/run_*.sh は TRAIN_GPUS で
+  # 自分の --train-gpu を渡し、それが優先される。
+  train:
+    profiles: ["train"]
+    build: {context: .., dockerfile: docker/Dockerfile.train}
+    image: rsi-train:local
+    ipc: host
+    environment:
+      HF_HOME: /hf
+      RSI_DATA_ROOT: /data
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
+    volumes:
+      - ..:/workspace
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
+    working_dir: /workspace
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRAIN_GPUS:-${TRAIN_GPU:-3}}"]}]}}}
+    # rsi/edit/runner.py はモデルが書いた編集プログラムを bubblewrap のサンドボックスで実行する
+    # （dev と同じ理由で両方を外す。下の dev のコメントを参照）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    command: ["sleep", "infinity"]
+
+  # GPU不要の開発・テスト・モデル取得用。
+  dev:
+    profiles: ["dev"]
+    build: {context: .., dockerfile: docker/Dockerfile.dev}
+    image: rsi-dev:local
+    environment:
+      HF_HOME: /hf
+      RSI_DATA_ROOT: /data
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
+    volumes:
+      - ..:/workspace
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/hf:/hf
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data
+    working_dir: /workspace
+    network_mode: host
+    # PID 1 を tini にして、サンドボックス（bubblewrap）の終了したプロセスを回収させる。
+    # 無いとテスト一式の1回で約1万のゾンビプロセスが残る。
+    init: true
+    # rsi/verify/sandbox.py は bubblewrap で非特権ユーザー名前空間を作る。Docker 既定の
+    # seccomp は unshare(CLONE_NEWUSER) を、docker-default の AppArmor は mount を拒否する
+    # ため両方を外す（コンテナは非 root・追加 capability なしのまま）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    command: ["sleep", "infinity"]
+
+  # 評価専用（docs/PLAN.md §4.9「評価への漏洩対策」、rsi/eval/isolation.py）。dev / train とは別の
+  # uid で動き、gate の問題・項目別結果・sealed データ・評価側の設定の写しを
+  # ${RSI_DATA_ROOT}/evalbox/private（その uid 所有、mode 700）に置く。dev / train は同じ場所を
+  # /data/evalbox として見るが、uid が違うので読めない。データ全体とコードは読み取り専用で見せ、
+  # 書けるのは評価用ホームと、検査済みアダプタの写しを置く ckpt/evalbox（vLLM からは /ckpt/evalbox）だけ。
+  # 2つのディレクトリは scripts/eval_isolation.sh init が作る（先に実行すること）。
+  evalbox:
+    profiles: ["evalbox"]
+    image: rsi-dev:local
+    user: "${RSI_EVAL_UID:-64020}:${RSI_EVAL_GID:-64020}"
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      RSI_DATA_ROOT: /data
+      RSI_EVAL_HOME: /data/evalbox
+      VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2}  # recorded in every adapter's binding.json (rsi.serve.binding)
+      RSI_EVAL_SERVE_DIR: /data/ckpt/evalbox
+      RSI_EVAL_SERVE_PREFIX: /ckpt/evalbox
+    volumes:
+      - ..:/workspace:ro
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}:/data:ro
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/evalbox:/data/evalbox
+      - ${RSI_DATA_ROOT:-/mnt/nvme/rsi-dd}/ckpt/evalbox:/data/ckpt/evalbox
+    working_dir: /workspace
+    network_mode: host
+    # 公開ベンチの採点は候補の出力したコードを bubblewrap で実行する（dev と同じ理由）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    command: ["python", "-m", "rsi.eval.isolation", "status"]
+
+  # Track B（rsi/pipeline/trackb.py、configs/track_b.yaml）: 可変ループの研究用チェックポイントのレプリカ。
+  # vLLM はパス数をサーバー起動時に固定するため（--hf-overrides）、生徒のパス数と教師のパス数で
+  # レプリカを分ける。ポートは 8010〜8011（生徒、既定1パス）と 8012〜8013（教師、既定3パス）。
+  # アダプタの動的ロードの設定（--enable-lora、VLLM_ALLOW_RUNTIME_LORA_UPDATING）は vllm0〜3 と同じ。
+  # 起動・停止は scripts/serve_trackb.sh。GPU はそのスクリプトが TRACKB_S0_GPU などで渡す（既定は
+  # .env の INFER_GPUS を生徒・教師に分けたもの。下の 4〜7 は compose を直接使ったときだけの値）。
+  # 別プロファイルなので `make serve` / `make stop` には巻き込まれない（止めるのは serve_trackb.sh down）。
+  vllm-b-s0:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8010:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_S0_GPU:-4}"]}]}}}
+    command: &varloop-student
+      - ${RSI_VARLOOP_MODEL:-thinkingmachines/TML-d24-varloop-research}
+      - --tensor-parallel-size=1
+      - --reasoning-parser=inkling
+      - --tool-call-parser=inkling
+      - --enable-auto-tool-choice
+      - --seed=0
+      - --enable-lora
+      - --max-lora-rank=64
+      - --max-loras=4
+      - --hf-overrides
+      - '{"text_config": {"loop_num_passes": ${TRACKB_STUDENT_PASSES:-1}, "loop_share_cache": true}}'
+  vllm-b-s1:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8011:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_S1_GPU:-5}"]}]}}}
+    command: *varloop-student
+  vllm-b-t0:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8012:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_T0_GPU:-6}"]}]}}}
+    command: &varloop-teacher
+      - ${RSI_VARLOOP_MODEL:-thinkingmachines/TML-d24-varloop-research}
+      - --tensor-parallel-size=1
+      - --reasoning-parser=inkling
+      - --tool-call-parser=inkling
+      - --enable-auto-tool-choice
+      - --seed=0
+      - --enable-lora
+      - --max-lora-rank=64
+      - --max-loras=4
+      - --hf-overrides
+      - '{"text_config": {"loop_num_passes": ${TRACKB_TEACHER_PASSES:-3}, "loop_share_cache": true}}'
+  vllm-b-t1:
+    <<: *vllm
+    profiles: ["trackb"]
+    ports: ["127.0.0.1:8013:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${TRACKB_T1_GPU:-7}"]}]}}}
+    command: *varloop-teacher
