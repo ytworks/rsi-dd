@@ -952,3 +952,27 @@ def test_stratified_sample_is_fixed_covers_every_length_and_weights_back_to_the_
     assert len(small) == 2 and sum(w_small) == pytest.approx(250)
     with pytest.raises(ValueError):
         D.stratified_sample(sizes, 0, seed=1)
+
+
+def test_on_policy_rollouts_are_cut_to_the_training_length_not_dropped():
+    """A rollout of the usual length (output longer than max_seq_len minus the prompt) keeps the output tokens
+    that fit, on both sides; one whose prompt alone is too long is dropped. Found on the real model: a round of
+    OPSD whose every rollout ran to the output cap had nothing left to train on."""
+    from rsi.train.data import EncodedRollout, fit_rollouts
+
+    out = tuple(range(100, 110))  # 10 output tokens
+    sp, tp = tuple(range(1, 5)), tuple(range(1, 7))  # prompts of 4 and 6 tokens
+    r = EncodedRollout(sp + out[:-1], tp + out[:-1], len(sp), len(tp), out, 1.0, "a")
+    assert len(r) == 15
+    (cut,), n_cut, n_dropped = fit_rollouts([r], 10)
+    assert (n_cut, n_dropped) == (1, 0) and len(cut) <= 10
+    assert cut.output_ids == out[:5] and cut.teacher_ids == tp + out[:4] and cut.student_ids == sp + out[:4]
+    assert list(cut.teacher_pos) == list(range(5, 10)) and list(cut.student_pos) == list(range(3, 8))
+    assert fit_rollouts([r], 15) == ([r], 0, 0) and fit_rollouts([r], None) == ([r], 0, 0)
+    assert fit_rollouts([r], 5) == ([], 0, 1)  # the teacher's prompt alone is 6 tokens
+    # an episode: output tokens at given positions (tool results in between)
+    ep = EncodedRollout(tuple(range(20)), tuple(range(22)), 3, 5, (7, 8, 9, 10), 1.0, "e",
+                        student_positions=(2, 3, 10, 19), teacher_positions=(4, 5, 12, 21))
+    (cut,), n_cut, _ = fit_rollouts([ep], 13)
+    assert n_cut == 1 and cut.output_ids == (7, 8, 9) and cut.teacher_positions == (4, 5, 12)
+    assert len(cut.teacher_ids) == 13 and len(cut.student_ids) == 11

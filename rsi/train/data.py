@@ -78,6 +78,8 @@ OPSD rollout
 """
 from __future__ import annotations
 
+import dataclasses
+
 import json
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -756,6 +758,40 @@ def drop_too_long(items: Sequence[Any], max_seq_len: int | None) -> tuple[list[A
         return list(items), 0
     kept = [x for x in items if len(x) <= max_seq_len]
     return kept, len(items) - len(kept)
+
+
+def fit_rollouts(items: Sequence[EncodedRollout], max_seq_len: int | None
+                 ) -> tuple[list[EncodedRollout], int, int]:
+    """On-policy rollouts (OPSD, loop self-distillation) cut to `max_seq_len`: a rollout whose input is
+    longer keeps the first output tokens that fit, on both sides. The loss compares the student's and the
+    teacher's next-token distributions at the tokens the student wrote, so a cut rollout is a shorter
+    sample of the same thing, not a target that stops mid-answer (as a cut SFT example would be); a long
+    rollout is the typical one (outputs of 6,000+ tokens against a 4,096-token training length), and
+    dropping them left rounds with no rollout at all. A rollout whose prompt alone does not fit is dropped.
+    Returns (kept, n_cut, n_dropped)."""
+    if max_seq_len is None:
+        return list(items), 0, 0
+    kept: list[EncodedRollout] = []
+    n_cut = n_dropped = 0
+    for r in items:
+        if len(r) <= max_seq_len:
+            kept.append(r)
+            continue
+        s_pos, t_pos = list(r.student_pos), list(r.teacher_pos)
+        # the input of a rollout keeping k output tokens ends right after position pos[k - 1]
+        keep = 0
+        while keep < len(s_pos) and max(s_pos[keep], t_pos[keep]) + 1 <= max_seq_len:
+            keep += 1
+        if keep < 1:
+            n_dropped += 1
+            continue
+        end_s, end_t = s_pos[keep - 1] + 1, t_pos[keep - 1] + 1
+        kept.append(dataclasses.replace(
+            r, student_ids=r.student_ids[:end_s], teacher_ids=r.teacher_ids[:end_t], output_ids=r.output_ids[:keep],
+            student_positions=None if r.student_positions is None else r.student_positions[:keep],
+            teacher_positions=None if r.teacher_positions is None else r.teacher_positions[:keep]))
+        n_cut += 1
+    return kept, n_cut, n_dropped
 
 
 # ---------------------------------------------------------------- batching

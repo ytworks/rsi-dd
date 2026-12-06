@@ -59,9 +59,9 @@ from rsi.train.data import (
     PAD_TOKEN_ID,
     EncodedRollout,
     check_against_template,
-    drop_too_long,
     encode_rollout,
     epoch_batches,
+    fit_rollouts,
     load_rollouts,
     make_encoder,
     pad_batch,
@@ -701,7 +701,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
     if not check.ok:
         raise RuntimeError(f"rollout prompts differ from the chat template: {check.mismatches[:3]}")
     encode = make_encoder(tok)
-    encoded, n_dropped = drop_too_long(
+    encoded, n_cut, n_dropped = fit_rollouts(
         [encode_rollout(r, encode, max_output_tokens=max_output_tokens) for r in rollouts], max_seq_len)
     if not encoded:
         raise ValueError("no rollouts left")
@@ -710,7 +710,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         lengths, batch_size, seed=seed, n_batches=steps * grad_accum,
         max_batch_tokens=max_batch_tokens)] if steps else []
     jsd = divergence == "jsd"
-    log(f"OPSD: {len(encoded)} rollouts ({n_dropped} dropped as too long), {len(micro)} micro-batches, "
+    log(f"OPSD: {len(encoded)} rollouts ({n_cut} cut to {max_seq_len} tokens, {n_dropped} dropped), {len(micro)} micro-batches, "
         f"longest input {max(lengths)} tokens, teacher = "
         f"{'frozen adapter' if frozen else 'base (adapter disabled)'}, loss = "
         f"{f'JSD (beta {jsd_beta})' if jsd else 'reverse KL'}")
@@ -758,7 +758,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         "kind": "opsd", "config": config, "seed": seed, **info, **saved, **extra,
         "teacher": "frozen_adapter" if frozen else "base",
         "divergence": divergence, "jsd_beta": jsd_beta if jsd else None,
-        "n_rollouts": len(encoded), "n_dropped_too_long": n_dropped,
+        "n_rollouts": len(encoded), "n_dropped_too_long": n_dropped, "n_cut_to_fit": n_cut,
         "max_len_tokens": max(lengths), "rollout_tokens": sum(r.n_output for r in encoded),
         "template_check": check.n_checked,
         "eval_rollouts": len(diag) if eval_kl else 0, "eval_tokens": sum(r.n_output for r in diag) if eval_kl else 0,

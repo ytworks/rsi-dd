@@ -75,10 +75,10 @@ from rsi.train.data import (
     EncodedRollout,
     Rollout,
     check_against_template,
-    drop_too_long,
     effort_value,
     encode_rollout,
     epoch_batches,
+    fit_rollouts,
     make_encoder,
     pad_batch,
     render_prompt,
@@ -620,8 +620,10 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
     encode = make_encoder(tok)
 
     def encode_all(rollouts: Sequence[Rollout]) -> tuple[list[EncodedRollout], int]:
-        return drop_too_long([encode_rollout(r, encode, max_output_tokens=max_output_tokens)
-                              for r in rollouts], max_seq_len)
+        """Rollouts cut to `max_seq_len` (`fit_rollouts`); the count of those dropped (prompt too long)."""
+        kept, _, n_dropped = fit_rollouts([encode_rollout(r, encode, max_output_tokens=max_output_tokens)
+                                           for r in rollouts], max_seq_len)
+        return kept, n_dropped
 
     def sample(prompts: Sequence[LoopPrompt], seed_: int, use_adapter: bool = True):
         return generate_rollouts(model, tok, prompts, passes=student_passes,
