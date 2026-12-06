@@ -792,16 +792,23 @@ def bench_root_for_box(store: ProtectedStore) -> str | None:
     return str(store.root / "bench") if (store.root / "bench").is_dir() else None
 
 
+# the training side's keyed near-duplicate filter (rsi.eval.benchmarks.dedup): its key is the owner's only
+# (mode 0600) and the box, which never trains, does not use it
+TRAINING_SIDE_ONLY = frozenset({"near_filter.key", "near_public.idx", "user_index"})
+
+
 def import_bench(store: ProtectedStore, src: str | os.PathLike[str], *, skip_unreadable: bool = False) -> int:
-    """Copy the fetched benchmarks into the store (download caches are skipped). Returns the file count.
-    Directories this uid cannot list are never entered; with `skip_unreadable` files it cannot read
-    are left out too (else they raise)."""
+    """Copy the fetched benchmarks into the store (download caches and the training side's keyed filter,
+    `TRAINING_SIDE_ONLY`, are skipped). Returns the file count. Directories this uid cannot list are never
+    entered; with `skip_unreadable` files it cannot read are left out too (else they raise)."""
     n = 0
     for root, dirs, files in os.walk(src):
-        dirs[:] = [d for d in dirs if d != ".cache"]
         rel = os.path.relpath(root, src)
+        dirs[:] = [d for d in dirs if d != ".cache" and not (rel == "." and d in TRAINING_SIDE_ONLY)]
         target = store.dir("bench", *(() if rel == "." else Path(rel).parts))
         for name in files:
+            if rel == "." and name in TRAINING_SIDE_ONLY:
+                continue
             try:
                 shutil.copyfile(os.path.join(root, name), target / name)
             except PermissionError:

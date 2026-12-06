@@ -349,8 +349,12 @@ def test_import_bench_and_probe(store, tmp_path):
     (src / "aime_2025" / "a.jsonl").write_text("{}\n")
     (src / "aime_2025" / ".cache" / "blob").write_text("x")
     (src / "near_public.idx").write_text("idx")
+    (src / "near_filter.key").write_text("k")  # owner-only on a real host: the box could not even read it
+    (src / "user_index").mkdir()
+    (src / "user_index" / "x.idx").write_text("idx")
     assert iso.bench_root_for_box(store) is None
-    assert iso.import_bench(store, src) == 2
+    assert iso.import_bench(store, src) == 1  # the training side's keyed filter stays out of the box
+    assert not any((store.root / "bench" / n).exists() for n in ("near_public.idx", "near_filter.key", "user_index"))
     assert iso.bench_root_for_box(store) == str(store.root / "bench")
     assert (store.root / "bench" / "aime_2025" / "a.jsonl").is_file() and not (store.root / "bench" / "aime_2025"
                                                                                / ".cache").exists()
