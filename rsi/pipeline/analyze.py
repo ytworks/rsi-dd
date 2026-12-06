@@ -289,11 +289,31 @@ def build_profile(rt: Runtime, gen: int, prev_gen: int | None, strategy: Strateg
         profile["state"] = next_state(rt, gen, strategy, rec, prev_gen)
         dom = rt.domain()
         if dom is not None:
+            check_evaluable(rt, dom[1])
             check_evidence(rt, dom[1], profile)
             skills = domain_skill_table(rt, dom[0], rec, prev_gen)
             profile["domain_skills"] = skills
             profile["skill_quotas"] = skill_quotas(dom[0], skills, strategy)
     return profile
+
+
+def check_evaluable(rt: Runtime, manifest: Any) -> None:
+    """Before anything of a generation is spent: without the eval box, EVAL reads the target domain's
+    evaluation package from the local copy of the run's data version (`rsi domain import ID --local`). When
+    that data version was imported into the box only, there is none here and the gate would run without its
+    designated target; the generation does not start and says what to do."""
+    from rsi.domain import bench
+    from rsi.pipeline.evaluate import isolation_enabled
+
+    if isolation_enabled(rt.config):
+        return
+    d = Path(bench.local_package_dir(rt.config.domain_root(), manifest.profile_id, manifest.data_version))
+    if not (d / "domain.json").is_file():
+        raise StageFailure(
+            f"domain {manifest.profile_id} (data {manifest.data_version}): its evaluation package is not here ({d}), "
+            "so EVAL could not judge the target. It was imported into the eval box: evaluate there "
+            f"(eval.isolation.enabled: true), or import a local copy as well (`rsi domain import {manifest.profile_id} "
+            "--local`; the same data gives the same data version)")
 
 
 def check_evidence(rt: Runtime, manifest: Any, profile: dict) -> None:

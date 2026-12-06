@@ -221,6 +221,24 @@ def test_a_gate_below_the_required_evidence_stops_the_generation_before_anything
     assert env.pool.calls == []
 
 
+def test_a_domain_whose_evaluation_package_is_only_in_the_box_stops_a_run_that_evaluates_outside(env):
+    """Found on the real host: after an import into the box, a run without the box ran its gate without the
+    designated target and PROMOTE failed at the end. It now stops before anything is spent."""
+    import shutil
+
+    from rsi.domain import bench as dbench
+
+    d = dbench.local_package_dir(env.config.domain_root(), env.profile.id, env.manifest.data_version)
+    shutil.rmtree(d)
+    with pytest.raises(StageFailure, match="its evaluation package is not here.*--local"):
+        env.analyze(gen=0)
+    boxed = env.config.model_copy(update={"eval": env.config.eval.model_copy(update={
+        "isolation": env.config.eval.isolation.model_copy(update={"enabled": True})})})
+    env.rt.config = boxed  # the box evaluates from its own copy: nothing to check here
+    assert env.analyze(gen=0).profile_ref
+    assert env.pool.calls == []
+
+
 def test_analyze_reads_the_previous_generation_per_skill(env):
     env.propose(gen=0)
     tasks = [t for t in env.rt.registry.iter_records(Task, 0)]

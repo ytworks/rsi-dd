@@ -352,6 +352,11 @@ def test_the_evaluation_package_goes_into_the_box_through_a_pipe(tmp_path, store
     m = data.import_domain(profile, tmp_path / "data", eval_sink=data.TarEvalSink(pipe))
     assert m.data["eval_package"]["location"] == "box"
     assert not (tmp_path / "data" / data.LOCAL_EVAL_DIR).exists()  # nothing of it on disk outside the box
+    # where the package went is not part of the data: a local import of the same data is the same version
+    # (found on the real host: the box import and the local one gave two versions, and a run pinned to one
+    # found no local package for the other)
+    local = data.import_domain(profile, tmp_path / "data")
+    assert local.data_version == m.data_version
     files = iso.read_package(io.BytesIO(pipe.getvalue()))
     out = iso.import_domain_package(store, files, expected=dict(m.data))
     assert out["data_version"] == m.data_version and not out["already_imported"]

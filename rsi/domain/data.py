@@ -861,7 +861,10 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
         "gate_evidence": evidence,
         "evidence_shortfalls": shortfalls,
     }
-    data_version = _sha(_dumps(core))[:16]
+    # where the evaluation package went (the box or a local copy) is recorded, but it is not part of the data:
+    # an import into the box and a local one of the same data and split are the same data version
+    data_version = _sha(_dumps({**core, "eval_package": {k: v for k, v in core["eval_package"].items()
+                                                         if k != "location"}}))[:16]
     schema = None  # the file's text (key order kept: prompts show it), for an evaluator without the profile file
     if profile.io.output_schema:
         schema = profile.resolve(profile.io.output_schema).read_bytes().decode("utf-8")  # bytes as hashed
