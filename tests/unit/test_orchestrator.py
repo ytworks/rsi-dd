@@ -253,6 +253,13 @@ def test_until_select_repeated_goes_through_the_loops_back_to_propose(tmp_path):
     res = runner.run(0, until=State.SELECT)  # the sufficient SELECT is where it stops, done or not
     assert res.status == GenStatus.paused and fake.calls["SELECT"] == 3 and fake.calls["TRAIN"] == 0
     assert runner.run(0).status == GenStatus.promoted and fake.calls["TRAIN"] == 1
+    # the last round short: the generation ends as insufficient_experiences under --until SELECT too (a META
+    # trial whose strategy selects too few is then a failed trial, not a sub-run left paused)
+    runner, fake = make(tmp_path / "short", FakeScript(selected_per_round=(3,)))
+    statuses = [runner.run(0, until=State.SELECT).status for _ in range(3)]
+    assert statuses == [GenStatus.paused, GenStatus.paused, GenStatus.insufficient_experiences]
+    assert fake.calls["SELECT"] == 3 and fake.calls["TRAIN"] == 0
+    assert runner.run(0, until=State.SELECT).status == GenStatus.insufficient_experiences  # and stays so
 
 
 def test_select_gives_up_after_two_loops(tmp_path):

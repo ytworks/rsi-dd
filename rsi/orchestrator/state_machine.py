@@ -466,16 +466,16 @@ class GenerationRunner:
                 candidate_refs=tuple(cand_refs), min_experiences=st.select.min_experiences),
                 {k: r for k, r in up_loop.items() if k.startswith("VERIFY.")}, pause=False)
             enough = sel.out.n_selected >= st.select.min_experiences
+            detail = f"{sel.out.n_selected} experiences selected, {st.select.min_experiences} required"
+            if not enough and rnd == MAX_PROPOSE_LOOPS:  # the last round came up short: the generation is over,
+                raise _Halt(GenStatus.insufficient_experiences,  # also under --until SELECT
+                            f"{detail} after {MAX_PROPOSE_LOOPS} loops back to PROPOSE; no candidate was trained")
             # `--until SELECT` stops after the SELECT this invocation ran, or at the one that selected enough;
             # a short SELECT that an earlier invocation already completed goes on to the next round
             if enough or run.executions[-1].ran:
                 self._pause(run, State.SELECT)
             if enough:
                 break
-            detail = f"{sel.out.n_selected} experiences selected, {st.select.min_experiences} required"
-            if rnd == MAX_PROPOSE_LOOPS:
-                raise _Halt(GenStatus.insufficient_experiences,
-                            f"{detail} after {MAX_PROPOSE_LOOPS} loops back to PROPOSE; no candidate was trained")
             self.log.write("loop", gen=gen, state="SELECT", to="PROPOSE", round=rnd + 1, detail=detail)
             up_loop[f"SELECT.{rnd}"] = sel.ref
 
