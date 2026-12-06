@@ -241,7 +241,8 @@ def test_a_run_with_an_unusable_domain_stops_before_anything_runs(tmp_path, regi
     assert not (tmp_path / "data").exists()  # no registry, no generation, no stage, no GPU
 
 
-def test_a_run_needs_the_domain_data_imported(tmp_path, registered, capsys):
+def test_a_run_needs_the_domain_data_imported(tmp_path, registered, capsys, monkeypatch):
+    monkeypatch.setenv("RSI_DATA_ROOT", str(tmp_path / "shared"))  # not imported anywhere this run looks
     config = run_config(tmp_path, domain="struct_convert")
     assert cli.main(["--config", str(config), "run", "--gen", "0"]) == cli.EXIT_ERROR
     assert "rsi domain import struct_convert" in capsys.readouterr().err

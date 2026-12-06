@@ -151,7 +151,8 @@ def test_the_box_rebuilds_the_same_items_from_the_package_alone(tmp_path, pid):
         bench.profile_from_package(d, other)
 
 
-def test_a_run_configuration_with_a_domain_registers_its_package_and_suite(tmp_path):
+def test_a_run_configuration_with_a_domain_registers_its_package_and_suite(tmp_path, monkeypatch):
+    monkeypatch.setenv("RSI_DATA_ROOT", str(tmp_path / "shared"))  # not imported anywhere this run looks
     from rsi.orchestrator.config import load_config
     from rsi.pipeline.runconfig import derive
     from rsi.pipeline.runtime import load_benchmarks
