@@ -1,0 +1,39 @@
+id: E10
+title: Gradient-free weight edits written by the model
+phase: 7
+hypothesis: Low-rank edits that the model writes as programs (after SELFWRITE) raise the hidden gate without gradient training.
+control: The unedited parent, graded on the same hidden items and seeds.
+independent_variables:
+  - {name: candidates per generation, values: [4, 8]}
+  - {name: rank cap, values: [4, 16]}
+metrics: [paired difference on the hidden procedural set, sealed non-inferiority, share of programs that pass validation]
+budget_gpu_hours: 100
+seeds: 3
+success: The lower bound on the hidden gate is above 0 and the sealed set is non-inferior.
+stop: [budget spent, three generations in a row without a positive candidate]
+driver: host
+arms:
+  unedited:
+    control: true
+    driver: dev
+    description: The parent on the dev split (the edit loop grades every candidate against it on hidden items of its own).
+    args: [python, scripts/run_eval.py, --base, "{urls}", --split, dev, --seed, "{seed}", --n-per-template, "30",
+           --effort, "0.7", --out, "/data/runs/{run}.jsonl"]
+  # scripts/run_selfwrite.sh sequences the steps of scripts/run_selfwrite.py in their containers
+  # (review / propose / grade on the replicas, extract / build in the training image on $RSI_TRAIN_GPU)
+  # until the loop's own stop rule fires: three generations in a row without an accepted edit.
+  # It loads adapters into the replicas it is given, so those must not serve a pipeline run meanwhile.
+  edit-k4-r4:
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "4", --max-rank, "4"]
+  edit-k8-r4:
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "8", --max-rank, "4"]
+  edit-k4-r16:
+    args: [scripts/run_selfwrite.sh, --run, "{run}", --urls, "{urls}", --candidates, "4", --max-rank, "16"]
+analysis:
+  - "scripts/run_selfwrite.sh --run <run> --status: per generation the build status and the paired difference of every candidate, and the accepted ones"
+  - "<data root>/selfwrite/<run>/gen_NNN/record.json: full provenance (programs, sandbox and validation reports, grades, decision)"
+notes: >-
+  rsi.edit is isolated from the pipeline by design (PLAN §2); it keeps its own run directory and never
+  enters the main lineage. The GPU-hour budget is not enforced by the loop (it stops by its barren-generation
+  rule, or by --max-generations), and the sealed non-inferiority check of the final parent is not part of the
+  driver: run it by hand on the accepted adapter.

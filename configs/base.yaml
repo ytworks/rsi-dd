@@ -1,0 +1,111 @@
+# Base configuration of the orchestrator (loader: rsi/orchestrator/config.py).
+# Unknown keys are errors. Budgets, replica URLs and paths can be changed between
+# runs of a generation; track / base_model / inference / gate / promotion cannot
+# (they are pinned when a generation starts).
+
+data_root: null            # null: $RSI_DATA_ROOT, else ./data
+track: A                   # A = Inkling 2 Mini (fixed 3 passes), B = varloop research checkpoint
+base_model: thinkingmachines/Inkling-2-Mini
+stage_set: real            # "fake" = GPU-free stand-ins (rsi/orchestrator/fakes.py)
+
+replicas:
+  urls:                    # fallback only: make, scripts/runs/*.sh and a shell that ran
+    - http://127.0.0.1:8000/v1   # `eval "$(scripts/runs/layout.sh env)"` pass the replicas of the GPU
+    - http://127.0.0.1:8001/v1   # layout in .env ($RSI_REPLICA_URLS / --urls win over this list); the
+    - http://127.0.0.1:8002/v1   # default layout (INFER_GPUS=0,1,2) serves 8000-8002 only, and 8003
+    - http://127.0.0.1:8003/v1   # exists in the 8-GPU layout (INFER_GPUS=0,1,2,3)
+
+inference:
+  standard:                # C_std (PLAN §1.2): single sample
+    reasoning_effort: medium   # "medium" = 0.7; a number in [0, 0.99] is also accepted
+    max_tokens: 8192           # placeholder until Phase 0 fixes the output cap
+    max_tool_calls: 0
+
+gate:
+  # sized from what promotion must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 2 pp improvement at
+  # power 0.8 with the per-generation alpha 0.05/6, discordance 0.15 until E0 measures it (discordance_file) ->
+  # 786 items per domain (PLAN's fixed 6000 detected ~0.7 pp at about 260 GPU-h per generation). An explicit
+  # items_per_domain may stand beside it only when it is at least what the design asks for.
+  power: {mde_pp: 2.0, power: 0.8, alpha: 0.0083}
+  seeds_per_item: 3
+
+promotion:
+  # Pointer only. The thresholds live in rsi.eval.promote and are not configurable here.
+  config: rsi.eval.promote:DEFAULT_CONFIG
+
+budgets:                   # null or absent = unlimited. GPU seconds summed over GPUs; the wall clock on
+                           # RTX PRO 6000 x 4 is docs/OPERATIONS.md §10. Placeholders except EVAL.
+  generation: {gpu_s: 2376000, tokens: null}     # 660 GPU-hours: the stage budgets below (654) fit
+  stages:
+    ANALYZE: {gpu_s: 14400}
+    PROPOSE: {gpu_s: 57600}
+    STUDENT: {gpu_s: 115200}
+    TEACH:   {gpu_s: 432000}
+    VERIFY:  {gpu_s: 14400}
+    SELECT:  {gpu_s: 28800}
+    TRAIN:   {gpu_s: 360000}
+    BUILD:   {gpu_s: 14400}
+    EVAL:    {gpu_s: 1080000}                    # 300 GPU-hours: the gate above for candidate, parent and best
+                                                 # ancestor (3 x 90,000 answers x 6,554 tokens at 1,900 tok/s
+                                                 # = 259 GPU-h, measured values, docs/PLAN.md §6.2) + 16%
+    META:    {gpu_s: 237600}                     # 10% of the generation budget (PLAN §4.8)
+
+strategy: strategy/default.yaml   # initial strategy, relative to this file
+
+# Track B (track: B) also needs a `track_b` section - pass counts, replica groups, teacher and training
+# settings. It is not written here: configs/track_b.yaml is the Track B run configuration
+# (scripts/run_generation.sh --config configs/track_b.yaml).
+
+eval:                      # all defaults = the behaviour before this section existed
+  isolation:               # PLAN §4.9 "評価への漏洩対策": rsi/eval/isolation.py, scripts/eval_isolation.sh
+    enabled: false         # true: the gate is drawn and evaluated in the eval box only (separate uid,
+                           # protected store); EVAL / PROMOTE take the box's aggregate report
+    home: null             # eval home as the containers see it; null: $RSI_EVAL_HOME, else /data/evalbox
+    replica_urls: null     # servers used for evaluation only; null: replicas.urls
+  adapter:                 # what the box accepts as a candidate (rsi/eval/adapter_check.py)
+    rank: 16
+    lora_alpha: null       # null: equal to the rank (the trainer's default)
+    max_bytes: 268435456
+  public_veto:             # PLAN §4.9 condition 5 (rsi/eval/public_veto.py); a veto only
+    enabled: false
+    max_requests: 4000     # per generation, candidate and best ancestor together
+    seeds_per_item: 1
+    benchmarks: null       # null: every fetched benchmark (gate halves)
+
+roles:                     # which checkpoint plays a role; null = the generation's parent (the normal case).
+  student: null            # A checkpoint id here is for the Level 2 measurements (PLAN §4.9 L2b: M_g proposes
+  teacher: null            # and teaches, a fresh M_0 is trained); scripts/experiments/l2_improver.sh sets them.
+  proposer: null           # An override is part of the pinned result configuration of a generation.
+
+lineage:                   # the multi-generation loop, scripts/run_lineage.sh (PLAN §5, §9 Phase 5)
+  sealed_generations: []   # numbers of finished generations after which the sealed evaluation runs once
+                           # (0 = the base model); at most 4 entries, e.g. [0, 3, 6]
+  max_no_candidate: 2      # consecutive generations without a candidate before the loop asks for attention
+
+# The owner's benchmarks (docs/BENCHMARKS.md). Each entry: name (installed by scripts/add_benchmark.py,
+# registered by a plug-in, or bundled), and optionally spec (a spec file read in place; relative to this
+# file), use (main | veto | report), roles ({steer, gate, sealed, after, after_role}; frozen once installed)
+# and allow_style_references (true | false). Steer role: ANALYZE's capability hint. Gate role: EVAL, by
+# `use`. Sealed role: the milestone report (one usage ledger with the box's). Empty = no effect at all.
+# These five sections are part of the pinned result configuration only when they differ from the defaults.
+benchmarks: []
+benchmark_plugins: []      # .py files / dotted modules / spec files that call register; relative to this file
+benchmark_eval:            # read only when `benchmarks` is not empty
+  steer:                   # ANALYZE: the current checkpoint on a sample of every benchmark's steer role
+    items: 200             # per benchmark, drawn anew every generation (a stable sample); 0: none
+    seeds_per_item: 1
+    max_requests: 2000     # per generation, all benchmarks together; thins every sample alike
+  gate:                    # EVAL: candidate, parent and best ancestor on every benchmark's gate role
+    seeds_per_item: null   # null: gate.seeds_per_item
+    max_requests: 20000    # per generation, all models together; the same stable subset every generation
+    main_by: benchmark     # domain of `use: main` evidence: benchmark | category
+  style_references: 3      # PROPOSE: steer items shown per benchmark that has allow_style_references: true
+
+diagnostic:                # ANALYZE's diagnostic set (PLAN §4.2): a fresh `diag`-split procedural sample
+  enabled: false
+  items_per_template: 2
+  seeds_per_item: 1
+
+tool_use:                  # the tool_use task family
+  max_tool_calls: null     # per attempt at a tool_use task; null: inference.standard.max_tool_calls if > 0,
+                           # else 16. Tasks of other families keep inference.standard unchanged.

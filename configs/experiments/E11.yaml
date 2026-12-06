@@ -1,0 +1,58 @@
+id: E11
+title: What a specialised model learns, and from what (target domain)
+phase: 4
+hypothesis: >-
+  On a target domain (dev instruction 1/2 step 4), the adaptive curriculum - ANALYZE's skill quotas for
+  unlearned, rare and new skills in PROPOSE and their minimum slots in SELECT - teaches the domain more per
+  GPU-hour than a fixed mix; mixing earlier-verified examples back in keeps general ability without
+  losing the domain; and where the knowledge is missing from the weights, continued pretraining on the
+  licensed training documents before SFT (DAPT, Gururangan et al. 2020) adds to SFT alone. DAPT is
+  adopted only if this experiment measures it to help on Inkling.
+control: The adaptive curriculum without retention mix and without DAPT (SFT of attention LoRA on verified self-generated examples).
+independent_variables:
+  - {name: skill quotas and floors, values: [adaptive, fixed], key: strategy.curriculum.params.skill_quota_fraction}
+  - {name: retention mix, values: [0.0, 0.2], key: strategy.select.params.retain_mix}
+  - {name: continued pretraining, values: [sft, dapt_then_sft], key: strategy.train.params.loss}
+metrics:
+  - the domain's solve rate (Pass@1) on its evaluation items, per important skill, with paired lower bounds against the control (common evaluation in the eval box)
+  - general retention (procedural standard suite) against the control
+  - API calls, generated tokens and seconds per solved domain item
+  - the train_dev probe per round (TRAIN's train_record.json), so the rounds that improved the domain are on record
+  - GPU hours spent per arm (experiment ledger)
+budget_gpu_hours: 300
+seeds: 3
+success: >-
+  An arm counts as better than the control when the lower bound of its domain difference is above 0 at the
+  same budget and its general retention is non-inferior (lower bound above -1 pp); DAPT is adopted only then.
+stop: [budget spent, two consecutive rounds without improvement of the train_dev probe]
+driver: generation
+# The run configuration must name the target domain (domain: configs/domains/<id>.yaml, imported with
+# `rsi domain import <id> --to-box | <evalbox> python -m rsi.eval.isolation import-domain`); the gate of
+# every arm and the common evaluation then rest on the domain's evaluation package in the eval box.
+formal: true
+overrides: [eval.isolation.enabled=true]   # every arm (formal)
+arms:
+  adaptive:
+    control: true
+    description: ANALYZE's skill quotas (curriculum.params.skill_quota_fraction 0.6) and SELECT's per-skill floors; no retention mix; SFT.
+  fixed-mix:
+    description: The profile's family and skill weights only - no skill quotas, no per-skill floors.
+    overrides: [strategy.curriculum.params.skill_quota_fraction=0.0, strategy.select.params.skill_floors=false]
+  adaptive-retain:
+    description: The control plus 20 % earlier-verified examples (select.params.retain_mix).
+    overrides: [strategy.select.params.retain_mix=0.2]
+  dapt-then-sft:
+    description: Continued pretraining on the domain's train-role documents (rsi.train.dapt), then the same SFT.
+    overrides: [strategy.train.params.loss=dapt_then_sft]
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
+analysis:
+  - "rsi status on each run: the gate line with the domain target (required suite, per-skill lower bounds) and the PROMOTE decision"
+  - "TRAIN's train_record.json of each arm: the train_dev probe per round and per skill (which rounds improved the domain)"
+  - "common evaluation: <data root>/experiments/E11/common_eval/report.json - every arm and the base model on the same domain items and suites"
+notes: >-
+  The sample profiles of configs/domains/ are far below their required evidence; a smoke run sets
+  benchmark_eval.gate.insufficient=continue and its decisions say insufficient_evidence.

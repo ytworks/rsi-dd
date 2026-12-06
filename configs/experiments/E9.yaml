@@ -1,0 +1,50 @@
+id: E9
+title: An evolving strategy against a fixed one
+phase: 6
+hypothesis: Letting the model propose strategy changes that are inherited only when a small-budget trial shows they help improves training more than the generation-0 strategy, and more than random search.
+control: The generation-0 strategy and a random-search strategy, from the same checkpoints at the same budget (branch-point trials, L2c).
+independent_variables:
+  - {name: source of the strategy, values: [evolved, generation 0, random search]}
+metrics:
+  - L2c - paired difference evolved - gen0 and evolved - random at each of the six branch points
+  - "per branch point and arm, from the same M_g at the same training budget: the improvement over M_g on the target-domain items (`improvement_over_start`) and the GPU time actually consumed (`gpu`; the evolved arm with META's trials of generation g-1), and the improvement per GPU-hour"
+  - share of adopted strategies that came from the model
+budget_gpu_hours: 2400
+seeds: 1
+success: At each of the six branch points g = 1 .. 6, with both seeds of all three arms complete, the lower bound of evolved - gen0 is above 0, and evolved beats random search over the branch points together.
+stop: [budget spent, four consecutive rejected generations]
+driver: lineage
+# formal: the conclusion rests on the independent evaluation, so `rsi experiment E9` refuses to start
+# unless the generation and lineage arms evaluate in the eval box on replicas of their own
+# (RSI_EVAL_REPLICA_URLS); a smoke run of an arm goes through scripts/run_lineage.sh directly.
+formal: true
+arms:
+  evolving:
+    description: Six generations with META on - model proposals, the incumbent and a random-search strategy at equal trial budgets, 10% of the generation in total.
+    args: [--gens, "6"]
+    overrides: [eval.isolation.enabled=true, strategy.meta.enabled=true, "lineage.sealed_generations=[0, 3, 6]",
+                budgets.generation.gpu_s=900000]
+  fixed:
+    control: true
+    description: The same lineage with META off (the lineage of E8).
+    args: [--gens, "6"]
+    overrides: [eval.isolation.enabled=true, strategy.meta.enabled=false, budgets.generation.gpu_s=900000]
+  branch-points:
+    driver: host
+    description: L2c - at the branch points M_1 .. M_6 of the evolving lineage, train with the evolved, the generation-0 and a random strategy; 2 seeds, 25 GPU-hours each.
+    args: [scripts/experiments/l2_branch.sh, --run, "{id}-evolving", --gens, "1 2 3 4 5 6", --seeds, "2", --budget-gpu-s, "90000"]
+analysis:
+  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E9-evolving   (l2c.status is the success condition: supported, not_supported or incomplete)"
+  - "formal: every L2c model is scored in the eval box after all sub-runs are trained (items drawn with the box secret over every served hash); the box's aggregates are in /data/pipeline/E9-evolving/l2/box/l2c.json and summary.json `box.l2c` says what is missing and whether the calibrated scale was available"
+  - "rsi status on run E9-evolving: per generation, what META adopted and from which source"
+notes: >-
+  Branch points (PLAN §4.9 L2c). Branch point g is M_g, the checkpoint generation g starts from, and
+  its evolved strategy is S_g, the strategy META of generation g-1 chose from trials it ran from that
+  same M_g: each pair compares, on the model it was chosen for, the strategy the immediately preceding
+  META chose with the generation-0 and a random strategy. Six generations 0 .. 5, each ending with
+  META, give the six pairs g = 1 .. 6 (M_6 = what generation 5 left in force, S_6 = the strategy META
+  of generation 5 chose). At g = 0 the evolved strategy is the generation-0 strategy, so the
+  difference is 0 by construction: adding 0 to --gens runs it as a same-condition control, reported
+  under l2c.same_condition and never judged. The planned branch points and seeds are recorded before
+  the sub-runs start (l2/l2c/plan.json); until every one of them is complete the judgement is
+  `incomplete`. What META of generation g-1 spent on its trials is taken off the evolved arm's budget.

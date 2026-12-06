@@ -1,0 +1,64 @@
+id: ablation
+title: Ablation matrix of the final configuration
+phase: 5
+hypothesis: Each component of the final configuration contributes, and the components interact.
+control: The final configuration of E8 (arm `full`), and the cell with no factor on for the two-factor designs.
+independent_variables:
+  - {name: component removed, values: [curriculum, selection, reviser, proposer_training, efficiency_reward]}
+  - {name: two-factor cells, values: ["E3 x E6", "E3 x E7", "E6 x E7"]}
+metrics: [paired gate difference of every arm against `full`, main effects and interactions of the two-factor designs (two-way layout)]
+budget_gpu_hours: 3000
+seeds: 3
+success: Removing a component lowers the gate difference (its single effect); the interaction terms are estimated with their bounds.
+stop: [budget spent]
+driver: generation
+# formal: the conclusion is the arms' paired difference on the common evaluation, an independent
+# evaluation (PLAN §4.9) - so every arm's gate and the common evaluation run in the eval box, on
+# evaluation replicas of their own (RSI_EVAL_REPLICA_URLS); `rsi experiment ablation` refuses to start
+# otherwise. A smoke run of an arm goes through scripts/run_generation.sh directly.
+formal: true
+overrides:   # the final configuration: every component on (and every arm evaluates in the eval box)
+  - eval.isolation.enabled=true
+  - strategy.curriculum.params.adaptive_difficulty=true
+  - strategy.select.params.gradient_mode=lora
+  - strategy.select.params.fraction=0.5
+  - strategy.select.params.w_brevity=0.25
+  - strategy.train.params.loss=srt
+  - strategy.train.params.train_proposer=true
+ablation:
+  components:
+    curriculum:
+      set_off: [strategy.curriculum.params.adaptive_difficulty=false]
+    selection:
+      set_off: [strategy.select.params.gradient_mode=none, strategy.select.params.fraction=1.0]
+    reviser:
+      set_off: [strategy.train.params.loss=sft]
+    proposer_training:
+      set_off: [strategy.train.params.train_proposer=false]
+    efficiency_reward:
+      set_off: [strategy.select.params.w_brevity=0.0]
+  factors:
+    E3:
+      set_on: [strategy.train.params.loss=opsd]
+      set_off: [strategy.train.params.loss=sft]
+    E6:
+      set_on: [strategy.curriculum.params.adaptive_difficulty=true]
+      set_off: [strategy.curriculum.params.adaptive_difficulty=false]
+    E7:
+      set_on: [strategy.select.params.gradient_mode=lora, strategy.select.params.fraction=0.5]
+      set_off: [strategy.select.params.gradient_mode=none, strategy.select.params.fraction=1.0]
+  pairs: [[E3, E6], [E3, E7], [E6, E7]]
+# The arms' gates cannot be paired (each gate is drawn from its own candidate's hash). After the last
+# arm, `rsi experiment` runs the common evaluation: every arm's candidate and the base model on one
+# problem set drawn once all candidates are fixed, same inference seeds, inference.standard of the
+# experiment (not of an arm), standard + self-revision + tool-use suites (rsi/eval/compare.py).
+common_eval: {}
+analysis:
+  - "common evaluation (the last step; scripts/run_experiment.sh ablation --common-eval runs it alone): <data root>/experiments/ablation/common_eval/latest.json -> report.json - accuracy, API calls, tokens and time of every arm and the base model on the same items, every arm against each control arm (full for the minus-* arms, cell-none for the cells) and against the base model (lower bounds pooled over training seeds); per-item files <suite>/<run>.jsonl for scripts/experiments/compare_runs.py"
+notes: >-
+  The arms are generated: `full`, one `minus-<component>` per component, and every cell of the
+  two-factor designs (`cell-none`, `cell-E3`, `cell-E3_E6`, ...; a factor outside the pair is off).
+  `overrides` is the final configuration as it can be written today, with every component on;
+  set it to what E3 - E7 actually select before running the matrix. The efficiency reward is
+  represented by the brevity weight of the selection score (the GRPO length penalty is
+  `strategy.train.params.lambda_len`, used only with loss=grpo).

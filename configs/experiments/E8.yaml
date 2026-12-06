@@ -1,0 +1,60 @@
+id: E8
+title: Improvement that lasts over generations
+phase: 5
+hypothesis: Six generations, each promoted only through the gate, improve more than one generation given the whole budget.
+control: One generation with six times the budget and data.
+independent_variables:
+  - {name: generations, values: [1, 6]}
+metrics:
+  - "sealed evaluation at G0, G3 and G6"
+  - gate decisions per generation
+  - L2a self-gain per generation and its slope
+  - "L2b improver ability I(g) at g = 0, 3, 6"
+  - "end point: M0, the single-generation control and G6 on one common unseen set in the eval box - target-domain accuracy, general retention, API calls, tokens, solve time, and the GPU time each actually consumed"
+budget_gpu_hours: 1500
+seeds: 1
+success: On the sealed set G3 is above G0 and G6 above G3; in the common evaluation the lower bound of G6 - single-generation on the target domains is above 0 and general retention is not significantly below the control; I(g) is recorded.
+stop: [budget spent, four consecutive rejected generations (the forced META after three did not help)]
+driver: lineage
+# formal: the conclusion rests on the independent evaluation, so `rsi experiment E8` refuses to start
+# unless the generation and lineage arms evaluate in the eval box on replicas of their own
+# (RSI_EVAL_REPLICA_URLS); a smoke run of an arm goes through scripts/run_lineage.sh /
+# run_generation.sh directly.
+formal: true
+arms:
+  lineage:
+    description: Six generations at 250 GPU-hours each, with the sealed evaluation at G0, G3 and G6.
+    args: [--gens, "6"]
+    overrides: [eval.isolation.enabled=true, "lineage.sealed_generations=[0, 3, 6]", budgets.generation.gpu_s=900000]
+  single-generation:
+    control: true
+    driver: generation
+    description: One generation with the whole budget - six times the proposal calls and GPU time.
+    overrides: [eval.isolation.enabled=true, budgets.generation.gpu_s=5400000, "budgets.stages={}",
+                strategy.curriculum.n_tasks=24000]
+  improver-ability:
+    driver: host
+    description: L2b on the lineage's checkpoints - I(g) with the matched-data control at g = 0, 3, 6. M_6 is the checkpoint generation 5 left in force (its candidate if promoted, else its parent), resolved from the lineage.
+    args: [scripts/experiments/l2_improver.sh, --run, "{id}-lineage", --gens, "0 3 6", --seeds, "3"]
+  self-gain:
+    driver: host
+    description: L2a at a fixed budget from every generation's starting checkpoint.
+    args: [scripts/experiments/l2_self_gain.sh, --run, "{id}-lineage", --gens, "0 1 2 3 4 5"]
+# The end point (review 4810811482). The single-generation control ends after its own gate and is not part of
+# the lineage's sealed G0/G3/G6 comparison, so once BOTH final hashes are fixed - the control's candidate and
+# G6, the checkpoint the lineage's last generation left in force - the last step of `rsi experiment E8`
+# (scripts/experiments/common_eval.sh E8; in the eval box, the experiment is formal) evaluates the base model
+# M0, the control and G6 on one problem set drawn only then, with the same inference seeds and
+# inference.standard: report.json `table` has per model the target-domain accuracy (standard suite), general
+# retention (the public benchmarks' gate halves), API calls / tokens / seconds of every suite, and the GPU
+# time its run actually consumed (budget ledgers of every generation, META included); `suites.*.comparisons`
+# has "lineage vs single-generation" and both against the base model with their bounds.
+common_eval:
+  arms: [lineage, single-generation]
+  suites: [standard, revision, tool_use]
+  retention: true
+analysis:
+  - "rsi status on run E8-lineage: lineage, decisions, level 2 measures"
+  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E8-lineage   (formal: the measures come from the eval box, l2/box/*.json)"
+  - "python -m rsi.eval.compare report /data/experiments/E8/common_eval   (the end point: table and lineage vs single-generation)"
+notes: The rollback drill of Phase 5 is `rsi rollback --reason ...` on run E8-lineage followed by the same run_lineage.sh command.
