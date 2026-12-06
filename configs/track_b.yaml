@@ -47,7 +47,9 @@ track_b:
       top_k: 0
       top_p: 1.0
       cache: none          # none = recompute every step (always correct, quadratic);
-                           # per_pass = one KV cache per pass count, self-checked against a recompute
+                           # per_pass = one KV cache per pass count, self-checked against a recompute.
+                           # On the real checkpoint per_pass FAILS its check (logits 0.95 apart at the 16th
+                           # token, 2026-12-06, docs/STATUS.md): use none, with a short output cap
       batch_rows: 16
       max_seq_len: 8192
   train:                   # defaults of TRAIN; the strategy's train.params override the same names
