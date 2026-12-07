@@ -684,8 +684,10 @@ def write_records(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
 #                            samples the tasks at the standard config (`rsi.pipeline.rollout`).
 #     rN.train      [train]  `train_loop_sd(rounds=1, steps=steps_per_round, init_adapter=<round's start>)`
 #     rN.probe      [dev]    accuracy at the STUDENT pass count on dev-split tasks, with more than one
-#                            round: the rounds stop after `stop.params.patience` rounds without a
-#                            better score and the best round's adapter is the result
+#                            round: recorded per round. Every configured round runs from the latest
+#                            weights and the last round's adapter is the result; the best-probe round
+#                            is recorded beside it. Only with `stop.params.early_stop` do the rounds stop
+#                            after `stop.params.patience` rounds without a better score
 #     sft           [train]  loss loop_sd_then_sft: SFT on SELECT's examples at the student pass count
 # After every training call the adapter is installed under its hash and converted for vLLM.
 
@@ -705,6 +707,7 @@ class TrainPlan:
     max_tasks: int | None
     heldout_tasks: int
     patience: int
+    early_stop: bool       # stop the rounds on a probe plateau (off: every round runs, the last one is the result)
     rank: int | None       # of a new adapter; None: the trainer's default
     top_k: int | None      # None: the trainer's default
     probe_items_per_template: int
@@ -717,14 +720,18 @@ class TrainPlan:
 
 
 def _param(section: str, params: Mapping[str, Any], key: str, kind: type, default: Any, lo: float | None = None) -> Any:
-    """`params[key]` as an int or a float, `default` when absent; `StageFailure` when it is not one."""
+    """`params[key]` as `kind` (bool, int or float), `default` when absent; `StageFailure` when it is not one."""
     if key not in params:
         return default
     v = params[key]
-    ok = (isinstance(v, int) if kind is int else isinstance(v, (int, float)) and math.isfinite(v)) \
-        and not isinstance(v, bool)
+    if kind is bool:
+        ok = isinstance(v, bool)
+    else:
+        ok = (isinstance(v, int) if kind is int else isinstance(v, (int, float)) and math.isfinite(v)) \
+            and not isinstance(v, bool)
     if not ok or (lo is not None and v < lo):
-        raise StageFailure(f"strategy {section}.params.{key}: expected {'an integer' if kind is int else 'a number'}"
+        need = {bool: "true or false", int: "an integer"}.get(kind, "a number")
+        raise StageFailure(f"strategy {section}.params.{key}: expected {need}"
                            + (f" >= {lo:g}" if lo is not None else "") + f", got {v!r}")
     return kind(v)
 
@@ -755,6 +762,7 @@ def train_plan(cfg: TrackBConfig, spec: StrategySpec, base_model: str) -> TrainP
         rollouts=d.rollouts, rollouts_per_task=_param("train", t, "rollouts_per_task", int, d.rollouts_per_task, 1),
         max_tasks=d.max_tasks, heldout_tasks=d.heldout_tasks,
         patience=_param("stop", spec.stop.params, "patience", int, 2, 1),
+        early_stop=_param("stop", spec.stop.params, "early_stop", bool, False),
         rank=next(iter(ranks), None),
         top_k=_param("train", t, "top_k", int, None, 1) if t.get("top_k") is not None else None,
         probe_items_per_template=_param("train", t, "probe_items_per_template", int, 2, 1),
@@ -904,14 +912,17 @@ class _Train:
                                    "kl_teacher_adapter_to_base": m.get("kl_teacher_adapter_to_base")})
             if probing:
                 scores.append(self._probe(r, current, start))
-                if ro.stop_after(scores, plan.patience):
-                    info["stopped"] = f"round {r}: no better probe score for {plan.patience} round(s)"
+                if plan.early_stop and ro.stop_after(scores, plan.patience):
+                    info["stopped"] = f"round {r}: no better probe score for {plan.patience} round(s) (early_stop)"
                     break
-        best = candidates[ro.best_round(scores)] if probing else candidates[-1]
-        info.update(probe_scores=scores if probing else None, best_adapter=best.sha)
+        # the result is the latest weights (what training goes on from); the best probe is a record beside it
+        last = candidates[-1]
+        info.update(probe_scores=scores if probing else None, best_adapter=last.sha, last_adapter=last.sha,
+                    best_probe_adapter=(candidates[ro.best_round(scores)] if probing else last).sha,
+                    best_probe_round=ro.best_round(scores) if probing else None)
         if plan.loss == "loop_sd_then_sft":
-            best = self._sft(best, phases)
-        return self._finish(start, best, phases, info, chosen)
+            last = self._sft(last, phases)
+        return self._finish(start, last, phases, info, chosen)
 
     def _start_adapter(self) -> _Adapter | None:
         """The adapter training continues from (None: the base model)."""

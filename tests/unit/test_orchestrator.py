@@ -101,7 +101,7 @@ def test_completed_generation_is_not_rerun(tmp_path):
     assert not fake2.calls and not any(e.ran for e in again.executions)
     assert again.outputs == first.outputs and again.status == first.status
     assert again.current_ckpt == first.current_ckpt
-    assert len(runner2.lineage.events()) == 4  # base registered+promoted, candidate registered+promoted
+    assert len(runner2.lineage.events()) == 5  # base registered+promoted, candidate registered+inherited+promoted
 
 
 def test_input_hash_covers_every_component(tmp_path):
@@ -293,54 +293,46 @@ def test_train_diverging_twice_ends_the_generation(tmp_path):
     assert res.status == GenStatus.train_diverged and fake.calls["TRAIN"] == 2
 
 
-def test_rejected_candidate_leaves_parent_current(tmp_path):
+def test_a_rejected_candidate_is_still_the_training_tip(tmp_path):
+    """The gate's verdict is a record; training goes on from the built candidate (review of 2026-12-07)."""
     runner, fake = make(tmp_path, FakeScript(promote=False))
     base = runner.lineage.current(Track.a)
     res = runner.run(0)
-    assert res.status == GenStatus.rejected and res.current_ckpt == base
-    assert runner.lineage.status(res.candidate_ckpt) == CkptStatus.rejected
+    assert res.status == GenStatus.rejected and res.current_ckpt == res.candidate_ckpt != base
+    assert runner.lineage.status(res.candidate_ckpt) == CkptStatus.rejected  # the verdict
+    assert runner.lineage.confirmed(Track.a) == base  # the last confirmed improvement stays the base
     assert fake.calls["META"] == 1
     assert env(runner, res, "META")["input"]["forced"] is False
     nxt = runner.run(1)
-    assert nxt.parent_ckpt == base
+    assert nxt.parent_ckpt == res.candidate_ckpt
+    assert read_manifest(tmp_path, 1).best_ancestor_ckpt == base  # an unconfirmed tip is never the anchor
 
 
-def test_three_rejections_force_meta_and_a_fourth_stops(tmp_path):
+def test_rejections_neither_force_meta_nor_stop_the_lineage(tmp_path):
     runner, fake = make(tmp_path, FakeScript(promote=False))
     base = runner.lineage.current(Track.a)
-    r0, r1, r2 = runner.run(0), runner.run(1), runner.run(2)
-    assert [r.status for r in (r0, r1, r2)] == [GenStatus.rejected] * 3
-    assert "META" in r1.outputs and "META[forced]" in r2.outputs
-    meta = env(runner, r2, "META[forced]")
-    assert meta["input"] == {"current_strategy_id": STRATEGY.strategy_id, "promoted": False,
-                             "consecutive_rejections": 3, "forced": True}
-    assert "forced" in r2.detail and any(x["event"] == "meta_forced" for x in log(runner, 2))
-    new_strategy = meta["output"]["next_strategy_id"]
-    assert new_strategy != STRATEGY.strategy_id
-
-    r3 = runner.run(3)
-    assert read_manifest(tmp_path, 3).strategy_id == new_strategy  # the forced META's strategy is used
-    assert read_manifest(tmp_path, 3).rejections_before == 3
-    assert r3.status == GenStatus.stopped and "4 consecutive rejected" in r3.detail
-    assert fake.calls["META"] == 3 and fake.calls["PROMOTE"] == 4  # no META after the fourth rejection
-    assert log(runner, 3)[-1]["status"] == "stopped"
-    assert runner.run(3).status == GenStatus.stopped  # same answer on rerun
-
-    before = sum(fake.calls.values())
-    r4 = runner.run(4)
-    assert r4.status == GenStatus.stopped and "Nothing was run" in r4.detail and not r4.executions
-    assert sum(fake.calls.values()) == before
-    assert runner.lineage.current(Track.a) == base
+    results = [runner.run(g) for g in range(6)]
+    assert [r.status for r in results] == [GenStatus.rejected] * 6
+    assert all("META" in r.outputs and "META[forced]" not in r.outputs for r in results)
+    assert fake.calls["META"] == 6 and not any(x["event"] == "meta_forced" for g in range(6) for x in log(runner, g))
+    # every generation trained from the one before: base -> c0 -> c1 -> ... -> c5
+    chain = [read_manifest(tmp_path, g).parent_ckpt for g in range(6)]
+    assert chain == [base] + [r.candidate_ckpt for r in results[:-1]]
+    assert runner.lineage.current(Track.a) == results[-1].candidate_ckpt
+    assert runner.lineage.consecutive_rejections(Track.a) == 6  # reported, it stops nothing
+    assert all(read_manifest(tmp_path, g).best_ancestor_ckpt == base for g in range(6))
 
 
-def test_promotion_resets_the_rejection_count(tmp_path):
+def test_a_confirmed_improvement_becomes_the_anchor_and_resets_the_count(tmp_path):
     runner, _ = make(tmp_path, FakeScript(promote={"2": True, "default": False}))
-    for g in range(3):
-        runner.run(g)
-    assert runner.lineage.consecutive_rejections(Track.a) == 0
+    rs = [runner.run(g) for g in range(3)]
+    assert runner.lineage.consecutive_rejections(Track.a) == 0 and runner.lineage.confirmed(Track.a) == rs[2].candidate_ckpt
     r3 = runner.run(3)
     assert r3.status == GenStatus.rejected and "META" in r3.outputs
-    assert read_manifest(tmp_path, 3).parent_ckpt == runner.lineage.current(Track.a)
+    m3 = read_manifest(tmp_path, 3)
+    assert m3.parent_ckpt == rs[2].candidate_ckpt == m3.best_ancestor_ckpt
+    assert read_manifest(tmp_path, 4 - 1).parent_ckpt == rs[2].candidate_ckpt
+    assert runner.lineage.current(Track.a) == r3.candidate_ckpt
 
 
 def test_build_failure_fails_the_generation(tmp_path):

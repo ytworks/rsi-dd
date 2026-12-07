@@ -235,7 +235,8 @@ def test_two_generations_with_fake_trainer_and_servers(tmp_path, gate_recorder):
     assert [m["role"] for m in mods1] == ["candidate", "parent"] and mods1[1]["name"] == man["candidate"]
     res1 = w.runner.run(1)
     assert w.served == {w.config.base_model, man["candidate"], mods1[0]["name"]}  # parent + candidate
-    # the gen-1 adapter is as good as its parent on the gate, not better: rejected, the parent stays
+    # the gen-1 adapter is as good as its parent on the gate, not better: rejected - a verdict; the lineage
+    # trains on from it (review of 2026-12-07), and the last confirmed improvement stays generation 0's
     assert res1.status == GenStatus.rejected, res1.detail
-    assert res1.current_ckpt == g0 and adapter_name(w.rt.lineage.checkpoint(res1.candidate_ckpt).adapter_hash) \
-        == mods1[0]["name"]
+    assert res1.current_ckpt == res1.candidate_ckpt and w.rt.lineage.confirmed(w.config.track) == g0
+    assert adapter_name(w.rt.lineage.checkpoint(res1.candidate_ckpt).adapter_hash) == mods1[0]["name"]

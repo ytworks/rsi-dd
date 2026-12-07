@@ -400,53 +400,67 @@ def test_train_one_round_of_loop_sd_on_student_rollouts(tmp_path):
     assert again == out and len(trainer.calls) == 1
 
 
-def test_train_rounds_resample_from_the_student_replicas_and_stop_on_the_probe(tmp_path):
-    def strategy(s):
+def test_train_rounds_resample_from_the_student_replicas_and_go_on_to_the_last_round(tmp_path):
+    """Review of 2026-12-07: the rounds do not stop on a probe plateau; the latest weights are the result and the
+    best-probe round is recorded beside it. Stopping on a plateau is an explicit choice (stop.params.early_stop)."""
+    def strategy(s, early=False):
         s["train"]["params"] = {"rounds": 3, "rollouts_per_task": 1, "loss": "sft", "loop_teacher": "snapshot",
                                 "top_k": 64, "loop_sd": {"max_output_tokens": 99}}
-        s["stop"]["params"] = {"patience": 1}
+        s["stop"]["params"] = {"patience": 1, **({"early_stop": True} if early else {})}
 
-    env, inp = train_env(tmp_path, strategy=strategy)
-    from rsi.pipeline import rollout as ro
+    def run(root, early):
+        env, inp = train_env(root, strategy=lambda s: strategy(s, early))
+        from rsi.pipeline import rollout as ro
 
-    ctx = env.ctx(State.TRAIN)
-    probe = {t.task_id: t.verifier_spec["answer"] for t in ro.probe_tasks(derive_seed(ctx.seed, "probe"), 2)}
-    probed: list[str] = []
+        ctx = env.ctx(State.TRAIN)
+        probe = {t.task_id: t.verifier_spec["answer"] for t in ro.probe_tasks(derive_seed(ctx.seed, "probe"), 2)}
+        probed: list[str] = []
 
-    def answer(call):
-        if call["task_id"] in probe:  # the first adapter probed is the good one
-            if call["model"] not in probed:
-                probed.append(call["model"])
-            return str(probe[call["task_id"]]) if call["model"] == probed[0] else "-987654321"
-        return "resampled"
+        def answer(call):
+            if call["task_id"] in probe:  # the first adapter probed is the good one
+                if call["model"] not in probed:
+                    probed.append(call["model"])
+                return str(probe[call["task_id"]]) if call["model"] == probed[0] else "-987654321"
+            return "resampled"
 
-    env.answer = answer
-    trainer = LoopSD()
-    out = trackb.train_trackb(env.rt, ctx, inp, tb=env.tb, trainers={"loop_sd": trainer})
+        env.answer = answer
+        trainer = LoopSD()
+        out = trackb.train_trackb(env.rt, ctx, inp, tb=env.tb, trainers={"loop_sd": trainer})
+        return env, trainer, out, probe, probed
+
+    env, trainer, out, probe, probed = run(tmp_path, early=False)
     # the strategy overrides the section; a Track A loss in it is ignored and noted
-    assert len(trainer.calls) == 2  # round 2 probed worse than round 1 and patience is 1: no round 3
-    r1, r2 = trainer.calls
+    assert len(trainer.calls) == 3  # rounds 2 and 3 probed worse than round 1: every round runs all the same
+    r1, r2, r3 = trainer.calls
     assert (r1["teacher"], r1["top_k"], r1["max_output_tokens"]) == ("snapshot", 64, 99)
     sha1 = trt.tensors_sha256(Path(r1["out_dir"]) / "adapter")
+    sha2 = trt.tensors_sha256(Path(r2["out_dir"]) / "adapter")
+    sha3 = trt.tensors_sha256(Path(r3["out_dir"]) / "adapter")
     assert r2["init_adapter"] == env.rt.ckpt_dir / adapter_rel(sha1) / "peft"  # continues from round 1
-    assert r1["heldout_path"] == r2["heldout_path"]  # the same held-out rollouts every round
+    assert r3["init_adapter"] == env.rt.ckpt_dir / adapter_rel(sha2) / "peft"  # ... and round 3 from round 2
+    assert r1["heldout_path"] == r2["heldout_path"] == r3["heldout_path"]  # the same held-out rollouts every round
     assert {r["answer"] for r in r2["rollouts"]} == {"resampled"} and len(r2["rollouts"]) == 4
     assert {r["id"].split(":")[1] for r in r2["rollouts"]} == {"r2"}
-    # round 2 was sampled from the round-1 adapter on the STUDENT-pass replicas, at the standard config
+    # rounds 2 and 3 were sampled from the adapter before them on the STUDENT-pass replicas, at the standard config
     sampled = [c for c in env.calls if c["task_id"] not in probe]
     assert {c["urls"] for c in env.calls} == {STUDENT_URLS}
-    assert {c["model"] for c in sampled} == {adapter_name(sha1)} and len(sampled) == 4
+    assert {c["model"] for c in sampled} == {adapter_name(sha1), adapter_name(sha2)} and len(sampled) == 8
     assert {c["config"] for c in sampled} == {env.rt.standard}
-    assert probed[0] == adapter_name(sha1) and len(probed) == 2
+    assert probed == [adapter_name(sha1), adapter_name(sha2), adapter_name(sha3)]
     for url in STUDENT_URLS:  # ... after that adapter was loaded into them
         assert ("load", adapter_name(sha1), f"/ckpt/{adapter_rel(sha1)}/vllm") in env.replicas[url].calls
     assert env.served(TEACHER_URLS) == [set(), set()]  # TRAIN never touches the teacher-pass replicas
-    assert out.adapter_hash == sha1  # the best round, not the last
-    rec = json.loads((env.rt.adapter_dir(sha1) / "train_record.json").read_text())
-    first, second = rec["rounds"]["probe_scores"]
-    assert first > second == 0.0 and rec["rounds"]["stopped"].startswith("round 2")
+    assert out.adapter_hash == sha3  # the latest weights, not the best-probe round
+    rec = json.loads((env.rt.adapter_dir(sha3) / "train_record.json").read_text())
+    first, second, third = rec["rounds"]["probe_scores"]
+    assert first > second == third == 0.0 and rec["rounds"]["stopped"] == "all rounds done"
+    assert rec["rounds"]["best_probe_adapter"] == sha1 and rec["rounds"]["last_adapter"] == sha3
     assert rec["loss"] == "loop_sd" and "not a Track B loss" in rec["notes"][0]
-    assert rec["substeps"] == ["tasks", "r1.rollouts", "r1.train", "r1.probe", "r2.rollouts", "r2.train", "r2.probe"]
+    # with early_stop the rounds stop after round 2 (patience 1); the result is still the latest weights
+    env_e, trainer_e, out_e, _, _ = run(tmp_path / "early", early=True)
+    assert len(trainer_e.calls) == 2
+    assert out_e.adapter_hash == trt.tensors_sha256(Path(trainer_e.calls[1]["out_dir"]) / "adapter")
+    assert rec["substeps"] == ["tasks"] + [f"r{r}.{s}" for r in (1, 2, 3) for s in ("rollouts", "train", "probe")]
 
 
 def test_train_hands_over_between_the_containers(tmp_path):

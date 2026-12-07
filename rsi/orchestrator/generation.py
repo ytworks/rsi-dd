@@ -2,15 +2,22 @@
 
 `Checkpoint` records are immutable (the registry refuses a different record
 under the same id), so a checkpoint is stored once with status `candidate` and
-every later status change is a separate appended `LineageEvent`. The status
-and the current promoted checkpoint of a track are obtained by replaying the
-events in `seq` order:
+every later change is a separate appended `LineageEvent`. Two things are read by
+replaying the events in `seq` order, and they are kept apart:
+
+- the training tip of a track (`current`): the checkpoint the next generation
+  trains from. A generation's candidate becomes it as soon as BUILD has made and
+  verified its weights, whatever the evaluation says - a lineage may go flat or
+  worse for some generations before it improves, and must be able to (the
+  owner's policy, review of 2026-12-07);
+- the evaluation's verdict on a candidate (`status`, `confirmed`): whether the gate
+  confirmed an improvement. It decides nothing about where training goes on.
 
     registered   the candidate exists
-    promoted     it becomes the current checkpoint of its track
-    rejected     it failed the gate; the current checkpoint does not change
-    rolled_back  it was current and is withdrawn; the previously promoted
-                 checkpoint becomes current again
+    inherited    it becomes the training tip of its track (its weights were built and verified)
+    promoted     the gate confirmed an improvement; it also becomes the tip (a root's bootstrap)
+    rejected     the gate did not confirm an improvement (or could not judge); the tip is unchanged
+    rolled_back  it was the tip and is withdrawn by an operator; the previous tip is the tip again
 """
 from __future__ import annotations
 
@@ -30,9 +37,12 @@ class LineageError(Exception):
 
 class LineageEventKind(str, Enum):
     registered = "registered"
+    inherited = "inherited"
     promoted = "promoted"
     rejected = "rejected"
     rolled_back = "rolled_back"
+
+
 
 
 _STATUS = {
@@ -75,40 +85,65 @@ class Lineage:
         return ck
 
     def status(self, ckpt_id: str) -> CkptStatus | None:
-        """Status after the last event about this checkpoint; None if it was never registered."""
+        """The evaluation's verdict on this checkpoint after its last event (candidate, promoted =
+        improvement confirmed, rejected = not confirmed, rolled_back); None if it was never
+        registered. Becoming the training tip (`inherited`) is not a verdict and leaves it as it is."""
         last = None
         for e in self.events():
-            if e.ckpt_id == ckpt_id:
+            if e.ckpt_id == ckpt_id and e.kind in _STATUS:
                 last = _STATUS[e.kind]
         return last
 
-    def promoted_history(self, track: Track) -> list[str]:
-        """Promoted checkpoints still in force, oldest first; the last one is current."""
+    @staticmethod
+    def _tips(events: list[LineageEvent], gen: int | None = None) -> list[str]:
         stack: list[str] = []
-        for e in self.events(track):
-            if e.kind == LineageEventKind.promoted:
-                stack.append(e.ckpt_id)
+        for e in events:
+            if gen is not None and e.gen > gen:
+                continue
+            if e.kind == LineageEventKind.inherited:
+                if not stack or stack[-1] != e.ckpt_id:
+                    stack.append(e.ckpt_id)
+            elif e.kind == LineageEventKind.promoted:
+                # a root's bootstrap or an imported checkpoint becomes the tip; a verdict on a candidate that
+                # was inherited already never moves the tip (back to it)
+                if e.ckpt_id not in stack:
+                    stack.append(e.ckpt_id)
             elif e.kind == LineageEventKind.rolled_back:
-                stack.remove(e.ckpt_id)
+                stack = [c for c in stack if c != e.ckpt_id]
         return stack
 
+    def tip_history(self, track: Track) -> list[str]:
+        """The training tips still in force, oldest first; the last one is `current`."""
+        return self._tips(self.events(track))
+
     def current(self, track: Track) -> str | None:
-        stack = self.promoted_history(track)
+        """The training tip: the checkpoint the next generation of the track trains from (the last
+        candidate whose weights were built and verified, or a root; minus rollbacks)."""
+        stack = self.tip_history(track)
         return stack[-1] if stack else None
 
-    def current_after(self, track: Track, gen: int) -> str | None:
-        """The current checkpoint once the events of generations <= `gen` are applied: what
-        generation `gen` left in force (its promotion, or its parent when it was rejected or
-        produced no candidate; a later rollback of one of those generations included). Events of
-        later generations are ignored, so the answer does not move when the lineage goes on."""
+    def promoted_history(self, track: Track) -> list[str]:
+        """Checkpoints whose improvement the gate confirmed (and roots), still in force, oldest first."""
         stack: list[str] = []
         for e in self.events(track):
-            if e.gen > gen:
-                continue
             if e.kind == LineageEventKind.promoted:
                 stack.append(e.ckpt_id)
             elif e.kind == LineageEventKind.rolled_back and e.ckpt_id in stack:
                 stack.remove(e.ckpt_id)
+        return stack
+
+    def confirmed(self, track: Track) -> str | None:
+        """The last checkpoint whose improvement the gate confirmed (a root counts): the best
+        measured, kept for comparison and to restore. Not where training goes on (`current`)."""
+        stack = self.promoted_history(track)
+        return stack[-1] if stack else None
+
+    def current_after(self, track: Track, gen: int) -> str | None:
+        """The training tip once the events of generations <= `gen` are applied: what generation
+        `gen` left to train from (its candidate when one was built, else its parent; a later
+        rollback of one of those generations included). Events of later generations are ignored,
+        so the answer does not move when the lineage goes on."""
+        stack = self._tips(self.events(track), gen)
         return stack[-1] if stack else None
 
     def parent(self, ckpt_id: str) -> str | None:
@@ -125,20 +160,24 @@ class Lineage:
     def best_ancestor(self, ckpt_id: str) -> str:
         """The accuracy anchor for candidates trained from `ckpt_id` (PLAN §4.9, condition 4).
 
-        Walks from `ckpt_id` towards the root and returns the first checkpoint that was not
-        promoted through the efficiency branch. A main-branch promotion is significantly
-        better than everything before it; an efficiency promotion is only non-inferior, so
-        the anchor stays behind it and non-inferiority margins cannot stack.
+        Walks from `ckpt_id` towards the root and returns the first checkpoint whose improvement
+        the gate confirmed through the main branch (a root counts): one significantly better than
+        everything before it. A checkpoint that was only inherited (built, not confirmed) is never
+        the anchor, nor one promoted through the efficiency branch (only non-inferior), so
+        non-inferiority margins cannot stack and an unconfirmed tip cannot become the reference.
         """
         branch = {e.ckpt_id: e.detail.get("branch", "main") for e in self.events()
                   if e.kind == LineageEventKind.promoted}
-        for cid in [ckpt_id, *self.ancestors(ckpt_id)]:
-            if branch.get(cid, "main") != "efficiency":
+        withdrawn = {e.ckpt_id for e in self.events() if e.kind == LineageEventKind.rolled_back}
+        chain = [ckpt_id, *self.ancestors(ckpt_id)]
+        for cid in chain:
+            if branch.get(cid) == "main" and cid not in withdrawn:
                 return cid
-        return ([ckpt_id, *self.ancestors(ckpt_id)])[-1]
+        return chain[-1]
 
     def consecutive_rejections(self, track: Track, before_gen: int | None = None) -> int:
-        """Rejected generations since the last promotion, counting only generations < `before_gen`."""
+        """Generations whose improvement the gate did not confirm since the last confirmed one,
+        counting only generations < `before_gen`. Reported; it stops nothing."""
         n = 0
         for e in self.events(track):
             if before_gen is not None and e.gen >= before_gen:
@@ -177,7 +216,32 @@ class Lineage:
             self.promote(ckpt_id, 0, reason)
         return chain
 
+    def inherit(self, ckpt_id: str, gen: int, reason: str) -> None:
+        """Make a built candidate the training tip of its track: the next generation trains from it,
+        whatever the evaluation says. Idempotent per (checkpoint, generation)."""
+        ck = self.checkpoint(ckpt_id)
+        with self._locked():
+            if self._has(LineageEventKind.inherited, ck, gen):
+                return
+            if self.status(ckpt_id) is None:
+                raise LineageError(f"checkpoint {ckpt_id!r} is not registered")
+            self._append(LineageEventKind.inherited, ck, gen, reason, key=gen, current_after=ckpt_id, locked=True)
+
+    def adopt(self, ckpt_id: str, reason: str) -> None:
+        """An operator makes a registered checkpoint the training tip (e.g. to go on from the last built
+        candidate of a run that a former rule stopped). Recorded with the generation it was built in."""
+        if not reason.strip():
+            raise LineageError("adopting a checkpoint needs a reason")
+        ck = self.checkpoint(ckpt_id)
+        with self._locked():
+            if self.status(ckpt_id) is None:
+                raise LineageError(f"checkpoint {ckpt_id!r} is not registered")
+            gen = next((e.gen for e in self.events(ck.track) if e.ckpt_id == ckpt_id), 0)
+            self._append(LineageEventKind.inherited, ck, gen, reason, key=f"adopt-seq{len(self.events())}",
+                         detail={"explicit": "true"}, current_after=ckpt_id, locked=True)
+
     def promote(self, ckpt_id: str, gen: int, reason: str, branch: str = "main") -> None:
+        """Record that the gate confirmed an improvement (a root's bootstrap too); it also becomes the tip."""
         ck = self.checkpoint(ckpt_id)
         with self._locked():
             if self._has(LineageEventKind.promoted, ck, gen):
@@ -187,7 +251,8 @@ class Lineage:
                          current_after=ckpt_id, locked=True)
 
     def reject(self, ckpt_id: str, gen: int, reason: str) -> None:
-        """Mark a candidate rejected. The current checkpoint (its parent) stays in force."""
+        """Record that the gate did not confirm an improvement (or could not judge). The training tip is
+        not changed by it: a built candidate is the tip already (`inherit`)."""
         ck = self.checkpoint(ckpt_id)
         with self._locked():
             if self._has(LineageEventKind.rejected, ck, gen):
@@ -196,15 +261,15 @@ class Lineage:
             self._append(LineageEventKind.rejected, ck, gen, reason, key=gen, locked=True)
 
     def rollback(self, track: Track, reason: str) -> str:
-        """Withdraw the current checkpoint and return to the previously promoted one (returned)."""
+        """Withdraw the training tip and return to the previous one (returned): an operator's decision."""
         if not reason.strip():
             raise LineageError("a rollback needs a reason")
         with self._locked():
-            stack = self.promoted_history(track)
+            stack = self.tip_history(track)
             if len(stack) < 2:
-                raise LineageError(f"track {track.value}: no earlier promoted checkpoint to roll back to")
+                raise LineageError(f"track {track.value}: no earlier checkpoint to roll back to")
             cur, prev = stack[-1], stack[-2]
-            gen = next(e.gen for e in self.events(track) if e.ckpt_id == cur)
+            gen = max(e.gen for e in self.events(track) if e.ckpt_id == cur)
             self._append(LineageEventKind.rolled_back, self.checkpoint(cur), gen, reason,
                          key=f"seq{len(self.events())}", current_after=prev, locked=True)
             return prev

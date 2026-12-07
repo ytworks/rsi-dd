@@ -76,11 +76,16 @@ def test_killed_process_resumes_to_the_same_result(conf, tmp_path, baseline, sta
     assert again.returncode == 0 and "executed 0" in again.stdout
 
 
-def test_two_generations_then_rejections_stop_the_run(conf, tmp_path):
+def test_rejected_generations_go_on_from_the_last_built_candidate(conf, tmp_path):
+    """Review of 2026-12-07: generations the gate does not confirm better neither stop the run nor force
+    META; each trains from the candidate before it."""
     script = {"promote": {"0": True, "default": False}}
     codes = [rsi(conf, tmp_path, "run", "--gen", str(g), script=script) for g in range(6)]
-    assert [p.returncode for p in codes] == [0, 0, 0, 0, 2, 2]
-    assert "META[forced]" in codes[3].stdout
-    assert "generation 4: stopped" in codes[4].stdout and "generation 5: stopped" in codes[5].stdout
+    assert [p.returncode for p in codes] == [0] * 6
+    assert not any("META[forced]" in p.stdout or "stopped" in p.stdout for p in codes)
+    assert "generation 5: rejected" in codes[5].stdout
     st = json.loads(rsi(conf, tmp_path, "status", "--json").stdout)
-    assert len(st["promoted_history"]) == 2 and st["consecutive_rejections"] == 4
+    assert len(st["promoted_history"]) == 2 and st["consecutive_rejections"] == 5
+    assert len(st["tip_history"]) == 7 and st["current"] == st["tip_history"][-1] != st["confirmed"]
+    parents = [g["manifest"]["parent_ckpt"] for g in st["generations"]]
+    assert parents == st["tip_history"][:6]  # base, c0, c1, ... c4

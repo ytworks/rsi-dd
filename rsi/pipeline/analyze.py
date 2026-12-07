@@ -319,9 +319,11 @@ def check_evaluable(rt: Runtime, manifest: Any) -> None:
 def check_evidence(rt: Runtime, manifest: Any, profile: dict) -> None:
     """Before anything of a generation is spent: a domain whose imported gate cannot meet its required
     evidence (`evidence_shortfalls` of the manifest: skills below `min_eval_items` or their groups, all
-    items below `required.min_clusters` groups) can only end as insufficient_evidence. With
-    `benchmark_eval.gate.insufficient: stop` (default) the generation does not start; with `continue` the
-    shortfall goes into the profile (`evidence_shortfalls`) and the generation runs."""
+    items below `required.min_clusters` groups) can only end as insufficient_evidence. By default
+    (`benchmark_eval.gate.insufficient: continue`) the shortfall goes into the profile (`evidence_shortfalls`),
+    the generation trains as usual, its verdict is insufficient_evidence and the lineage goes on from its
+    candidate: too little evaluation data limits what can be claimed, not whether training can go on (owner's
+    policy, review of 2026-12-07). `stop` refuses to start the generation instead (an operator's choice)."""
     short = manifest.data.get("evidence_shortfalls") or {}
     if not short:
         return

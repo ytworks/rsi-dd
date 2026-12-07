@@ -29,9 +29,13 @@ executions: every accepted charge of every process that worked on them.
 Rules of §5 implemented here (constants below, deliberately not configurable
 by a strategy): PROPOSE retry with the fallback difficulty when the valid rate
 is under 20%; SELECT looping back to PROPOSE at most twice; TRAIN retry with a
-halved learning rate after `TrainDiverged`; a rejected candidate leaves the
-parent current; META is forced after three consecutive rejected generations
-and the run stops after a fourth.
+halved learning rate after `TrainDiverged`. A candidate whose weights BUILD made and
+verified becomes the training tip of the track at once (`Lineage.inherit`): the next
+generation trains from it whatever EVAL and PROMOTE say, and PROMOTE's verdict (improvement
+confirmed or not, or insufficient evidence) is a record of its own. Nothing stops a lineage
+or forces META because generations were not confirmed better (owner's policy, review of
+2026-12-07); a generation without a candidate (too few experiences, diverged training)
+leaves the tip where it was.
 """
 from __future__ import annotations
 
@@ -62,18 +66,16 @@ from rsi.store.schemas import Checkpoint, Track, content_hash, derive_seed
 MIN_VALID_RATE = 0.20  # PROPOSE: below this, retry once with the fallback difficulty
 MAX_PROPOSE_LOOPS = 2  # SELECT: loops back to PROPOSE at most this many times
 DIVERGENCE_LR_FACTOR = 0.5  # TRAIN: learning-rate factor of the single retry
-FORCE_META_AFTER = 3  # consecutive rejected generations that force META
-HALT_AFTER = 4  # consecutive rejected generations that stop the run
 # Process exit status that asks for the same command in the other container (EX_TEMPFAIL of
 # sysexits.h: "try again"). Not one of the command line's own 0 / 1 / 2.
 EXIT_NEEDS_CONTAINER = 75
 
 
 class GenStatus(str, Enum):
-    promoted = "promoted"
-    rejected = "rejected"
+    promoted = "promoted"  # the gate confirmed an improvement (the candidate is the tip either way)
+    rejected = "rejected"  # the gate did not confirm one; the lineage goes on from the candidate all the same
     paused = "paused"  # stopped at --until
-    stopped = "stopped"  # HALT_AFTER consecutive rejected generations
+    stopped = "stopped"  # a former rule (consecutive rejections); no longer produced, kept to read old runs
     insufficient_experiences = "insufficient_experiences"
     train_diverged = "train_diverged"
     budget_exceeded = "budget_exceeded"
@@ -388,7 +390,7 @@ class GenerationRunner:
             track = self.config.track
             parent = self.lineage.current(track)
             if parent is None:
-                raise RuntimeError(f"track {track.value} has no promoted checkpoint; bootstrap a base first")
+                raise RuntimeError(f"track {track.value} has no checkpoint to train from; bootstrap a base first")
             sid, source = self._next_strategy(gen)
             m = GenManifest(gen=gen, track=track, parent_ckpt=parent,
                             best_ancestor_ckpt=self.lineage.best_ancestor(parent), strategy_id=sid,
@@ -422,9 +424,6 @@ class GenerationRunner:
 
     def _flow(self, run: _Run) -> tuple[GenStatus, str]:
         m, st, gen = run.manifest, run.strategy, run.manifest.gen
-        if m.rejections_before >= HALT_AFTER:
-            raise _Halt(GenStatus.stopped, f"{m.rejections_before} consecutive rejected generations; "
-                        "the forced META did not help. Nothing was run.")
         std = self.config.inference.standard.to_inference_config()
 
         a = self._step(run, State.ANALYZE, "", AnalyzeInput(prev_gen=gen - 1 if gen > 0 else None), {})
@@ -507,6 +506,10 @@ class GenerationRunner:
             raise _Halt(GenStatus.failed, f"BUILD produced master {b.out.master_hash} / served {b.out.served_hash}, "
                         f"but candidate {ckpt.ckpt_id} was registered after TRAIN with master {ckpt.master_hash} / "
                         f"served {ckpt.served_hash}; the adapter changed between TRAIN and BUILD")
+        # BUILD made the weights and checked them (hashes, served by every replica): the lineage trains on
+        # from them, whatever the evaluation finds. Idempotent, so a resume inherits once.
+        self.lineage.inherit(ckpt.ckpt_id, gen, f"built in generation {gen} from {m.parent_ckpt}")
+        self.log.write("inherited", gen=gen, ckpt=ckpt.ckpt_id, parent=m.parent_ckpt)
         self._pause(run, State.BUILD)
 
         anc = None if m.best_ancestor_ckpt == m.parent_ckpt else m.best_ancestor_ckpt
@@ -524,32 +527,25 @@ class GenerationRunner:
             public_bench_ref=e.out.public_bench_ref, promotion_config=self.config.promotion.config),
             {"EVAL": e.ref}, pause=False)
         reason = "; ".join(pr.out.reasons) or ("promoted" if pr.out.promote else "rejected")
-        # Applied after the stage is marked done and again on every resume; both calls are idempotent,
-        # so a crash between the marker and the lineage event cannot lose or flip the decision.
+        # The verdict only: applied after the stage is marked done and again on every resume; both calls are
+        # idempotent, so a crash between the marker and the lineage event cannot lose or flip it. The tip is
+        # the candidate either way (inherited after BUILD).
         if pr.out.promote:
             self.lineage.promote(ckpt.ckpt_id, gen, reason, branch=pr.out.branch)
-            rejections = 0
         else:
             self.lineage.reject(ckpt.ckpt_id, gen, reason)
-            rejections = m.rejections_before + 1
+        unconfirmed = self.lineage.consecutive_rejections(m.track, before_gen=gen + 1)
         self.log.write("promoted" if pr.out.promote else "rejected", gen=gen, ckpt=ckpt.ckpt_id,
-                       current=self.lineage.current(m.track), consecutive_rejections=rejections, detail=reason)
+                       current=self.lineage.current(m.track), generations_unconfirmed=unconfirmed, detail=reason)
         self._pause(run, State.PROMOTE)
         outcome = GenStatus.promoted if pr.out.promote else GenStatus.rejected
 
-        if rejections >= HALT_AFTER:
-            raise _Halt(GenStatus.stopped, f"{rejections} consecutive rejected generations, the last one after "
-                        f"a forced META; the run stops. Current checkpoint stays {m.parent_ckpt}.")
-        forced = rejections >= FORCE_META_AFTER
-        if forced:
-            self.log.write("meta_forced", gen=gen, detail=f"{rejections} consecutive rejected generations")
-        mo = self._step(run, State.META, "forced" if forced else "", MetaInput(
-            current_strategy_id=m.strategy_id, promoted=pr.out.promote, consecutive_rejections=rejections,
-            forced=forced), {"PROMOTE": pr.ref}, pause=False)
+        mo = self._step(run, State.META, "", MetaInput(
+            current_strategy_id=m.strategy_id, promoted=pr.out.promote, consecutive_rejections=unconfirmed,
+            forced=False), {"PROMOTE": pr.ref}, pause=False)
         if not self.strategies.has(mo.out.next_strategy_id):
             raise RuntimeError(f"META returned strategy {mo.out.next_strategy_id!r} that is not in the store")
-        detail = reason + (" | META was forced" if forced else "")
-        return outcome, detail
+        return outcome, reason
 
     # --------------------------------------------------------------- candidate
 

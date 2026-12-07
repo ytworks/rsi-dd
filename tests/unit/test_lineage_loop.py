@@ -71,17 +71,25 @@ def test_next_follows_promotions_pauses_and_rollback(rsi):
     assert "decision: PROMOTED (main)" in out and "next: run generation 3" in out and "META decided: strategy kept" in out
 
 
-def test_next_stops_after_four_consecutive_rejections(rsi, monkeypatch):
+def test_next_goes_on_through_rejected_generations(rsi, monkeypatch):
+    """Review of 2026-12-07: no stop and no forced META for generations the gate did not confirm better;
+    every generation trains from the one before."""
     monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"promote": False}))
-    for g in range(3):
+    for g in range(6):
         assert rsi("run", "--gen", str(g))[0] == 0 and nxt(rsi) == f"run {g + 1} {g + 1}"
-    # the third rejection forced META, which came back with another strategy
-    assert read_manifest(rsi.root, 3) is None
-    code, out, _ = rsi("run", "--gen", "3")
-    assert code == 2 and "stopped" in out and read_manifest(rsi.root, 3).strategy_source == "meta:gen2"
-    assert nxt(rsi) == "stopped 3 4"
+        assert read_manifest(rsi.root, g).strategy_source in ("config", f"meta:gen{g - 1}")
+    parents = [read_manifest(rsi.root, g).parent_ckpt for g in range(6)]
+    assert len(set(parents)) == 6  # base, c0, ..., c4: a new parent every generation
     code, out, _ = rsi("status")
-    assert "next: stopped generation 3" in out and "decision: REJECTED" in out
+    assert "next: run generation 6" in out and "decision: REJECTED" in out and "training tip" in out
+    # a generation a former rule stopped (consecutive rejections) is finished when run again
+    assert rsi("run", "--gen", "6", "--until", "PROMOTE")[0] == 0
+    log = rsi.root / "orchestrator" / "gen_0006" / "run_log.jsonl"
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": "2026-12-01T00:00:00+00:00", "event": "generation_end", "gen": 6,
+                            "status": "stopped", "detail": "4 consecutive rejected generations"}) + "\n")
+    assert nxt(rsi) == "run 6 6"
+    assert rsi("run", "--gen", "6")[0] == 0 and nxt(rsi) == "run 7 7"
 
 
 def test_next_moves_on_after_a_generation_without_candidate_but_not_forever(rsi, monkeypatch):
@@ -150,7 +158,7 @@ def _meta_runtime(rsi):
 def test_the_generation_after_the_last_resolves_from_the_lineage_when_it_was_rejected(rsi, monkeypatch):
     """Review 4810501648: after `run_lineage.sh --gens 6` (generations 0 .. 5) the L2 drivers ask for
     `gen:6` - M_6 for I(6) and the sixth branch point of L2c - and generation 6 was never started."""
-    # 0 .. 2 promoted, 3 .. 5 rejected: the third rejection forces META of generation 5 to change the strategy
+    # 0 .. 2 promoted, 3 .. 5 rejected: the lineage trains on from the rejected candidates all the same
     monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"promote": {"3": False, "4": False, "5": False, "default": True}}))
     for g in range(5):
         assert rsi("run", "--gen", str(g))[0] == 0
@@ -168,10 +176,11 @@ def test_the_generation_after_the_last_resolves_from_the_lineage_when_it_was_rej
     try:
         m5 = read_manifest(rsi.root, 5)
         assert rt.lineage.status(pm.resolve_ckpt(rt, "cand:5")).value == "rejected"
-        m6 = pm.resolve_ckpt(rt, "gen:6")  # the rejected candidate's parent stays in force
-        assert m6 == m5.parent_ckpt == pm.resolve_ckpt(rt, "after:5") == pm.resolve_ckpt(rt, "after:4")
+        m6 = pm.resolve_ckpt(rt, "gen:6")  # the rejected candidate of generation 5 is the training tip
+        assert m6 == pm.resolve_ckpt(rt, "cand:5") == pm.resolve_ckpt(rt, "after:5") != m5.parent_ckpt
+        assert pm.resolve_ckpt(rt, "after:4") == pm.resolve_ckpt(rt, "cand:4") == m5.parent_ckpt
         s6 = pm.resolve_strategy(rt, "gen:6", strategy)
-        assert s6.strategy_id != m5.strategy_id and s6.parent_id == m5.strategy_id  # the forced META's choice
+        assert s6.strategy_id == m5.strategy_id  # META (disabled here) carried the strategy forward, none forced
         for bad in ("gen:7", "after:6"):
             with pytest.raises(LookupError, match="never started"):
                 pm.resolve_ckpt(rt, bad)

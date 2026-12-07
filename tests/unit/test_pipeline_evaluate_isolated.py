@@ -382,7 +382,8 @@ def test_public_veto_in_the_box_can_stop_a_candidate_that_wins_the_gate(tmp_path
     n = len(h.pool.calls)
     assert h.box(ev.build_request(h.rt, 0), bench_root=str(bench), sandbox_ok=True) == rep and len(h.pool.calls) == n
     res = h.runner.run(0)  # the harness wires the box stages: EVAL, PROMOTE, META
-    assert res.status == GenStatus.rejected and h.sv.lineage.current(h.config.track) == h.base
+    assert res.status == GenStatus.rejected and h.sv.lineage.confirmed(h.config.track) == h.base
+    assert h.sv.lineage.current(h.config.track) == res.candidate_ckpt  # vetoed, not confirmed; still the tip
     out = next(read_envelope(h.rt.artifacts, ref) for s, _, ref in h.rt.registry.done_states(0) if s == "EVAL")
     assert h.rt.get_json(out["output"]["public_bench_ref"]) == pub["bound"]
     assert built.candidate_ckpt and "aime_2025/I-" not in json.dumps(rep)

@@ -60,7 +60,7 @@ def test_lineage_promote_and_reject(lin):
 
 
 def test_lineage_rollback_records_why(lin):
-    with pytest.raises(LineageError, match="no earlier promoted"):
+    with pytest.raises(LineageError, match="no earlier checkpoint"):
         lin.rollback(Track.a, "nothing to go back to")
     lin.register_candidate(ckpt(1, "ck0"), gen=1)
     lin.promote("ck1", 1, "ok")
@@ -97,6 +97,31 @@ def test_lineage_best_ancestor_and_rejection_count(lin):
     assert lin.consecutive_rejections(Track.a, before_gen=5) == 1
     assert lin.consecutive_rejections(Track.a, before_gen=4) == 0
     assert lin.consecutive_rejections(Track.b) == 0
+
+
+def test_the_training_tip_follows_built_candidates_and_the_verdicts_are_kept_apart(lin):
+    """Review of 2026-12-07: training goes on from the last built candidate whatever the gate says; the
+    verdict and the best confirmed checkpoint are records; only confirmed main-branch checkpoints anchor."""
+    for g in (1, 2, 3):
+        lin.register_candidate(ckpt(g, f"ck{g - 1}"), gen=g)
+        lin.inherit(f"ck{g}", g, "built")
+        lin.inherit(f"ck{g}", g, "built")  # idempotent: a resume inherits once
+    lin.reject("ck1", 1, "flat")
+    lin.promote("ck2", 2, "better")
+    lin.reject("ck3", 3, "worse")
+    assert lin.current(Track.a) == "ck3" and lin.tip_history(Track.a) == ["ck0", "ck1", "ck2", "ck3"]
+    assert lin.confirmed(Track.a) == "ck2" and lin.status("ck3") == CkptStatus.rejected
+    assert lin.best_ancestor("ck3") == "ck2" and lin.best_ancestor("ck1") == "ck0"  # never an unconfirmed tip
+    assert lin.current_after(Track.a, 1) == "ck1" and lin.current_after(Track.a, 2) == "ck2"
+    assert sum(e.kind.value == "inherited" for e in lin.events()) == 3
+    # an operator rolls the tip back, and can adopt a checkpoint explicitly
+    assert lin.rollback(Track.a, "drifted") == "ck2" and lin.current(Track.a) == "ck2"
+    lin.adopt("ck1", "go on from generation 1")
+    assert lin.current(Track.a) == "ck1"
+    with pytest.raises(LineageError, match="reason"):
+        lin.adopt("ck2", " ")
+    with pytest.raises(LineageError, match="unknown checkpoint"):
+        lin.inherit("nope", 4, "x")
 
 
 def test_lineage_survives_reopen(tmp_path):
@@ -263,12 +288,12 @@ def test_cli_run_status_replay_rollback(rsi, monkeypatch):
     code, out, _ = rsi("status", "--json")
     st = json.loads(out)
     (g,) = st["generations"]
-    assert st["current"] == st["promoted_history"][-1] and len(st["promoted_history"]) == 2
+    assert st["current"] == st["promoted_history"][-1] == st["tip_history"][-1] and len(st["promoted_history"]) == 2
     assert [r["done"] for r in g["states"]] == [1] * 11 and g["last_run"]["status"] == "promoted"
     assert g["spent"] == {"gpu_s": 11.0, "tokens": 1100}
-    assert [e["kind"] for e in st["lineage"]] == ["registered", "promoted", "registered", "promoted"]
+    assert [e["kind"] for e in st["lineage"]] == ["registered", "promoted", "registered", "inherited", "promoted"]
     code, out, _ = rsi("status")
-    assert code == 0 and "generation 0: promoted" in out and "PROMOTE" in out and "current checkpoint" in out
+    assert code == 0 and "generation 0: promoted" in out and "PROMOTE" in out and "training tip" in out
 
     code, out, _ = rsi("replay", "--gen", "0", "--state", "EVAL")
     assert code == 0 and "EVAL" in out and "MATCH" in out and "MISMATCH" not in out
@@ -285,7 +310,7 @@ def test_cli_run_status_replay_rollback(rsi, monkeypatch):
     assert after["current"] == st["promoted_history"][0]
     assert after["lineage"][-1]["kind"] == "rolled_back" and after["lineage"][-1]["reason"] == "regression found later"
     code, _, err = rsi("rollback", "--reason", "again")
-    assert code == 1 and "no earlier promoted" in err
+    assert code == 1 and "no earlier checkpoint" in err
 
 
 def test_cli_non_ok_outcomes(rsi, monkeypatch):

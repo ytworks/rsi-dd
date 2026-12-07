@@ -344,7 +344,7 @@ def test_candidate_is_registered_when_train_completes(tmp_path):
     done = runner.run(0)  # BUILD agrees with TRAIN: no second registration, then promoted
     assert done.status == GenStatus.promoted and done.candidate_ckpt == ck.ckpt_id == done.current_ckpt
     kinds = [e.kind.value for e in runner.lineage.events()]
-    assert kinds == ["registered", "promoted", "registered", "promoted"]
+    assert kinds == ["registered", "promoted", "registered", "inherited", "promoted"]
     assert len([e for e in log(tmp_path) if e["event"] == "candidate_registered"]) == 1
 
 

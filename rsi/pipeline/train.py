@@ -42,7 +42,10 @@ the unchanged base. What is trained is chosen by the strategy:
     train.params.train_proposer    also train on SELECT's `proposer_examples.jsonl` (sft / srt phase)
     train.params.est_gpu_s         expected GPU seconds of the training: checked against the budget
                                    before it starts, and what gradient selection is capped by
-    stop.params.patience (2)       rounds without a better probe score before the rounds stop
+    stop.params.early_stop (false) stop the rounds after `patience` rounds without a better probe score. Off by
+                                   default: every configured round runs from the latest weights, since a
+                                   lineage may go flat for a while before it improves (review of 2026-12-07)
+    stop.params.patience (2)       with early_stop: rounds without a better probe score before the rounds stop
     select.params.gradient_mode    none (default) | lora | last4_layers | random_projection: select the
                                    experiences by gradient alignment (`rsi.select`) before training;
                                    the modes are a@4, b and c@4 of `rsi.select.grad_align`.
@@ -85,9 +88,12 @@ container that can do it; a completed one is never repeated:
                            which every task's samples have the same reward has nothing to learn
                            from and is skipped; the next round samples again.
     rN.probe      [dev]    accuracy of the round's adapter on procedural dev-split tasks (never
-                           the gate); only with more than one round. The rounds stop after
-                           `patience` rounds without improvement and the best round's adapter
-                           is the result. With a target domain the domain's train_dev set instead
+                           the gate); only with more than one round. Every configured round runs
+                           from the latest weights and the LAST round's adapter is the result (what
+                           the next round and the next generation train from); the best-probe round
+                           and its adapter are recorded beside it (`best_probe_adapter`). Only with
+                           `stop.params.early_stop` do the rounds stop after `patience` rounds without
+                           a better probe. With a target domain the domain's train_dev set instead
                            (`rsi.pipeline.domain_dev`: its operator items and `domain_dev_calls`
                            (32) tasks the proposer writes from train_dev material, made once),
                            with the accuracy per skill, so the rounds that improved the domain
@@ -240,6 +246,7 @@ class TrainSettings:
     teacher_sync_steps: int | None  # None: the OPSD teacher is the generation's starting adapter throughout
     top_k: int | None
     patience: int
+    early_stop: bool  # stop the rounds on a probe plateau (off: every round runs, the last one is the result)
     rollouts_per_task: int
     lambda_len: float
     privileged_reasoning: bool
@@ -289,6 +296,7 @@ class TrainSettings:
             rounds=_param("train", t, "rounds", int, WHITELIST["train.rounds"].default, 1),
             steps_per_round=steps, teacher_sync_steps=sync,
             top_k=top_k, patience=_param("stop", stop, "patience", int, WHITELIST["stop.patience"].default, 1),
+            early_stop=_param("stop", stop, "early_stop", bool, False),
             rollouts_per_task=_param("train", t, "rollouts_per_task", int, 4 if loss == "grpo" else 1, 1),
             lambda_len=_param("train", t, "lambda_len", float, 0.1, 0.0),
             privileged_reasoning=_param("train", t, "privileged_reasoning", bool, False),
@@ -1161,15 +1169,18 @@ class _Execution:
                 teacher = current
             if probing:
                 scores.append(self._probe(r, current, start))
-                if ro.stop_after(scores, cfg.patience):
-                    info["stopped"] = f"round {r}: no better probe score for {cfg.patience} round(s)"
+                if cfg.early_stop and ro.stop_after(scores, cfg.patience):
+                    info["stopped"] = f"round {r}: no better probe score for {cfg.patience} round(s) (early_stop)"
                     break
         if not candidates:
             raise StageFailure(f"TRAIN ({cfg.loss}) produced no adapter: " + "; ".join(
                 f"round {x['round']}: {x['skipped']}" for x in info["rounds"]))
-        best = candidates[ro.best_round(scores)] if probing else candidates[-1]
-        info.update(probe_scores=scores if probing else None, best_adapter=best.sha)
-        return best, info
+        # the result is the latest weights (what training goes on from); the best probe is a record beside it
+        last = candidates[-1]
+        best = candidates[ro.best_round(scores)] if probing else last
+        info.update(probe_scores=scores if probing else None, best_adapter=last.sha, last_adapter=last.sha,
+                    best_probe_adapter=best.sha, best_probe_round=ro.best_round(scores) if probing else None)
+        return last, info
 
     # ---------------------------------------------------------------- result
 

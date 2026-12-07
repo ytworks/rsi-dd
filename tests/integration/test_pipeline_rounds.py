@@ -184,7 +184,7 @@ def test_generation_with_on_policy_rounds_in_two_containers(tmp_path, monkeypatc
     assert w.phase(capsys) == "done" and pending_container(w.reg, 0) is None
     build = read_envelope(w.art, res.outputs["BUILD"])["output"]
     assert (build["master_hash"], build["served_hash"]) == (ck.master_hash, ck.served_hash)
-    assert len(w.rt.lineage.events()) == n_events + 1  # promoted; the registration was TRAIN's
+    assert len(w.rt.lineage.events()) == n_events + 2  # inherited and promoted; the registration was TRAIN's
     report = w.rt.get_json(read_envelope(w.art, res.outputs["EVAL"])["output"]["report_ref"])
     assert report["models"]["cand"]["model"] == names[2] and report["models"]["cand"]["accuracy"] == 1.0
 

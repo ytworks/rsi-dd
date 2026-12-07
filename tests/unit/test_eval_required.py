@@ -173,7 +173,9 @@ def test_an_unmet_minimum_rejects_as_insufficient_evidence_and_keeps_the_parent(
     report = h.rt.get_json(envs["EVAL"]["output"]["report_ref"])
     out = envs["PROMOTE"]["output"]
     assert out["branch"] == INSUFFICIENT and not out["promote"] and out["reasons"][-1] == "INSUFFICIENT_EVIDENCE"
-    assert res.status == GenStatus.rejected and h.sv.lineage.current(h.config.track) == h.base
+    # insufficient evidence is a verdict: the lineage trains on from the candidate, nothing is confirmed
+    assert res.status == GenStatus.rejected and h.sv.lineage.current(h.config.track) == res.candidate_ckpt
+    assert h.sv.lineage.confirmed(h.config.track) == h.base
     assert report["benchmarks"]["required"]["insufficient"] and report["benchmarks"]["items"] == {}
     assert not any("/" in c["task_id"] for c in h.pool.calls)  # no benchmark item was asked
     assert report["benchmarks"]["target_spec"]["insufficient"] == report["benchmarks"]["required"]["insufficient"]
@@ -366,7 +368,8 @@ def test_the_box_decides_insufficient_evidence_and_the_dev_side_keeps_the_parent
     res = ev.apply(h.rt, h.strategy, 0, version="test")
     envs = {s: read_envelope(h.rt.artifacts, ref) for s, _, ref in h.rt.registry.done_states(0)}
     assert envs["PROMOTE"]["output"]["branch"] == INSUFFICIENT and res.status == GenStatus.paused
-    assert h.sv.lineage.current(h.config.track) == h.base
+    assert h.sv.lineage.current(h.config.track) == res.candidate_ckpt  # the tip: built, whatever the verdict
+    assert h.sv.lineage.confirmed(h.config.track) == h.base
 
 
 def test_the_box_evaluates_m0_on_the_target_from_generation_1(tmp_path):

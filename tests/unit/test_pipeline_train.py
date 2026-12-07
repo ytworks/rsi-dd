@@ -301,24 +301,26 @@ OPSD = ("strategy.train.params={loss: opsd, rounds: 4, steps_per_round: 7, probe
         "opsd: {max_output_tokens: 512}}")
 
 
-def test_opsd_rounds_alternate_containers_and_keep_the_best_round(tmp_path, monkeypatch):
+def test_opsd_rounds_alternate_containers_and_go_on_to_the_last_round(tmp_path, monkeypatch):
+    """Review of 2026-12-07: a probe plateau stops nothing - probe 0.5, 0.75, 0.6, 0.9: the improvement comes
+    in the fourth round, which a stop after the third flat round never reached; the latest weights are the
+    result whatever the probe (the next round and the next generation train from them)."""
     w = World(tmp_path, OPSD, "strategy.stop.params={patience: 1}", monkeypatch=monkeypatch)
     n0 = len(w.pool.calls)
     out, trail = w.drive(start="train")
-    # probe scores 0.5, 0.75, 0.6: the third round is not better than the second, so there is no fourth
     assert trail == [("train", ["r1.rollouts", "r1.train"]), ("dev", ["r1.probe", "r2.rollouts"]),
                      ("train", ["r2.train"]), ("dev", ["r2.probe", "r3.rollouts"]), ("train", ["r3.train"]),
-                     ("dev", ["r3.probe"])]
+                     ("dev", ["r3.probe", "r4.rollouts"]), ("train", ["r4.train"]), ("dev", ["r4.probe"])]
     calls = w.rounds.calls
-    assert len(calls) == 3 and not w.sft.calls
-    assert [c["steps"] for c in calls] == [7, 7, 7] and {c["lr"] for c in calls} == {1e-4}
+    assert len(calls) == 4 and not w.sft.calls
+    assert [c["steps"] for c in calls] == [7, 7, 7, 7] and {c["lr"] for c in calls} == {1e-4}
     assert all(c["top_k"] == 256 and c["teacher_adapter"] is None and c["max_output_tokens"] == 512
                and c["attention_only"] is True for c in calls)
-    assert len({c["seed"] for c in calls}) == 3
+    assert len({c["seed"] for c in calls}) == 4
     shas = [p["adapter_hash"] for p in w.record(out)["phases"]]
     assert calls[0]["init_adapter"] is None  # the parent is the base model
-    assert [c["init_adapter"] for c in calls[1:]] == [w.rt.adapter_dir(s) / "peft" for s in shas[:2]]
-    assert out.adapter_hash == shas[1] and out.n_steps == 21  # the best round's adapter is the result
+    assert [c["init_adapter"] for c in calls[1:]] == [w.rt.adapter_dir(s) / "peft" for s in shas[:3]]
+    assert out.adapter_hash == shas[3] and out.n_steps == 28  # the last round's adapter is the result
 
     # round 1: the STUDENT stage's own samples, no request; one rollout per selected task
     r1 = calls[0]["rollouts"]
@@ -335,26 +337,27 @@ def test_opsd_rounds_alternate_containers_and_keep_the_best_round(tmp_path, monk
     # rounds 2 and 3: sampled from the adapter of the round before, loaded into the replica first
     names = [adapter_name(s) for s in shas]
     sampled = [c for c in requests(w, n0) if c["task_id"] not in w.probe_answers]
-    assert {c["model"] for c in sampled} == set(names[:2]) and len(sampled) == 16
+    assert {c["model"] for c in sampled} == set(names[:3]) and len(sampled) == 24
     assert all(c["config"] == w.rt.standard and c["role"] == Role.student for c in sampled)
-    assert {c["ckpt"] for c in sampled} == {f"{w.base}+{n}" for n in names[:2]}
+    assert {c["ckpt"] for c in sampled} == {f"{w.base}+{n}" for n in names[:3]}
     assert [x for x in w.lora if x[0] == "load"] == [("load", n) for n in names]
-    assert w.served == {w.config.base_model, names[2]}  # one adapter of ours at a time
+    assert w.served == {w.config.base_model, names[3]}  # one adapter of ours at a time
     # the probe: dev-split procedural tasks, the same ones for every round
     probes = [c for c in requests(w, n0) if c["task_id"] in w.probe_answers]
     assert all(c["task_id"].startswith("dev-") for c in probes) and w.probe_models == names
-    assert len(probes) == 3 * len(w.probe_answers)
+    assert len(probes) == 4 * len(w.probe_answers)
     rec = w.record(out)
-    assert rec["rounds"]["probe_scores"] == pytest.approx([0.5, 0.75, 0.6], abs=0.05)
-    assert rec["rounds"]["stopped"] == "round 3: no better probe score for 1 round(s)"
-    assert [r["rollouts"]["source"] for r in rec["rounds"]["rounds"]] == ["student_stage", "sampled", "sampled"]
-    assert rec["rounds"]["best_adapter"] == out.adapter_hash and rec["loss"] == "opsd"
+    assert rec["rounds"]["probe_scores"] == pytest.approx([0.5, 0.75, 0.6, 0.9], abs=0.05)
+    assert rec["rounds"]["stopped"] == "all rounds done"
+    assert [r["rollouts"]["source"] for r in rec["rounds"]["rounds"]] == ["student_stage"] + ["sampled"] * 3
+    assert rec["rounds"]["last_adapter"] == rec["rounds"]["best_adapter"] == out.adapter_hash and rec["loss"] == "opsd"
+    assert rec["rounds"]["best_probe_adapter"] == shas[3] and rec["rounds"]["best_probe_round"] == 3
     assert rec["train_tokens"] > 0  # the rollouts and the probe are charged to the stage
     # nothing sampled by TRAIN is in the registry (the next generation's profile is computed from it)
     assert {a.ckpt for a in w.reg.iter_records(Attempt, 0)} == {w.base}
     # everything is on disk: another call needs nothing
     again, trail = w.drive(start="dev")
-    assert again == out and trail == [("dev", [])] and len(w.rounds.calls) == 3
+    assert again == out and trail == [("dev", [])] and len(w.rounds.calls) == 4
 
 
 def test_crash_inside_a_round_reruns_only_that_substep(tmp_path, monkeypatch):
@@ -378,8 +381,17 @@ def test_diverged_round_and_a_round_that_is_never_better(tmp_path, monkeypatch):
     w.probe_schedule = [0.75, 0.5, 0.6]
     out, _ = w.drive()
     rec = w.record(out)
-    assert out.adapter_hash == rec["phases"][0]["adapter_hash"] and len(rec["phases"]) == 3  # patience 2: all rounds
-    assert rec["rounds"]["stopped"] == "round 3: no better probe score for 2 round(s)"
+    # the first round probed best, the last round's weights are the result; the best is recorded beside it
+    assert out.adapter_hash == rec["phases"][2]["adapter_hash"] and len(rec["phases"]) == 3
+    assert rec["rounds"]["best_probe_adapter"] == rec["phases"][0]["adapter_hash"] and rec["rounds"]["best_probe_round"] == 0
+    assert rec["rounds"]["stopped"] == "all rounds done"
+    # stopping on a plateau is an explicit choice (stop.params.early_stop); the result is still the latest weights
+    e = World(tmp_path, OPSD, "strategy.stop.params={patience: 1, early_stop: true}", monkeypatch=monkeypatch,
+              name="early")
+    out_e, _ = e.drive()
+    rec_e = e.record(out_e)
+    assert len(rec_e["phases"]) == 3 and rec_e["rounds"]["stopped"].startswith("round 3: no better probe score")
+    assert out_e.adapter_hash == rec_e["phases"][2]["adapter_hash"]
 
     w2 = World(tmp_path, OPSD, monkeypatch=monkeypatch, name="nan")
     w2.rounds.fail_at = {1: FloatingPointError("non-finite loss at step 3")}

@@ -68,7 +68,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--gen", type=int, required=True)
     sp.add_argument("--state", choices=states, required=True)
     sp.add_argument("--scratch", default=None, help="directory for the recomputed outputs (default: a temp dir)")
-    sp = sub.add_parser("rollback")
+    sp = sub.add_parser("rollback", help="withdraw the training tip; the previous one is the tip again")
+    sp.add_argument("--reason", required=True)
+    sp = sub.add_parser("adopt", help="make a registered checkpoint the training tip (e.g. the last built candidate "
+                                      "of a run a former rule stopped)")
+    sp.add_argument("--ckpt", required=True)
     sp.add_argument("--reason", required=True)
     sp = sub.add_parser("fork", help="start generation G from a sibling run's completed SELECT of the same conditions "
                                      "(rsi/orchestrator/fork.py)")
@@ -185,8 +189,10 @@ def lineage_next(app: _App) -> dict:
         return {"action": "run", "gen": g + 1, "completed": g + 1, "detail": f"generation {g} is finished"}
     end = _last_end(app.root, g)
     status, detail = (end["status"], end.get("detail", "")) if end else (None, "no run of it has finished")
-    if status == GenStatus.stopped.value:
-        return {"action": "stopped", "gen": g, "completed": g + 1, "detail": detail}
+    if status == GenStatus.stopped.value:  # a former rule stopped it (consecutive rejections): it goes on now
+        return {"action": "run", "gen": g, "completed": g,
+                "detail": f"generation {g} was stopped by the former rule of consecutive rejections ({detail}); "
+                          "running it again finishes it and the lineage goes on from its candidate"}
     if status in NO_CANDIDATE:
         streak = 0
         for h in reversed(gens):
@@ -198,7 +204,7 @@ def lineage_next(app: _App) -> dict:
             return {"action": "attention", "gen": g, "completed": g + 1,
                     "detail": f"{streak} generations in a row ended without a candidate; the last: {detail}"}
         return {"action": "run", "gen": g + 1, "completed": g + 1,
-                "detail": f"generation {g} ended without a candidate ({status}); the parent stays current"}
+                "detail": f"generation {g} ended without a candidate ({status}); the training tip stays where it was"}
     if status == GenStatus.failed.value:
         meta = _meta(app.root, g)["state"]
         if meta == "pending":
@@ -272,7 +278,8 @@ def collect_status(app: _App, gen: int | None = None) -> dict:
     l2 = app.root / "l2" / "summary.json"
     out = {
         "data_root": str(app.root), "track": track.value, "current": lin.current(track),
-        "promoted_history": lin.promoted_history(track),
+        "tip_history": lin.tip_history(track),
+        "confirmed": lin.confirmed(track), "promoted_history": lin.promoted_history(track),
         "consecutive_rejections": lin.consecutive_rejections(track),
         "lineage": [{"seq": e.seq, "gen": e.gen, "kind": e.kind.value, "ckpt": e.ckpt_id,
                      "current_after": e.current_after, "reason": e.reason} for e in lin.events(track)],
@@ -328,11 +335,12 @@ def _status(app: _App, args) -> int:
         print(json.dumps(st, indent=1))
         return EXIT_OK
     print(f"data root {st['data_root']}   track {st['track']}")
-    print(f"current checkpoint: {st['current'] or '(none)'}   "
-          f"consecutive rejected generations: {st['consecutive_rejections']}")
+    print(f"training tip (the next generation trains from it): {st['current'] or '(none)'}")
+    print(f"last confirmed improvement: {st['confirmed'] or '(none)'}   "
+          f"generations since without a confirmed improvement: {st['consecutive_rejections']}")
     print("lineage:")
     for e in st["lineage"]:
-        print(f"  {e['seq']:>3}  gen {e['gen']:<3} {e['kind']:<11} {e['ckpt']:<24} -> current {e['current_after']}"
+        print(f"  {e['seq']:>3}  gen {e['gen']:<3} {e['kind']:<11} {e['ckpt']:<24} -> tip {e['current_after']}"
               f"   {e['reason'][:80]}")
     if not st["lineage"]:
         print("  (empty)")
@@ -387,7 +395,15 @@ def _rollback(app: _App, args) -> int:
     track = app.config.track
     before = app.lineage.current(track)
     now = app.lineage.rollback(track, args.reason)
-    print(f"track {track.value}: rolled back {before} -> current {now}")
+    print(f"track {track.value}: rolled back {before} -> training tip {now}")
+    return EXIT_OK
+
+
+def _adopt(app: _App, args) -> int:
+    track = app.config.track
+    before = app.lineage.current(track)
+    app.lineage.adopt(args.ckpt, args.reason)
+    print(f"track {track.value}: training tip {before} -> {app.lineage.current(track)} (adopted)")
     return EXIT_OK
 
 
@@ -751,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
             return _experiment(args)
         app = _App(args)
         try:
-            handler = {"run": _run, "resume": _run, "status": _status, "replay": _replay, "rollback": _rollback,
+            handler = {"run": _run, "resume": _run, "status": _status, "replay": _replay, "rollback": _rollback, "adopt": _adopt,
                        "fork": _fork,
                        "next": _next}
             return handler[args.cmd](app, args)

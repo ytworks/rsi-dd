@@ -560,7 +560,9 @@ def test_a_trial_runs_as_a_sub_run_and_is_collected_on_meta_dev(tmp_path):
         res = runner.run(0, until=State.BUILD)
         assert res.status == GenStatus.paused and res.candidate_ckpt and spec.curriculum.n_tasks == 5
         assert pm.built_ckpt(srt, 0) == res.candidate_ckpt and pm.resolve_ckpt(srt, "candidate") == res.candidate_ckpt
-        assert pm.resolve_ckpt(srt, "current") == pm.resolve_ckpt(srt, "base") == pm.resolve_ckpt(srt, "gen:0") == env.base
+        # the built candidate is the training tip at once; generation 0 started from the base
+        assert pm.resolve_ckpt(srt, "current") == res.candidate_ckpt
+        assert pm.resolve_ckpt(srt, "base") == pm.resolve_ckpt(srt, "gen:0") == env.base
     finally:
         srt.registry.close()
     tasks = generate("meta_dev", plan["dev"]["seed"], 1)

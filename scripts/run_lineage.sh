@@ -7,15 +7,17 @@
 #   run G          scripts/run_generation.sh --gen G (starts the generation or continues it)
 #   meta-trials G  META of G planned strategy trials (strategy.meta.enabled): scripts/run_meta_trials.sh,
 #                  then generation G is run again and META decides
-#   stopped G      four consecutive rejected generations, the last after the forced META
-#                  (three force it): the lineage ends here                        exit status 4
 #   attention G    a stage failed, the budget ran out, or `lineage.max_no_candidate` generations
 #                  in a row ended without a candidate: someone has to look         exit status 2
 #
-# and it ends with status 0 when --gens generations are over. A generation that ends without a
-# candidate (too few experiences, diverged training) is over: the parent stays current and the
-# next generation starts. After an interruption, or after `rsi rollback`, run the same command
-# again; it continues from what is recorded.
+# and it ends with status 0 when --gens generations are over. Every generation trains from the
+# training tip: the last candidate whose weights were built and verified, whatever the gate said of
+# it - the gate's verdict (improvement confirmed or not, insufficient evidence) is recorded and
+# reported, and nothing stops the lineage or forces META for generations that were not confirmed
+# better (owner's policy, review of 2026-12-07). A generation that ends without a candidate (too
+# few experiences, diverged training) is over: the tip stays where it was and the next generation
+# starts. After an interruption, `rsi rollback` or `rsi adopt`, run the same command again; it
+# continues from what is recorded (a generation a former rule stopped is finished and goes on).
 #
 # Sealed evaluation (PLAN §4.9, at most four uses per lineage): when the number of finished
 # generations is listed in `lineage.sealed_generations` of the config (0 = the base model,
@@ -165,9 +167,6 @@ while :; do
   fi
 
   case "$action" in
-    stopped)
-      log "the lineage stopped at generation $gen: four consecutive rejected generations (${RSI[*]} status)"
-      exit 4 ;;
     attention)
       if [[ $RETRY -eq 1 ]]; then
         RETRY=0; log "generation $gen needs attention; running it once more (--retry)"

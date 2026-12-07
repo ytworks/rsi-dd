@@ -313,7 +313,9 @@ def test_sealed_results_cannot_reach_a_promotion_decision(tmp_path):
     gate.write_text(json.dumps(fake))
     res = h.runner.run(0)
     assert res.status.value == "failed" and "not the gate report" in res.detail
-    assert h.sv.lineage.current(h.config.track) == h.base
+    # a forged report confirms nothing (the built candidate is the training tip regardless of evaluation)
+    assert h.sv.lineage.confirmed(h.config.track) == h.base
+    assert h.sv.lineage.status(res.candidate_ckpt).value == "candidate"
 
 
 # -------------------------------------------------------- forging a report
@@ -340,7 +342,8 @@ def test_a_forged_report_is_refused_by_ownership(tmp_path, monkeypatch):
     monkeypatch.setattr(iso.os, "stat", other_owner)
     res = h.runner.run(0)
     assert res.status.value == "failed" and "not by the eval uid" in res.detail
-    assert h.sv.lineage.current(h.config.track) == h.base
+    assert h.sv.lineage.confirmed(h.config.track) == h.base
+    assert h.sv.lineage.status(res.candidate_ckpt).value == "candidate"
 
 
 # ------------------------------------------------------- the training filter
