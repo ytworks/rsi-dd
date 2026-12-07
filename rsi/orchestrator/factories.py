@@ -25,7 +25,7 @@ class Services:
 def _fake(sv: Services) -> Stages:
     from rsi.orchestrator.fakes import FakeScript, FakeStages
 
-    return FakeStages(sv.artifacts, sv.strategies, FakeScript.from_env()).bundle()
+    return FakeStages(sv.artifacts, sv.strategies, FakeScript.from_env(), registry=sv.registry).bundle()
 
 
 def _real(sv: Services) -> Stages:

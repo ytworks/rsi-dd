@@ -533,7 +533,7 @@ class GenerationRunner:
         if pr.out.promote:
             self.lineage.promote(ckpt.ckpt_id, gen, reason, branch=pr.out.branch)
         else:
-            self.lineage.reject(ckpt.ckpt_id, gen, reason)
+            self.lineage.reject(ckpt.ckpt_id, gen, reason, branch=pr.out.branch)
         unconfirmed = self.lineage.consecutive_rejections(m.track, before_gen=gen + 1)
         self.log.write("promoted" if pr.out.promote else "rejected", gen=gen, ckpt=ckpt.ckpt_id,
                        current=self.lineage.current(m.track), generations_unconfirmed=unconfirmed, detail=reason)

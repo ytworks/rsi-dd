@@ -220,6 +220,182 @@ def test_the_generation_after_the_last_resolves_from_the_lineage_when_it_was_pro
     assert read_manifest(rsi.root, 6).parent_ckpt == read_manifest(rsi.root, 5).parent_ckpt
 
 
+# Review 6214265087 (2026-12-07): M_0 at 50%, then 50, 49, 49, 48, 50 and 60% - the improvement shows
+# only after six generations that each train on the previous generation's weights. The fake trainer
+# makes its adapter one stage on from the adapter it was given (FakeScript.stage_accuracy), so only a
+# chain that really loads the previous generation's candidate gets to the last stage.
+DELAYED = [0.50, 0.50, 0.49, 0.49, 0.48, 0.50, 0.60]
+
+
+def drive(rsi, gens: int, **kw) -> list[int]:
+    """What scripts/run_lineage.sh --gens N does: ask `rsi next`, run what it names, until N
+    generations are over. Returns the exit status of every `rsi run`."""
+    codes = []
+    for _ in range(3 * gens + 3):
+        action, gen, completed = nxt(rsi, **kw).split()
+        assert action == "run", f"the lineage asks for {action} {gen}"
+        if int(completed) >= gens:
+            return codes
+        codes.append(rsi("run", "--gen", gen, **kw)[0])
+        assert codes[-1] in (0, 2), f"rsi run --gen {gen} ended with {codes[-1]}"
+    raise AssertionError("the lineage does not move on")
+
+
+def stage_record(rsi, ckpt_id: str | None) -> dict:
+    """The fake trainer's record of a checkpoint's adapter: its stage and the adapter it loaded."""
+    if ckpt_id is None:
+        return {"stage": 0}
+    reg = Registry(rsi.root)
+    try:
+        adapter = reg.get(Checkpoint, ckpt_id).adapter_hash
+    finally:
+        reg.close()
+    return json.loads((rsi.root / "artifacts" / "fake_stages" / f"{adapter}.json").read_text())
+
+
+def adapter_of(rsi, ckpt_id: str) -> str | None:
+    reg = Registry(rsi.root)
+    try:
+        return reg.get(Checkpoint, ckpt_id).adapter_hash
+    finally:
+        reg.close()
+
+
+def lineage_view(rsi):
+    reg = Registry(rsi.root)
+    return reg, Lineage(reg)
+
+
+def test_a_delayed_improvement_is_reached_by_training_on_from_every_candidate(rsi, monkeypatch):
+    """The completion test of the policy change: `--gens 6` reaches the sixth stage (60%) through five
+    generations the gate did not confirm better, and every generation loaded the one before."""
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": DELAYED}))
+    assert drive(rsi, 6) == [0] * 6
+    root = read_manifest(rsi.root, 0).parent_ckpt
+    rt, strategy = _meta_runtime(rsi)
+    try:
+        cands = [pm.resolve_ckpt(rt, f"cand:{g}") for g in range(6)]
+        statuses = [rt.lineage.status(c).value for c in cands]
+        m6 = pm.resolve_ckpt(rt, "gen:6")
+    finally:
+        rt.registry.close()
+    # the parents the generations started from: M_0 -> G1 -> ... -> G5, and the adapters they loaded
+    parents = [read_manifest(rsi.root, g).parent_ckpt for g in range(6)]
+    assert parents == [root, *cands[:5]]
+    loaded = [stage_record(rsi, c)["loaded_parent_adapter"] for c in cands]
+    assert loaded == [adapter_of(rsi, root)] + [adapter_of(rsi, c) for c in cands[:5]]
+    assert loaded[0] is None and len(set(loaded[1:])) == 5  # M_0 has no adapter; G1 .. G5 are all different
+    assert [stage_record(rsi, c)["stage"] for c in cands] == [1, 2, 3, 4, 5, 6]
+    # against the parent: 50 = 50, 49 < 50, 49 = 49, 48 < 49, then 50 > 48 and 60 > 50
+    assert statuses == ["rejected"] * 4 + ["promoted"] * 2
+    assert m6 == cands[5]  # sealed G6 and the L2 drivers' gen:6 resolve to what generation 5 trained
+    code, out, _ = rsi("status", "--json")
+    st = json.loads(out)
+    assert st["current"] == st["confirmed"] == cands[5]
+    assert st["verdict"] == {"status": "improvement_confirmed", "confirmed_generations": [4, 5], "n_decided": 6,
+                             "detail": "an improvement was confirmed in generation(s) [4, 5]"}
+    assert st["generations"][5]["decisions"]["promote"]["reasons"] == ["fake gate: candidate 0.60, parent 0.50"]
+    code, out, _ = rsi("status")
+    assert "verdict over the lineage: an improvement was confirmed in generation(s) [4, 5]" in out
+
+
+def test_a_plateau_reaches_the_last_generation_and_reports_no_improvement(rsi, monkeypatch):
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": [0.5] * 7}))
+    assert drive(rsi, 6) == [0] * 6 and nxt(rsi) == "run 6 6"
+    code, out, _ = rsi("status", "--json")
+    st = json.loads(out)
+    assert st["verdict"]["status"] == "no_improvement_confirmed" and st["confirmed"] == st["promoted_history"][0]
+    assert stage_record(rsi, st["current"])["stage"] == 6  # trained on all the same
+    code, out, _ = rsi("status")
+    assert "verdict over the lineage: no improvement confirmed in 6 generation(s)" in out
+
+
+def test_insufficient_evidence_trains_on_and_is_reported_as_not_judged(rsi, monkeypatch):
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": DELAYED, "insufficient_evidence": True}))
+    assert drive(rsi, 6) == [0] * 6
+    code, out, _ = rsi("status", "--json")
+    st = json.loads(out)
+    assert st["verdict"]["status"] == "undecidable" and stage_record(rsi, st["current"])["stage"] == 6
+    assert st["generations"][3]["decisions"]["promote"]["branch"] == "insufficient_evidence"
+    reg, lin = lineage_view(rsi)
+    try:
+        rejected = [e for e in lin.events(Track.a) if e.kind.value == "rejected"]
+        assert [e.detail["branch"] for e in rejected] == ["insufficient_evidence"] * 6
+    finally:
+        reg.close()
+
+
+def test_a_diverged_generation_leaves_the_tip_where_it_was(rsi, monkeypatch):
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": DELAYED, "diverge_gens": [2]}))
+    assert drive(rsi, 6) == [0, 0, 2, 0, 0, 0]
+    rt, _ = _meta_runtime(rsi)
+    try:
+        cand1 = pm.resolve_ckpt(rt, "cand:1")
+        with pytest.raises(LookupError):
+            pm.resolve_ckpt(rt, "cand:2")
+        assert pm.resolve_ckpt(rt, "after:2") == cand1
+    finally:
+        rt.registry.close()
+    assert read_manifest(rsi.root, 3).parent_ckpt == cand1  # generation 3 trains from generation 1's candidate
+    code, out, _ = rsi("status", "--json")
+    assert stage_record(rsi, json.loads(out)["current"])["stage"] == 5  # one generation without a candidate
+
+
+def test_a_resume_after_build_inherits_once(rsi, monkeypatch):
+    """Interrupted after generation 3's BUILD, once as asked (--until BUILD) and once by a crash between
+    the BUILD marker and the lineage event: the candidate becomes the training tip exactly once."""
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": DELAYED}))
+    assert drive(rsi, 3) == [0] * 3
+    assert rsi("run", "--gen", "3", "--until", "BUILD")[0] == 0
+    original, calls = Lineage.inherit, []
+
+    def crash_once(self, *a, **kw):
+        calls.append(a)
+        if len(calls) == 1:
+            raise RuntimeError("killed after BUILD")
+        return original(self, *a, **kw)
+
+    monkeypatch.setattr(Lineage, "inherit", crash_once)
+    with pytest.raises(RuntimeError, match="killed after BUILD"):  # the process dies
+        rsi("run", "--gen", "3")
+    assert rsi("run", "--gen", "3")[0] == 0 and len(calls) == 2
+    monkeypatch.setattr(Lineage, "inherit", original)
+    assert drive(rsi, 6) == [0, 0]
+    reg, lin = lineage_view(rsi)
+    try:
+        inherited = [e.ckpt_id for e in lin.events(Track.a) if e.kind.value == "inherited"]
+    finally:
+        reg.close()
+    assert len(inherited) == len(set(inherited)) == 6
+    code, out, _ = rsi("status", "--json")
+    assert stage_record(rsi, json.loads(out)["current"])["stage"] == 6
+
+
+def test_an_explicit_rollback_is_what_the_next_generation_trains_from(rsi, monkeypatch):
+    monkeypatch.setenv("RSI_FAKE_SCRIPT", json.dumps({"stage_accuracy": DELAYED}))
+    assert drive(rsi, 3) == [0] * 3
+    rt, _ = _meta_runtime(rsi)
+    try:
+        cand1, cand2 = pm.resolve_ckpt(rt, "cand:1"), pm.resolve_ckpt(rt, "cand:2")
+    finally:
+        rt.registry.close()
+    assert rsi("rollback", "--reason", "drill")[0] == 0
+    code, out, _ = rsi("status", "--json")
+    assert json.loads(out)["current"] == cand1 != cand2
+    assert drive(rsi, 4) == [0]
+    m3 = read_manifest(rsi.root, 3)
+    assert m3.parent_ckpt == cand1
+    rt, _ = _meta_runtime(rsi)
+    try:
+        assert stage_record(rsi, pm.resolve_ckpt(rt, "cand:3"))["loaded_parent_adapter"] == adapter_of(rsi, cand1)
+    finally:
+        rt.registry.close()
+    # and `adopt` puts the rolled-back candidate back as the tip
+    assert rsi("adopt", "--ckpt", cand2, "--reason", "drill")[0] == 0
+    code, out, _ = rsi("status", "--json")
+    assert json.loads(out)["current"] == cand2
+
+
 def test_import_chain_copies_a_checkpoint_and_its_ancestors(tmp_path):
     def ck(i, parent):
         return Checkpoint(ckpt_id=f"c{i}", parent_id=parent, track=Track.a, adapter_hash=None if i == 0 else f"{i:064x}",

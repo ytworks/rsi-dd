@@ -250,15 +250,16 @@ class Lineage:
             self._append(LineageEventKind.promoted, ck, gen, reason, key=gen, detail={"branch": branch},
                          current_after=ckpt_id, locked=True)
 
-    def reject(self, ckpt_id: str, gen: int, reason: str) -> None:
-        """Record that the gate did not confirm an improvement (or could not judge). The training tip is
-        not changed by it: a built candidate is the tip already (`inherit`)."""
+    def reject(self, ckpt_id: str, gen: int, reason: str, branch: str = "none") -> None:
+        """Record that the gate did not confirm an improvement (branch "none") or could not judge
+        ("insufficient_evidence"). The training tip is not changed by it: a built candidate is the tip
+        already (`inherit`)."""
         ck = self.checkpoint(ckpt_id)
         with self._locked():
             if self._has(LineageEventKind.rejected, ck, gen):
                 return
             self._require_candidate(ck)
-            self._append(LineageEventKind.rejected, ck, gen, reason, key=gen, locked=True)
+            self._append(LineageEventKind.rejected, ck, gen, reason, key=gen, detail={"branch": branch}, locked=True)
 
     def rollback(self, track: Track, reason: str) -> str:
         """Withdraw the training tip and return to the previous one (returned): an operator's decision."""

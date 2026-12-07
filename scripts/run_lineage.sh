@@ -156,7 +156,7 @@ last=""; repeats=0
 while :; do
   action=""; gen=""; completed=""
   read -r action gen completed < <("${DEV[@]}" "${RSI[@]}" next 2> /dev/null) || true
-  [[ "$action" =~ ^(run|meta-trials|stopped|attention)$ && "$gen" =~ ^[0-9]+$ && "$completed" =~ ^[0-9]+$ ]] \
+  [[ "$action" =~ ^(run|meta-trials|attention)$ && "$gen" =~ ^[0-9]+$ && "$completed" =~ ^[0-9]+$ ]] \
     || { echo "run_lineage: cannot read the state of run '$RUN' (${RSI[*]} next)" >&2; exit 1; }
   log "run '$RUN': $completed of $GENS generations over; next: $action $gen"
   if [[ "$action" != meta-trials ]]; then sealed_hook "$completed"; fi

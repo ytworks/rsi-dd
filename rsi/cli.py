@@ -15,9 +15,9 @@ attention; 3 its META planned strategy trials that must be run on the host first
 (scripts/run_meta_trials.sh), then the generation is run again; 1 an error.
 
 `rsi next` prints `<action> <generation> <generations over>`: `run G` (start or continue G),
-`meta-trials G`, `stopped G` (four consecutive rejected generations: the lineage ends) or
-`attention G` (a stage failed, the budget ran out, or too many generations in a row produced no
-candidate; the reason goes to stderr).
+`meta-trials G` or `attention G` (a stage failed, the budget ran out, or too many generations in a
+row produced no candidate; the reason goes to stderr). A generation the gate did not confirm better
+does not stop the lineage: the next one trains from its candidate.
 """
 from __future__ import annotations
 
@@ -269,6 +269,30 @@ def _decisions(app: _App, gen: int) -> dict:
     return out
 
 
+def lineage_verdict(lin: Lineage, track) -> dict:
+    """What the gate said over the lineage's generations, as one line of the final report: an improvement
+    confirmed (in which generations), none confirmed, or not judged (insufficient evidence every time).
+    A record only: it never decides where training goes on."""
+    from rsi.orchestrator.generation import LineageEventKind
+
+    decided = [e for e in lin.events(track) if e.kind in (LineageEventKind.promoted, LineageEventKind.rejected)
+               and lin.checkpoint(e.ckpt_id).parent_id is not None]  # a root's bootstrap is no verdict
+    confirmed = sorted({e.gen for e in decided if e.kind == LineageEventKind.promoted})
+    insufficient = [e for e in decided if e.kind == LineageEventKind.rejected
+                    and e.detail.get("branch") == "insufficient_evidence"]
+    if not decided:
+        status, detail = "no_generation", "no generation was decided yet"
+    elif confirmed:
+        status, detail = "improvement_confirmed", f"an improvement was confirmed in generation(s) {confirmed}"
+    elif len(insufficient) == len(decided):
+        status, detail = "undecidable", "not judged: the evidence was insufficient in every generation"
+    else:
+        status, detail = "no_improvement_confirmed", (f"no improvement confirmed in {len(decided)} generation(s)"
+                                                      + (f" ({len(insufficient)} with insufficient evidence)"
+                                                         if insufficient else ""))
+    return {"status": status, "confirmed_generations": confirmed, "n_decided": len(decided), "detail": detail}
+
+
 def collect_status(app: _App, gen: int | None = None) -> dict:
     track = app.config.track
     lin = app.lineage
@@ -281,6 +305,7 @@ def collect_status(app: _App, gen: int | None = None) -> dict:
         "tip_history": lin.tip_history(track),
         "confirmed": lin.confirmed(track), "promoted_history": lin.promoted_history(track),
         "consecutive_rejections": lin.consecutive_rejections(track),
+        "verdict": lineage_verdict(lin, track),
         "lineage": [{"seq": e.seq, "gen": e.gen, "kind": e.kind.value, "ckpt": e.ckpt_id,
                      "current_after": e.current_after, "reason": e.reason} for e in lin.events(track)],
         "next": lineage_next(app),
@@ -338,6 +363,7 @@ def _status(app: _App, args) -> int:
     print(f"training tip (the next generation trains from it): {st['current'] or '(none)'}")
     print(f"last confirmed improvement: {st['confirmed'] or '(none)'}   "
           f"generations since without a confirmed improvement: {st['consecutive_rejections']}")
+    print(f"verdict over the lineage: {st['verdict']['detail']}")
     print("lineage:")
     for e in st["lineage"]:
         print(f"  {e['seq']:>3}  gen {e['gen']:<3} {e['kind']:<11} {e['ckpt']:<24} -> tip {e['current_after']}"
