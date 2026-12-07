@@ -344,12 +344,19 @@ def _l2_lines(l2: dict) -> list[str]:
     if "l2c" in l2:
         c = l2["l2c"]
         planned = len((c.get("plan") or {}).get("gens") or c["vs_gen0"])
+        depth = int(c.get("depth", 1))
+        when = f" after {depth} generations from M_g" if depth > 1 else ""
         if c.get("pooled_vs_gen0"):
-            lines.append(f"  L2c evolved strategy vs generation-0 strategy: {est(c['pooled_vs_gen0'])}, positive at "
-                         f"{c['n_positive_vs_gen0']} of {planned} branch points; vs random search: "
+            lines.append(f"  L2c evolved strategy vs generation-0 strategy{when}: {est(c['pooled_vs_gen0'])}, positive "
+                         f"at {c['n_positive_vs_gen0']} of {planned} branch points; vs random search: "
                          f"{est(c['pooled_vs_random'])}")
+        imm = c.get("immediate") or {}
+        if depth > 1 and imm.get("pooled_vs_gen0"):
+            lines.append(f"  L2c immediate effect (one generation from M_g, reported apart): {est(imm['pooled_vs_gen0'])}"
+                         f", positive at {imm['n_positive_vs_gen0']} of {planned} branch points; vs random search: "
+                         f"{est(imm['pooled_vs_random'])}")
         if "status" in c:
-            lines.append(f"  L2c (E9) judgement: {c['status']}"
+            lines.append(f"  L2c branch-point judgement{f' at depth {depth}' if depth > 1 else ''}: {c['status']}"
                          + (f"; missing: {', '.join(c['missing'])}" if c.get("missing") else ""))
     return lines
 

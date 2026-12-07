@@ -25,7 +25,8 @@ for g in $GENS; do
     l2_log "generation $g, seed $s: $sub"
     l2_branch "$sub" --current "gen:$g" --strategy "gen:$g" --budget-gpu-s "$BUDGET"
     if l2_drive "$sub" "$s"; then
-      l2_eval "$sub" "$g" "$out" before=current after=candidate
+      # gen:S of the sub-run is what its generation S started from (M_g); its candidate is the tip now
+      l2_eval "$sub" "$g" "$out" "before=gen:$s" "after=cand:$s"
     else
       l2_log "sub-run $sub ended without a candidate; seed $s of generation $g is left out"
     fi

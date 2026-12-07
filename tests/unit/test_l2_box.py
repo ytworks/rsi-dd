@@ -161,6 +161,33 @@ def test_the_box_scores_every_model_on_private_items_and_only_aggregates_leave(t
     assert box.run(req)["commitments"] == out["commitments"] and len(box.requests) == n
 
 
+def test_the_box_judges_branch_lines_at_their_planned_depth(tmp_path):
+    """L2c with --depth 2: the models after one generation of every line (<arm>_d1) are evaluated on the
+    same items; the judgement is made at depth 2 and depth 1 is reported apart as the immediate effect."""
+    box = Box(tmp_path)
+    req = l2c_request(box)
+    req["plan"] = {**req["plan"], "depth": 2}
+    for s in range(2):
+        for arm, p in (("evolved", 0.5), ("gen0", 0.5), ("random", 0.45)):  # no immediate effect
+            run = f"L.l2c-g1-s{s}-{arm}"
+            path, sha = box.adapter(run, p)
+            req["models"].append({"g": 1, "seed": s, "arm": l2.depth_arm(arm, 1), "run": run, "ckpt": f"d1-{arm}{s}",
+                                  "served_hash": sha, "path": path, "gpu_s": 500.0, "trained_here": True})
+    rep = box.run(req)
+    c = rep["l2c"]
+    assert rep["plan"]["depth"] == 2 and c["depth"] == 2 and c["status"] == "supported"
+    assert c["immediate"] == c["by_depth"]["1"] and c["immediate"]["complete"]
+    assert c["immediate"]["status"] == "not_supported" and c["immediate"]["n_positive_vs_gen0"] == 0
+    cells = {}
+    for model, t, s in box.requests:
+        cells.setdefault(model, set()).add((t, s))
+    assert len(cells) == 13 and len({frozenset(c) for c in cells.values()}) == 1  # one item set for every depth
+    with pytest.raises(IsolationError, match="depth"):  # the box keeps the depth it recorded
+        box.run({**req, "plan": {**req["plan"], "depth": 3}})
+    with pytest.raises(IsolationError, match="no arm"):  # a depth the plan does not have
+        box.run({**req, "models": [{**req["models"][-1], "arm": l2.depth_arm("evolved", 2)}]})
+
+
 def test_missing_seeds_and_an_unavailable_scale_are_stated(tmp_path):
     box = Box(tmp_path)
     rep = box.run(l2c_request(box, drop={("random", 1)}, start_base=False))
@@ -236,7 +263,7 @@ def test_the_dev_side_hands_over_entered_models_and_takes_back_the_aggregates(tm
     assert summary["l2c"]["status"] == "supported" and summary["box"]["l2c"]["scale"]["status"] == "ok"
     assert summary["box"]["l2c"]["commitments"] == rep["commitments"] and summary["ability"]["l2c"]
     from rsi.cli import _l2_lines
-    assert "  L2c (E9) judgement: supported" in _l2_lines(summary)
+    assert "  L2c branch-point judgement: supported" in _l2_lines(summary)
     # a run that evaluates on the training side has nothing for the box
     plain = tmp_path / "data" / "pipeline" / "P"
     derive(REPO / "configs" / "base.yaml", plain / "config", [])

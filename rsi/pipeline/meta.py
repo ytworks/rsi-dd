@@ -687,8 +687,8 @@ def _unstarted(rt: Runtime, gen: int) -> None:
 
 
 def adopted_after(rt: Runtime, gen: int) -> str:
-    """The checkpoint in force at the end of generation `gen` (its promoted candidate; its parent
-    when the candidate was rejected or none was built), from the lineage."""
+    """The training tip at the end of generation `gen` (its candidate, whatever the gate decided; its
+    parent when none was built; an operator's rollback or adopt in between counts), from the lineage."""
     if read_manifest(rt.root, gen) is None:
         raise LookupError(f"generation {gen} was never started")
     if not generation_over(rt, gen):
@@ -1132,6 +1132,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--budget-tokens", type=int, default=None)
     sp.add_argument("--charge-meta-of", type=int, default=None, metavar="GEN",
                     help="take what META of this generation spent off --budget-gpu-s / --budget-tokens")
+    sp.add_argument("--charge-over", type=int, default=1, metavar="K",
+                    help="the sub-run trains K generations (an L2c line of depth K): each generation's budget "
+                         "bears 1/K of META's cost, so the line bears it once")
     sp.add_argument("--search-mult", type=int, default=1, metavar="M",
                     help="M times the proposal calls of the strategy (more search for verified data)")
     sp.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE")
@@ -1178,9 +1181,11 @@ def _branch_cmd(rt: Runtime, strategy: StrategySpec, a) -> None:
         gpu_s, tokens = a.budget_gpu_s, a.budget_tokens
         if a.charge_meta_of is not None:
             meta = BudgetLedger(gen_dir(rt.root, a.charge_meta_of) / "budget.jsonl").by_state().get("META")
+            if a.charge_over < 1:
+                raise ValueError("--charge-over must be >= 1")
             if meta is not None:
-                gpu_s = None if gpu_s is None else max(gpu_s - meta.gpu_s, 0.0)
-                tokens = None if tokens is None else max(tokens - meta.tokens, 0)
+                gpu_s = None if gpu_s is None else max(gpu_s - meta.gpu_s / a.charge_over, 0.0)
+                tokens = None if tokens is None else max(tokens - meta.tokens // a.charge_over, 0)
         budget = Budget(gpu_s, tokens)
     sub_root = branch(rt, a.to_run, ckpts)
     spec = resolve_strategy(rt, a.strategy, strategy)

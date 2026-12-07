@@ -60,7 +60,7 @@ way (`generation` writes <run>/evalbox/requests/compare_gen_NNNN.json and exits 
 is `scripts/eval_isolation.sh compare --run NAME --gen G`.
 
 LINEAGE ARMS AND THE PER-MODEL TABLE. A lineage arm named in `common_eval.arms` (E8's `lineage`)
-takes part with the checkpoint in force after its last generation (`inspect_lineage`), so a
+takes part with the training tip after its last generation (`inspect_lineage`), so a
 many-generation lineage and a one-generation control (E8's `single-generation`) are compared with
 the base model on the same unseen items once both final hashes are fixed. Every report carries
 `table`: per model the target-domain accuracy (the standard suite), general retention (with
@@ -748,7 +748,7 @@ def _experiment_base_config(spec: Any) -> Path:
 
 def experiment_arms(spec: Any, only: Sequence[str] = ()) -> list[str]:
     """The arms the common evaluation covers: `only`, else every runnable generation arm. A lineage arm
-    takes part when it is named: its model is the checkpoint in force after its last generation."""
+    takes part when it is named: its model is the training tip after its last generation."""
     arms = spec.all_arms()
     names = list(only) or [n for n, a in arms.items() if not a.needs and (a.driver or spec.driver) == "generation"]
     for n in names:
@@ -798,7 +798,7 @@ class ArmRun:
     base_model: str | None = None
     inference: dict | None = None  # the run's own standard config
     isolated: bool = False  # the run evaluated in the eval box
-    driver: str = "generation"  # "lineage": the model is the checkpoint in force after the last generation
+    driver: str = "generation"  # "lineage": the model is the training tip after the last generation
     gpu_s: float | None = None  # what the run actually consumed (rsi.eval.l2.run_gpu_seconds)
     track: str = "A"  # rsi.store.schemas.Track value of the run (Track A unless its configuration says otherwise)
 
@@ -868,10 +868,12 @@ def lineage_gens(spec: Any, arm: Any) -> int | None:
 
 
 def inspect_lineage(data_root: Path, arm: str, run: str, n_gens: int | None) -> tuple[ArmRun, set[str]]:
-    """What a lineage arm left: the checkpoint in force after its last generation (M_N after N
-    generations: the last promoted candidate, else the base model), once `n_gens` generations are
-    over or the lineage stopped (four rejections in a row) - else `missing`. `gen` is that last
-    generation; the prompt hashes are those of every gate the lineage drew."""
+    """What a lineage arm left: the training tip after its last generation (M_N after N generations:
+    the last built candidate, whether its gate confirmed it or not; the base model if none was built),
+    once `n_gens` generations are over - else `missing`. A lineage a former rule stopped early (four
+    rejections in a row) has not reached its final generation and is missing too: its last model is
+    not reported as the final one. `gen` is that last generation; the prompt hashes are those of every
+    gate the lineage drew."""
     from types import SimpleNamespace
 
     from rsi.orchestrator.generation import Lineage
@@ -898,19 +900,19 @@ def inspect_lineage(data_root: Path, arm: str, run: str, n_gens: int | None) -> 
             out.detail = "no generation was started"
             return out, set()
         last = started[-1]
-        end = last_run_end(root, last)
-        stopped = end is not None and end.get("status") == "stopped"
         over = generation_over(rt, last)
-        if not over or (n_gens is not None and last < n_gens - 1 and not stopped):
-            out.detail = (f"{last + 1 if over else last} of {n_gens or '?'} generations are over; the lineage's "
-                          "final model is not fixed yet")
+        if not over or (n_gens is not None and last < n_gens - 1):
+            end = last_run_end(root, last)
+            stopped = " (stopped there by a former rule; `rsi next` continues it)" \
+                if end is not None and end.get("status") == "stopped" else ""
+            out.detail = (f"{last + 1 if over else last} of {n_gens or '?'} generations are over{stopped}; the "
+                          "lineage's final model is not fixed yet")
             return out, set()
         ckpt = adopted_after(rt, last)
         ck = rt.lineage.checkpoint(ckpt)
         out.gen, out.status, out.ckpt, out.adapter_hash, out.served_hash = last, "candidate", ckpt, ck.adapter_hash, \
             ck.served_hash
-        out.detail = f"the checkpoint in force after generation {last}" + (" (the lineage stopped there)"
-                                                                           if stopped else "")
+        out.detail = f"the training tip after generation {last}"
         return out, earlier_gate_prompts(rt, last + 1, write=False)
     finally:
         reg.close()

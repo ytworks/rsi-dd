@@ -19,7 +19,8 @@ spec, a work directory per trial, one seed shared by all trials of the generatio
 accepted charges to the stage budget, so pipeline code that charges `ctx.budget` works
 unchanged. The runner is not told which trial is the incumbent or where a candidate came from.
 
-The adoption rule is the same when META was forced by consecutive rejections.
+META is never forced: generations the gate did not confirm better neither force it nor stop the
+lineage (review of 2026-12-07); the model trains on from every built candidate.
 """
 from __future__ import annotations
 

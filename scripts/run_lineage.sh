@@ -107,7 +107,7 @@ if [[ $DRY -eq 1 ]]; then
   show "(if the run does not exist yet)" "${GENERATION[@]}" --gen 0 --until ANALYZE
   for ((g = 0; g <= GENS; g++)); do
     if [[ $SEALED -eq 1 ]]; then
-      mapfile -t cmd < <(sealed_command "$g" "<base | adapter directory of the current checkpoint>")
+      mapfile -t cmd < <(sealed_command "$g" "<base | adapter directory of gen:$g, what $g generations trained>")
       show "(if $g is in lineage.sealed_generations)" "${cmd[@]}"
     fi
     [[ $g -lt $GENS ]] || break
@@ -121,7 +121,9 @@ fi
 
 have_config() { "${DEV[@]}" test -f "$CONF"; }
 
-# sealed_hook K: evaluate the current checkpoint as milestone G<K> if the config lists K
+# sealed_hook K: evaluate M_K - the weights generation K trains from, i.e. what the K generations before it
+# trained (`gen:K`), whatever their gates decided - as milestone G<K> if the config lists K. Called with
+# the number of generations that are over, so G6 is never a model of an earlier generation.
 sealed_hook() {
   local k="$1" listed adapter cmd
   [[ $SEALED -eq 1 ]] || return 0
@@ -134,7 +136,7 @@ print(int(int(sys.argv[2]) in load_config(sys.argv[1])[0].lineage.sealed_generat
     log "sealed milestone G$k: neither scripts/eval_isolation.sh nor rsi.eval.sealed exists; skipped (not marked done)"
     return 0
   fi
-  adapter="$("${DEV[@]}" "${META[@]}" adapter --ckpt current)"
+  adapter="$("${DEV[@]}" "${META[@]}" adapter --ckpt "gen:$k")"
   mapfile -t cmd < <(sealed_command "$k" "$adapter")
   log "sealed milestone G$k: ${cmd[*]}"
   if ! "${cmd[@]}"; then

@@ -65,8 +65,8 @@
 | PROPOSE の妥当率が低いとき | 20% 未満なら戦略の `fallback_difficulty` で1回だけやり直す |
 | SELECT で経験が `select.min_experiences` 未満 | PROPOSE に戻る（最大2回）。それでも足りなければ候補なしで世代を終える |
 | TRAIN の発散 | 学習率を半分にして1回だけ再試行。再び発散したら候補なしで終える |
-| 棄却 | 親が現行のまま残る |
-| 連続棄却 | 3世代連続で META を強制。4世代連続で系譜を止める |
+| BUILD を通った候補 | その時点で学習先端（次世代の親）になる。判定（改善確認・未確認・判定不能）は別の記録で、学習先端を戻さない |
+| 改善を確認できない世代が続く | 何もしない。META の強制も系譜の停止もしない（2026-12-07 方針変更）。学習先端を戻すのは運用者の `rsi rollback` / `rsi adopt` だけ |
 
 ### 再開の仕組み
 
@@ -210,7 +210,7 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 
 **OPSD の発散の種類**：既定は reverse KL（教師の上位 `top_k`=256 トークン＋残り1バケットで近似）。`train.params.opsd: {divergence: jsd, jsd_beta: 0.5}` で一般化 Jensen-Shannon 発散に変わる（同じ K+1 バケット上。`rsi/train/opsd.py`）。
 
-**ラウンド制**（`opsd`・`sft_then_opsd`・`srt_then_opsd`・`grpo`）：`rounds`（3）回、各 `steps_per_round`（200）更新。ラウンドの最初に dev で現アダプタからロールアウトを取り（1ラウンド目で現アダプタが STUDENT と同じなら STUDENT のサンプルを再利用）、train で更新する。ラウンドが2回以上なら、各ラウンド後に手続き生成の dev 分割で正解率を測り、`stop.params.patience`（2）回改善がなければ止めて最良ラウンドのアダプタを結果にする。gate は使わない。
+**ラウンド制**（`opsd`・`sft_then_opsd`・`srt_then_opsd`・`grpo`）：`rounds`（3）回、各 `steps_per_round`（200）更新。ラウンドの最初に dev で現アダプタからロールアウトを取り（1ラウンド目で現アダプタが STUDENT と同じなら STUDENT のサンプルを再利用）、train で更新する。ラウンドが2回以上なら、各ラウンド後に手続き生成の dev 分割で正解率を測る（probe）。横ばいでも設定したラウンドまで最新の重みから続け、**最後のラウンドのアダプタ**を結果にする（probe が最高だったラウンドとそのアダプタは別に記録する。2026-12-07 方針変更）。`stop.params.early_stop: true` を明示したときだけ、`stop.params.patience`（2）回改善がなければ打ち切る（そのときも結果は最後に更新したアダプタ）。gate は使わない。
 
 **OPSD の教師の同期**（`train.params.teacher_sync_steps`、`pipeline/train.py`）：未指定なら全ラウンドの教師は世代開始時のアダプタ。指定すると、最初のラウンドの教師はラウンドを始めるアダプタ（`sft_then_opsd`・`srt_then_opsd` では前の相の結果）になり、学習したラウンドの更新数の合計がこの値の倍数に達するたびに、教師をその時点の生徒に置き換える。値は `steps_per_round` の倍数でなければならず、OPSD のラウンドを持たない損失（`sft`、`srt`、`grpo`）に指定するとステージの失敗になる。ラウンドごとの教師のアダプタは `train_record.json` に残る。メタ制御のホワイトリストには無い（戦略ファイルか `--set` で与える）。
 
@@ -376,7 +376,7 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 | 教師の開始段・最終段（L4 まで）・L2 のサンプル数・L3 の回数・1問あたりのトークン上限 | 世代とステージの予算、評価の推論設定 |
 | 選別の重み5つ・残す割合・勾配の取り方（`none` を含む） | ファイルパス、モデル名、LoRA のランク |
 | 損失（`sft`、`opsd`、`sft_then_opsd`、`srt`、`grpo`）、学習率、ラウンド数、ラウンドあたりの更新数、top-K | `meta` 節そのもの、状態機械の規則 |
-| 早期停止の patience | `srt_then_opsd`、`gradient_mode: random`、OPSD の発散の種類 |
+| 早期停止の patience（`early_stop` を明示したときだけ効く） | `srt_then_opsd`、`gradient_mode: random`、OPSD の発散の種類 |
 
 各項目は範囲つきの数値か固定の選択肢で、自由な文字列や入れ子の値は表現できない。全項目がいずれかのステージに読まれる。一覧は [OPERATIONS.md](OPERATIONS.md) §9.5。
 
@@ -387,11 +387,15 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 | イベント | 意味 |
 |---|---|
 | `registered` | 候補ができた |
-| `promoted` | その系統の現行チェックポイントになった（枝 `main` / `efficiency` を記録）。ベースモデルは最初に自動で `promoted` になる |
-| `rejected` | gate を通らなかった。現行は変わらない |
-| `rolled_back` | 現行を取り下げ、1つ前に昇格したもの（最初の昇格の後ならベースモデル）が現行に戻る |
+| `inherited` | BUILD を通った候補が学習先端（次の世代の親）になった。判定の前に、判定にかかわらず（冪等：再開しても1度だけ）。`rsi adopt` で運用者が指定したものも同じ種類（`detail.explicit`） |
+| `promoted` | gate が改善を確認した（枝 `main` / `efficiency` を記録）。`confirmed`（最後に改善を確認したもの）と最良祖先の候補になる。ベースモデルは最初に自動で `promoted` になる |
+| `rejected` | gate が改善を確認しなかった（`detail.branch` が `none`）か、判定できなかった（`insufficient_evidence`）。学習先端は変わらない（候補のまま） |
+| `rolled_back` | 運用者が学習先端を取り下げ、1つ前の学習先端に戻した |
 
-- 候補なしで終わった世代（経験不足、学習の発散）は「終わった世代」として数え、親のまま次へ進む。
+- 学習先端（`current`）と判定（状態 `promoted`／`rejected`）は別の記録である。最良祖先（昇格条件の祖先アンカー）は、`main` の枝で改善を確認したチェックポイントだけから選ぶ。
+- 候補なしで終わった世代（経験不足、学習の発散）は「終わった世代」として数え、学習先端は動かないまま次へ進む。
+- 改善を確認できない世代が続いても、META の強制も系譜の停止もしない（2026-12-07 方針変更）。旧方式で `stopped` になった世代は終わった世代として扱われ、`rsi next` は次の世代を指す。
+- `rsi status` は系譜全体の判定（改善を確認した世代、確認できず、判定不能）を出す。
 - 系譜ループ（`scripts/run_lineage.sh`）は状態を持たず、毎回 `rsi next` に次の行動を聞く（[OPERATIONS.md](OPERATIONS.md) §3）。
 
 ## 14. Level 2 の測定
@@ -402,10 +406,10 @@ harm  = −cos(g_retain, g_c)  g_retain：生徒が全サンプルで解けた�
 |---|---|---|
 | L2a 自己改善量 | 固定予算で `score(train(M_g)) − score(M_g)`。g に対する傾きの下限。学習 seed が複数なら、seed ごとに学習前後を対にし、ブートストラップで seed も再標本化する | `l2_self_gain.sh` |
 | L2b 改善者としての能力 | M_g を提案者・教師にして M_0 を学習した向上 I(g)。M_0 自身にデータ量（トークン数と難易度分布）を揃えた対照を置き、残差を見る | `l2_improver.sh` |
-| L2c 戦略進化の効果 | 各分岐点 M_g から「進化後の戦略」「世代0の戦略」「ランダム探索の戦略」で同予算学習して比べる。分岐点 g の進化後の戦略は、世代 g−1 の META がその M_g からの試行で選んだもの。6世代（0〜5）の系譜で g = 1〜6。g = 0 は進化後と世代0が同じ戦略なので、加えれば同条件の対照（判定に入らない） | `l2_branch.sh` |
+| L2c 戦略進化の効果 | 各分岐点 M_g から「進化後の戦略」「世代0の戦略」「ランダム探索の戦略」で同予算学習して比べる。分岐点 g の進化後の戦略は、世代 g−1 の META がその M_g からの試行で選んだもの。6世代（0〜5）の系譜で g = 1〜6。g = 0 は進化後と世代0が同じ戦略なので、加えれば同条件の対照（判定に入らない）。`--depth K` では各群が戦略を固定したまま K 世代の系統として学習し続け（途中の成績で打ち切らない）、K 世代目で判定、1世代目は即時効果として別に報告する（`l2c.by_depth`、`l2c.immediate`） | `l2_branch.sh` |
 
-- M_g は系譜のチェックポイントの指定 `gen:G`（世代 G が出発したもの）。まだ始まっていない世代なら、直前の世代が終わった時点で有効なもの（昇格した候補、棄却なら親）になる。`after:G` は世代 G の終わりに有効なもの（`rsi/pipeline/meta.py` の `resolve_ckpt`）。
-- 測定ごとに、必要な世代（分岐点）と学習 seed を派生 run の開始前に `<run>/l2/<測定>/plan.json` に記録する（`rsi/eval/l2.py` の `record_plan`）。候補なしで終わった派生 run の seed は欠けたまま残り、集計は揃った seed だけを使って欠けを列挙する。E9（L2c）の判定は `supported`／`not_supported`／`incomplete` で、計画したすべての分岐点に3群の全 seed が揃うまでは `incomplete`（`rsi status` に出る）。
+- M_g は系譜のチェックポイントの指定 `gen:G`（世代 G が出発したもの）。まだ始まっていない世代なら、直前の世代が終わった時点の学習先端（判定にかかわらずその世代の候補、候補が無ければ親）になる。`after:G` は世代 G の終わりの学習先端（`rsi/pipeline/meta.py` の `resolve_ckpt`）。派生 run の中では、学習前のモデルを `gen:S`（世代 S が出発したもの）で、学習後を `cand:S` / `current` で指す（BUILD の後は候補が学習先端なので、`current` は学習前のモデルではない）。
+- 測定ごとに、必要な世代（分岐点）と学習 seed を派生 run の開始前に `<run>/l2/<測定>/plan.json` に記録する（`rsi/eval/l2.py` の `record_plan`）。候補なしで終わった派生 run の seed は欠けたまま残り、集計は揃った seed だけを使って欠けを列挙する。L2c の判定は `supported`／`not_supported`／`incomplete` で、計画したすべての分岐点に3群の全 seed が揃うまでは `incomplete`（`rsi status` に出る）。E9 の主判定は、進化系譜と固定戦略系譜の最終モデルの共通評価（両系譜とも6世代を終えていなければ未完了）で、L2c は各分岐での効果として別に報告する。
 - 世代 g−1 の META が戦略の試行に使った分は、L2c の進化後の群の予算から引く（戦略を進化させる費用もその値段に含める）。
 
 役割の入れ替えは設定 `roles.student` / `roles.teacher` / `roles.proposer` で行う（スクリプトが設定する）。能力尺度（Rasch、`rsi/eval/ability.py`）は L2 の解析、隔離評価の報告、sealed の報告で使う。

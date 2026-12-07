@@ -35,6 +35,7 @@ URLS="${RSI_REPLICA_URLS:-}"
 TRAIN_GPU="${RSI_TRAIN_GPU:-0}"
 GENS=""                 # generations to measure at (M_g = the checkpoint generation g started from)
 SEEDS=""                # training seeds per arm
+DEPTH=1                 # L2c: generations of every branch line (l2_branch.sh --depth)
 BUDGET=90000            # GPU-seconds per sub-run (PLAN: about 25 GPU-hours)
 SPLIT=gate              # procedural split of the evaluation items ("gate 相当の問題")
 EVAL_SEED=20261205      # the items of generation g are drawn with EVAL_SEED + g, never with a gate's seed
@@ -50,6 +51,7 @@ common options:
   --run NAME            the lineage's run                                   [RSI_RUN, default main]
   --gens "G ..."        generations to measure at
   --seeds N             training seeds per arm
+  --depth K             L2c only: generations every branch line trains from M_g      [default 1]
   --budget-gpu-s B      GPU-seconds of each sub-run                         [default 90000]
   --split S, --eval-seed N, --n-per-template K, --inference-seeds M
                         the evaluation items                                [gate, 20261205, 150, 3]
@@ -63,11 +65,12 @@ USAGE
 l2_parse() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --run|--gens|--seeds|--budget-gpu-s|--split|--eval-seed|--n-per-template|--inference-seeds|--urls|--train-gpu|--set)
+      --run|--gens|--seeds|--depth|--budget-gpu-s|--split|--eval-seed|--n-per-template|--inference-seeds|--urls|--train-gpu|--set)
         [[ $# -ge 2 ]] || l2_die "$1 needs a value" ;;&
       --run) RUN="$2"; shift 2 ;;
       --gens) GENS="$2"; shift 2 ;;
       --seeds) SEEDS="$2"; shift 2 ;;
+      --depth) DEPTH="$2"; shift 2 ;;
       --budget-gpu-s) BUDGET="$2"; shift 2 ;;
       --split) SPLIT="$2"; shift 2 ;;
       --eval-seed) EVAL_SEED="$2"; shift 2 ;;
@@ -85,6 +88,8 @@ l2_parse() {
   [[ "$RUN" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || l2_die "bad --run name '$RUN'"
   [[ "$GENS" =~ ^[0-9]+(\ [0-9]+)*$ ]] || l2_die "--gens takes generation numbers separated by spaces"
   [[ "$SEEDS" =~ ^[1-9][0-9]*$ && "$BUDGET" =~ ^[0-9]+$ && "$EVAL_SEED" =~ ^[0-9]+$ ]] || l2_die "bad --seeds, --budget-gpu-s or --eval-seed"
+  [[ "$DEPTH" =~ ^[1-9][0-9]*$ ]] || l2_die "bad --depth"
+  if [[ "$DEPTH" -ne 1 && "$L2_NAME" != l2_branch ]]; then l2_die "--depth is an option of l2_branch.sh (L2c) only"; fi
   ENV_FILE=.env; [[ -f .env ]] || ENV_FILE=.env.example
   COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker/compose.yaml)
   L2_DIR="/data/pipeline/$RUN/l2"
@@ -145,7 +150,7 @@ l2_plan() {
     if [[ " $controls " != *" $g "* ]]; then judged+=("$g"); fi
   done
   l2_in dev "$RUN" python -m rsi.eval.l2 plan --dir "$L2_DIR" --measure "$measure" --gens "${judged[*]-}" \
-    --seeds "$SEEDS" --controls "$controls" > /dev/null
+    --seeds "$SEEDS" --controls "$controls" --depth "$DEPTH" > /dev/null
 }
 
 # l2_report MEASURE: the measures. An isolated run evaluates every entered model in the eval box first.

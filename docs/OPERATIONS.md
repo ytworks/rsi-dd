@@ -174,13 +174,14 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 
 専用構成でだけ使える（時分割の構成では `make lineage` が拒否する。§1.1）。
 
+各世代は、前の世代が BUILD で作った候補（学習先端）から学習する。gate の判定が改善確認・未確認・判定不能のどれでも同じで、改善を確認できない世代が何世代続いても系譜は止まらず、META も強制されない（2026-12-07 方針変更）。止まるのは `--gens` の世代数を終えたとき、`attention`（ステージ失敗・予算切れ・候補なしの世代の連続）のとき、手で止めたときだけ。候補を作れなかった世代（経験不足、発散）では学習先端は動かず、次の世代は同じ先端から学習する。系譜全体の判定は `$RSI status` の「verdict over the lineage」（改善を確認した世代／確認できず／判定不能）に出る。旧方式で4連続棄却により `stopped` で止まった run も、同じコマンドでそのまま続く（履歴は残る）。
+
 スクリプトは状態を持たない。毎回 run に次に何が要るかを聞き（`rsi next`）、それを実行する。
 
 | `rsi next` の答え | スクリプトの動作 |
 |---|---|
 | `run G` | `scripts/run_generation.sh --gen G`（開始または続き） |
 | `meta-trials G` | `scripts/run_meta_trials.sh --gen G`、その後に世代 G をもう一度 |
-| `stopped G` | 4世代連続の棄却。系譜を終える（終了コード 4） |
 | `attention G` | ステージ失敗、予算切れ、または候補なしの世代が `lineage.max_no_candidate`（2）回続いた。止まる（終了コード 2） |
 
 | 引数 | 意味 |
@@ -199,7 +200,7 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 
 | 知りたいこと | コマンド |
 |---|---|
-| 系譜、現行チェックポイント、世代ごとのステージ完了・消費・判定理由 | `$RSI status`（`--gen N` で1世代、`--json` で機械可読） |
+| 系譜、学習先端（次の世代の親）と最後に改善を確認したチェックポイント、系譜全体の判定、世代ごとのステージ完了・消費・判定理由 | `$RSI status`（`--gen N` で1世代、`--json` で機械可読） |
 | 次に何が要るか | `$RSI next` |
 | 1世代の集計（提案の妥当率と却下理由、p_S の分布、教師の段ごとの解決数、選別数、ステージごとの時間とトークン） | `$DEV python -m rsi.pipeline.report --config /data/pipeline/<run>/config/base.yaml --data-root /data/pipeline/<run> --gen N` |
 | 実行の経過 | `<データ置き場>/pipeline/<run>/orchestrator/gen_NNNN/run_log.jsonl` |
@@ -233,16 +234,17 @@ make lineage RUN=main GENS=6                    # = scripts/run_lineage.sh --run
 
 ## 6. ロールバック
 
-現行チェックポイントを取り下げ、1つ前に昇格したもの（最初の昇格の後ならベースモデル）に戻す。
+学習先端（次の世代の親）を取り下げ、1つ前の学習先端（判定にかかわらず、その前の世代が作った候補。最初の世代の前ならベースモデル）に戻す。学習先端を戻すのは、この運用者の判断だけである（gate の不合格では戻らない）。
 
 ```bash
 $RSI rollback --reason "世代3の候補に問題が見つかった"
-$RSI status                                       # current が戻ったことを確認
+$RSI status                                       # training tip が戻ったことを確認
 scripts/run_lineage.sh --run <run> --gens <N> …   # 同じコマンドで続行
+$RSI adopt --ckpt <ckpt_id> --reason "…"          # 登録済みの任意のチェックポイントを学習先端にする（取り下げた候補を戻すときなど）
 ```
 
 - 理由は必須。戻り先が無いと失敗する。
-- 記録は消えない。系譜に `rolled_back` イベントが追記され、次の世代は戻した先を親にする。
+- 記録は消えない。系譜に `rolled_back`（`adopt` は `inherited`）イベントが追記され、次の世代はそれを親にする。
 
 ## 7. 任意機能の有効化
 
@@ -553,7 +555,7 @@ scripts/experiments/l2_branch.sh --run main --seeds 2                           
 $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                   # 集計（rsi status にも出る）
 ```
 
-- 系譜のチェックポイントの指定：`gen:G` は世代 G が出発したチェックポイント M_G。まだ始まっていない世代（系譜の次の世代）なら、直前の世代が終わった時点で有効なもの（昇格すればその候補、棄却なら親）。`after:G` は世代 G の終わりに有効なチェックポイント。ほかに `current`、`base`、`cand:G`（`rsi/pipeline/meta.py` の `resolve_ckpt`）。例えば `run_lineage.sh --gens 6`（世代0〜5）の後の M_6 は `gen:6` で、世代6が始まっていなくても解決される。
+- 系譜のチェックポイントの指定：`gen:G` は世代 G が出発したチェックポイント M_G。まだ始まっていない世代（系譜の次の世代）なら、直前の世代が終わった時点の学習先端（その世代の候補。判定は問わない。候補が無ければその親）。`after:G` は世代 G の終わりの学習先端。ほかに `current`、`base`、`cand:G`（`rsi/pipeline/meta.py` の `resolve_ckpt`）。例えば `run_lineage.sh --gens 6`（世代0〜5）の後の M_6 は `gen:6` で、世代6が始まっていなくても解決される。
 - 各スクリプトは派生 run を始める前に、必要な世代（分岐点）と seed を `<データ置き場>/pipeline/<run>/l2/<測定>/plan.json` に記録する。後から一部の世代だけで呼んでも要件は減らない。候補なしで終わった派生 run はその seed を欠けたままにし、集計は揃った seed だけを使って、欠けているものを列挙する。
 - `rsi status` は L2c（E9）の判定を `supported`／`not_supported`／`incomplete` で示す。計画したすべての分岐点に3群（進化後・世代0・ランダム）の全 seed が揃うまでは `incomplete`。
 - L2c の分岐点 g は M_g で、進化後の戦略は世代 g−1 の META がその M_g から試行して選んだもの。6世代（0〜5）の系譜で分岐点は g = 1〜6（既定）。g = 0 には進化後の戦略が無い（世代0の戦略そのもの）ので、`--gens "0 …"` で加えると同条件の対照（`same_condition`）として報告され、判定には入らない。世代 g−1 の META が試行に使った分は進化後の群の予算から引かれる。
@@ -679,7 +681,7 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | `train.steps_per_round` | 整数 | 50〜1000 | 200 | オンポリシー1ラウンドの更新数 |
 | `train.rounds` | 整数 | 1〜16 | 3 | オンポリシーのラウンド数 |
 | `train.top_k` | 選択 | 64, 128, 256, 512 | 256 | OPSD で教師側に残すトークン数 |
-| `stop.patience` | 整数 | 1〜10 | 2 | 途中評価が改善しないラウンドを何回まで許すか |
+| `stop.patience` | 整数 | 1〜10 | 2 | `stop.params.early_stop: true` のとき、途中評価が改善しないラウンドを何回まで許すか（既定では打ち切らず設定したラウンドまで続ける） |
 
 項目間の制約：配分の重みの少なくとも1つは正、`start_level ≤ max_level`、`w_align`・`w_novelty`・`w_brevity` が全部 0 ではない。
 効く条件：`select.w_*` は `gradient_mode` が `none` 以外のとき、`train.rounds`・`steps_per_round`・`stop.patience` はラウンド制の損失のとき、`train.top_k` は OPSD のとき。
@@ -744,7 +746,7 @@ $DEV python -m rsi.eval.l2 report --run-root /data/pipeline/main                
 | 値 | 場所 |
 |---|---|
 | 昇格の閾値（[ARCHITECTURE.md §10](ARCHITECTURE.md#10-評価と昇格規則)） | `rsi/eval/promote.py` の `PromotionConfig` |
-| PROPOSE の再試行閾値 20%、PROPOSE への戻り最大2回、発散時の学習率 ×0.5、META 強制は3連続棄却、停止は4連続棄却 | `rsi/orchestrator/state_machine.py` |
+| PROPOSE の再試行閾値 20%、PROPOSE への戻り最大2回、発散時の学習率 ×0.5（棄却が続いても META の強制・系譜の停止はしない） | `rsi/orchestrator/state_machine.py` |
 | 検証器の偽陽性検査の大きさと閾値 | `rsi/pipeline/verify.py` |
 | 勾配選別の GPU 時間上限（学習時間の見積もりの 20%） | `rsi/pipeline/train.py` |
 | sealed の使用回数上限（4） | `rsi/eval/sealed.py` |

@@ -372,7 +372,7 @@ class MetaInput(_IO):
     current_strategy_id: str
     promoted: bool
     consecutive_rejections: int
-    forced: bool  # True after three consecutive rejected generations
+    forced: bool  # always False now; a former rule forced META after three rejected generations (kept for old runs)
 
 
 class MetaOutput(_IO):

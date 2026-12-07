@@ -221,7 +221,7 @@ class FakeStages:
     def _meta(self, ctx, inp):
         self._enter(ctx)
         nxt = inp.current_strategy_id
-        if inp.forced:  # a forced META must come back with a different strategy
+        if inp.forced:  # a META a former rule forced (old runs) came back with a different strategy
             cur = self.strategies.get(inp.current_strategy_id)
             spec = cur.model_copy(update={"parent_id": inp.current_strategy_id, "curriculum": cur.curriculum.model_copy(
                 update={"difficulty": cur.curriculum.fallback_difficulty})})

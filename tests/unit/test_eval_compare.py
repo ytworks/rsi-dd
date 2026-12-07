@@ -479,7 +479,11 @@ def test_arm_vs_arm_experiments_are_formal_and_end_with_the_common_evaluation(mo
         assert cli.experiment_commands(spec)[-1] == ["host", "scripts/experiments/common_eval.sh", exp_id]
         one = next(iter(spec.all_arms()))
         assert not any("common_eval.sh" in c[1] for c in cli.experiment_commands(spec, one, seeds=1))
-    assert load_experiment("E0").common_eval is None and load_experiment("E9").common_eval is None
+    assert load_experiment("E0").common_eval is None
+    # E9 ends with the final models of its evolving and fixed-strategy lineages (review 4819754618)
+    e9 = load_experiment("E9")
+    assert e9.common_eval.arms == ("evolving", "fixed") and e9.all_arms()["fixed"].control
+    assert cli.experiment_commands(e9)[-1] == ["host", "scripts/experiments/common_eval.sh", "E9"]
     # E8 ends with the common evaluation of its lineage's final model and the single-generation control
     e8 = load_experiment("E8")
     assert e8.common_eval.arms == ("lineage", "single-generation") and e8.common_eval.retention
@@ -703,6 +707,26 @@ def test_e8_end_point_compares_the_lineage_and_the_control_on_one_isolated_set(t
     assert cmp.main(["fetch", "--request", str(req_path), "--home", str(store.home)]) == 0
     head = json.loads(capsys.readouterr().out)
     assert head["per_model"]["retention"] == "measured" and head["per_model"]["X8-lineage"]["gpu_h"] is not None
+
+
+def test_a_lineage_arm_is_its_training_tip_and_only_once_every_generation_is_over(tmp_path):
+    """Review 4819754618: the final model of a lineage is what its last generation trained, whatever the
+    gates decided; a lineage that did not reach its last generation has no final model."""
+    root = tmp_path / "data"
+    lin = make_lineage(root, "X8-lineage", 3, FakeScript(promote=False))
+    run, _ = cmp.inspect_lineage(root, "lineage", "X8-lineage", 3)
+    assert run.status == "candidate" and run.gen == 2 and run.ckpt == lin[-1].candidate_ckpt == lin[-1].current_ckpt
+    assert run.detail == "the training tip after generation 2"
+    # a run a former rule stopped after its generation 1 (four rejections then): not its final generation
+    end = root / "pipeline" / "X8-lineage" / "orchestrator" / "gen_0002"
+    import shutil
+    shutil.rmtree(end)
+    log = root / "pipeline" / "X8-lineage" / "orchestrator" / "gen_0001" / "run_log.jsonl"
+    with open(log, "a") as f:
+        f.write(json.dumps({"event": "generation_end", "gen": 1, "status": "stopped",
+                            "detail": "4 consecutive rejected generations"}) + "\n")
+    run, _ = cmp.inspect_lineage(root, "lineage", "X8-lineage", 3)
+    assert run.status == "missing" and run.ckpt is None and "2 of 3 generations are over (stopped there" in run.detail
 
 
 def test_without_public_benchmarks_retention_says_it_was_not_measured(tmp_path, monkeypatch):

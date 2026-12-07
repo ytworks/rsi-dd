@@ -20,6 +20,12 @@ all models of one comparison answered the same tasks with the same inference see
   six generations are g = 1 .. 6 (M_6: what generation 5 left in force). At g = 0 there is no
   evolved strategy yet - S_0 is the generation-0 strategy - so branch point 0, when it is run,
   is a same-condition control (`same_condition`), never part of the judgement.
+  Depth (`plan.depth`, scripts/experiments/l2_branch.sh --depth K): every arm is a line that keeps its
+  strategy for K generations from M_g, each training from the one before whatever its intermediate
+  result (a strategy whose effect shows only after some generations is not dropped after the first).
+  The judgement is made at the pre-specified depth K; every shallower depth is reported in
+  `by_depth`, and depth 1 - one generation from M_g - is the immediate effect (`immediate`), reported
+  apart from it. Depth arms are stored as `<arm>_d<k>` for k < K; the arms themselves are depth K.
 
 Completeness. A measure's plan - the generations (branch points) and training seeds it needs -
 is recorded before its sub-runs start (`record_plan`, <dir>/<measure>/plan.json). A sub-run that
@@ -47,7 +53,7 @@ the report gives it per generation and arm (`gpu`), for L2c with what evolving t
 (`start`) gives each strategy's improvement over the model it started from
 (`improvement_over_start`, also per GPU-hour).
 
-    python -m rsi.eval.l2 plan --dir DIR --measure l2a|l2b|l2c --gens "G ..." --seeds N [--controls "G ..."]
+    python -m rsi.eval.l2 plan --dir DIR --measure l2a|l2b|l2c --gens "G ..." --seeds N [--controls "G ..."] [--depth K]
     python -m rsi.eval.l2 report --run-root <data root of the run> [--dir DIR] [--out FILE]
     python -m rsi.eval.l2 request --run-root R --measure M | box --request F | fetch --request F
 
@@ -410,6 +416,46 @@ def branch_points(by_gen: Mapping[int, Mapping[str, Sequence[Results]]], *, bran
                         branches, seeds, missing, same)
 
 
+def depth_arm(arm: str, k: int) -> str:
+    """The name under which an L2c arm's model after k generations of its line is stored, for k below the
+    plan's depth (the arm's own name is the pre-specified depth)."""
+    return f"{arm}_d{k}"
+
+
+def plan_depth(plan: Mapping[str, Any] | None) -> int:
+    return int((plan or {}).get("depth", 1))
+
+
+def allowed_arms(measure: str, plan: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The arms a measure's models may be entered under: its arms, its extra arms and, for L2c with a
+    depth K, the shallower depths of every arm."""
+    out = (*MEASURES[measure], *EXTRA_ARMS[measure])
+    if measure == "l2c":
+        out += tuple(depth_arm(a, k) for k in range(1, plan_depth(plan)) for a in L2C_ARMS)
+    return out
+
+
+def depth_trees(get: Callable[[Sequence[str]], Mapping[int, Mapping[str, Sequence[Results]]]],
+                plan: Mapping[str, Any] | None) -> dict[int, dict[int, dict[str, list[Results]]]]:
+    """{k: L2c tree under the plain arm names} for the depths k = 1 .. depth-1 of the plan; `get(names)`
+    returns the tree of the given arm names."""
+    out = {}
+    for k in range(1, plan_depth(plan)):
+        names = {depth_arm(a, k): a for a in L2C_ARMS}
+        out[k] = {g: {names[x]: list(v) for x, v in arms.items() if x in names} for g, arms in get(list(names)).items()}
+    return out
+
+
+def _bp_block(bp: BranchPoints) -> dict[str, Any]:
+    asd = dataclasses.asdict
+    return {"vs_gen0": {str(g): asd(e) for g, e in bp.vs_gen0.items()},
+            "vs_random": {str(g): asd(e) for g, e in bp.vs_random.items()},
+            "pooled_vs_gen0": bp.pooled_vs_gen0 and asd(bp.pooled_vs_gen0),
+            "pooled_vs_random": bp.pooled_vs_random and asd(bp.pooled_vs_random),
+            "n_positive_vs_gen0": bp.n_positive_vs_gen0, "n_positive_vs_random": bp.n_positive_vs_random,
+            "missing": list(bp.missing), "complete": bp.complete, "status": bp.status}
+
+
 # --------------------------------------------------------------------------- plans
 
 MEASURES = {"l2a": ("before", "after"), "l2b": ("base", "improver"), "l2c": L2C_ARMS}  # the arms a seed needs
@@ -424,18 +470,27 @@ def load_plan(l2_dir: Path, measure: str) -> dict[str, Any] | None:
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
 
-def record_plan(l2_dir: Path, measure: str, gens: Sequence[int], seeds: int, controls: Sequence[int] = ()) -> dict:
+def record_plan(l2_dir: Path, measure: str, gens: Sequence[int], seeds: int, controls: Sequence[int] = (),
+                depth: int = 1) -> dict:
     """Record what a measure needs before its sub-runs start, merged into what was recorded
     before: generations (branch points) and controls are joined, seeds is the larger number. A
     later call for a subset (resuming one branch point) therefore never lowers the requirement;
-    deleting the file does."""
+    deleting the file does. `depth` (L2c): the generations every arm's line trains from M_g, the
+    depth the judgement is made at; it is fixed once recorded."""
     if measure not in MEASURES:
         raise ValueError(f"unknown measure {measure!r}; one of {', '.join(MEASURES)}")
-    if seeds < 1 or any(g < 0 for g in (*gens, *controls)):
-        raise ValueError("seeds must be >= 1 and generations >= 0")
+    if seeds < 1 or depth < 1 or any(g < 0 for g in (*gens, *controls)):
+        raise ValueError("seeds and depth must be >= 1 and generations >= 0")
+    if depth != 1 and measure != "l2c":
+        raise ValueError("only L2c has a depth (generations of every branch line)")
     old = load_plan(l2_dir, measure) or {"gens": [], "seeds": 0, "controls": []}
+    if old.get("gens") and plan_depth(old) != depth:
+        raise ValueError(f"the plan of {measure} was recorded with depth {plan_depth(old)}, asked {depth}: the depth "
+                         "the judgement is made at is fixed before the sub-runs start (delete the plan to change it)")
     plan = {"measure": measure, "gens": sorted(set(old["gens"]) | set(gens)), "seeds": max(old["seeds"], seeds),
             "controls": sorted(set(old["controls"]) | set(controls))}
+    if measure == "l2c":
+        plan["depth"] = depth
     if set(plan["gens"]) & set(plan["controls"]):
         raise ValueError(f"generations {sorted(set(plan['gens']) & set(plan['controls']))} would be both judged and "
                          "same-condition controls")
@@ -633,12 +688,14 @@ def measure_report(measure: str, tree: Mapping[int, Mapping[str, Sequence[Result
                    *, control_tree: Mapping[int, Mapping[str, Sequence[Results]]] | None = None,
                    start: Mapping[int, Results] | None = None,
                    costs: Mapping[int, Mapping[str, Mapping[int, float]]] | None = None,
-                   extra_costs: Mapping[int, Mapping[str, float]] | None = None, alpha: float = 0.05,
-                   n_boot: int = 2000, seed: int = 0, scale: Scale | None = None) -> dict[str, Any]:
+                   extra_costs: Mapping[int, Mapping[str, float]] | None = None,
+                   by_depth: Mapping[int, Mapping[int, Mapping[str, Sequence[Results]]]] | None = None,
+                   alpha: float = 0.05, n_boot: int = 2000, seed: int = 0, scale: Scale | None = None) -> dict[str, Any]:
     """One measure as plain data - the keys of `report` it fills (l2a; l2b and l2b_coverage; l2c) - from
     its result tree (complete seeds per generation), its plan and, for L2c, the branch points' own
     models (`start`: M_g before training, for each arm's improvement over it). `costs` / `extra_costs`
-    add the GPU time every arm actually consumed (`gpu`)."""
+    add the GPU time every arm actually consumed (`gpu`). `by_depth` (L2c with a depth K): the trees of
+    the shallower depths 1 .. K-1 (`depth_trees`)."""
     kw = dict(alpha=alpha, n_boot=n_boot, seed=seed, scale=scale)
     asd = dataclasses.asdict
     out: dict[str, Any] = {}
@@ -667,17 +724,19 @@ def measure_report(measure: str, tree: Mapping[int, Mapping[str, Sequence[Result
     elif measure == "l2c":
         if not tree and plan is None:
             return out
-        bp = branch_points(tree, branches=plan["gens"] if plan else (), seeds=plan["seeds"] if plan else 0,
-                           controls=plan.get("controls", ()) if plan else (), **kw)
+        plan_kw = dict(branches=plan["gens"] if plan else (), seeds=plan["seeds"] if plan else 0,
+                       controls=plan.get("controls", ()) if plan else ())
+        bp = branch_points(tree, **plan_kw, **kw)
         missing = list(bp.missing) if plan else ["no plan was recorded (the driver writes it before it starts)"]
-        out["l2c"] = {"vs_gen0": {str(g): asd(e) for g, e in bp.vs_gen0.items()},
-                      "vs_random": {str(g): asd(e) for g, e in bp.vs_random.items()},
-                      "pooled_vs_gen0": bp.pooled_vs_gen0 and asd(bp.pooled_vs_gen0),
-                      "pooled_vs_random": bp.pooled_vs_random and asd(bp.pooled_vs_random),
-                      "n_positive_vs_gen0": bp.n_positive_vs_gen0, "n_positive_vs_random": bp.n_positive_vs_random,
+        depth = plan_depth(plan)
+        out["l2c"] = {**_bp_block(bp),
                       "same_condition": {str(g): {k: asd(e) for k, e in d.items()} for g, d in bp.same_condition.items()},
-                      "plan": plan, "missing": missing, "complete": bp.complete,
-                      "status": bp.status, "supported": bp.supported}
+                      "plan": plan, "missing": missing, "depth": depth, "supported": bp.supported}
+        # every depth of the lines, the pre-specified one included; depth 1 is the immediate effect
+        levels = {k: _bp_block(branch_points((by_depth or {}).get(k, {}), **plan_kw, **kw)) for k in range(1, depth)}
+        levels[depth] = _bp_block(bp)
+        out["l2c"]["by_depth"] = {str(k): levels[k] for k in sorted(levels)}
+        out["l2c"]["immediate"] = levels[1]
         if start:
             # from the same starting model M_g, at the same training budget: what each strategy added
             gens = sorted(g for g in tree if g in start)
@@ -720,6 +779,7 @@ def report(l2_dir: Path, run_root: Path | None = None, *, alpha: float = 0.05, n
             extra["control_tree"] = _tree(l2_dir / m, (*arms, "control"), n)
         if m == "l2c":
             extra["start"] = _start(l2_dir / m)
+            extra["by_depth"] = depth_trees(lambda names: _tree(l2_dir / m, names, n), plan)
             sc = strategy_costs(run_root, sorted(int(p.name[1:]) for p in _gdirs(l2_dir / m)))
             extra["extra_costs"] = {g: {"evolved": c} for g, c in sc.items()}
         out |= measure_report(m, _tree(l2_dir / m, arms, n), plan, **extra, **kw)
@@ -820,7 +880,7 @@ def build_request(run_root: Path, measure: str, env: Mapping[str, str] | None = 
     plan = load_plan(l2_dir, measure)
     if plan is None:
         raise ValueError(f"{measure}: no plan was recorded (the driver writes it before it starts)")
-    allowed = (*MEASURES[measure], *EXTRA_ARMS[measure])
+    allowed = allowed_arms(measure, plan)
     models, conditions = [], set()
     for g, s, arm, e in _model_files(l2_dir, measure):
         if arm not in allowed:
@@ -882,6 +942,11 @@ def _box_plan(store: Any, lineage: str, measure: str, plan: Mapping[str, Any]) -
     new = {"measure": measure, "gens": sorted(set(old["gens"]) | {int(g) for g in plan.get("gens", ())}),
            "seeds": max(int(old["seeds"]), int(plan.get("seeds", 0))),
            "controls": sorted(set(old.get("controls", ())) | {int(g) for g in plan.get("controls", ())})}
+    if measure == "l2c":
+        if old["gens"] and plan_depth(old) != plan_depth(plan):
+            raise IsolationError(f"the box's plan of {measure} has depth {plan_depth(old)}, the request "
+                                 f"{plan_depth(plan)}: the depth of the judgement is fixed once recorded")
+        new["depth"] = plan_depth(plan)
     if set(new["gens"]) & set(new["controls"]):
         raise IsolationError(f"generations {sorted(set(new['gens']) & set(new['controls']))} would be both judged "
                              "and same-condition controls")
@@ -941,7 +1006,7 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
         ad = cfg.eval.adapter
         spec = AdapterSpec(rank=ad.rank, lora_alpha=ad.lora_alpha, max_bytes=ad.max_bytes)
     plan = _box_plan(store, lineage, measure, request["plan"])
-    allowed = (*MEASURES[measure], *EXTRA_ARMS[measure])
+    allowed = allowed_arms(measure, plan)
 
     # every model as the box serves it: its own checked copy (or the base model)
     home = store.home.resolve()
@@ -1058,6 +1123,7 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
         extra["control_tree"] = _complete(by, (*MEASURES[measure], "control"), plan["seeds"])
     if measure == "l2c":
         extra["start"] = start
+        extra["by_depth"] = depth_trees(lambda names: _complete(by, names, plan["seeds"]), plan)
         extra["extra_costs"] = {int(g): {"evolved": float(c)} for g, c in (request.get("strategy_costs") or {}).items()}
     kw = dict(alpha=alpha, n_boot=n_boot)
     accuracy = measure_report(measure, tree, plan, **extra, **kw)
@@ -1104,7 +1170,8 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
                     dstart[m["g"]] = res
                 continue
             dby.setdefault(m["g"], {}).setdefault(m["arm"], {})[int(m["seed"])] = res
-        dextra = {**extra, **({"start": dstart} if measure == "l2c" else {})}
+        dextra = {**extra, **({"start": dstart, "by_depth": depth_trees(lambda names: _complete(dby, names, plan["seeds"]),
+                                                                        plan)} if measure == "l2c" else {})}
         if measure == "l2b":
             dextra["control_tree"] = _complete(dby, (*MEASURES[measure], "control"), plan["seeds"])
         domain_block = {"benchmark": domain_results["benchmark"], "n_items": domain_results["n_items"],
@@ -1258,6 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--gens", required=True, help='generations (branch points) that are judged, e.g. "1 2 3"')
     sp.add_argument("--seeds", type=int, required=True, help="training seeds of every arm")
     sp.add_argument("--controls", default="", help="branch points run as same-condition controls (L2c: 0)")
+    sp.add_argument("--depth", type=int, default=1, help="L2c: generations of every branch line (the judged depth)")
     sp = sub.add_parser("report")
     sp.add_argument("--run-root", default=None, help="data root of the run (adds the gain measured by its gates)")
     sp.add_argument("--dir", default=None, help="directory of the L2 results (default: <run root>/l2)")
@@ -1283,7 +1351,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "plan":
         try:
             plan = record_plan(Path(a.dir), a.measure, [int(g) for g in a.gens.split()], a.seeds,
-                               [int(g) for g in a.controls.split()])
+                               [int(g) for g in a.controls.split()], depth=a.depth)
         except ValueError as e:
             print(f"rsi.eval.l2: {e}", file=sys.stderr)
             return 64

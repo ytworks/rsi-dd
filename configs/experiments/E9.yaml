@@ -6,13 +6,26 @@ control: The generation-0 strategy and a random-search strategy, from the same c
 independent_variables:
   - {name: source of the strategy, values: [evolved, generation 0, random search]}
 metrics:
-  - L2c - paired difference evolved - gen0 and evolved - random at each of the six branch points
+  - "the multi-generation effect: the final model of the evolving lineage against the final model of the fixed-strategy lineage, and both against M0, on one common unseen set (common_eval)"
+  - "the immediate effect at each branch point: L2c - paired difference evolved - gen0 and evolved - random one generation from M_g, at each of the six branch points"
   - "per branch point and arm, from the same M_g at the same training budget: the improvement over M_g on the target-domain items (`improvement_over_start`) and the GPU time actually consumed (`gpu`; the evolved arm with META's trials of generation g-1), and the improvement per GPU-hour"
   - share of adopted strategies that came from the model
 budget_gpu_hours: 2400
 seeds: 1
-success: At each of the six branch points g = 1 .. 6, with both seeds of all three arms complete, the lower bound of evolved - gen0 is above 0, and evolved beats random search over the branch points together.
-stop: [budget spent, four consecutive rejected generations]
+# Pre-specified (review 4819754618): the effect of evolving the strategy over several generations and the
+# immediate win at each branch point are two results, reported apart; a strategy whose effect shows only
+# after some generations is not failed by the immediate test.
+success: >-
+  Multi-generation effect (the condition): in the common evaluation on one unseen item set, the final model
+  of the evolving lineage - the training tip its six generations left - has a lower bound above 0 against
+  the final model of the fixed-strategy lineage on the target domains. Both lineages must have completed
+  their six generations; a lineage that ended earlier, or a missing model, is incomplete, never a success.
+  Immediate effect (reported apart, l2c.status): at each of the six branch points g = 1 .. 6, with both seeds
+  of all three arms complete, evolved - gen0 has a lower bound above 0, and evolved beats random search over
+  the branch points together; a branch point not reached or a seed missing makes it incomplete. With
+  l2_branch.sh --depth K the branch lines keep their strategy for K generations and l2c.status is judged at
+  depth K, depth 1 still reported as the immediate effect.
+stop: [budget spent, the six generations completed]
 driver: lineage
 # formal: the conclusion rests on the independent evaluation, so `rsi experiment E9` refuses to start
 # unless the generation and lineage arms evaluate in the eval box on replicas of their own
@@ -31,10 +44,18 @@ arms:
     overrides: [eval.isolation.enabled=true, strategy.meta.enabled=false, budgets.generation.gpu_s=900000]
   branch-points:
     driver: host
-    description: L2c - at the branch points M_1 .. M_6 of the evolving lineage, train with the evolved, the generation-0 and a random strategy; 2 seeds, 25 GPU-hours each.
+    description: L2c - at the branch points M_1 .. M_6 of the evolving lineage, train with the evolved, the generation-0 and a random strategy; 2 seeds, 25 GPU-hours each (one generation per line - the immediate effect; add --depth K for lines that keep their strategy for K generations, at K times the cost).
     args: [scripts/experiments/l2_branch.sh, --run, "{id}-evolving", --gens, "1 2 3 4 5 6", --seeds, "2", --budget-gpu-s, "90000"]
+# The multi-generation effect: once both lineages have completed their six generations, the last step of
+# `rsi experiment E9` (scripts/experiments/common_eval.sh E9, in the eval box) evaluates M0 and the final
+# training tips of both lineages on one item set drawn only then; report.json `suites.standard.comparisons`
+# has "evolving vs fixed" (the condition) and both against the base model.
+common_eval:
+  arms: [evolving, fixed]
+  suites: [standard]
 analysis:
-  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E9-evolving   (l2c.status is the success condition: supported, not_supported or incomplete)"
+  - "python -m rsi.eval.compare report /data/experiments/E9/common_eval   (the condition: evolving vs fixed on the standard suite)"
+  - "python -m rsi.eval.l2 report --run-root /data/pipeline/E9-evolving   (l2c.status: the immediate effect at the branch points - supported, not_supported or incomplete; l2c.by_depth with --depth)"
   - "formal: every L2c model is scored in the eval box after all sub-runs are trained (items drawn with the box secret over every served hash); the box's aggregates are in /data/pipeline/E9-evolving/l2/box/l2c.json and summary.json `box.l2c` says what is missing and whether the calibrated scale was available"
   - "rsi status on run E9-evolving: per generation, what META adopted and from which source"
 notes: >-

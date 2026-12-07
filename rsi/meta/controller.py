@@ -315,8 +315,10 @@ def build_prompt(*, space: StrategySpace, incumbent: Strategy, k: int, profile: 
     past = _history_lines(space, history)
     state = ""
     if status is not None:
-        state = (f"\nThe last generation's checkpoint was {'promoted' if status.get('promoted') else 'rejected'}; "
-                 f"consecutive rejected generations: {int(status.get('consecutive_rejections') or 0)}.\n")
+        state = (f"\nThe evaluation of the last generation's candidate "
+                 f"{'confirmed an improvement' if status.get('promoted') else 'did not confirm an improvement'} (training "
+                 f"goes on from that candidate either way); generations since the last confirmed improvement: "
+                 f"{int(status.get('consecutive_rejections') or 0)}.\n")
     return f"""You are tuning the training strategy of a self-improvement loop. In each generation a language model \
 proposes practice tasks, a higher-compute "teacher" configuration of the same model solves the tasks the student \
 fails, a deterministic verifier checks the solutions, the most useful verified solutions are selected and the model \

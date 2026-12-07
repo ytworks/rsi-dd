@@ -4,8 +4,9 @@
 # For every generation g in --gens (PLAN: 0 3 6) and every training seed s (PLAN: 3), with the
 # strategy fixed at the generation-0 strategy and a fresh M_0 as the student that is trained.
 # M_g is the checkpoint generation g starts from (`gen:g`); after `run_lineage.sh --gens 6`
-# (generations 0 .. 5) M_6 is what generation 5 left in force - its candidate if promoted, else
-# its parent - resolved from the lineage although generation 6 never started.
+# (generations 0 .. 5) M_6 is the training tip generation 5 left - its candidate whether the gate
+# confirmed it or not, its parent if it built none - resolved from the lineage although generation 6
+# never started.
 #
 #   improver  <run>.l2b-g<G>-s<S>-imp   M_g proposes the tasks and teaches (role overrides
 #             `roles.proposer` / `roles.teacher`); PROPOSE .. BUILD inside --budget-gpu-s
@@ -59,7 +60,7 @@ for g in $GENS; do
     if ! l2_drive "$imp" "$s"; then
       l2_log "sub-run $imp ended without a candidate; seed $s of generation $g is left out"; continue
     fi
-    l2_eval "$imp" "$g" "$out" base=current improver=candidate
+    l2_eval "$imp" "$g" "$out" "base=gen:$s" "improver=cand:$s"   # gen:S: what generation S started from (M_0)
 
     matched=""
     for ((m = 1; m <= MAX_MULT; m *= 2)); do

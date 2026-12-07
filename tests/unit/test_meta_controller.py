@@ -59,7 +59,8 @@ def test_prompt_shows_the_whitelist_current_values_and_the_answer_format():
     assert "teacher.max_level | int | 1 to 4 | 3" in p and "rank" not in p  # the LoRA rank is not offered
     assert "train.learning_rate | float | 1e-06 to 0.001 | 0.0003" in p
     assert "Propose 4 different candidates" in p and '{"candidates": [{"changes": {' in p
-    assert "was rejected; consecutive rejected generations: 2" in p and "(none yet)" in p
+    assert "did not confirm an improvement (training goes on from that candidate either way); generations since the " \
+        "last confirmed improvement: 2" in p and "(none yet)" in p
     assert build_prompt(space=SPACE, incumbent=inc, k=4) == build_prompt(space=SPACE, incumbent=inc, k=4)
 
 
@@ -761,7 +762,7 @@ def test_stage_adopts_and_returns_a_strategy_that_is_in_the_store(tmp_path):
     assert spec.train.params["est_gpu_s"] == 1234.0 and spec.teacher.params == {"max_parallel": 16, "start_level": 2}
 
     prompt = h.client.calls[0]["prompt"]
-    assert '"pass_rate": 0.4321' in prompt and "HINTSECRET" not in prompt and "was rejected" in prompt
+    assert '"pass_rate": 0.4321' in prompt and "HINTSECRET" not in prompt and "did not confirm an improvement" in prompt
     assert h.client.calls[0]["ckpt"] == "ck0" and h.client.closed
 
     # every trial ran in a context of its own, with an equal budget enforced by the meter

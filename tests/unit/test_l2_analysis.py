@@ -223,18 +223,60 @@ def test_report_reads_the_result_tree(tmp_path, capsys):
     assert any(ln.startswith("  L2a self-gain at fixed budget: g0 ") for ln in lines)
     assert any("L2b improver ability I(3)" in ln and "beyond matched data" in ln for ln in lines)
     assert any("positive at 2 of 2 branch points" in ln for ln in lines)
-    assert "  L2c (E9) judgement: supported" in lines
+    assert "  L2c branch-point judgement: supported" in lines
     # the requirement only grows: a driver run for one more branch point keeps the earlier ones
     l2.record_plan(d, "l2c", [2], 1)
-    assert l2.load_plan(d, "l2c") == {"measure": "l2c", "gens": [0, 1, 2], "seeds": 2, "controls": []}
+    assert l2.load_plan(d, "l2c") == {"measure": "l2c", "gens": [0, 1, 2], "seeds": 2, "controls": [], "depth": 1}
     l2.main(["report", "--dir", str(d), "--n-boot", "50", "--raw"])
     lines = _l2_lines(json.loads((d / "summary.json").read_text()))
-    assert "  L2c (E9) judgement: incomplete; missing: g2: 0 of 2 seeds" in lines  # g2/s0 lacks two arms
+    assert "  L2c branch-point judgement: incomplete; missing: g2: 0 of 2 seeds" in lines  # g2/s0 lacks two arms
     assert any("positive at 2 of 3 branch points" in ln for ln in lines)
     with pytest.raises(ValueError):
         l2.record_plan(d, "l2c", [3], 2, controls=[1])  # g1 is judged already
     assert l2.main(["plan", "--dir", str(d), "--measure", "l2c", "--gens", "x", "--seeds", "2"]) == 64
     assert len(synthetic_results(0.5)) == 120 and l2.report(tmp_path / "empty") == {"alpha": 0.05, "n_boot": 2000, "scale": "accuracy"}
+
+
+def test_branch_lines_of_several_generations_are_judged_at_the_planned_depth(tmp_path, capsys):
+    """Review 4819754618: a strategy whose effect shows only after some generations. Every arm is a line
+    of three generations from M_g; the judgement is made at depth 3, depth 1 is the immediate effect."""
+    def write(path, res):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(dataclasses.asdict(r)) + "\n" for r in res))
+
+    d = tmp_path / "l2"
+    acc = {1: (0.50, 0.52, 0.50), 2: (0.52, 0.54, 0.52), 3: (0.66, 0.55, 0.54)}  # evolved, gen0, random per depth
+    for g in (1, 2):
+        for s in range(2):
+            for k, (ev, g0, rnd) in acc.items():
+                for arm, a in (("evolved", ev), ("gen0", g0), ("random", rnd)):
+                    name = arm if k == 3 else l2.depth_arm(arm, k)
+                    write(d / "l2c" / f"g{g}" / f"s{s}" / f"{name}.jsonl",
+                          results(a, noise=1000 * k + 100 * g + 10 * s + len(arm)))
+    assert l2.main(["plan", "--dir", str(d), "--measure", "l2c", "--gens", "1 2", "--seeds", "2", "--depth", "3"]) == 0
+    with pytest.raises(ValueError, match="depth"):  # fixed once recorded
+        l2.record_plan(d, "l2c", [1], 2, depth=1)
+    with pytest.raises(ValueError, match="only L2c"):
+        l2.record_plan(d, "l2a", [1], 1, depth=2)
+    assert l2.allowed_arms("l2c", l2.load_plan(d, "l2c")) == (
+        "evolved", "gen0", "random", "start", "evolved_d1", "gen0_d1", "random_d1", "evolved_d2", "gen0_d2", "random_d2")
+    c = l2.report(d, n_boot=200)["l2c"]
+    assert c["depth"] == 3 and c["status"] == l2.SUPPORTED and c["n_positive_vs_gen0"] == 2
+    assert set(c["by_depth"]) == {"1", "2", "3"} and c["by_depth"]["3"]["status"] == l2.SUPPORTED
+    imm = c["immediate"]
+    assert imm == c["by_depth"]["1"] and imm["status"] == l2.NOT_SUPPORTED and imm["pooled_vs_gen0"]["estimate"] < 0
+    assert imm["complete"] and c["by_depth"]["2"]["pooled_vs_gen0"]["estimate"] < 0
+    # a depth that a seed never reached is missing there, and the judgement at that depth waits for it
+    (d / "l2c" / "g2" / "s1" / "evolved.jsonl").unlink()
+    c = l2.report(d, n_boot=200)["l2c"]
+    assert c["status"] == l2.INCOMPLETE and c["missing"] == ["g2: 1 of 2 seeds"] and c["immediate"]["complete"]
+    from rsi.cli import _l2_lines
+    l2.main(["report", "--dir", str(d), "--n-boot", "50", "--raw"])
+    capsys.readouterr()
+    lines = _l2_lines(json.loads((d / "summary.json").read_text()))
+    assert any(ln.startswith("  L2c evolved strategy vs generation-0 strategy after 3 generations from M_g:") for ln in lines)
+    assert any(ln.startswith("  L2c immediate effect (one generation from M_g, reported apart):") for ln in lines)
+    assert "  L2c branch-point judgement at depth 3: incomplete; missing: g2: 1 of 2 seeds" in lines
 
 
 def test_gate_pairs_give_the_self_gain_of_every_generation(tmp_path):

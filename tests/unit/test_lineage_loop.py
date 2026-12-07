@@ -461,6 +461,8 @@ def test_run_lineage_dry_run_sequences_the_driver():
     assert pos == sorted(pos) and not any("--gen 2" in ln for ln in lines)
     sealed = [ln for ln in lines if "rsi.eval.sealed" in ln or "eval_isolation.sh sealed" in ln]
     assert len(sealed) == 3 and all(f"--lineage t1 --milestone G{k}" in ln for k, ln in enumerate(sealed))
+    assert all(f"adapter\\ directory\\ of\\ gen:{k}\\,\\ what\\ {k}\\ generations\\ trained" in ln
+               for k, ln in enumerate(sealed))  # M_K: what K generations trained (shell-quoted in the dry run)
     assert sum("rsi.cli" in ln and ln.endswith(" next") for ln in lines) == 2
     code, _, err = sh("scripts/run_lineage.sh", "--run", "t1", "--gens", "2", "--no-sealed", "--dry-run")
     assert code == 0 and "sealed" not in err
@@ -485,10 +487,11 @@ def test_l2_drivers_dry_run():
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
     assert code == 0 and len(lines) == 1 + 2 * 3 + 4
     # the plan is recorded before any sub-run starts
-    assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2a --gens 0\\ 2 --seeds 1 --controls ''" in lines[0]
+    assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2a --gens 0\\ 2 --seeds 1 --controls '' --depth 1" in lines[0]
     assert "branch --to-run t1.l2a-g2-s0 --current gen:2 --strategy gen:2 --budget-gpu-s 100" in lines[4]
     assert "scripts/run_generation.sh --gen 0 --run t1.l2a-g2-s0 --config /data/pipeline/t1.l2a-g2-s0/branch/base.yaml --until BUILD" in lines[5]
-    assert "eval --model before=current --model after=candidate --split gate --seed 20261207" in lines[6]
+    # what the sub-run's generation started from, and its candidate (the training tip once it is built)
+    assert "eval --model before=gen:0 --model after=cand:0 --split gate --seed 20261207" in lines[6]
     assert "--out-dir /data/pipeline/t1/l2/l2a/g2/s0" in lines[6]
     # once every sub-run is trained: an isolated run's eval box evaluates every model (request, box, fetch;
     # `request` exits 0 and nothing more happens for a run that evaluates on the training side), then the report
@@ -509,7 +512,7 @@ def test_l2_drivers_dry_run():
     assert "--run t1.l2b-g3-s1-ctl1 --config /data/pipeline/t1.l2b-g3-s1-ctl1/branch/base.yaml --until SELECT" in text
     assert "match --target-root /data/pipeline/t1.l2b-g3-s1-imp --pool-root /data/pipeline/t1.l2b-g3-s1-ctl1 --gen 1" in text
     assert "train python -m rsi.pipeline.meta" in text and "train-fixed --examples /data/pipeline/t1.l2b-g3-s1-ctl1/fixed/matched.jsonl --gen 1" in text
-    assert "build-fixed --gen 1" in text and "eval --model control=cand:1" in text and "--model base=current --model improver=candidate" in text
+    assert "build-fixed --gen 1" in text and "eval --model control=cand:1" in text and "--model base=gen:1 --model improver=cand:1" in text
     assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2b --gens 3 --seeds 2" in text
     # I(6): generation 6 of a six-generation lineage is resolved from the lineage (rsi.pipeline.meta.resolve_ckpt)
     code, _, err = sh("scripts/experiments/l2_improver.sh", "--run", "t1", "--seeds", "1", "--max-mult", "1", "--dry-run")
@@ -520,12 +523,12 @@ def test_l2_drivers_dry_run():
     assert code == 0 and text.count("scripts/run_generation.sh") == 6
     # branch point 0 is recorded as a same-condition control, 4 as a judged branch point
     assert "rsi.eval.l2 plan --dir /data/pipeline/t1/l2 --measure l2c --gens 4 --seeds 1 --controls 0" in text
-    assert "branch --to-run t1.l2c-g4-s0-evolved --current gen:4 --strategy gen:4 --charge-meta-of 3 --budget-gpu-s 90000" in text
+    assert "branch --to-run t1.l2c-g4-s0-evolved --current gen:4 --strategy gen:4 --charge-meta-of 3 --charge-over 1 --budget-gpu-s 90000" in text
     assert "branch --to-run t1.l2c-g0-s0-evolved --current gen:0 --strategy gen:0 --budget-gpu-s 90000" in text
     assert "branch --to-run t1.l2c-g4-s0-random --current gen:4 --strategy random:4" in text
-    assert "eval --model gen0=candidate" in text and "--out-dir /data/pipeline/t1/l2/l2c/g4/s0" in text
-    # M_g itself on the same items (the sub-runs' current checkpoint): each strategy's improvement over it
-    (start,) = [ln for ln in text.splitlines() if "eval --model start=current" in ln and "/l2c/g4" in ln]
+    assert "eval --model gen0=current" in text and "--out-dir /data/pipeline/t1/l2/l2c/g4/s0" in text
+    # M_g itself on the same items (what the sub-run's generation 0 started from): each strategy's improvement
+    (start,) = [ln for ln in text.splitlines() if "eval --model start=gen:0" in ln and "/l2c/g4" in ln]
     assert "--split gate --seed 20261209" in start and start.endswith("--out-dir /data/pipeline/t1/l2/l2c/g4")
     assert "-e RSI_CKPT_DIR=/data/ckpt/pipeline/t1.l2c-g4-s0-gen0 " in start
     assert "rsi.eval.l2 box --request /data/pipeline/t1/l2/box/request-l2c.json" in text
@@ -539,6 +542,22 @@ def test_l2_drivers_dry_run():
     assert "--measure l2c --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6 --seeds 2 --controls ''" in text and "l2c-g0-" not in text
     assert "branch --to-run t1.l2c-g6-s1-evolved --current gen:6 --strategy gen:6 --charge-meta-of 5" in text
     assert "branch --to-run t1.l2c-g1-s0-evolved --current gen:1 --strategy gen:1 --charge-meta-of 0" in text
+    # --depth 3: every arm a line of three generations from M_g with its strategy kept, seed s on generations
+    # 3s .. 3s+2 of its sub-run; the models of depth 1 and 2 are stored apart, the arm itself is depth 3
+    code, _, err = sh("scripts/experiments/l2_branch.sh", "--run", "t1", "--gens", "2", "--seeds", "2", "--depth", "3",
+                      "--dry-run")
+    lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
+    text = "\n".join(lines)
+    assert code == 0 and text.count("scripts/run_generation.sh") == 2 * 3 * 3
+    assert "--measure l2c --gens 2 --seeds 2 --controls '' --depth 3" in text
+    assert "--strategy gen:2 --charge-meta-of 1 --charge-over 3" in text
+    sub = [ln for ln in lines if "t1.l2c-g2-s1-evolved" in ln]
+    assert [ln.split("--gen ")[1].split()[0] for ln in sub if "run_generation.sh" in ln] == ["3", "4", "5"]
+    assert [ln.split("--model ")[1].split()[0] for ln in sub if " eval --model" in ln] == \
+        ["evolved_d1=current", "evolved_d2=current", "evolved=current"]
+    for bad in (["--depth", "0"], ["--depth", "x"]):
+        assert sh("scripts/experiments/l2_branch.sh", "--run", "t1", *bad, "--dry-run")[0] == 64
+    assert sh("scripts/experiments/l2_self_gain.sh", "--run", "t1", "--gens", "0", "--depth", "2", "--dry-run")[0] == 64
 
 
 def test_run_experiment_dry_run():
@@ -549,7 +568,7 @@ def test_run_experiment_dry_run():
     code, out, err = sh("scripts/run_experiment.sh", "E9", "--dry-run",
                         env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
     lines = [ln for ln in err.splitlines() if ln.startswith("DRY:")]
-    assert code == 0 and len(lines) == 5
+    assert code == 0 and len(lines) == 6
     assert lines[0] == "DRY: scripts/eval_isolation.sh probe"  # the eval box is locked, or nothing starts
     # and the evaluation servers are other server instances than the training side's (rsi.serve.identity)
     assert lines[1].startswith("DRY: scripts/eval_isolation.sh replicas --eval http://e:9/v1 --train ")
@@ -558,6 +577,8 @@ def test_run_experiment_dry_run():
     assert "eval.isolation.replica_urls=" in lines[2] and "http://e:9/v1" in lines[2] and "http://e:9/v1" in lines[3]
     assert lines[4].startswith("DRY: scripts/experiments/l2_branch.sh --run E9-evolving --gens 1\\ 2\\ 3\\ 4\\ 5\\ 6")
     assert "replica_urls" not in lines[4]  # the host arm runs no gate
+    # last: the final models of both lineages and M0 on one common item set (the multi-generation effect)
+    assert lines[5] == "DRY: scripts/experiments/common_eval.sh E9"
     # E2 is formal as well (its conclusion is the common evaluation of its arms): lock check, arms in the box
     code, out, err = sh("scripts/run_experiment.sh", "E2", "--arm", "n1000", "--seeds", "2", "--dry-run",
                         env={"RSI_REPLICA_URLS": "", "RSI_EVAL_REPLICA_URLS": "http://e:9/v1"})
