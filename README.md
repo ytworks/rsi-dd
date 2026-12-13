@@ -4,9 +4,11 @@
 
 Linux の RTX PRO 6000 Blackwell 96 GB × 8 で、リポジトリ直下から `make medchem-8gpu` を実行する。初回のデータ・重みの取得から6世代の学習、隔離した最終評価までを行う。途中で停止した場合も同じコマンドで再開できる。準備だけなら `make medchem-prepare`、GPU 不要のテストは `make medchem-check`、集計は `make medchem-report`。
 
-**評価は ChEMBL 37 から構築する独自の MedChem-Local-v3。** 4技能を8形式で測る。構造図と記録の対応、局所的な構造差、測定条件の不一致、複数指標による選択、物性・薬物動態の計算を含む。設計根拠は[医薬化学の文献マップ](docs/medchem-review.md)、[測定の解釈](docs/medchem-evidence.md)、[物性と薬物動態](docs/medchem-physchem.md)にまとめた。v2 の保存領域がある場合は新しい `RSI_MEDCHEM_ROOT` を指定する。
+**評価は ChEMBL 37 から構築する独自の MedChem-Local-v3。** 4技能を8形式で測る。構造図と記録の対応、局所的な構造差、測定条件の不一致、複数指標による選択、物性・薬物動態の計算を含む。設計根拠は[医薬化学の文献マップ](docs/medchem-review.md)、[測定の解釈](docs/medchem-evidence.md)、[物性と薬物動態](docs/medchem-physchem.md)にまとめた。以前のコードで学習済みの保存領域がある場合は新しい `RSI_MEDCHEM_ROOT` を指定する。
 
- 公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
+[6世代のカリキュラム](docs/medchem-curriculum.md) は20単元の前提関係、初回の得点、再考での回復、前回学習してからの間隔を使って出題を変える。16問のうち8問は全形式を網羅し、4問を重点練習に、4問をモデル自身の出題に使う。均等配分との比較も本線に含む。
+
+公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
 
 ## 汎用 RSI システム
 

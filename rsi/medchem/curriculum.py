@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import json
 import random
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 from statistics import mean
 
 from rsi.store.schemas import derive_seed
 
-from .common import EXTENDED, SKILLS, digest, dumps
+from . import syllabus
+from .common import SKILLS, digest, dumps
 from .tasks import MedChemFamily, MedChemScorer
 from .train import Example
 
 _CHOICES = {
-    "analogue": "match drawing IDs to structure records or check local matched pairs",
-    "evidence": "bound differences or audit censored comparisons and conditions",
-    "tradeoff": "compare a reference axis at a row or a midpoint under a second objective",
-    "physchem": "interpret fold changes, idealized ionization, partition or elimination",
+    "structure": "0 transcribe, 1 reassemble fragments where possible",
+    "rationale": "0 compare observations, 1 include structural differences and at level 2 cross-check two pairs",
+    "ranking": "0 order candidates, 1 select a constrained subset. Level 0 displays the measurements",
+    "prediction": "0 estimate a value, 1 classify relative to a threshold",
+    "analogue": "0 match drawing IDs to structure records, 1 check local matched pairs",
+    "evidence": "0 interval bounds, 1 reporting limits. At level 2 compare conditions with 0 exact or 1 censored values",
+    "tradeoff": "0 use a row as reference, 1 use a midpoint, both under a second objective",
+    "physchem": "0 fold change, 1 ionization. At level 2 choose 0 partition or 1 elimination",
 }
 
 
@@ -31,6 +37,7 @@ class Strategy:
     revision: bool = False
     focus: str = "adaptive"
     select: str = "frontier"
+    schedule: str = "adaptive"
 
     @classmethod
     def choices(cls):
@@ -43,6 +50,7 @@ class Strategy:
             "revision": [False, True],
             "focus": ["adaptive", *SKILLS],
             "select": ["frontier", "balanced"],
+            "schedule": ["adaptive", "uniform"],
         }
 
     @classmethod
@@ -88,6 +96,15 @@ def proposal_task(task, text):
     )
 
 
+def generation_tokens(collection):
+    """Logical token cost including cache hits on shared trial inputs."""
+    return (
+        collection["tokens"]
+        + collection["planning"]["tokens"]
+        + collection.get("distillation", {}).get("tokens", 0)
+    )
+
+
 class MedChemCurriculum:
     def __init__(self, cfg, records, fleet):
         self.cfg, self.records, self.fleet = cfg, records, fleet
@@ -98,58 +115,54 @@ class MedChemCurriculum:
         self.coverage = set()
         self.family, self.scorer = MedChemFamily(), MedChemScorer()
 
-    def propose(self, key, gen, strategy, weak, n, check, *, trial=False, offset=0):
+    def propose(
+        self, key, gen, strategy, weak, n, check, *, trial=False, offset=0, history=()
+    ):
         seed = derive_seed(self.cfg["seed"], "trial" if trial else "main", gen)
-        rng = random.Random(seed)
-        # Rotate across unique series before reusing a case with a different mask.
-        order = list(self.records)
-        random.Random(
-            derive_seed(self.cfg["seed"], "trial-order" if trial else "main-order")
-        ).shuffle(order)
         if trial:
-            offset = (gen - 1) * self.cfg["meta_tasks"]
+            # The first trial forecasts G2 from G1.
+            offset = max(0, gen - 2) * self.cfg["meta_tasks"]
         elif gen == 0:
             offset = -n
-        count = min(len(order), n)
-        weights = [
-            0.15 + max(0.0, 1.0 - weak[s]) + 0.5 * (s == strategy.focus) for s in SKILLS
-        ]
-        queries = []
-        planned = []
+        count = min(len(self.records), n)
+        cases = syllabus.window(
+            self.records,
+            count,
+            offset,
+            derive_seed(self.cfg["seed"], "trial-order" if trial else "main-order"),
+            gen,
+        )
+        self.estimates = syllabus.signals(weak, history)
+        slots = syllabus.schedule(
+            count,
+            gen,
+            strategy,
+            self.estimates,
+            seed,
+            panels=any(c.get("panel") for c in cases),
+        )
+        cases = syllabus.assign(cases, slots, gen)
+        queries, planned = [], []
         tasks = [None] * count
         self.coverage.clear()
-        for i in range(count):
-            case = order[(offset + i) % len(order)]
+        for i, (case, slot) in enumerate(zip(cases, slots, strict=True)):
             sub = derive_seed(seed, i)
-            # A planner that always emits the same JSON should not be able
-            # to starve a skill or format. No extra LLM call for these slots.
-            block, slot = divmod(i, 16)
-            if block < count // 16 and slot < 2 * len(SKILLS):
-                form = (gen - 1 + block + slot) % 4
+            skill, extended = slot.skill, slot.extended
+            if slot.purpose != "planner":
                 task = self.family.make(
                     case,
-                    SKILLS[slot % len(SKILLS)],
+                    skill,
                     sub,
                     gen=gen,
                     parent=key,
-                    difficulty=1 + form // 2,
-                    variant=form % 2,
-                    extended=slot >= len(SKILLS),
+                    difficulty=1 + slot.form // 2,
+                    variant=slot.form % 2,
+                    extended=extended,
                 )
                 tasks[i] = task
-                self.coverage.add(task.task_id)
+                if slot.purpose == "anchor":
+                    self.coverage.add(task.task_id)
                 continue
-            if i < len(SKILLS):
-                skill = SKILLS[i]
-            elif strategy.focus in SKILLS and slot in (8, 10, 12):
-                skill = strategy.focus
-            else:
-                skill = rng.choices(SKILLS, weights)[0]
-            # Give both formats a chance even when one has a very low score.
-            ext = EXTENDED[skill]
-            basic = weak.get("families", {}).get(skill, weak[skill])
-            specific = weak.get("families", {}).get(ext, weak[skill])
-            extended = rng.random() < 0.5 + 0.3 * (basic - specific)
             draft = self.family.make(
                 case,
                 skill,
@@ -159,23 +172,18 @@ class MedChemCurriculum:
                 difficulty=strategy.difficulty,
                 extended=extended,
             )
-            form_hint = (
-                _CHOICES[ext]
-                if extended
-                else "direct answer or fragment assembly, structural comparison, constrained set or classification"
-            )
             task = proposal_task(
                 draft,
                 "Design a new retrospective "
                 + draft.verifier_spec["family"]
                 + " question for these drawings. "
                 "Choose the more informative target by zero-based image index, difficulty 0/1/2 and "
-                f"variant 0 or 1 ({form_hint}). "
-                'Return only JSON with integer values like {"target":0,"difficulty":1,"variant":1}. '
-                f"Current score {weak[skill]:.2f}, requested difficulty {strategy.difficulty}.",
+                f"variant 0 or 1 ({_CHOICES[slot.family]}). "
+                'Return only JSON with integer values for "target", "difficulty" and "variant". '
+                f"Suggested practice: {slot.topic}. Current score {weak[skill]:.2f}, requested difficulty {strategy.difficulty}.",
             )
             queries.append((task, sub, ""))
-            planned.append((i, case, skill, sub, draft))
+            planned.append((i, case, slot, sub, draft))
         proposals = self.fleet.ask(key, queries, check)
         self.plan_usage = {
             "requests": len(queries),
@@ -185,10 +193,12 @@ class MedChemCurriculum:
         self.proposals.clear()
         self.revisions.clear()
         self.frontier.clear()
-        for (i, case, skill, sub, draft), reply, query in zip(
+        for (i, case, slot, sub, draft), reply, query in zip(
             planned, proposals, queries, strict=True
         ):
             try:
+                if reply.get("truncated"):
+                    raise ValueError
                 plan = json.loads(reply["answer"])
                 if not isinstance(plan, dict) or set(plan) != {
                     "target",
@@ -206,20 +216,22 @@ class MedChemCurriculum:
                     raise ValueError
                 target = draft.verifier_spec["draw"][idx]
             except (KeyError, ValueError, TypeError, RecursionError):
-                target, level, var = None, strategy.difficulty, sub % 2
+                target, level, var = None, 1 + slot.form // 2, slot.form % 2
             tasks[i] = self.family.make(
                 case,
-                skill,
+                slot.skill,
                 sub,
                 gen=gen,
                 parent=key,
                 difficulty=level,
                 variant=var,
                 target_smiles=target,
-                extended=draft.verifier_spec["family"] == EXTENDED[skill],
+                extended=slot.extended,
             )
             if target is not None:
                 self.proposals[tasks[i].task_id] = Example(query[0], dumps(plan))
+        self.slots = {t.task_id: s for t, s in zip(tasks, slots, strict=True)}
+        self.stage = syllabus.phase(gen)
         return tasks
 
     def collect(self, key, tasks, strategy, check):
@@ -229,6 +241,7 @@ class MedChemCurriculum:
         adaptive = cfg["sampling"] == "adaptive"
         results = [[] for _ in tasks]
         revisions = {}
+        hints = set()
 
         # A hidden continuous assay value is not recoverable by equality search.
         # Once a well-formed numerical prediction exists, use the train label.
@@ -252,7 +265,7 @@ class MedChemCurriculum:
                 return batch[-1][1]["answer"] != batch[-2][1]["answer"]
             return True
 
-        def sample(indexes, start, stop, *, revision=False):
+        def sample(indexes, start, stop, *, revision=False, reminder=False):
             if not indexes:
                 return
             requests = []
@@ -262,6 +275,12 @@ class MedChemCurriculum:
                 if revision:
                     verdict, reply, _ = max(results[i], key=lambda x: x[0].credit)
                     extra = revision_feedback(reply["answer"], verdict)
+                    if reminder:
+                        extra += (
+                            "\nMethod reminder: "
+                            + syllabus.REMINDERS[task.verifier_spec["topic"]]
+                        )
+                        hints.add(i)
                 requests.extend(
                     (task, derive_seed(task.seed, "sample", j), extra)
                     for j in range(start, stop)
@@ -272,7 +291,9 @@ class MedChemCurriculum:
             for pos, (_, _, extra) in enumerate(requests):
                 i = indexes[pos // (stop - start)]
                 r = answers[pos]
-                verdict = self.scorer.score(tasks[i].verifier_spec, r["answer"])
+                verdict = self.scorer.score(
+                    tasks[i].verifier_spec, "" if r.get("truncated") else r["answer"]
+                )
                 results[i].append((verdict, r, revision))
                 if verdict.passed and revision:
                     # The failed answer and flags are prompt-only. Never train a failed turn.
@@ -303,15 +324,31 @@ class MedChemCurriculum:
             if not active:
                 break
             j0 = student + strategy.teacher + j
-            sample(active, j0, j0 + 1, revision=True)
+            # Fade assistance without adding requests. The recorded first draw
+            # and the examples for single-turn inference are always unaided.
+            remind = (self.stage, j) in {("foundation", 0), ("integration", 1)}
+            sample(active, j0, j0 + 1, revision=True, reminder=remind)
         self.revisions = revisions
         self.frontier.clear()
         examples = []
         correct = 0
+        per_topic = defaultdict(list)
+        self.recovered = set()
         max_credit = []
         for task, batch in zip(tasks, results, strict=True):
             first = batch[0][0]
             verified = [x for x in batch if x[0].passed]
+            primary = task.verifier_spec["skills"][0]
+            recovered = bool(verified) and not first.passed
+            per_topic[task.verifier_spec["topic"]].append(
+                (
+                    first.component_scores[primary],
+                    recovered,
+                    sum(r["tokens"] for _, r, _ in batch),
+                )
+            )
+            if recovered:
+                self.recovered.add(task.task_id)
             if verified:
                 correct += 1
                 _, r, rev = min(verified, key=lambda x: x[1]["tokens"])
@@ -335,6 +372,20 @@ class MedChemCurriculum:
         total = sum(map(len, results))
         ceiling = len(tasks) * (student + strategy.teacher + cfg["teacher_revisions"])
         return examples, {
+            "stage": self.stage,
+            "reminders": len(hints),
+            "topic_substitutions": sum(
+                self.slots[t.task_id].topic != t.verifier_spec["topic"] for t in tasks
+            ),
+            "by_topic": {
+                topic: {
+                    "n": len(items),
+                    "first_primary": mean(x[0] for x in items),
+                    "recovered": sum(x[1] for x in items),
+                    "tokens": sum(x[2] for x in items),
+                }
+                for topic, items in per_topic.items()
+            },
             "student": mean(x[1] for x in examples),
             "first_pass": mean(batch[0][0].passed for batch in results),
             "teacher": mean(max_credit),
@@ -356,49 +407,114 @@ class MedChemCurriculum:
         }
 
     def select(self, examples, strategy, limit):
-        # Interleave primary skills, retaining counterexamples and already mastered cases.
-        reserved = [(x, p) for x, p in examples if x.task.task_id in self.coverage][
-            :limit
-        ]
-        examples = [(x, p) for x, p in examples if x.task.task_id not in self.coverage]
-        if strategy.select == "frontier":
-            examples = sorted(examples, key=lambda p: abs(0.4 - p[1]))
-        known = [x for x, p in examples if p >= 0.95]
-        new = [x for x, p in examples if p < 0.95]
-        retained = sum(p >= 0.95 for _, p in reserved)
-        keep = min(len(known), max(0, round(strategy.retention * limit) - retained))
-        take = max(0, limit - len(reserved) - keep)
-        queues = [
-            [x for x in new if x.task.verifier_spec["skills"][0] == s] for s in SKILLS
-        ]
-        ordered = [
-            q[i] for i in range(max(map(len, queues))) for q in queues if i < len(q)
-        ]
-        selected = ([x for x, _ in reserved] + ordered[:take] + known)[:limit]
-        # Spend at most one in ten SFT examples on reproducing proposals
-        # that were challenging for the student but independently solved.
+        """Reserve coverage, retention and guided practice before budgeting auxiliaries."""
+        adaptive = strategy.schedule == "adaptive"
+
+        def review(task):
+            slot = self.slots[task.task_id]
+            return (
+                slot.purpose == "review" and slot.topic == task.verifier_spec["topic"]
+            )
+
+        def priority(item):
+            ex, credit = item
+            task = ex.task
+            topic = task.verifier_spec["topic"]
+            weight = 0.0
+            if adaptive:
+                weight = self.estimates[topic]["priority"]
+                weight += task.verifier_spec["skills"][0] == strategy.focus
+                weight += 0.6 * review(task)
+            if strategy.select == "frontier":
+                weight += (1 - abs(0.4 - credit)) + 0.5 * (
+                    task.task_id in self.recovered
+                )
+            return weight
+
+        anchors = [(x, p) for x, p in examples if x.task.task_id in self.coverage]
+        if not examples or limit < max(1, len(anchors)):
+            raise ValueError("insufficient room for required training examples")
+        rest = sorted(
+            ((x, p) for x, p in examples if x.task.task_id not in self.coverage),
+            key=priority,
+            reverse=True,
+        )
+        known = [x for x, p in rest if p >= 0.95]
+        fresh = [x for x, p in rest if p < 0.95]
+        already = sum(p >= 0.95 for _, p in anchors)
+        room = limit - len(anchors)
+        keep = min(
+            len(known),
+            max(0, room - int(bool(fresh))),
+            max(0, round(strategy.retention * limit) - already),
+        )
+        if adaptive:
+            # Give a scheduled review preference within its own quota. Keep
+            # at least one such example if the available quota permits.
+            for bucket in (fresh, known):
+                for i, ex in enumerate(bucket):
+                    if review(ex.task):
+                        bucket.insert(0, bucket.pop(i))
+                        break
+        # Keep at least one active problem even in a 12-example META update.
+        minimum_new = min(len(fresh), max(1, room // 2), room - keep)
+        aux_room = room - keep - minimum_new
+        candidates = [x for x, _ in rest] + [x for x, _ in anchors]
         plans = [
             self.proposals[x.task.task_id]
-            for x in selected
+            for x in candidates
             if x.task.task_id in self.frontier
-        ][: limit // 10]
+        ]
         revisions = [
             self.revisions[x.task.task_id]
-            for x in selected
+            for x in candidates
             if x.task.task_id in self.revisions
-        ][: limit // 10]
-        # Mix auxiliary tasks across optimizer steps, instead of ending on a planner-only step.
-        batch = selected[: limit - len(plans) - len(revisions)] + plans + revisions
-        random.Random(
-            derive_seed(self.cfg["seed"], "mix", selected[0].task.gen)
-        ).shuffle(batch)
-        return batch
+        ]
+        auxiliary = []
+        for j in range(limit // 10):
+            for pool in (revisions, plans):
+                if j < len(pool) and len(auxiliary) < aux_room:
+                    auxiliary.append(pool[j])
+        # Preserve ordered preferences and prevent the late insertion of auxiliary
+        # tasks from ejecting all retention examples.
+        core = [x for x, _ in anchors] + known[:keep]
+        core += (fresh + known[keep:])[: limit - len(core) - len(auxiliary)]
+        assigned = Counter(x.task.verifier_spec["topic"] for x in core)
+        self.selection = {
+            "selected_topics": dict(assigned),
+            "primary_examples": len(core),
+            "auxiliary": len(auxiliary),
+            "retention_minimum": keep + already,
+            "retained": already + max(keep, len(core) - len(anchors) - len(fresh)),
+            "matched_reviews": sum(review(x.task) for x in core),
+            "by_purpose": dict(
+                Counter(self.slots[x.task.task_id].purpose for x in core)
+            ),
+        }
+        # Interleave families across optimizer steps; shuffle within each family.
+        rng = random.Random(derive_seed(self.cfg["seed"], "mix", core[0].task.gen))
+        groups = defaultdict(list)
+        for ex in core:
+            groups[ex.task.verifier_spec["family"]].append(ex)
+        for ex in auxiliary:
+            groups[ex.task.kind].append(ex)
+        ordered = []
+        for group in groups.values():
+            rng.shuffle(group)
+            shift = rng.random()
+            ordered.extend(((i + shift) / len(group), ex) for i, ex in enumerate(group))
+        return [ex for _, ex in sorted(ordered, key=lambda pair: pair[0])]
 
     def rollouts(self, key, examples, check, *, revision=False):
         # Distill a fresh single-turn policy only, without planner turns or failed-context prompts.
         examples = [x for x in examples if x.task.kind == "medchem"]
         requests = [(x.task, derive_seed(x.task.seed, "opsd"), "") for x in examples]
         replies = self.fleet.ask(key, requests, check)
+        self.rollout_usage = {
+            "requests": len(requests),
+            "calls": sum(r.get("calls", 1) for r in replies),
+            "tokens": sum(r["tokens"] for r in replies),
+        }
         out = []
         for x, r in zip(examples, replies, strict=True):
             if not r.get("ids") or not r["answer"] or r["truncated"]:
@@ -432,9 +548,9 @@ class MedChemCurriculum:
             {
                 "strategy": asdict(Strategy(**trial["strategy"])),
                 "dev_credit": round(trial["score"]["credit"], 4),
-                "generation_tokens": trial["collection"]["tokens"],
+                "generation_tokens": generation_tokens(trial["collection"]),
             }
-            for trial in (previous or {}).get("trials", {}).values()
+            for _, trial in sorted((previous or {}).get("trials", {}).items())
         ]
         draft = self.family.make(self.records[0], "structure", seed)
         task = proposal_task(
@@ -452,12 +568,18 @@ class MedChemCurriculum:
         )
         reply = self.fleet.ask(key, [(task, seed, "")], check)[0]
         try:
-            proposed = Strategy.parse(reply["answer"])
+            proposed = (
+                None if reply.get("truncated") else Strategy.parse(reply["answer"])
+            )
         except (ValueError, TypeError, RecursionError):
             proposed = None
         # Include the single-factor ablation even if a generated proposal is invalid.
         arms = {
             "incumbent": incumbent,
+            "schedule": replace(
+                incumbent,
+                schedule="uniform" if incumbent.schedule == "adaptive" else "adaptive",
+            ),
             "random": baseline,
             "sft": replace(incumbent, opsd=False, revision=False),
             "reference": replace(incumbent, opsd=True, revision=False),

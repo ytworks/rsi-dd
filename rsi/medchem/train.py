@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from collections import Counter
 from dataclasses import dataclass
 
 from PIL import Image
@@ -326,6 +327,13 @@ class Trainer:
                 "loss": "opsd" if distill else "sft",
                 "supervision": mode,
                 "normalization": "per_example",
+                "trained_topics": dict(
+                    Counter(
+                        ex.task.verifier_spec.get("topic", "unknown")
+                        for ex, _ in batches
+                        if ex.task.kind == "medchem"
+                    )
+                ),
                 "cached_examples": cached_count,
                 "cached_tensor_bytes": cache_bytes,
                 "training_kinds": {

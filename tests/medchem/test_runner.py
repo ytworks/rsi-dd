@@ -144,11 +144,23 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     )
     for row in state["generations"][:-1]:
         arms = row["meta"]["trials"]
-        assert {"incumbent", "reference", "revision", "proposed"} <= set(arms)
+        assert {"incumbent", "schedule", "reference", "revision", "proposed"} <= set(
+            arms
+        )
         assert all(x["collection"]["tasks"] == 16 for x in arms.values())
+        assert arms["schedule"]["strategy"] == row["strategy"] | {"schedule": "uniform"}
+        assert arms["reference"]["collection"]["distillation"]["tokens"] == 120
+        assert arms["incumbent"]["collection"]["planning"]["calls"] == 4
+        assert (
+            arms["incumbent"]["collection"]["stage"]
+            == state["generations"][row["gen"]]["collection"]["stage"]
+        )
+        assert sum(row["collection"]["trained_topics"].values()) == 16
+        assert len(row["curriculum_signals"]) == 20
         assert len({dumps(x["strategy"]) for x in arms.values()}) == len(arms)
 
     assert len(calls) == 13
+    assert [g for role, g in calls if role == "steer"] == list(range(1, 7))
     assert create().run_all() == state
     assert len(calls) == 13
     assert calls[-1] == ("sealed", 6)
@@ -158,6 +170,10 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     assert all(row["meta"]["status"] == "fixed" for row in fixed["generations"])
     assert calls.count(("sealed", 6)) == 1
     saved = report(tmp_path)
+    assert (
+        saved["main"]["generations"][2]["curriculum_signals"]
+        == state["generations"][2]["curriculum_signals"]
+    )
     assert saved["main"]["completed"] == saved["control"]["completed"] == 6
     assert "meta" not in saved["control"]["gpu_hours"]
 
@@ -313,7 +329,7 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     def controlled(fleet, key, *args, **kwargs):
         calls.append(key)
         # Only the last (valid model-proposed) strategy solves the held-out tasks.
-        fleet.reject = len(calls) < 5
+        fleet.reject = len(calls) < 6
         try:
             return base(fleet, key, *args, **kwargs)
         finally:
@@ -326,7 +342,7 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     run.budget.book["meta"]["2"] = run.budget.meta_left(2)
     retained, incomplete = run.improve(2, "M0", chosen, weak, 16)
     assert retained == chosen and incomplete["status"] == "incomplete"
-    assert len(calls) == 5
+    assert len(calls) == 6
 
 
 def test_rotation_and_focus_are_effective_at_small_budget(factory):
@@ -353,7 +369,7 @@ def test_constant_proposer_cannot_starve_training_formats(factory):
         tasks = curr.propose("M0", g, st, dict.fromkeys(SKILLS, 0.5), 16, check)
         assert [t.verifier_spec["skills"][0] for t in tasks[:4]] == list(SKILLS)
         pool, metrics = curr.collect("M0", tasks, st, check)
-        assert metrics["coverage_tasks"] == 8 and metrics["planning"]["calls"] == 8
+        assert metrics["coverage_tasks"] == 8 and metrics["planning"]["calls"] == 4
         assert [t.verifier_spec["family"] for t in tasks[4:8]] == [
             "analogue",
             "evidence",
@@ -488,4 +504,5 @@ def test_rollback_only_after_material_regression_and_keep_terminal_candidate(fac
     assert g2["meta"]["status"] == "regression"
     assert g2["strategy"] != g1["strategy"] == g3["strategy"]
     assert g2["reverted_to"] == g1["built"] == g3["parent"] == result["best"]
+    assert sum(x["seen"] for x in g3["curriculum_signals"].values()) == 16
     assert result["final"]["models"]["G6"] == g6["built"] != result["best"]

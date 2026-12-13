@@ -365,6 +365,7 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
         len(train.encode(proc, ex, cfg)["labels"]) for ex in examples
     )
     assert record["examples"] == 2 and record["dropped"] == 0
+    assert record["trained_topics"] == {"observation": 2}
     assert key == trainer.train(
         examples, "M0", 1e-3, 7, lambda: pytest.fail("cache miss")
     )

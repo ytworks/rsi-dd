@@ -30,6 +30,7 @@ def report(root):
                     "weights": entry["built"],
                     "parent": entry["parent"],
                     "strategy": entry["strategy"],
+                    "curriculum_signals": entry.get("curriculum_signals"),
                     "meta": entry["meta"],
                     "collection": entry["collection"],
                     "decision": gate["decision"],

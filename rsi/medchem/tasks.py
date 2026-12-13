@@ -203,6 +203,11 @@ class MedChemFamily:
             labels = random.Random(derive_seed(seed, "labels")).sample(
                 "ABCDEFGHJKLMNP", len(labels)
             )
+        elif role == "train" and gen >= 3:
+            # Practise ID tracking without using any assessment-specific prompt or seed.
+            permute = random.Random(derive_seed(seed, "practice-order"))
+            if permute.random() < (0.25 if gen <= 4 else 0.5):
+                permute.shuffle(labels)
         rows = dict(zip(labels, compounds))
         values = {k: v["value"] for k, v in rows.items()}
         style = 3 if role in ("sealed", "l2_holdout") else rng.randrange(3)

@@ -12,10 +12,11 @@ from statistics import median
 from rsi.store.schemas import derive_seed
 
 from .common import SKILLS, VERSION, config, digest, read, version, write
-from .curriculum import MedChemCurriculum, Strategy
+from .curriculum import MedChemCurriculum, Strategy, generation_tokens
 from .data import load
 from .evaluation import RemoteEvaluation, measure, paired, summary, task_set
 from .inference import Fleet, wait_for_servers
+from .syllabus import ancestry
 from .train import Trainer
 
 
@@ -141,7 +142,9 @@ class Lineage:
     def save(self):
         write(self.file, self.state)
 
-    def fit(self, gen, start, examples, strategy, seed, *, meta_end=None):
+    def fit(
+        self, gen, start, examples, strategy, seed, *, meta_end=None, collection=None
+    ):
         def charge(stage, cards):
             if gen == 0:
                 return contextlib.nullcontext()
@@ -160,12 +163,22 @@ class Lineage:
             self.trainer.adapter(sft)
             if sft == start:
                 raise ValueError("invalid no-op BUILD")
+            if collection is not None:
+                collection["selection"] = self.curr.selection
+                applied = self.curr.selection["selected_topics"]
+                if hasattr(self.trainer, "root"):
+                    applied = read(self.trainer.root / sft / "binding.json")[
+                        "trained_topics"
+                    ]
+                collection["trained_topics"] = applied
         if not strategy.opsd:
             return sft
         with charge("generation", 5):
             rollouts = self.curr.rollouts(
                 sft, examples, check, revision=strategy.revision
             )
+            if collection is not None:
+                collection["distillation"] = self.curr.rollout_usage
             if not rollouts:
                 raise ValueError("no complete on-policy student tokens")
         with charge("train", 1):
@@ -187,7 +200,7 @@ class Lineage:
             generate_s = (time.time() - t) / len(tasks)
             t = time.time()
             samples = self.curr.select(examples, st, 8)
-            candidate = self.fit(0, "M0", samples, st, 12345)
+            candidate = self.fit(0, "M0", samples, st, 12345, collection=metrics)
             wall_fit = time.time() - t
             # Reuse optimizer timing if calibration was interrupted after BUILD.
             # The one-time cold model load must not be multiplied by the training set.
@@ -268,6 +281,24 @@ class Lineage:
             raise Exhausted("cannot fit even one batch per remaining generation")
         return size
 
+    def steering(self, key, gen):
+        cached = self.state.get("steering")
+        if cached and cached["key"] == key:
+            return cached["weak"]
+        with self.budget.charge("gate", 2, gen):
+            stats = self.evaluate("steer", {"current": key}, gen, self.budget.check)[
+                "stats"
+            ]["current"]
+        # Only the four primary scores and eight format aggregates leave this path.
+        weak = {s: stats["components"][s] for s in SKILLS}
+        weak["families"] = {
+            k: v["primary_credit"] for k, v in stats["families"].items()
+        }
+        weak["support"] = {k: v["sources"] for k, v in stats["families"].items()}
+        self.state["steering"] = {"key": key, "weak": weak}
+        self.save()
+        return weak
+
     def improve(self, g, key, incumbent, weak, n):
         if self.run == "control" or g == self.cfg["generations"]:
             return incumbent, {
@@ -276,12 +307,12 @@ class Lineage:
         check = self.budget.check
         info = {"status": "incomplete", "trials": {}}
         try:
+            pending = self.state.get("pending")
+            history = ancestry(
+                self.state["generations"] + ([pending] if pending else []), key
+            )
             with self.budget.charge("meta", 5, g):
-                prev = (
-                    self.state["generations"][-1]["meta"]
-                    if self.state["generations"]
-                    else None
-                )
+                prev = history[-2]["meta"] if len(history) > 1 else None
                 plans = self.curr.strategies(
                     key, g, incumbent, weak, check, previous=prev
                 )
@@ -297,11 +328,19 @@ class Lineage:
             for label, st in plans.items():
                 start = spent()
                 with self.budget.charge("meta", 5, g, limit=cap):
-                    tasks = self.curr.propose(key, g, st, weak, k, check, trial=True)
+                    tasks = self.curr.propose(
+                        key, g + 1, st, weak, k, check, trial=True, history=history
+                    )
                     pool, collection = self.curr.collect(key, tasks, st, check)
                     examples = self.curr.select(pool, st, max(4, int(k * 0.8)))
                 trial = self.fit(
-                    g, key, examples, st, derive_seed(g, "trial"), meta_end=start + cap
+                    g,
+                    key,
+                    examples,
+                    st,
+                    derive_seed(g, "trial"),
+                    meta_end=start + cap,
+                    collection=collection,
                 )
                 with self.budget.charge("meta", 5, g, limit=cap + start - spent()):
                     results[label] = measure(
@@ -333,10 +372,7 @@ class Lineage:
             def quality(label):
                 trial = info["trials"][label]
                 # Compare logical cost, not wall time saved by a previous arm's cache.
-                tokens = (
-                    trial["collection"]["tokens"]
-                    + trial["collection"]["planning"]["tokens"]
-                )
+                tokens = generation_tokens(trial["collection"])
                 return (trial["score"]["credit"], -trial["score"]["tokens"], -tokens)
 
             winner = max(eligible, key=quality)
@@ -402,16 +438,7 @@ class Lineage:
             st = Strategy(**job["strategy"])
             seed = derive_seed(self.cfg["seed"], g)
             if "weak" not in job:
-                with b.charge("gate", 2, g):
-                    steer = self.evaluate("steer", {"current": start}, g, b.check)[
-                        "stats"
-                    ]["current"]
-                    job["weak"] = steer["components"] | {
-                        "families": {
-                            family: x["primary_credit"]
-                            for family, x in steer["families"].items()
-                        }
-                    }
+                job["weak"] = self.steering(start, g)
                 self.save()
             if "built" not in job:
                 with b.charge("generation", 5, g):
@@ -423,14 +450,18 @@ class Lineage:
                         job["n"],
                         b.check,
                         offset=job["offset"],
+                        history=ancestry(self.state["generations"], start),
                     )
+                    job["curriculum_signals"] = self.curr.estimates
                     pool, job["collection"] = self.curr.collect(
                         start, tasks, st, b.check
                     )
                     examples = self.curr.select(
                         pool, st, max(16, int(0.8 * len(tasks)))
                     )
-                new = self.fit(g, start, examples, st, seed)
+                new = self.fit(
+                    g, start, examples, st, seed, collection=job["collection"]
+                )
                 with b.charge("generation", 5, g):
                     self.fleet.activate(new, reload=True)
                 job["built"] = new
@@ -470,7 +501,14 @@ class Lineage:
                     next_st = Strategy(**source["strategy"])
                 job["meta"] = {"status": "regression", "restored_from": restore}
             else:
-                next_st, job["meta"] = self.improve(g, key, st, job["weak"], job["n"])
+                # Move next generation's steering measurement before the trials.
+                # The same checkpoint reuses it at the start of the next generation.
+                weak = (
+                    self.steering(key, g + 1)
+                    if g < self.cfg["generations"]
+                    else job["weak"]
+                )
+                next_st, job["meta"] = self.improve(g, key, st, weak, job["n"])
             job["gpu_seconds"] = sum(b.book["spent"].values()) - job["prior_cost"]
             job["stage_gpu_s"] = {
                 k: v - job["prior_spent"].get(k, 0) for k, v in b.book["spent"].items()

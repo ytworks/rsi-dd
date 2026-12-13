@@ -1,0 +1,344 @@
+"""Training decisions only. No held-out items, answers, or promotion statistics."""
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from dataclasses import dataclass
+from statistics import median
+
+from rsi.store.schemas import derive_seed
+
+from .common import EXTENDED, SKILLS
+
+FAMILIES = (*SKILLS, *EXTENDED.values())
+PRIMARY = dict(zip(FAMILIES, SKILLS * 2, strict=True))
+# Form = 2*(difficulty - 1) + variant. Some drawings cannot be fragmented
+# or cross-checked. The actual topic comes from the rendered task, not this map.
+FORMS = {
+    "structure": ("transcription", "reassembly", "transcription", "reassembly"),
+    "rationale": ("observation", "observation", "observation", "cross_check"),
+    "ranking": ("ordering", "subset", "ordering", "subset"),
+    "prediction": ("estimation", "classification", "estimation", "classification"),
+    "analogue": ("identity", "local_pairs", "identity", "local_pairs"),
+    "evidence": (
+        "measurement_bounds",
+        "reporting_limits",
+        "comparability",
+        "censored_comparability",
+    ),
+    "tradeoff": (
+        "measured_vs_size",
+        "measured_vs_size",
+        "paired_endpoints",
+        "paired_endpoints",
+    ),
+    "physchem": ("log_fold", "ionization", "log_distribution", "pk_decay"),
+}
+FAMILY = {topic: family for family, topics in FORMS.items() for topic in topics}
+TOPIC_COUNTS = Counter(FAMILY.values())
+# Hypothesised transfer paths. No hard locks, even for a weak initial model.
+PREREQUISITES = {
+    "transcription": (),
+    "identity": (),
+    "observation": (),
+    "log_fold": (),
+    "reassembly": ("transcription",),
+    "local_pairs": ("identity", "observation"),
+    "cross_check": ("local_pairs", "observation"),
+    "measurement_bounds": ("observation",),
+    "reporting_limits": ("observation",),
+    "comparability": ("observation",),
+    "censored_comparability": ("reporting_limits", "comparability"),
+    "ordering": ("observation", "identity"),
+    "subset": ("ordering",),
+    "measured_vs_size": ("identity", "observation"),
+    "paired_endpoints": ("measured_vs_size", "comparability"),
+    "classification": ("observation", "identity"),
+    "estimation": ("classification", "log_fold"),
+    "ionization": ("log_fold",),
+    "log_distribution": ("ionization", "log_fold"),
+    "pk_decay": ("log_fold",),
+}
+
+
+def ancestry(generations, parent):
+    """Return only the ancestors of this checkpoint, oldest first."""
+    by_key = {row["built"]: row for row in generations}
+    chain = []
+    while parent != "M0":
+        row = by_key.pop(parent, None)
+        if row is None:
+            raise ValueError("missing or cyclic curriculum ancestry")
+        chain.append(row)
+        parent = row["parent"]
+    return chain[::-1]
+
+
+def signals(weak, history):
+    """Shrink sparse first-draw estimates. Never equate fallback labels with success."""
+    estimates = {}
+    costs = {}
+    for topic, family in FAMILY.items():
+        current = weak.get("families", {}).get(family, weak[PRIMARY[family]])
+        prior = [row["weak"].get("families", {}).get(family) for row in history[-2:]]
+        prior = [p for p in prior if p is not None]
+        # Four steer documents per family in the deployed configuration.
+        support = min(4, weak.get("support", {}).get(family, 4))
+        change = (
+            (current - sum(prior) / len(prior)) * support / (support + 4)
+            if prior
+            else 0.0
+        )
+        credit, mass = 1 + current * support, 2 + support
+        exposure = total = tokens = 0
+        last = None
+        for age, row in enumerate(reversed(history), 1):
+            col = row["collection"]
+            obs = col["by_topic"].get(topic)
+            if last is None and col["trained_topics"].get(topic, 0):
+                last = age
+            if obs and age <= 3:
+                n = obs["n"]
+                weight = min(8, n) * (0.5 ** (age - 1))
+                credit += weight * obs["first_primary"]
+                mass += weight
+                exposure += n
+                total += obs["recovered"]
+                tokens += obs["tokens"]
+        if exposure:
+            costs[topic] = tokens / exposure
+        estimates[topic] = {
+            "estimate": credit / mass,
+            "change": change,
+            "seen": exposure,
+            "last_trained": last,
+            "recovery": total / (exposure + 2),
+        }
+
+    typical = max(1, median(costs.values())) if costs else 1
+    for topic, row in estimates.items():
+        p = row["estimate"]
+        # Revisiting a topic means solving it again on the rotating train
+        # sources. The model never sees the hidden assessors' examples.
+        gap = row["last_trained"]
+        review = (0.0 if gap is None else min(1, (gap - 1) / 2)) + max(
+            0, -row["change"]
+        )
+        row["review"] = review
+        transfer = sum(
+            (1 - estimates[child]["estimate"]) * (1 - p)
+            for child, parents in PREREQUISITES.items()
+            if topic in parents
+        )
+        row["support"] = min(1.0, transfer)
+        cost = max(0.8, min(1.2, (typical / max(1, costs.get(topic, typical))) ** 0.5))
+        row["priority"] = cost * (
+            0.2
+            + (1 - p)
+            + 0.5 * (4 * p * (1 - p))
+            + row["recovery"]
+            + abs(row["change"])
+            + review
+            + 0.5 * row["support"]
+            + 0.5 / (1 + row["seen"]) ** 0.5
+        )
+    return estimates
+
+
+@dataclass(frozen=True)
+class Slot:
+    family: str
+    form: int
+    purpose: str
+    topic: str
+
+    @property
+    def skill(self):
+        return PRIMARY[self.family]
+
+    @property
+    def extended(self):
+        return self.family in EXTENDED.values()
+
+
+def phase(gen):
+    return "foundation" if gen <= 2 else "integration" if gen <= 4 else "transfer"
+
+
+def schedule(n, gen, strategy, estimates, seed, *, panels):
+    """Plan eight anchors, four guided questions and four model choices per 16."""
+    adaptive = strategy.schedule == "adaptive"
+    rng = random.Random(seed)
+    counts, slots = Counter(), []
+    directed = set()
+    stage = phase(gen)
+    for i in range(n):
+        block, pos = divmod(i, 16)
+        # Interleave the incomplete final block, so e.g. 31 tasks do not
+        # turn into 19 planner requests. Calibration is all anchors.
+        tail = gen > 0 and block == n // 16
+        if tail:
+            pos = pos // 2 + 8 * (pos % 2)
+        # Four consecutive blocks span every (level, variant) for each family.
+        if pos < 8:
+            family = FAMILIES[(pos + block + gen - 1) % 8 if tail else pos]
+            form = (max(1, gen) - 1 + block) % 4
+            topic = FORMS[family][form]
+            slots.append(Slot(family, form, "anchor", topic))
+            counts[topic] += 1
+            directed.add(topic)
+            continue
+        direct = pos in (8, 10, 12, 14)
+        mode = (
+            {8: "foundation", 10: "practice", 12: "review", 14: "transfer"}.get(pos)
+            if direct
+            else "planner"
+        )
+        if not adaptive:
+            # Uniform policy retains the same anchor and planner budgets.
+            j = pos - 8 + gen - 1 + (block if tail else 0)
+            family = FAMILIES[j % 8]
+            # Rotate the second form independently of the family's position.
+            # Otherwise the offset of a given family cancels gen in small trials.
+            form = (block + gen + (j % 8) % 3) % 4
+            topic = FORMS[family][form]
+            if direct:
+                mode = "uniform"
+        else:
+            topics = [t for t in FAMILY if t != "paired_endpoints" or panels]
+            if strategy.focus in SKILLS and pos in (8, 10, 12):
+                topics = [t for t in topics if PRIMARY[FAMILY[t]] == strategy.focus]
+            if mode == "review":
+                due = [t for t in topics if estimates[t]["review"] > 0]
+                if due:
+                    topics = due
+                else:
+                    mode = "practice"
+            if mode == "transfer":
+                topics = [t for t in topics if PREREQUISITES[t]]
+                # Try a not-yet-trained application before repeating one.
+                # Never block advanced practice on a mastery threshold.
+                if stage != "foundation":
+                    unseen = [
+                        t
+                        for t in topics
+                        if t not in directed and estimates[t]["last_trained"] is None
+                    ]
+                    if unseen:
+                        topics = unseen
+
+            def weight(t, mode=mode):
+                s = estimates[t]
+                prereqs = PREREQUISITES[t]
+                readiness = min((estimates[p]["estimate"] for p in prereqs), default=1)
+                bonus = 1.0
+                if mode == "foundation":
+                    bonus += 2 * s["support"] + (not prereqs)
+                if mode == "review":
+                    bonus += 2 * s["review"]
+                if mode == "transfer":
+                    bonus += 1.5 * bool(prereqs) * readiness
+                if stage == "foundation" and not prereqs:
+                    bonus += 0.8
+                if stage == "transfer" and prereqs:
+                    bonus += readiness
+                if PRIMARY[FAMILY[t]] == strategy.focus:
+                    bonus += 0.8
+                # A family with more topic labels should not get extra budget
+                # just because its task generator exposes more subdivisions.
+                return (
+                    s["priority"] * bonus / ((1 + counts[t]) * TOPIC_COUNTS[FAMILY[t]])
+                )
+
+            # Select by relative deficit with seeded ties. The anchor counts
+            # also contribute, so one weak or cheap topic cannot take all slots.
+            topic = max(topics, key=lambda t: (weight(t), rng.random()))
+            family = FAMILY[topic]
+            options = [j for j, t in enumerate(FORMS[family]) if t == topic]
+            harder = mode == "transfer" or (
+                stage != "foundation" and estimates[topic]["estimate"] >= 0.65
+            )
+            form = max(options) if harder else min(options)
+        slots.append(Slot(family, form, mode, topic))
+        # The proposer can choose a different variant. A suggestion alone
+        # is not a reserved opportunity to learn a missing application.
+        if direct:
+            directed.add(topic)
+        counts[topic] += 1
+    return slots
+
+
+def window(records, count, offset, seed, gen):
+    """Rotate documents before reuse and break correlations between position and family."""
+    order = list(records)
+    random.Random(seed).shuffle(order)
+    cases = [order[(offset + i) % len(order)] for i in range(count)]
+    # Permute inside the chosen window. Changing budget cannot skip a source.
+    random.Random(derive_seed(seed, "roles", gen, offset)).shuffle(cases)
+    return cases
+
+
+def assign(cases, slots, gen=1):
+    """Allocate measured panels without reading their measurement values."""
+    cases = list(cases)
+    targets = [i for i, s in enumerate(slots) if s.family == "tradeoff"]
+    targets.sort(
+        key=lambda i: (
+            slots[i].topic != "paired_endpoints",
+            slots[i].purpose != "anchor",
+        )
+    )
+    # One turn in G3..G6 is free of forced tradeoff routing for each
+    # panel source. Otherwise a small panel pool can never practise other skills.
+    reserved = {
+        i
+        for i, c in enumerate(cases)
+        if c.get("panel") and gen == 3 + derive_seed(0, "panel", c["group"]) % 4
+    }
+    non_targets = set(range(len(cases))) - set(targets)
+    swaps = [i for i in sorted(non_targets) if not cases[i].get("panel")]
+    for i in targets:
+        if i in reserved and swaps:
+            j = swaps.pop()
+            cases[i], cases[j] = cases[j], cases[i]
+            reserved.add(j)
+    donors = [i for i, c in enumerate(cases) if c.get("panel") and i not in reserved]
+    available = set(donors)
+    for i in targets:
+        if not available:
+            break
+        if i in available:
+            available.remove(i)
+            continue
+        while donors[-1] not in available:
+            donors.pop()
+        j = donors.pop()
+        available.remove(j)
+        cases[i], cases[j] = cases[j], cases[i]
+    return cases
+
+
+# Static method reminders. No data-dependent answers or grader internals.
+REMINDERS = {
+    "transcription": "Trace connectivity and ring closures before checking charge, isotope and specified stereochemistry.",
+    "reassembly": "Identify the neighbour of each star, remove both marks and connect those neighbours. Check the remaining stereochemistry.",
+    "identity": "Match by connectivity, not SMILES traversal order. Check the displayed drawing ID before counting.",
+    "local_pairs": "Check a single attachment position on the retained core and use the measurement of the matching record ID.",
+    "observation": "Map the two drawing IDs to their evidence rows. Keep the sign of the stated subtraction and its unit.",
+    "cross_check": "Orient each comparison by the sign of its structural change before comparing measurement directions.",
+    "measurement_bounds": "For [a,b] minus [c,d] consider the full interval [a-d,b-c]. A bound touching zero permits a tie.",
+    "reporting_limits": "Separate strict from inclusive bounds. Check whether two different orderings could both satisfy the report.",
+    "comparability": "Check quantity first, then whether both conditions are documented and match, then compare values.",
+    "censored_comparability": "Check the quantity and conditions before interpreting an inequality. A permitted tie can block strict ordering.",
+    "ordering": "Track just the candidate IDs. Group ties and check that every candidate appears exactly once.",
+    "subset": "Test each candidate against every stated constraint, including whether equality is allowed.",
+    "measured_vs_size": "Use the displayed scale and non-hydrogen atom counts. Recompute dominance after withdrawal with the original reference fixed.",
+    "paired_endpoints": "Keep each panel's scale and reference separate. Dominance needs no worse cost on either axis and improvement on at least one.",
+    "classification": "Locate the target and threshold. Use only the visible observations as evidence and check whether equality counts.",
+    "estimation": "Identify which observation is missing. Keep the reported scale and unit, and check which values are admissible.",
+    "log_fold": "On a common log10 scale subtract the entries. For linear values subtract their base-ten logarithms.",
+    "ionization": "For a monoprotic acid the neutral fraction is 1/(1+10^(pH-pKa)). Reverse the exponent for a base.",
+    "log_distribution": "When only the neutral form partitions, logD equals logP plus log10 of the neutral fraction at that pH.",
+    "pk_decay": "Convert clearance to L/h before dividing by the apparent volume. In the stated model the remaining fraction is exp(-kt).",
+}
