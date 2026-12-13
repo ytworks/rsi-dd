@@ -13,6 +13,7 @@ like the trained model.
 """
 import hashlib
 import json
+import platform
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +56,9 @@ def tiny_inkling(torch, *, seed=0, lora=True, passes=2):
     real vocabulary size so that the padding id 199,999 is a valid input."""
     pytest.importorskip("transformers.models.inkling2_loop")
     from transformers.models.inkling2_loop import modeling_inkling2_loop as M
-    from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+    from transformers.models.inkling2_loop.configuration_inkling2_loop import (
+        Inkling2LoopTextConfig,
+    )
 
     torch.manual_seed(seed)
     cfg = Inkling2LoopTextConfig(
@@ -118,9 +121,15 @@ def test_logits_at_the_kept_positions_equal_the_reference_on_inkling(torch):
     with torch.no_grad():
         want = model(input_ids=ids, attention_mask=mask).logits[rows, cols]
         assert want.shape == (5, V_OUT)
-        assert torch.equal(hd.logits_at(model, ids, mask, rows, cols, head="positions"), want)
+        kept = hd.logits_at(model, ids, mask, rows, cols, head="positions")
+        if platform.system() == "Darwin" and platform.machine() == "arm64":
+            # Different row counts can change the last float32 bits on Apple
+            # Silicon. Still require exact agreement between both 5-row paths.
+            torch.testing.assert_close(kept, want, rtol=0, atol=4 * torch.finfo(want.dtype).eps)
+        else:
+            assert torch.equal(kept, want)
         h = hd.hidden_at(model, ids, mask, rows, cols)
-        assert h.shape == (5, 32) and torch.equal(hd.head_fn(model)(h), want)
+        assert h.shape == (5, 32) and torch.equal(hd.head_fn(model)(h), kept)
         for chunk in (1, 2, 5, 64):
             got = hd.apply_at(model, ids, mask, rows, cols, lambda z: z, head_chunk=chunk)
             assert torch.allclose(got, want, atol=1e-6)

@@ -22,7 +22,7 @@ compute the same values:
 The losses on top (cross-entropy, the top-K + tail KL, the JSD, the teacher's top-K) are
 per-position functions, so computing them per chunk gives the same values; the only difference
 is floating-point: the head's matrix product is taken over a different number of rows, which
-can change the last bits on a GPU (it does not on the CPU in tests/unit/test_train_heads.py).
+can change the last bits on a GPU or on a CPU using different matrix kernels for different shapes.
 
 torch is imported inside the functions: this module imports in the GPU-free dev image.
 """
