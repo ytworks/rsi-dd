@@ -23,6 +23,76 @@ def validate_key(key):
         raise ValueError("invalid checkpoint key")
 
 
+def _remaining(deadline):
+    if deadline is None:
+        return None
+    seconds = deadline - time.time()
+    if seconds <= 0:
+        raise TimeoutError("MedChem inference deadline")
+    return seconds
+
+
+async def _ordered(items, limit, one, deadline):
+    """Bound both live requests and asyncio tasks. A free worker immediately refills."""
+    if limit < 1:
+        raise ValueError("inference concurrency must be positive")
+    pending = enumerate(items)
+    results = [None] * len(items)
+    failed = False
+
+    async def worker():
+        nonlocal failed
+        # Advancing a shared iterator is atomic within this one event loop.
+        try:
+            for index, item in pending:
+                if failed:
+                    return
+                _remaining(deadline)
+                results[index] = await one(item)
+        except Exception:
+            failed = True
+            raise
+
+    async with asyncio.timeout(_remaining(deadline)):
+        workers = [asyncio.create_task(worker()) for _ in range(min(limit, len(items)))]
+        try:
+            await asyncio.gather(*workers)
+        finally:
+            # gather alone leaves siblings running on a request error. Drain
+            # them before closing HTTP connections and preserve the first error.
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+    _remaining(deadline)
+    return results
+
+
+async def _switch_replica(client, url, name, location):
+    async def models():
+        response = await client.get(url + "/models")
+        return {m["id"] for m in response.raise_for_status().json()["data"]}
+
+    current = await models()
+    if BASE not in current:
+        raise RuntimeError("unexpected served base")
+    # Each fleet belongs exclusively to one lineage.
+    for model in sorted(x for x in current if x.startswith("mc-")):
+        response = await client.post(
+            url + "/unload_lora_adapter", json={"lora_name": model}
+        )
+        response.raise_for_status()
+        if model in await models():
+            raise RuntimeError("adapter did not unload")
+    if location:
+        response = await client.post(
+            url + "/load_lora_adapter",
+            json={"lora_name": name, "lora_path": location},
+        )
+        response.raise_for_status()
+        if name not in await models():
+            raise RuntimeError("adapter did not reload")
+
+
 class Fleet:
     def __init__(self, cfg, root, cache, *, evaluation=False):
         self.cfg, self.root, self.cache, self.evaluation = (
@@ -38,8 +108,15 @@ class Fleet:
             self.urls
         )
         self.active = None
+        self._active_key = None
+        self._activation_deadline = None
 
     def activate(self, key, *, reload=False):
+        if not reload and self.active is not None and key == self._active_key:
+            return self.active
+        # Fail closed even if a partial reload leaves different replicas on
+        # different models. Only a fully verified switch can set these again.
+        self.active = self._active_key = None
         validate_key(key)
         name, location = BASE, None
         if key != "M0":
@@ -54,50 +131,32 @@ class Fleet:
             if fingerprint != read(self.root / key / "binding.json")["served"]:
                 raise ValueError("adapter changed after BUILD")
             name = "mc-" + fingerprint[:32]
-        if not reload and self.active == name:
-            return name
-        with httpx.Client(timeout=120, trust_env=False) as client:
-            for url in self.urls:
 
-                def models(url=url):
-                    return {
-                        m["id"]
-                        for m in client.get(url + "/models")
-                        .raise_for_status()
-                        .json()["data"]
-                    }
+        async def switch():
+            async with httpx.AsyncClient(timeout=120, trust_env=False) as client:
+                await _ordered(
+                    self.urls,
+                    len(self.urls),
+                    lambda url: _switch_replica(client, url, name, location),
+                    self._activation_deadline,
+                )
 
-                current = models()
-                if BASE not in current:
-                    raise RuntimeError("unexpected served base")
-                # Each fleet belongs exclusively to one lineage.
-                for model in sorted(x for x in current if x.startswith("mc-")):
-                    client.post(
-                        url + "/unload_lora_adapter", json={"lora_name": model}
-                    ).raise_for_status()
-                    if model in models():
-                        raise RuntimeError("adapter did not unload")
-                if location:
-                    client.post(
-                        url + "/load_lora_adapter",
-                        json={"lora_name": name, "lora_path": location},
-                    ).raise_for_status()
-                    if name not in models():
-                        raise RuntimeError("adapter did not reload")
-        self.active = name
+        asyncio.run(switch())
+        self.active, self._active_key = name, key
         return name
 
     def ask(self, key, queries, check, *, fresh=False):
         """Order preserving. Save each successful request before dispatching more."""
         if not queries:
             return []
-        check()
-        name = self.activate(key)
-        check()
+        deadline = check()
+        _remaining(deadline)
+        self._activation_deadline = deadline
+        try:
+            name = self.activate(key)
+        finally:
+            self._activation_deadline = None
         cfg = self.cfg
-        conf = InferenceConfig(
-            reasoning_effort=effort_value(cfg["effort"]), max_tokens=cfg["max_tokens"]
-        )
 
         async def run():
             async with Client(
@@ -108,25 +167,28 @@ class Fleet:
                 meter_dir=False,
             ) as client:
 
-                async def one(task, seed, extra):
+                async def one(query):
+                    check()
+                    task, seed, extra = query
+                    if task.kind == "medchem_plan":
+                        effort = cfg.get("plan_effort", "low")
+                        tokens = cfg.get("plan_max_tokens", 512)
+                    else:
+                        effort, tokens = cfg["effort"], cfg["max_tokens"]
                     cid = digest(
-                        [
-                            name,
-                            task.task_id,
-                            seed,
-                            extra,
-                            cfg["effort"],
-                            cfg["max_tokens"],
-                        ]
+                        [name, task.kind, task.task_id, seed, extra, effort, tokens]
                     )
                     path = self.cache / cid[:2] / (cid + ".json")
-                    if path.is_file() and not fresh:
+                    if not fresh and path.is_file():
                         return read(path)
                     parts = messages(task, extra)
+                    _remaining(deadline)
                     response = await client.complete_full(
                         task_id=task.task_id,
                         prompt=task.prompt,
-                        config=conf,
+                        config=InferenceConfig(
+                            reasoning_effort=effort_value(effort), max_tokens=tokens
+                        ),
                         seed=seed,
                         ckpt=key,
                         messages=parts,
@@ -150,23 +212,20 @@ class Fleet:
                         "truncated": response.finish_reason == "length",
                     }
                     if not fresh:
+                        check()
+                        _remaining(deadline)
                         write(path, obj)
                     return obj
 
-                results = []
-                for i in range(0, len(queries), self.limit):
-                    end = check()
-                    remaining = None if end is None else max(0, end - time.time())
-                    async with asyncio.timeout(remaining):
-                        results.extend(
-                            await asyncio.gather(
-                                *(one(*q) for q in queries[i : i + self.limit])
-                            )
-                        )
-                    check()
-                return results
+                return await _ordered(queries, self.limit, one, deadline)
 
-        return asyncio.run(run())
+        try:
+            results = asyncio.run(run())
+            check()
+            return results
+        except Exception:
+            self.active = self._active_key = None
+            raise
 
 
 def wait_for_servers(fleet, timeout=1500):

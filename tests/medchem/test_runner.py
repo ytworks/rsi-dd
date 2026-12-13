@@ -142,7 +142,12 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     assert all(
         row["meta"]["status"] == "unchanged" for row in state["generations"][:-1]
     )
-    assert all(len(row["meta"]["trials"]) == 4 for row in state["generations"][:-1])
+    for row in state["generations"][:-1]:
+        arms = row["meta"]["trials"]
+        assert {"incumbent", "reference", "revision", "proposed"} <= set(arms)
+        assert all(x["collection"]["tasks"] == 16 for x in arms.values())
+        assert len({dumps(x["strategy"]) for x in arms.values()}) == len(arms)
+
     assert len(calls) == 13
     assert create().run_all() == state
     assert len(calls) == 13
@@ -208,7 +213,12 @@ def test_curriculum_budget_and_fallback_labels(factory):
     tasks = run.curr.propose("M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 4, check)
     assert len({t.group_id for t in tasks}) == 4
     examples, metrics = run.curr.collect("M0", tasks, Strategy(), check)
-    assert metrics["requests"] == (4 + 4 + 2) * 4 and not metrics["verified"]
+    assert metrics["requests"] == (2 + 2) * 4 and not metrics["verified"]
+    assert metrics["reference_labels"] == 4
+    run.cfg["sampling"] = "fixed"
+    fixed, reference = run.curr.collect("M0", tasks, Strategy(), check)
+    assert reference["requests"] == (4 + 4 + 2) * 4
+    assert [x.key() for x, _ in examples] == [x.key() for x, _ in fixed]
     assert all(
         ex.answer == dumps(ex.task.verifier_spec["expected"]) for ex, _ in examples
     )
@@ -268,16 +278,23 @@ def test_proposer_learns_only_from_verified_frontier(factory, monkeypatch):
     tasks = curr.propose("M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 16, check)
     real = run.fleet.ask
 
-    def mixed(*args, **kwargs):
-        result = real(*args, **kwargs)
-        for i, out in enumerate(result):
-            if i % 4:
+    seen = set()
+
+    def mixed(key, queries, check, **kwargs):
+        result = real(key, queries, check, **kwargs)
+        for (task, _, _), out in zip(queries, result, strict=True):
+            if task.task_id not in seen:
                 out["answer"] = "wrong"
+                seen.add(task.task_id)
         return result
 
     monkeypatch.setattr(run.fleet, "ask", mixed)
     pool, stats = curr.collect("M0", tasks, Strategy(), check)
-    assert stats["proposal_frontier"] == 1 and stats["student"] == 0.25
+    assert (
+        stats["proposal_frontier"] == 1
+        and stats["student"] == 0
+        and stats["requests"] == 32
+    )
     selected = curr.select(pool, Strategy(), 16)
     assert len(selected) == 16
     plans = [x for x in selected if x.task.prompt.startswith("Design")]
@@ -296,7 +313,7 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     def controlled(fleet, key, *args, **kwargs):
         calls.append(key)
         # Only the last (valid model-proposed) strategy solves the held-out tasks.
-        fleet.reject = len(calls) < 4
+        fleet.reject = len(calls) < 5
         try:
             return base(fleet, key, *args, **kwargs)
         finally:
@@ -309,4 +326,160 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     run.budget.book["meta"]["2"] = run.budget.meta_left(2)
     retained, incomplete = run.improve(2, "M0", chosen, weak, 16)
     assert retained == chosen and incomplete["status"] == "incomplete"
-    assert len(calls) == 4
+    assert len(calls) == 5
+
+
+def test_rotation_and_focus_are_effective_at_small_budget(factory):
+    run = factory[0]()
+    weak = dict.fromkeys(SKILLS, 0.5)
+    curr = run.curr
+    first = curr.propose("M0", 1, Strategy(), weak, 32, run.budget.check, offset=0)
+    second = curr.propose("M0", 2, Strategy(), weak, 16, run.budget.check, offset=32)
+    assert len({x.group_id for x in first + second}) == 48
+    for focus in SKILLS:
+        tasks = curr.propose(
+            "M0", 1, Strategy(focus=focus), weak, 16, run.budget.check, trial=True
+        )
+        assert all(tasks[i].verifier_spec["skills"][0] == focus for i in (4, 8, 12))
+
+
+def test_constant_proposer_cannot_starve_training_formats(factory):
+    run = factory[0]()
+    curr = run.curr
+    check = run.budget.check
+    st = Strategy(focus="ranking", difficulty=0)
+    seen = set()
+    for g in range(1, 5):
+        tasks = curr.propose("M0", g, st, dict.fromkeys(SKILLS, 0.5), 16, check)
+        assert [t.verifier_spec["skills"][0] for t in tasks[:4]] == list(SKILLS)
+        pool, metrics = curr.collect("M0", tasks, st, check)
+        assert metrics["coverage_tasks"] == 4 and metrics["planning"]["calls"] == 12
+        assert metrics["proposal_valid"] == 1
+        selected = curr.select(pool, st, 12)
+        assert len(selected) == 12
+        assert {t.task_id for t in tasks[:4]} <= {x.task.task_id for x in selected}
+        pred = tasks[3]
+        seen.add((pred.est_difficulty, "above" in pred.verifier_spec["expected"]))
+    assert seen == {(d, v) for d in (1, 2) for v in (True, False)}
+
+
+def test_adaptive_saves_first_pass_calls_without_changing_targets(factory):
+    run = factory[0]()
+    weak = dict.fromkeys(SKILLS, 0.5)
+    curr = run.curr
+    tasks = curr.propose("M0", 1, Strategy(), weak, 16, run.budget.check)
+    adaptive, stats = curr.collect("M0", tasks, Strategy(), run.budget.check)
+    run.cfg["sampling"] = "fixed"
+    baseline, fixed = curr.collect("M0", tasks, Strategy(), run.budget.check)
+    assert [x.key() for x, _ in adaptive] == [x.key() for x, _ in baseline]
+    assert stats["first_pass_stops"] == stats["calls"] == 16 and fixed["calls"] == 64
+    assert stats["tokens"] * 4 == fixed["tokens"]
+    assert stats["verified"] == fixed["verified"] == 1
+
+
+def test_mixed_adaptive_and_fixed_collection(factory, monkeypatch):
+    run = factory[0]()
+    curr = run.curr
+    tasks = curr.propose(
+        "M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 16, run.budget.check
+    )
+    real = run.fleet.ask
+    group = {t.task_id: i // 4 for i, t in enumerate(tasks)}
+    attempts = {}
+
+    def mixed(key, queries, check, **kwargs):
+        answers = real(key, queries, check, **kwargs)
+        for (task, _, extra), answer in zip(queries, answers, strict=True):
+            k = task.task_id
+            attempts[k] = attempts.get(k, 0) + 1
+            solved = (True, attempts[k] >= 2, bool(extra), False)[group[k]]
+            if not solved:
+                answer["answer"] = "invalid"
+        return answers
+
+    monkeypatch.setattr(run.fleet, "ask", mixed)
+    adaptive, stats = curr.collect("M0", tasks, Strategy(), run.budget.check)
+    attempts.clear()
+    run.cfg["sampling"] = "fixed"
+    fixed, baseline = curr.collect("M0", tasks, Strategy(), run.budget.check)
+    assert [x.key() for x, _ in adaptive] == [x.key() for x, _ in fixed]
+    for metrics in [stats, baseline]:
+        assert metrics["first_pass"] == 0.25 and metrics["verified"] == 0.75
+        assert metrics["corrected"] == metrics["reference_labels"] == 4
+    assert (stats["calls"], baseline["calls"]) == (40, 108)
+    assert (stats["tokens"], baseline["tokens"]) == (400, 1080)
+
+
+def test_revision_examples_only_from_verified_corrections(factory, monkeypatch):
+    run = factory[0]()
+    curr = run.curr
+    tasks = curr.propose(
+        "M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 16, run.budget.check
+    )
+    real = run.fleet.ask
+
+    def needs_revision(key, queries, check, **kwargs):
+        answers = real(key, queries, check, **kwargs)
+        for (_, _, extra), a in zip(queries, answers, strict=True):
+            if not extra:
+                a["answer"] = "wrong <|message_user|>"
+        return answers
+
+    monkeypatch.setattr(run.fleet, "ask", needs_revision)
+    pool, metrics = curr.collect("M0", tasks, Strategy(), run.budget.check)
+    assert metrics["corrected"] == metrics["revision_tasks"] == 16
+    selected = curr.select(pool, Strategy(), 16)
+    revisions = [x for x in selected if x.task.kind == "medchem_revision"]
+    assert len(revisions) == 1
+    x = revisions[0]
+    assert "wrong" in x.task.prompt and "<|" not in x.task.prompt
+    assert curr.scorer.score(x.task.verifier_spec, x.answer).passed
+    distill = curr.rollouts("M0", selected, run.budget.check, revision=True)
+    assert len(distill) == 14
+    for ex in distill:
+        assert ex.supervision == "revision" and ex.privileged is None
+        assert "failed checks" in ex.feedback and "<|" not in ex.feedback
+        assert ex.sampled_ids == [1, 2]
+
+
+def test_restart_for_final_is_permitted_within_reserve(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(runner.time, "time", lambda: clock[0])
+    b = runner.Budget(tmp_path / "cost", config())
+    clock[0] = b.deadline - 3600
+    with pytest.raises(runner.Exhausted), b.charge("setup", 8):
+        pytest.fail()
+    with b.charge("setup", 8, final_start=True):
+        clock[0] += 30
+    assert b.book["spent"]["setup"] == 240
+    with pytest.raises(runner.Exhausted), b.charge("train", 1, final_start=True):
+        pytest.fail()
+
+
+def test_rollback_only_after_material_regression_and_keep_terminal_candidate(factory):
+    run = factory[0]()
+    evaluate = run.evaluate
+    improve = run.improve
+
+    def switch(g, *args, **kwargs):
+        if g == 1:
+            return Strategy(lr=3e-5), {"status": "adopted"}
+        return improve(g, *args, **kwargs)
+
+    run.improve = switch
+
+    def regression(role, models, g, check):
+        data = evaluate(role, models, g, check)
+        if role == "gate":
+            data.update(
+                regression=g in {2, 6}, decision="promote" if g == 1 else "retain"
+            )
+        return data
+
+    run.evaluate = regression
+    result = run.run_all()
+    g1, g2, g3, _, _, g6 = result["generations"]
+    assert g2["meta"]["status"] == "regression"
+    assert g2["strategy"] != g1["strategy"] == g3["strategy"]
+    assert g2["reverted_to"] == g1["built"] == g3["parent"] == result["best"]
+    assert result["final"]["models"]["G6"] == g6["built"] != result["best"]

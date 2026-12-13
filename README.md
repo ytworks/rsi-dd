@@ -4,7 +4,7 @@
 
 Linux の RTX PRO 6000 Blackwell 96 GB × 8 で、リポジトリ直下から `make medchem-8gpu` を実行する。初回のデータ・重みの取得から6世代の学習、隔離した最終評価までを行う。途中で停止した場合も同じコマンドで再開できる。準備だけなら `make medchem-prepare`、GPU 不要のテストは `make medchem-check`、集計は `make medchem-report`。
 
-**評価は ChEMBL 37 から構築する独自の MedChem-Local-v1。** 公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
+**評価は ChEMBL 37 から構築する独自の MedChem-Local-v2。** 公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
 
 ## 汎用 RSI システム
 

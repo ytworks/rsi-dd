@@ -129,9 +129,7 @@ def test_fleet_uses_local_images_raw_sample_tokens_and_hard_cutoff(
         fleet.ask("M0", queries, lambda: time.time() + 0.01, fresh=True)
 
 
-@pytest.mark.skipif(
-    not shutil.which("flock") or not shutil.which("sha256sum"), reason="Linux launcher"
-)
+@pytest.mark.skipif(not shutil.which("sha256sum"), reason="Linux launcher")
 def test_launcher_runs_once_offline_and_propagates_failure(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -145,15 +143,26 @@ def test_launcher_runs_once_offline_and_propagates_failure(tmp_path):
 
     mock("uname", 'if [[ "$1" == "-m" ]]; then echo x86_64; else echo Linux; fi')
     mock("nvidia-smi", 'if [[ "$*" == *uuid* ]]; then seq 8; else echo 96000; fi')
+    mock("flock", '[[ "$*" == "-n 9" ]]')
+    mock(
+        "timeout",
+        '[[ "$*" == "--signal=TERM --kill-after=120 90s "* ]]\nshift 3\nexec "$@"',
+    )
     mock(
         "docker",
         r"""
 echo "$@" >> "$LOG"
 case "$*" in
-    "image inspect"*) echo image ;;
+    *" config --images vllm0") echo "$IMAGE" ;;
+    "image inspect $IMAGE") [[ -s "$MC_ROOT/vllm-present" ]] ;;
+    *" pull vllm0")
+        if [[ "$PULL" == ok ]]; then echo pulled > "$MC_ROOT/vllm-present"; fi ;;
+    "image inspect --format "*) printf 'cpu\ntrain\n' ;;
     *" -T prepare") echo prepared > "$MC_ROOT/ready.json" ;;
     *" -T admin preflight"*) echo 90 ;;
     *" up "*) exit "$UP_CODE" ;;
+    *" build prepare worker"|*" -T admin report "*|*" down --timeout 30") ;;
+    *) echo "unexpected docker command $*" >&2; exit 10 ;;
 esac
 """,
     )
@@ -161,6 +170,8 @@ esac
         os.environ,
         RSI_MEDCHEM_ROOT=str(data),
         LOG=str(log),
+        IMAGE="vllm/vllm-openai@sha256:" + "1" * 64,
+        PULL="ok",
         UP_CODE="0",
         PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
     )
@@ -179,6 +190,8 @@ esac
     assert result.returncode == 0, result.stderr
     first = log.read_text()
     assert "build prepare worker" in first and "pull vllm0" in first
+    assert first.count("image inspect " + env["IMAGE"]) == 2
+    assert "up --pull never --no-build" in first
     assert "vllm0 vllm1 vllm2 vllm3 vllm4 vllm5 vllm6 evaluator worker" in first
     assert "--require-final" in first and "down --timeout" in first
     log.write_text("")
@@ -191,3 +204,26 @@ esac
         and " build " not in second
         and "admin report" not in second
     )
+
+    # An image prune must not trigger a model/dataset download or start a
+    # timed run until the pinned digest is independently verified again.
+    (data / "vllm-present").write_text("")
+    env.update(PULL="missing", UP_CODE="0")
+    log.write_text("")
+    assert launch("main").returncode != 0
+    failed = log.read_text()
+    assert "pull vllm0" in failed and "admin preflight" not in failed
+    assert " build " not in failed and " up " not in failed
+
+    log.write_text("")
+    env["PULL"] = "ok"
+    assert launch("main").returncode == 0
+    restored = log.read_text()
+    assert restored.index("pull vllm0") < restored.index("admin preflight")
+    assert " build " not in restored and "-T prepare" not in restored
+
+    log.write_text("")
+    env["IMAGE"] = "vllm/vllm-openai:latest"
+    assert launch("main").returncode != 0
+    invalid = log.read_text()
+    assert " pull " not in invalid and "admin preflight" not in invalid

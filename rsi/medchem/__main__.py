@@ -33,8 +33,11 @@ def report(root):
                     "meta": entry["meta"],
                     "collection": entry["collection"],
                     "decision": gate["decision"],
+                    "reverted_to": entry.get("reverted_to"),
+                    "regression_bound": gate.get("regression_bound"),
                     "vs_best": gate["vs_best"]["candidate"],
                     "metrics": stats,
+                    "stage_gpu_seconds": entry["stage_gpu_s"],
                     "gain_per_gpu_hour": gain / cost if cost else None,
                 }
             )

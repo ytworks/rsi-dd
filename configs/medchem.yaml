@@ -23,3 +23,10 @@ sizes: {steer: 32, train_dev: 64, meta_dev: 64, gate: 192, sealed: 99, l2_holdou
 final_seeds: 10
 gate_seeds: 3
 min_train: 128
+# Training only. Evaluation always uses the same one-turn inference settings.
+sampling: adaptive
+trace_token_cap: 512
+plan_effort: low
+plan_max_tokens: 512
+meta_tasks: 16
+preprocess_cache_mib: 192

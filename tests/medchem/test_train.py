@@ -205,7 +205,7 @@ def cpu():
         torch.set_num_threads(threads)
 
 
-@pytest.mark.parametrize("distill", [False, True])
+@pytest.mark.parametrize("distill", [False, True, "revision"])
 def test_image_conditioned_update_on_tiny_inkling(cpu, example, distill):
     proc = LocalProcessor()
     model, adapter = _tiny_model(len(proc), proc.image_token_id)
@@ -219,6 +219,10 @@ def test_image_conditioned_update_on_tiny_inkling(cpu, example, distill):
         if distill
         else example
     )
+    if distill == "revision":
+        ex = replace(
+            ex, privileged=None, feedback="Review prior answer. Failed checks."
+        )
     batch = train.encode(proc, ex, CFG)
     teacher = train.encode(proc, ex, CFG, teacher=True) if distill else None
     before = [p.detach().clone() for p in student.parameters()]
@@ -374,3 +378,18 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
     (tmp_path / key / "vllm" / "adapter_model.safetensors").write_bytes(b"changed")
     with pytest.raises(ValueError, match="hash"):
         trainer.adapter(key)
+
+
+def test_revision_prior_is_private_and_has_no_gold_answer(example):
+    proc = LocalProcessor()
+    ex = replace(
+        example, feedback="PREVIOUS RESPONSE AND BINARY CHECK", sampled_ids=[5, 7, 10]
+    )
+    a, b = (train.encode(proc, ex, CFG, teacher=t) for t in (False, True))
+    assert torch.equal(a["labels"], b["labels"])
+    for batch, teacher in ((a, False), (b, True)):
+        text = bytes(t for t in batch["ids"][0].tolist() if t < 256)
+        assert (b"PREVIOUS RESPONSE" in text) == teacher
+        assert b"Verified reference" not in text
+    with pytest.raises(ValueError, match="ambiguous"):
+        train.encode(proc, replace(ex, privileged="unwanted"), CFG, teacher=True)

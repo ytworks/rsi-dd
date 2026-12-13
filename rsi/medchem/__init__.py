@@ -1,1 +1,1 @@
-"""MedChem-Local-v1. No official benchmark items or external model calls."""
+"""MedChem-Local-v2. No official benchmark items or external model calls."""

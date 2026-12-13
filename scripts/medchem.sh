@@ -31,7 +31,7 @@ case "${1:-}" in
         exec "$py" -m pytest -q tests/medchem
         ;;
     report)
-        exec "${dc[@]}" run --rm --no-deps -T admin report ;;
+        exec "${dc[@]}" run --rm --no-deps --pull never -T admin report ;;
     control) export MC_RUN=control ;;
     main|prepare|rollback) ;;
     *) echo 'usage: scripts/medchem.sh check|prepare|main|control|report|rollback'; exit 64 ;;
@@ -44,10 +44,22 @@ mkdir -p "$MC_ROOT"/{ckpt,hf,requests,reports,public,private,admitted,runs,evals
 if [[ "$MC_RUN" == control && ! -f "$MC_ROOT/runs/main/state.json" ]]; then
     echo 'Complete the evolving lineage before control'; exit 1
 fi
-admin() { "${dc[@]}" run --rm --no-deps -T admin "$@"; }
+admin() { "${dc[@]}" run --rm --no-deps --pull never -T admin "$@"; }
 if [[ "$1" == rollback ]]; then
     admin rollback --gen "${2:?provide GEN}"
     exit 0
+fi
+# All seven replicas share this digest. A pruned inference image can be
+# restored independently of the builds and downloaded datasets. Verify the
+# local digest before admin preflight starts the persistent wall clock.
+vllm_image="$("${dc[@]}" config --images vllm0)"
+[[ "$vllm_image" =~ ^vllm/vllm-openai@sha256:[0-9a-f]{64}$ ]] || {
+    echo 'Expected one digest-pinned vLLM image' >&2
+    exit 1
+}
+if ! docker image inspect "$vllm_image" >/dev/null 2>&1; then
+    "${dc[@]}" pull vllm0
+    docker image inspect "$vllm_image" >/dev/null
 fi
 # Reuse pinned local images after preparation, including on disconnected hosts.
 source_hash() {
@@ -59,9 +71,9 @@ fingerprint="$(source_hash)"
 if [[ "$1" == prepare || ! -s "$MC_ROOT/ready.json" || ! -s "$MC_ROOT/image-id" ]] ||
     ! existing="$(images 2>/dev/null)" || [[ "$(cat "$MC_ROOT/image-id")" != "$fingerprint $existing" ]]; then
     "${dc[@]}" --profile prepare build prepare worker
-    "${dc[@]}" pull vllm0
-    "${dc[@]}" run --rm --no-deps -T prepare
-    echo "$fingerprint $(images)" > "$MC_ROOT/image-id"
+    existing="$(images)"
+    "${dc[@]}" run --rm --no-deps --pull never -T prepare
+    printf '%s %s\n' "$fingerprint" "$existing" > "$MC_ROOT/image-id"
 fi
 [[ "$1" != prepare ]] || exit 0
 for gpu in {0..7}; do

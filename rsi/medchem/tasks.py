@@ -16,10 +16,20 @@ from PIL import Image
 from rdkit import Chem, rdBase
 from rdkit.Chem.Draw import rdMolDraw2D
 
-from rsi.store.schemas import Task, Verdict
+from rsi.store.schemas import Task, Verdict, derive_seed
 
 from .common import SKILLS, VERSION, digest, dumps
 from .data import LOGS
+
+# Rotate coordinates before RDKit fits the drawing. No bitmap transforms or
+# reflections. Keep styles 0–3 byte-compatible with the evaluation sets.
+_TRAIN_STYLES = {
+    # degrees, bond width in pixels, monochrome
+    4: (15, 1.75, False),
+    5: (-15, 2.25, True),
+    6: (60, 2.25, False),
+    7: (-60, 1.75, True),
+}
 
 
 @lru_cache(maxsize=2048)
@@ -30,8 +40,13 @@ def draw(smiles: str, style: int) -> bytes:
     drawer = rdMolDraw2D.MolDraw2DCairo(400, 320)
     options = drawer.drawOptions()
     options.includeMetadata = False
-    options.rotate = (0, 30, 90, -30)[style % 4]
-    if style % 2:
+    if style in _TRAIN_STYLES:
+        options.rotate, options.bondLineWidth, monochrome = _TRAIN_STYLES[style]
+        options.padding = 0.10
+    else:
+        options.rotate = (0, 30, 90, -30)[style]
+        monochrome = style % 2
+    if monochrome:
         options.useBWAtomPalette()
     drawer.DrawMolecule(molecule)
     drawer.FinishDrawing()
@@ -103,6 +118,43 @@ def feature_counts(smiles):
     }
 
 
+def ranking_candidates(labels, target, rng):
+    """Each anchor yields a different group on the same shuffled series (at least four rows)."""
+    ring = rng.sample(labels, len(labels))
+    start = ring.index(target)
+    size = min(3, len(labels) - 1)
+    chosen = (ring + ring)[start : start + size]
+    return [k for k in labels if k in chosen]
+
+
+def comparison_pairs(rows, target, counts, rng):
+    """Find two disjoint observed comparisons with variation in a common feature.
+
+    Prefer equal-sized changes, then a specific element count over total size.
+    Neither the endpoint values nor the direction of their differences select the pairs.
+    """
+    others = [k for k in rows if k != target]
+    matches = []
+    for b in others:
+        for c, d in combinations((k for k in others if k != b), 2):
+            for feature in counts[target]:
+                first = counts[target][feature] - counts[b][feature]
+                second = counts[c][feature] - counts[d][feature]
+                if first and second:
+                    priority = (abs(first) == abs(second), feature != "heavy_atoms")
+                    matches.append((priority, b, c, d, feature))
+    if not matches:
+        return None
+    best = max(x[0] for x in matches)
+    _, b, c, d, feature = rng.choice([x for x in matches if x[0] == best])
+    return b, c, d, feature
+
+
+def oriented_direction(difference, count_delta):
+    """Sign of the measurement difference from the lower count to the higher count."""
+    return ((difference > 0) - (difference < 0)) * (1 if count_delta > 0 else -1)
+
+
 class MedChemFamily:
     name = "medchem"
     kinds = ("medchem",)
@@ -139,6 +191,12 @@ class MedChemFamily:
         rows = dict(zip(labels, compounds))
         values = {k: v["value"] for k, v in rows.items()}
         style = 3 if role in ("sealed", "l2_holdout") else rng.randrange(3)
+        if role == "train":
+            # Independent of targets and answers. The proposal and its final
+            # question share a seed, even when the proposer changes difficulty.
+            render = random.Random(derive_seed(seed, "medchem-drawing"))
+            if render.random() < 0.5:
+                style = render.choice(tuple(_TRAIN_STYLES))
         target = next(
             (k for k in labels if rows[k]["smiles"] == target_smiles),
             rng.choice(labels),
@@ -168,10 +226,13 @@ class MedChemFamily:
             )
             expected["smiles"] = rows[target]["smiles"]
         hidden = []
+        candidates = labels
         if skill == "prediction":
             hidden = [target]
-        if skill == "ranking" and difficulty >= 1:
-            hidden = labels[-min(3, len(labels) - 1) :]
+        if skill == "ranking" and (difficulty >= 1 or target_smiles is not None):
+            candidates = ranking_candidates(labels, target, rng)
+            if difficulty >= 1:
+                hidden = candidates
         measurements = [k for k in labels if k not in hidden]
         if skill != "structure":
             evidence = {
@@ -186,7 +247,14 @@ class MedChemFamily:
         if skill == "rationale":
             # The claim must identify the supporting rows and the direction, with
             # the correct magnitude. A detached quotation cannot earn full credit.
-            a, b = target, rng.choice([x for x in labels if x != target])
+            counts = (
+                {k: feature_counts(row["smiles"]) for k, row in rows.items()}
+                if difficulty >= 2 and variant % 2
+                else {}
+            )
+            pair = comparison_pairs(rows, target, counts, rng) if counts else None
+            a = target
+            b = pair[0] if pair else rng.choice([x for x in labels if x != target])
             delta = values[a] - values[b]
             text.append(
                 f'Compare {a} to {b}. Supply "direction" (higher/lower/equal), '
@@ -200,15 +268,43 @@ class MedChemFamily:
                 evidence=[evidence[a], evidence[b]],
             )
             if variant % 2 or difficulty >= 2:
-                left, right = (feature_counts(rows[t]["smiles"]) for t in (a, b))
+                left, right = (
+                    counts[t] if counts else feature_counts(rows[t]["smiles"])
+                    for t in (a, b)
+                )
                 text.append(
                     f'Ground the comparison in the two drawings. Give "structural_delta" as '
                     f"an object of signed integer count differences ({a} minus {b}) with keys "
                     "heavy_atoms, nitrogens, oxygens and halogens (F, Cl, Br, I)."
                 )
                 expected["structural_delta"] = {k: left[k] - right[k] for k in left}
+            if pair:
+                _, c, d, feature = pair
+                change = counts[c][feature] - counts[d][feature]
+                contrast = values[c] - values[d]
+                first = oriented_direction(delta, expected["structural_delta"][feature])
+                description = {
+                    "heavy_atoms": "non-hydrogen atoms",
+                    "nitrogens": "nitrogen atoms",
+                    "oxygens": "oxygen atoms",
+                    "halogens": "halogen atoms",
+                }[feature]
+                text.append(
+                    f'Add a "cross_check" object for a separate comparison of {c} minus {d}. '
+                    f'Include "change" (signed integer difference in {feature}), '
+                    '"difference" (signed measurement difference in the same unit), '
+                    '"evidence" (both supporting IDs) and "consistent" (boolean). '
+                    f"For each pair compare the member with more {description} to the one with fewer. "
+                    "Report true only if the measurement direction (higher, lower or equal) "
+                    "matches across pairs. Compare observations only, without inferring causality."
+                )
+                expected["cross_check"] = {
+                    "change": change,
+                    "difference": contrast,
+                    "evidence": [evidence[c], evidence[d]],
+                    "consistent": first == oriented_direction(contrast, change),
+                }
         elif skill == "ranking":
-            candidates = hidden or labels
             if hidden:
                 text.append(
                     "Infer the withheld measurements from the earlier observations and drawings."
@@ -262,7 +358,7 @@ class MedChemFamily:
             "skills": required,
             "values": values,
             "log": endpoint in LOGS,
-            "labels": hidden or labels,
+            "labels": hidden or candidates,
         }
         prompt = "\n".join(text)
         return Task(
@@ -289,6 +385,16 @@ def unique(pairs):
 
 def number(v):
     return type(v) in (float, int) and math.isfinite(v)
+
+
+def same_difference(value, expected):
+    """Numeric tolerance cannot turn a measured decrease into a tie or an increase."""
+    return (
+        number(value)
+        and (value > 0) == (expected > 0)
+        and (value < 0) == (expected < 0)
+        and math.isclose(value, expected, abs_tol=1e-8, rel_tol=1e-4)
+    )
 
 
 def canonical(value):
@@ -324,12 +430,37 @@ def rank_score(answer, spec):
     if len(flat) != len(valid) or set(ranks) != valid or [] in order:
         return 0.0
     v = spec["values"]
-    scores = [
-        0.5 if ranks[x] == ranks[y] else float((v[x] > v[y]) == (ranks[x] < ranks[y]))
-        for x, y in combinations(sorted(valid), 2)
-        if v[x] != v[y]
-    ]
-    return mean(scores) if scores else float(len(set(ranks.values())) == 1)
+    scores = []
+    for x, y in combinations(sorted(valid), 2):
+        if v[x] == v[y]:
+            scores.append(float(ranks[x] == ranks[y]))
+        elif ranks[x] == ranks[y]:
+            scores.append(0.5)
+        else:
+            scores.append(float((v[x] > v[y]) == (ranks[x] < ranks[y])))
+    return mean(scores) if scores else 1.0
+
+
+def cross_check_score(primary, answer, ref):
+    """Reserve the conclusion's points for two independently substantiated comparisons."""
+    supporting = (
+        type(answer) is dict
+        and answer.keys() == ref.keys()
+        and type(answer["evidence"]) is list
+        and all(type(x) is str for x in answer["evidence"])
+        and sorted(answer["evidence"]) == sorted(ref["evidence"])
+    )
+    if not supporting:
+        return primary / 2
+    count = type(answer["change"]) is int and answer["change"] == ref["change"]
+    measured = same_difference(answer["difference"], ref["difference"])
+    conclusion = (
+        primary == 1
+        and count
+        and measured
+        and answer["consistent"] is ref["consistent"]
+    )
+    return (4 * primary + count + measured + 2 * conclusion) / 8
 
 
 def component(skill, a, spec):
@@ -344,9 +475,7 @@ def component(skill, a, spec):
         ):
             return 0.0
         ok = a["direction"] == ref["direction"] and a["unit"] == ref["unit"]
-        exact = number(a["difference"]) and math.isclose(
-            a["difference"], ref["difference"], abs_tol=1e-8, rel_tol=1e-4
-        )
+        exact = same_difference(a["difference"], ref["difference"])
         if "structural_delta" in ref:
             delta = a["structural_delta"]
             grounded = (
@@ -354,7 +483,10 @@ def component(skill, a, spec):
                 and delta == ref["structural_delta"]
                 and all(type(x) is int for x in delta.values())
             )
-            return float(ok) * (0.5 * grounded + 0.5 * exact)
+            primary = float(ok) * (0.5 * grounded + 0.5 * exact)
+            if "cross_check" in ref:
+                return cross_check_score(primary, a["cross_check"], ref["cross_check"])
+            return primary
         return float(ok) * (0.5 + 0.5 * exact)
     if "above" in ref:
         return float(a["above"] is ref["above"])

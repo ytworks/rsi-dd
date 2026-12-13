@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ("structure", "rationale", "ranking", "prediction")
-VERSION = "MedChem-Local-v1"
+VERSION = "MedChem-Local-v2"
 BASE = "thinkingmachines/Inkling-2-Mini"
 MODEL_REV = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
 TRAIN_REV = "78ac8edb76a2b7379a97067be7f1c4ac86d11c99"
@@ -26,6 +26,11 @@ def config():
         or cfg["gpu_hours"] > 576
         or cfg["hours"] > 72
         or cfg["generations"] != 6
+        or cfg["sampling"] not in {"fixed", "adaptive"}
+        or not 8 <= cfg["meta_tasks"] <= 32
+        or cfg["student_samples"] < 2
+        or not 0 < cfg["plan_max_tokens"] <= cfg["max_tokens"]
+        or not 0 < cfg["trace_token_cap"] <= cfg["max_tokens"]
     ):
         raise ValueError("invalid MedChem budget")
     profile = yaml.safe_load((ROOT / "configs/medchem-profile.yaml").read_text())

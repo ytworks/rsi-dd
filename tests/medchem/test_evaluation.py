@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -79,9 +80,12 @@ def test_measure_and_summary_keep_each_cell_and_charge_actual_requests(cfg, reco
     fleet = Fleet(lambda key, task: task == tasks[0])
     rows = ev.measure(fleet, CANDIDATE, tasks, [7, 1], check, fresh=True)
     cells = [(t.task_id, s) for t in tasks for s in [7, 1]]
-    assert fleet.calls == [(CANDIDATE, cells, True)]
+    sent = [(t, ev.derive_seed("medchem-inference", t, s)) for t, s in cells]
+    assert fleet.calls == [(CANDIDATE, sent, True)]
+    assert len({s for _, s in sent}) == 4
     assert [(row["t"], row["seed"]) for row in rows] == cells
-    assert ev.summary(rows) == {
+    stats = ev.summary(rows)
+    existing = {
         "credit": 0.5,
         "components": {"structure": 1.0, "rationale": 0.0},
         "items": 2,
@@ -95,6 +99,22 @@ def test_measure_and_summary_keep_each_cell_and_charge_actual_requests(cfg, reco
         "median_s": 2.5,
         "gpu_seconds": 1.0,
     }
+    assert {k: stats[k] for k in existing} == existing
+    assert stats["solved_items"] == 1
+    assert stats["pass_at_k"] == {"1": 0.5, "2": 0.5}
+    assert stats["total_cost"] == {
+        "tokens": 32,
+        "calls": 8,
+        "seconds": 10,
+        "gpu_seconds": 1.0,
+    }
+    assert stats["cost_per_solved"] == {
+        "tokens": 16,
+        "calls": 4,
+        "seconds": 5,
+        "gpu_seconds": 0.5,
+    }
+    assert stats["quality_vs_cost"]["2"]["cost_per_solved"] == stats["total_cost"]
     with pytest.raises(ValueError, match="empty evaluation"):
         ev.summary([])
     with pytest.raises(ValueError):
@@ -146,6 +166,7 @@ def test_gate_reuses_aliases_and_pairs_identical_inputs_with_adjusted_alpha(
         "alpha": 0.05 / cfg["generations"],
     }
     assert set(result["skill_deltas"]) == set(SKILLS)
+    assert not result["regression"] and result["regression_bound"]["lower"] == -1
     assert result["stats"]["best"] == result["stats"]["M0"]
     assert result["stats"]["candidate"]["clusters"] == len(records)
     assert "private-group" not in dumps(result) and "smiles" not in dumps(result)
@@ -191,6 +212,13 @@ def test_reporting_uses_the_intended_cohort_and_seed_budget(role, models, record
         assert "conclusion" not in result and "vs_M0" not in result
     else:
         assert result["conclusion"] == "improvement_confirmed"
+        assert result["evidence"]["sufficient"]
+        for skill in SKILLS:
+            interval = result["skill_deltas"][skill]
+            assert interval["delta"] == interval["lower"] == interval["upper"] == 1
+            assert interval["alpha"] == 0.05 / len(SKILLS)
+            assert interval["clusters"] == 2 and interval["descriptive_only"]
+        assert "regression" not in result and "private-group" not in dumps(result)
         fleet.correct = lambda key, task: key == OTHER
         result = ev.evaluate(fleet, records, role, models, cfg, check)
         assert result["conclusion"] == "not_confirmed"
@@ -383,3 +411,143 @@ def test_a_lost_reply_cannot_block_a_new_job(service, monkeypatch):
         with pytest.raises(RuntimeError, match="superseded"):
             s.submit()
     assert s.submit()["role"] == "steer"
+
+
+def test_pass_at_k_and_cost_with_early_stop_match_all_orderings(records, cfg):
+    tasks = ev.task_set(records[:2], "gate", cfg["seed"])
+    rows = ev.measure(Fleet(), CANDIDATE, tasks, range(4), check)
+    # A has two successful attempts with unequal costs. B never solves.
+    for i, r in enumerate(rows):
+        r.update(
+            tokens=i + 1,
+            calls=1 + i % 2,
+            seconds=(i + 1) / 10,
+            gpu_seconds=(i + 1) / 20,
+            score=(1, 0.5, 0.25, 1, 0.75, 0.5, 0, 0)[i],
+            passed=i in {0, 3},
+        )
+    stats = ev.summary(rows)
+    assert stats == ev.summary(rows[::-1])
+    assert stats["pass_at_k"] == pytest.approx(
+        {"1": 1 / 4, "2": 5 / 12, "3": 1 / 2, "4": 1 / 2}
+    )
+    assert stats["pass_at_k"]["1"] == stats["exact"]
+    assert stats["quality_vs_cost"]["1"]["oracle_best_credit"] == stats["credit"]
+    for k in range(1, 5):
+        curve = stats["quality_vs_cost"][str(k)]
+        sequences = [
+            seq for item in [rows[:4], rows[4:]] for seq in permutations(item, k)
+        ]
+        solved = [seq for seq in sequences if any(r["passed"] for r in seq)]
+        assert curve["oracle_best_credit"] == pytest.approx(
+            sum(max(r["score"] for r in seq) for seq in sequences) / len(sequences)
+        )
+        for metric in ("tokens", "calls", "seconds", "gpu_seconds"):
+            total = sum(r[metric] for seq in sequences for r in seq)
+            stopped = 0
+            for seq in sequences:
+                for r in seq:
+                    stopped += r[metric]
+                    if r["passed"]:
+                        break
+            assert curve["cost_per_solved"][metric] == pytest.approx(
+                total / len(solved)
+            )
+            assert curve["cost_per_item"][metric] == pytest.approx(
+                total / len(sequences)
+            )
+            assert curve["oracle_stop_cost_per_solved"][metric] == pytest.approx(
+                stopped / len(solved)
+            )
+    zero = ev.summary(rows[4:])
+    assert zero["solved_items"] == 0 and not any(zero["pass_at_k"].values())
+    assert all(v is None for v in zero["cost_per_solved"].values())
+    assert all(
+        v is None
+        for v in zero["quality_vs_cost"]["4"]["oracle_stop_cost_per_solved"].values()
+    )
+    assert zero["total_cost"]["tokens"] == 26
+    dumps(zero)
+
+
+def test_measurement_rejects_incomplete_or_invalid_diagnostics(records, cfg):
+    tasks = ev.task_set(records[:2], "gate", cfg["seed"])
+    fleet = Fleet()
+    with pytest.raises(ValueError, match="duplicate"):
+        ev.measure(fleet, CANDIDATE, tasks, [1, 1], check)
+    assert not fleet.calls
+    rows = ev.measure(fleet, CANDIDATE, tasks, [1, 2], check)
+    with pytest.raises(ValueError, match="incomplete"):
+        ev.summary(rows[:-1])
+    with pytest.raises(ValueError, match="duplicate"):
+        ev.summary(rows + rows)
+    with pytest.raises(ValueError, match="incomplete"):
+        ev.paired(rows[:-1], rows[:-1])
+    for cost in (-0.1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="invalid evaluation cost"):
+            ev.summary([*rows[:-1], dict(rows[-1], seconds=cost)])
+
+
+def test_gate_reverse_bound_requires_a_material_supported_decline(records, cfg):
+    fleet = Fleet(lambda key, task: key == "M0")
+    result = ev.evaluate(fleet, records, "gate", GATE, cfg, check)
+    assert result["decision"] == "retain" and result["regression"]
+    assert result["regression_bound"] == {
+        "lower": 1,
+        "delta": 1,
+        "alpha": 0.05 / cfg["generations"],
+    }
+    weak = ev.evaluate(fleet, records, "gate", GATE, dict(cfg, min_clusters=9), check)
+    assert weak["decision"] == "insufficient_evidence" and not weak["regression"]
+
+
+@pytest.mark.parametrize("role,models", [("sealed", SEALED), ("l2_holdout", HOLDOUT)])
+def test_extra_seeds_cannot_replace_missing_source_groups_in_final_evidence(
+    role, models, records, cfg
+):
+    result = ev.evaluate(
+        Fleet(), records[:3], role, models, dict(cfg, final_seeds=15), check
+    )
+    assert result["stats"]["M0"]["responses"] == 45
+    assert (
+        result["conclusion"] == "insufficient_evidence"
+        and not result["evidence"]["sufficient"]
+    )
+    assert result["evidence"]["clusters_per_skill"]["prediction"] == 0
+    assert "prediction" not in result["skill_deltas"]
+
+
+def test_skill_ci_is_paired_by_seed_and_source_and_invariant_to_row_order(records, cfg):
+    tasks = ev.task_set(records, "gate", cfg["seed"])
+    a, b = [ev.measure(Fleet(), key, tasks, [1, 2], check) for key in (CANDIDATE, "M0")]
+    a[0]["components"]["structure"] = 0
+    a[1]["components"]["structure"] = 0
+
+    def bound(x, y):
+        return ev.paired(x, y, skill="structure", alpha=0.05 / 4, two_sided=True)
+
+    assert (
+        bound(a, b)
+        == bound(a[::-1], b)
+        == {"delta": 0.5, "lower": 0, "upper": 1, "alpha": 0.05 / 4}
+    )
+
+
+@pytest.mark.parametrize("lower,regression", [(0.05, False), (0.0501, True)])
+def test_five_point_threshold_is_strict_and_independent_of_promotion(
+    lower, regression, cfg, records, monkeypatch
+):
+    def compare(a, b, *, alpha=0.05, skill=None):
+        reverse = a[0]["passed"] and not b[0]["passed"]
+        return {
+            "delta": 1 if reverse else -1,
+            "lower": lower if reverse else -1,
+            "alpha": alpha,
+        }
+
+    monkeypatch.setattr(ev, "paired", compare)
+    fleet = Fleet(lambda key, task: key == "M0")
+    result = ev.evaluate(fleet, records, "gate", GATE, cfg, check)
+    assert result["regression"] is regression
+    assert result["decision"] == "retain"
+    assert result["regression_bound"]["lower"] == lower

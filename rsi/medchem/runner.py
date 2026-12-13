@@ -7,6 +7,7 @@ import fcntl
 import time
 from dataclasses import asdict
 from pathlib import Path
+from statistics import median
 
 from rsi.store.schemas import derive_seed
 
@@ -74,7 +75,7 @@ class Budget:
         return min(self.remaining("meta"), cap - self.book["meta"].get(str(gen), 0))
 
     @contextlib.contextmanager
-    def charge(self, stage, cards, gen=0, *, limit=None):
+    def charge(self, stage, cards, gen=0, *, limit=None, final_start=False):
         if self.book["active"]:
             raise RuntimeError("nested budgets")
         now = time.time()
@@ -87,7 +88,7 @@ class Budget:
         total = sum(self.book["spent"].values())
         end = (
             self.deadline
-            if stage == "final"
+            if stage == "final" or (stage == "setup" and final_start)
             else self.deadline
             - getattr(self, "final_reserve", self.cfg["allocation"]["final"] * 3600 / 8)
         )
@@ -162,7 +163,9 @@ class Lineage:
         if not strategy.opsd:
             return sft
         with charge("generation", 5):
-            rollouts = self.curr.rollouts(sft, examples, check)
+            rollouts = self.curr.rollouts(
+                sft, examples, check, revision=strategy.revision
+            )
             if not rollouts:
                 raise ValueError("no complete on-policy student tokens")
         with charge("train", 1):
@@ -185,7 +188,17 @@ class Lineage:
             t = time.time()
             samples = self.curr.select(examples, st, 8)
             candidate = self.fit(0, "M0", samples, st, 12345)
-            fit_s = (time.time() - t) / len(samples)
+            wall_fit = time.time() - t
+            # Reuse optimizer timing if calibration was interrupted after BUILD.
+            # The one-time cold model load must not be multiplied by the training set.
+            if hasattr(self.trainer, "root"):
+                record = read(self.trainer.root / candidate / "binding.json")
+                wall_fit = max(
+                    record["metrics"]["train_s"]
+                    + record["metrics"].get("train_s_reused", 0),
+                    wall_fit - record["runtime"].get("load_s", 0),
+                )
+            fit_s = max(0.01, wall_fit / len(samples))
             # Force a real unload and reload. An unchanged response cache cannot pass this check.
             self.fleet.activate(candidate, reload=True)
             t = time.time()
@@ -227,17 +240,29 @@ class Lineage:
             self.budget.deadline - time.time() - self.budget.final_reserve
         ) / left - 1.25 * gate_s
         mult = 2 if self.state["strategy"]["opsd"] else 1
+        # G0 is a small, latency-dominated probe. Learn throughput from complete
+        # generations, including retries; limit growth to 2x per generation.
+        history = self.state["generations"][-3:]
+        generate_s = cal["generate_s"]
+        fit_s = cal["fit_s"]
+        limit = cfg["train_limit"]
+        if history:
+            generate_s = median(
+                row["stage_gpu_s"]["generation"] / 5 / row["n"] for row in history
+            )
+            fit_s = median(
+                row["stage_gpu_s"]["train"]
+                / row["n"]
+                / (2 if row["strategy"]["opsd"] else 1)
+                for row in history
+            )
+            limit = min(limit, 2 * history[-1]["n"])
         size = min(
-            cfg["train_limit"],
+            limit,
             len(self.curr.records),
-            int(
-                self.budget.remaining("generation")
-                / left
-                / 5
-                / max(0.01, cal["generate_s"])
-            ),
-            int(self.budget.remaining("train") / left / max(0.01, cal["fit_s"] * mult)),
-            int(available * 0.65 / max(0.01, cal["generate_s"] + cal["fit_s"] * mult)),
+            int(self.budget.remaining("generation") / left / 5 / max(0.01, generate_s)),
+            int(self.budget.remaining("train") / left / max(0.01, fit_s * mult)),
+            int(available * 0.65 / max(0.01, generate_s + fit_s * mult)),
         )
         if size < 16:
             raise Exhausted("cannot fit even one batch per remaining generation")
@@ -252,19 +277,28 @@ class Lineage:
         info = {"status": "incomplete", "trials": {}}
         try:
             with self.budget.charge("meta", 5, g):
-                plans = self.curr.strategies(key, g, incumbent, weak, check)
+                prev = (
+                    self.state["generations"][-1]["meta"]
+                    if self.state["generations"]
+                    else None
+                )
+                plans = self.curr.strategies(
+                    key, g, incumbent, weak, check, previous=prev
+                )
             results = {}
             cap = self.budget.meta_left(g) / len(plans)
 
             def spent():
                 return self.budget.book["meta"].get(str(g), 0)
 
-            k = max(4, min(32, n // 32))
+            k = min(n, self.cfg["meta_tasks"])
+            if k < 8:
+                raise ValueError("insufficient tasks for skill-allocation comparison")
             for label, st in plans.items():
                 start = spent()
                 with self.budget.charge("meta", 5, g, limit=cap):
                     tasks = self.curr.propose(key, g, st, weak, k, check, trial=True)
-                    pool, _ = self.curr.collect(key, tasks, st, check, trial=True)
+                    pool, collection = self.curr.collect(key, tasks, st, check)
                     examples = self.curr.select(pool, st, max(4, int(k * 0.8)))
                 trial = self.fit(
                     g, key, examples, st, derive_seed(g, "trial"), meta_end=start + cap
@@ -277,25 +311,41 @@ class Lineage:
                     "strategy": asdict(st),
                     "checkpoint": trial,
                     "score": summary(results[label]),
+                    "collection": collection,
                     "gpu_seconds": spent() - start,
                 }
-            winner = max(
-                results,
-                key=lambda k: (
-                    info["trials"][k]["score"]["credit"],
-                    -info["trials"][k]["gpu_seconds"],
-                ),
-            )
-            diff = paired(
-                results[winner], results["incumbent"], alpha=0.05 / (len(plans) - 1)
-            )
-            adopted = diff["lower"] > 0
+            # Screen *all* arms for evidence before ranking them. A noisy trial
+            # with a high point estimate must not hide a reliable improvement.
+            alpha = 0.05 / ((len(plans) - 1) * (self.cfg["generations"] - 1))
+            eligible = ["incumbent"]
+            for label, rows in results.items():
+                if label == "incumbent":
+                    continue
+                trial = info["trials"][label]
+                bound = paired(rows, results["incumbent"], alpha=alpha)
+                trial["vs_incumbent"] = bound
+                if (
+                    bound["lower"] > 0
+                    and trial["score"]["clusters"] >= self.cfg["min_clusters"]
+                ):
+                    eligible.append(label)
+
+            def quality(label):
+                trial = info["trials"][label]
+                # Compare logical cost, not wall time saved by a previous arm's cache.
+                tokens = (
+                    trial["collection"]["tokens"]
+                    + trial["collection"]["planning"]["tokens"]
+                )
+                return (trial["score"]["credit"], -trial["score"]["tokens"], -tokens)
+
+            winner = max(eligible, key=quality)
             info.update(
-                status="adopted" if adopted else "unchanged",
+                status="adopted" if winner != "incumbent" else "unchanged",
                 winner=winner,
-                difference=diff,
+                difference=info["trials"][winner].get("vs_incumbent"),
             )
-            return plans[winner] if adopted else incumbent, info
+            return plans[winner], info
         except (Exhausted, FloatingPointError, ValueError, TimeoutError) as exc:
             info["reason"] = str(exc)
             return incumbent, info
@@ -335,7 +385,9 @@ class Lineage:
                         raise ValueError("invalid matched control size")
                 job = {
                     "gen": g,
+                    "offset": sum(row["n"] for row in self.state["generations"]),
                     "prior_cost": sum(b.book["spent"].values()),
+                    "prior_spent": dict(b.book["spent"]),
                     "parent": self.state["current"],
                     "strategy": self.state["strategy"],
                     "n": n,
@@ -358,7 +410,13 @@ class Lineage:
             if "built" not in job:
                 with b.charge("generation", 5, g):
                     tasks = self.curr.propose(
-                        start, g, st, job["weak"], job["n"], b.check
+                        start,
+                        g,
+                        st,
+                        job["weak"],
+                        job["n"],
+                        b.check,
+                        offset=job["offset"],
                     )
                     pool, job["collection"] = self.curr.collect(
                         start, tasks, st, b.check
@@ -387,12 +445,44 @@ class Lineage:
                 job["gate"] = gate
                 if gate["decision"] == "promote":
                     self.state["best"] = key
+                elif gate.get("regression") and g < self.cfg["generations"]:
+                    self.state["current"] = self.state["best"]
+                    job["reverted_to"] = self.state["best"]
                 self.save()
-            next_st, job["meta"] = self.improve(g, key, st, job["weak"], job["n"])
+            if "reverted_to" in job:
+                # Reuse the recipe that produced the accepted checkpoint, not
+                # the one that just failed or an untested successor from META.
+                restore = job["reverted_to"]
+                if restore == "M0":
+                    next_st = Strategy(lr=self.cfg["lr"])
+                else:
+                    source = next(
+                        row
+                        for row in self.state["generations"]
+                        if row["built"] == restore
+                    )
+                    next_st = Strategy(**source["strategy"])
+                job["meta"] = {"status": "regression", "restored_from": restore}
+            else:
+                next_st, job["meta"] = self.improve(g, key, st, job["weak"], job["n"])
             job["gpu_seconds"] = sum(b.book["spent"].values()) - job["prior_cost"]
+            job["stage_gpu_s"] = {
+                k: v - job["prior_spent"].get(k, 0) for k, v in b.book["spent"].items()
+            }
             self.state["strategy"] = asdict(next_st)
             self.state["generations"].append(self.state.pop("pending"))
-            print("completed", g, key, job["gate"]["stats"]["candidate"], flush=True)
+            print(
+                "completed",
+                g,
+                key,
+                "credit",
+                job["gate"]["stats"]["candidate"]["credit"],
+                "gate",
+                job["gate"]["decision"],
+                "META",
+                job["meta"]["status"],
+                flush=True,
+            )
             self.save()
         cohort = {"M0": "M0", "G6": self.state["current"], "best": self.state["best"]}
         role = "sealed"
@@ -441,7 +531,11 @@ def run(run_name):
     try:
         runner.state.pop("failure", None)
         runner.save()
-        with runner.budget.charge("setup", 8):
+        with runner.budget.charge(
+            "setup",
+            8,
+            final_start=len(runner.state["generations"]) == cfg["generations"],
+        ):
             wait_for_servers(fleet)
         runner.run_all(evolved=evolved, control_sizes=control_sizes)
     except Exception as exc:

@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 from statistics import mean, median
 
-from rsi.eval.stats import PairedItem, paired_bounds
+from rsi.eval.stats import PairedItem, paired_bounds, paired_draws
 from rsi.store.schemas import derive_seed
 
 from .common import SKILLS, VERSION, config, digest, dumps, read, version, write
@@ -38,14 +38,24 @@ def task_set(records, role, seed):
 
 
 def measure(fleet, key, tasks, seeds, check, fresh=False):
-    queries = [(task, s, "") for task in tasks for s in seeds]
+    # Replicate labels are shared across the paired arms. Separate RNG streams
+    # for distinct tasks avoid correlated draws across unrelated questions.
+    labels = [(task, s) for task in tasks for s in seeds]
+    queries = [
+        (task, derive_seed("medchem-inference", task.task_id, s), "")
+        for task, s in labels
+    ]
+    if len({(task.task_id, s) for task, s, _ in queries}) != len(queries):
+        raise ValueError("duplicate evaluation cell")
     check()
     got = fleet.ask(key, queries, check, fresh=fresh)
     check()
     scorer = MedChemScorer()
     rows = []
-    for (task, seed, _), reply in zip(queries, got, strict=True):
-        v = scorer.score(task.verifier_spec, reply["answer"])
+    for (task, seed), reply in zip(labels, got, strict=True):
+        v = scorer.score(
+            task.verifier_spec, "" if reply["truncated"] else reply["answer"]
+        )
         rows.append(
             dict(
                 t=task.task_id,
@@ -64,9 +74,111 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
     return rows
 
 
+_COSTS = ("tokens", "calls", "seconds", "gpu_seconds")
+
+
+def _cell_index(rows):
+    """The design is rectangular. Do not drop missing/failed seeds or count copies twice."""
+    cells, groups = {}, {}
+    for r in rows:
+        t, seed = r["t"], r["seed"]
+        if groups.setdefault(t, r["group"]) != r["group"]:
+            raise ValueError("incomplete comparison: inconsistent source group")
+        samples = cells.setdefault((t, r["group"]), {})
+        if seed in samples:
+            raise ValueError("duplicate cell")
+        if (
+            samples
+            and next(iter(samples.values())).get("components", {}).keys()
+            != r.get("components", {}).keys()
+        ):
+            raise ValueError("incomplete comparison: inconsistent components")
+        samples[seed] = r
+    seeds = next(iter(cells.values()), {}).keys()
+    if any(v.keys() != seeds for v in cells.values()):
+        raise ValueError("incomplete evaluation grid")
+    return cells
+
+
+def _cost_curve(cells):
+    """Exact averages over uniformly ordered k-subsets of the fixed replicates.
+
+    pass@k follows Chen et al. (https://arxiv.org/abs/2107.03374, §2.1).
+    With an oracle stop, a j-th failure
+    is paid iff the first j samples all failed. Failed and successful attempts
+    may have different costs. Charge failures even on never-solved items.
+    The expected best partial credit is an oracle ceiling, never a gate score.
+    Seconds are summed request latencies. Concurrent requests may overlap.
+    """
+    n = len(next(iter(cells.values())))
+    totals = {
+        k: sum(r[k] for item in cells.values() for r in item.values()) for k in _COSTS
+    }
+    if any(
+        not math.isfinite(r[k]) or r[k] < 0
+        for item in cells.values()
+        for r in item.values()
+        for k in _COSTS
+    ):
+        raise ValueError("invalid evaluation cost")
+    ways = [math.comb(n, k) for k in range(1, n + 1)]
+    solved = [0] * n  # number of winning subsets, kept integer until the final division
+    best = [0.0] * n
+    stop = [{k: 0.0 for k in _COSTS} for _ in range(n)]
+    for _, item in sorted(cells.items()):
+        outcomes = sorted(row["score"] for row in item.values())
+        failures = [row for row in item.values() if not row["passed"]]
+        successes = [row for row in item.values() if row["passed"]]
+        bad = {k: sum(r[k] for r in failures) / max(1, len(failures)) for k in _COSTS}
+        good = {
+            k: sum(r[k] for r in successes) / max(1, len(successes)) for k in _COSTS
+        }
+        expected_failures = 0.0
+        for i, subsets in enumerate(ways):
+            missed = math.comb(len(failures), i + 1)
+            expected_failures += missed / subsets
+            solved[i] += subsets - missed
+            # If the maximum has sorted index j, the other i draws have smaller indices.
+            best[i] += sum(outcomes[j] * math.comb(j, i) for j in range(i, n)) / subsets
+            for k in _COSTS:
+                stop[i][k] += (
+                    expected_failures * bad[k] + (subsets - missed) / subsets * good[k]
+                )
+
+    def per_solved(cost, count):
+        return {k: v / count if count else None for k, v in cost.items()}
+
+    curve = {}
+    for i, wins in enumerate(solved):
+        count = wins / ways[i]
+        cost = {k: v * (i + 1) / n for k, v in totals.items()}
+        curve[str(i + 1)] = {
+            "oracle_best_credit": best[i] / len(cells),
+            "cost_per_item": {k: v / len(cells) for k, v in cost.items()},
+            "cost_per_solved": per_solved(cost, count),
+            "oracle_stop_cost_per_solved": per_solved(stop[i], count),
+        }
+    return {
+        "pass_at_k": {
+            str(i + 1): wins / (ways[i] * len(cells)) for i, wins in enumerate(solved)
+        },
+        "solved_items": solved[-1],
+        "total_cost": totals,
+        "cost_per_solved": curve["1"]["cost_per_solved"],
+        "quality_vs_cost": curve,
+    }
+
+
 def summary(rows):
+    """Compute primary one-answer means and descriptive multi-attempt curves.
+
+    The top-level cost_per_solved refers to k=1. For each k the denominator
+    is the expected number of distinct tasks solved from k samples per task.
+    A zero denominator is reported as null. Only totals cross the trust boundary.
+    """
     if not rows:
         raise ValueError("empty evaluation")
+    cells = _cell_index(rows)
     parts = {}
     for skill in SKILLS:
         xs = [r["components"][skill] for r in rows if skill in r["components"]]
@@ -85,20 +197,20 @@ def summary(rows):
         "calls": mean(r["calls"] for r in rows),
         "median_s": median(r["seconds"] for r in rows),
         "gpu_seconds": sum(r["gpu_seconds"] for r in rows),
+        **_cost_curve(cells),
     }
 
 
-def paired(a, b, *, alpha=0.05, skill=None):
+def paired(a, b, *, alpha=0.05, skill=None, two_sided=False):
     def index(rows):
-        d = {}
-        for r in rows:
-            if skill and skill not in r["components"]:
-                continue
-            item = d.setdefault((r["t"], r["group"]), {})
-            if r["seed"] in item:
-                raise ValueError("duplicate cell")
-            item[r["seed"]] = r["score"] if not skill else r["components"][skill]
-        return d
+        return {
+            key: {
+                s: r["score"] if not skill else r["components"][skill]
+                for s, r in item.items()
+            }
+            for key, item in _cell_index(rows).items()
+            if not skill or skill in next(iter(item.values()))["components"]
+        }
 
     x, y = index(a), index(b)
     if not x or x.keys() != y.keys() or any(x[k].keys() != y[k].keys() for k in x):
@@ -112,6 +224,17 @@ def paired(a, b, *, alpha=0.05, skill=None):
         )
         for k in sorted(x)
     ]
+    if two_sided:
+        if not 0 < alpha < 1:
+            raise ValueError("invalid confidence level")
+        draws = sorted(paired_draws(items, n_boot=4000)[0])
+        tail = int(len(draws) * alpha / 2)
+        return {
+            "delta": mean(mean(item.cand) - mean(item.parent) for item in items),
+            "lower": draws[tail],
+            "upper": draws[-1 - tail],
+            "alpha": alpha,
+        }
     bound = paired_bounds(items, alpha, n_boot=4000)[0]
     return {"delta": bound.estimate, "lower": bound.lower, "alpha": alpha}
 
@@ -142,14 +265,31 @@ def evaluate(fleet, records, role, models, cfg, check):
     ref = "best" if role == "gate" else "M0"
     alpha = 0.05 / cfg["generations"] if role == "gate" else 0.05
     result["vs_" + ref] = {k: compare(k, ref, alpha=alpha) for k in rows if k != ref}
+    support = {
+        s: len({r["group"] for r in rows[ref] if s in r["components"]}) for s in SKILLS
+    }
+    # Repeated seeds do not enlarge the number of independent sources.
+    # Keep the promotion rule unchanged. Final conclusions also require
+    # each skill to have the coverage of a balanced minimum set.
+    required = cfg["min_clusters"]
+    floor = 1 if role == "gate" else max(2, math.ceil(required / len(SKILLS)))
+    enough = stats[ref]["clusters"] >= required and min(support.values()) >= floor
+    result["evidence"] = {
+        "min_clusters": required,
+        "min_per_skill": floor,
+        "clusters_per_skill": support,
+        "sufficient": enough,
+    }
     if role == "gate":
         a, b = stats["candidate"], stats["best"]
         result["skill_deltas"] = {
-            s: compare("candidate", "best", skill=s) for s in SKILLS
+            s: compare("candidate", "best", skill=s) for s in SKILLS if support[s]
         }
+        result["regression_bound"] = compare("best", "candidate", alpha=alpha)
+        result["regression"] = enough and result["regression_bound"]["lower"] > 0.05
         result["decision"] = (
             "insufficient_evidence"
-            if a["clusters"] < cfg["min_clusters"]
+            if not enough
             else (
                 "promote"
                 if result["vs_best"]["candidate"]["lower"] > 0
@@ -162,6 +302,32 @@ def evaluate(fleet, records, role, models, cfg, check):
     if role == "l2_holdout":
         result["evolved_vs_fixed"] = compare("evolved", "fixed")
     if role in {"sealed", "l2_holdout"}:
+        candidate, baseline = ("G6", "M0") if role == "sealed" else ("evolved", "fixed")
+        # Four predeclared contrasts, Bonferroni-adjusted two-sided paired
+        # bootstrap intervals. No skill result selects a checkpoint here.
+        result["skill_comparison"] = {
+            "candidate": candidate,
+            "baseline": baseline,
+            "family_alpha": 0.05,
+        }
+        result["skill_deltas"] = {
+            s: {
+                **compare(
+                    candidate,
+                    baseline,
+                    alpha=0.05 / len(SKILLS),
+                    skill=s,
+                    two_sided=True,
+                ),
+                "clusters": support[s],
+                "descriptive_only": support[s] < required,
+            }
+            for s in SKILLS
+            if support[s]
+        }
+        if not enough:
+            result["conclusion"] = "insufficient_evidence"
+            return result
         result["conclusion"] = (
             "improvement_confirmed"
             if (

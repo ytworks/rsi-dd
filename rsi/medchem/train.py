@@ -25,6 +25,15 @@ class Example:
     reasoning: str | None = None
     privileged: str | None = None
     sampled_ids: list[int] | None = None
+    feedback: str | None = None
+
+    @property
+    def supervision(self):
+        if self.privileged is not None and self.feedback is not None:
+            raise ValueError("ambiguous distillation context")
+        if self.feedback is not None:
+            return "revision"
+        return "reference" if self.privileged is not None else "sft"
 
     def key(self):
         return digest(
@@ -34,6 +43,7 @@ class Example:
                 self.reasoning,
                 self.privileged,
                 self.sampled_ids,
+                self.feedback,
             ]
         )
 
@@ -45,7 +55,13 @@ def encode(proc, ex, cfg, teacher=False):
     task = ex.task
     text = task.prompt
     if teacher:
-        text += "\nVerified reference for your private use: " + ex.privileged
+        if ex.supervision == "sft":
+            raise ValueError("missing distillation context")
+        text += (
+            ex.feedback
+            if ex.feedback is not None
+            else "\nVerified reference for your private use: " + ex.privileged
+        )
     pics = [Image.open(io.BytesIO(b)).convert("RGB") for b in images(task)]
     msg = [
         {
@@ -55,7 +71,12 @@ def encode(proc, ex, cfg, teacher=False):
         }
     ]
     prompt = proc.apply_chat_template(
-        msg, tokenize=False, add_generation_prompt=True, reasoning_effort=cfg["effort"]
+        msg,
+        tokenize=False,
+        add_generation_prompt=True,
+        reasoning_effort=cfg.get("plan_effort", "low")
+        if task.kind == "medchem_plan"
+        else cfg["effort"],
     )
     data = proc(text=prompt, images=pics, add_special_tokens=False, return_tensors="pt")
     n = data.input_ids.shape[1]
@@ -202,23 +223,46 @@ class Trainer:
             return key
         budget_check()
         model, info = self._load(start, seed)
-        distill = any(x.privileged is not None for x in examples)
+        modes = {x.supervision for x in examples}
+        if len(modes) != 1:
+            raise ValueError("a training run requires one supervision mode")
+        mode = modes.pop()
+        distill = mode != "sft"
         if distill:
             if start == "M0":
                 raise ValueError("OPSD requires the frozen SFT adapter")
             rt.add_frozen_teacher(model, self.adapter(start))
         cfg = self.cfg
-        # A validation pass bounds host memory, even for thousands of images.
+        # Reuse the validated CPU tensors on small trials. Cap retained bytes
+        # independent of the number of examples and never cache model activations.
         batches = []
+        cache = {}
+        cache_bytes = 0
+
+        def prepare(ex):
+            return (
+                encode(self.proc, ex, cfg),
+                encode(self.proc, ex, cfg, True) if distill else None,
+            )
+
         for ex in examples:
             budget_check()
             try:
-                length = len(encode(self.proc, ex, cfg)["labels"])
-                if ex.privileged is not None:
-                    encode(self.proc, ex, cfg, True)
-                batches.append((ex, length))
+                inputs = prepare(ex)
             except TooLong:
                 continue
+            batches.append((ex, len(inputs[0]["labels"])))
+            size = sum(
+                t.numel() * t.element_size()
+                for batch in inputs
+                if batch
+                for t in batch.values()
+            )
+            if cache_bytes + size <= cfg.get("preprocess_cache_mib", 192) * (1 << 20):
+                cache[id(ex)] = inputs
+                cache_bytes += size
+            del inputs
+        cached_count = len(cache)
         if not batches:
             raise ValueError(
                 "no complete training example fits the image-expanded sequence limit"
@@ -227,12 +271,10 @@ class Trainer:
         def step(mb):
             budget_check()
             ex = mb[0]
-            return loss(
-                model,
-                encode(self.proc, ex, cfg),
-                encode(self.proc, ex, cfg, True) if ex.privileged is not None else None,
-                top_k=cfg["top_k"],
-            )
+            student, teacher = cache.pop(id(ex), None) or prepare(ex)
+            total, count, extras = loss(model, student, teacher, top_k=cfg["top_k"])
+            # Each problem has equal objective weight regardless of generated trace length.
+            return total / count, count, extras
 
         with rt.resumable(path / "resume", every_s=120):
             stats = rt.run_loop(
@@ -241,7 +283,7 @@ class Trainer:
                 step,
                 lr=lr,
                 grad_accum=cfg["grad_accum"],
-                norm_fn=lambda mb: mb[1],
+                norm_fn=None,
                 log_every=10,
             )
         if not stats["steps"] or any(
@@ -282,6 +324,14 @@ class Trainer:
                 "metrics": stats,
                 "config": digest(cfg),
                 "loss": "opsd" if distill else "sft",
+                "supervision": mode,
+                "normalization": "per_example",
+                "cached_examples": cached_count,
+                "cached_tensor_bytes": cache_bytes,
+                "training_kinds": {
+                    kind: sum(ex.task.kind == kind for ex, _ in batches)
+                    for kind in sorted({ex.task.kind for ex, _ in batches})
+                },
             },
         )
         self.adapter(key)

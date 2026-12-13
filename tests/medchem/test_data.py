@@ -7,6 +7,7 @@ import hashlib
 import io
 import itertools
 import json
+import re
 import sqlite3
 from contextlib import closing
 from importlib import import_module
@@ -188,14 +189,122 @@ def test_generated_rank_groups_ties_and_accepts_permutations_within_each_tie():
     first, second, tied = spec["expected"]["order"]
     assert len(tied) == 2 and spec["values"][tied[0]] == spec["values"][tied[1]]
     assert score(spec, {"order": [first, second, tied[::-1]]}).passed
-    # The pairwise rubric ignores true ties when other pairs are informative.
-    assert score(spec, {"order": [first, second, *tied]}).passed
+    # Five strictly ordered pairs and one true tie. Splitting the tie is a
+    # wrong pair, even when every other pair is in the right order.
+    for split in (tied, tied[::-1]):
+        v = score(spec, {"order": [first, second, *split]})
+        assert not v.passed and v.credit == pytest.approx(5 / 6)
     for c in case["compounds"]:
         c["value"] = 1
     uniform = tasks.MedChemFamily().make(case, "ranking", 1, difficulty=1).verifier_spec
     assert uniform["expected"] == {"order": [uniform["labels"]]}
     assert score(uniform, uniform["expected"]).passed
     assert score(uniform, {"order": uniform["labels"]}).credit == 0
+
+
+@pytest.mark.parametrize(
+    "difficulty,variant", list(itertools.product(range(3), [0, 1]))
+)
+def test_ranking_anchor_changes_candidates_and_withholds_the_chosen_measurement(
+    difficulty, variant
+):
+    family = tasks.MedChemFamily()
+    case = example()
+    groups = set()
+    for row in case["compounds"]:
+        opts = {
+            "target_smiles": row["smiles"],
+            "difficulty": difficulty,
+            "variant": variant,
+        }
+        task = family.make(case, "ranking", 15, **opts)
+        assert task == family.make(case, "ranking", 15, **opts)
+        spec = task.verifier_spec
+        labels = spec["labels"]
+        groups.add(tuple(labels))
+        anchor = "ABCD"[spec["draw"].index(row["smiles"])]
+        assert len(labels) == 3 and anchor in labels
+        for label in "ABCD":
+            assert (f" {label} = " in task.prompt) == (
+                difficulty == 0 or label not in labels
+            )
+        assert score(spec, spec["expected"]).passed
+    assert len(groups) == 4
+
+
+def test_cross_check_uses_four_evidence_ids_and_aligns_structural_direction():
+    case = example()
+    for i, row in enumerate(case["compounds"]):
+        row["value"] = i
+    family = tasks.MedChemFamily()
+    # Every pair has a larger value on the member with more non-hydrogen
+    # atoms, including when the two signed comparisons have opposite signs.
+    orientations = set()
+    for seed in range(10):
+        task = family.make(case, "rationale", seed, variant=1, difficulty=2)
+        spec = task.verifier_spec
+        a = spec["expected"]
+        cross = a["cross_check"]
+        assert "cross_check" in task.prompt and cross["consistent"] is True
+        assert cross["change"] == cross["difference"]
+        ids = dict(re.findall(r"(E\d+) ([A-Z]) = ", task.prompt))
+        labels = [ids[x] for x in [*a["evidence"], *cross["evidence"]]]
+        first, second, third, fourth = labels
+        assert len(set(labels)) == 4
+        assert f"Compare {first} to {second}" in task.prompt
+        assert f"comparison of {third} minus {fourth}" in task.prompt
+        orientations.add(a["difference"] * cross["difference"] > 0)
+        assert score(spec, a).passed
+    assert orientations == {False, True}
+
+    def credit(**changes):
+        answer = dict(a, cross_check={**cross, **changes})
+        result = score(spec, answer)
+        assert not result.passed and result.component_scores["structure"] == 1
+        return result.component_scores["rationale"]
+
+    assert credit(evidence=a["evidence"]) == 0.5
+    assert credit(change=True) == credit(change=0) == 0.625
+    assert credit(difference=cross["difference"] + 1) == 0.625
+    assert credit(consistent=False) == credit(consistent=1) == 0.75
+    assert credit(extra=1) == 0.5
+    assert score(
+        spec, dict(a, cross_check=dict(cross, evidence=cross["evidence"][::-1]))
+    ).passed
+
+    # Reversing the second measurement contrast changes the conclusion.
+    # Which two pairs were selected must not depend on any measured value.
+    changed_rows = {spec["draw"]["ABCD".index(k)] for k in (third, fourth)}
+    for row in case["compounds"]:
+        if row["smiles"] in changed_rows:
+            row["value"] = -row["value"]
+    changed = family.make(case, "rationale", seed, variant=1, difficulty=2)
+    updated = changed.verifier_spec["expected"]["cross_check"]
+    assert (
+        updated["difference"] == -cross["difference"] and updated["consistent"] is False
+    )
+    assert updated["evidence"] == cross["evidence"]
+    assert score(changed.verifier_spec, changed.verifier_spec["expected"]).passed
+
+
+def test_rounding_cannot_reverse_a_small_measured_difference():
+    assert tasks.same_difference(1.00001, 1.0)
+    assert tasks.same_difference(0, 0)
+    for claimed in (0, 1e-10, False):
+        assert not tasks.same_difference(claimed, -1e-10)
+
+
+def test_cross_check_skips_uninformative_series():
+    case = example()
+    for n, row in enumerate(case["compounds"], start=5):
+        row["smiles"] = structures(n)[8 - n]  # Same counts for all four drawings.
+    spec = (
+        tasks.MedChemFamily()
+        .make(case, "rationale", 31, difficulty=2, variant=1)
+        .verifier_spec
+    )
+    assert "cross_check" not in spec["expected"]
+    assert score(spec, spec["expected"]).passed
 
 
 def test_images_are_bound_to_order_and_transport_contains_only_the_supplied_prompt_and_png():
@@ -226,6 +335,56 @@ def test_images_are_bound_to_order_and_transport_contains_only_the_supplied_prom
         tasks.messages(swapped)
     with pytest.raises(ValueError, match="invalid structure"):
         tasks.draw("invalid", 1)
+
+
+def test_train_only_drawing_diversity_keeps_questions_and_proposal_images_stable():
+    family = tasks.MedChemFamily()
+    case = example()
+    styles = set()
+    for seed in range(40):
+        draft = family.make(case, "rationale", seed)
+        styles.add(draft.verifier_spec["style"])
+        final = family.make(
+            case,
+            "rationale",
+            seed,
+            difficulty=2,
+            variant=1,
+            target_smiles=draft.verifier_spec["draw"][2],
+        )
+        assert final.image_refs == draft.image_refs
+        for role in ("train_dev", "meta_dev", "steer", "gate"):
+            control = family.make(case, "rationale", seed, role=role)
+            assert control.verifier_spec["style"] in (0, 1, 2)
+            # The rendering RNG must not shift target selection or evidence.
+            assert draft.prompt == control.prompt
+            assert dict(draft.verifier_spec, style=None) == dict(
+                control.verifier_spec, style=None
+            )
+        for role in ("sealed", "l2_holdout"):
+            assert (
+                family.make(case, "rationale", seed, role=role).verifier_spec["style"]
+                == 3
+            )
+    assert styles == {0, 1, 2, 4, 5, 6, 7}
+
+
+@pytest.mark.parametrize("smiles", ["F[C@H](Cl)[13CH3]", "C" * 38 + "C1CCCCC1"])
+def test_augmented_drawings_are_repeatable_with_clear_borders(smiles):
+    variants = [tasks.draw(smiles, style) for style in range(8)]
+    assert len(set(variants)) == 8
+    tasks.draw.cache_clear()
+    for style in range(4, 8):
+        raw = tasks.draw(smiles, style)
+        assert raw == variants[style]
+        with Image.open(io.BytesIO(raw)) as image:
+            assert image.size == (400, 320) and not image.info
+            w, h = image.size
+            border = itertools.chain(
+                itertools.product(range(w), (0, h - 1)),
+                itertools.product((0, w - 1), range(h)),
+            )
+            assert all(image.getpixel(xy) == (255, 255, 255) for xy in border)
 
 
 def test_case_filters_and_conflicting_identifiers():
