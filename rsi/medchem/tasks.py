@@ -1,0 +1,398 @@
+"""Data-grounded problem constructor and immutable deterministic rubric."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import math
+import random
+from functools import lru_cache
+from itertools import combinations
+from statistics import mean
+
+from PIL import Image
+from rdkit import Chem, rdBase
+from rdkit.Chem.Draw import rdMolDraw2D
+
+from rsi.store.schemas import Task, Verdict
+
+from .common import SKILLS, VERSION, digest, dumps
+from .data import LOGS
+
+
+@lru_cache(maxsize=2048)
+def draw(smiles: str, style: int) -> bytes:
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        raise ValueError("invalid structure")
+    drawer = rdMolDraw2D.MolDraw2DCairo(400, 320)
+    options = drawer.drawOptions()
+    options.includeMetadata = False
+    options.rotate = (0, 30, 90, -30)[style % 4]
+    if style % 2:
+        options.useBWAtomPalette()
+    drawer.DrawMolecule(molecule)
+    drawer.FinishDrawing()
+    buf = io.BytesIO()
+    with Image.open(io.BytesIO(drawer.GetDrawingText())) as im:
+        Image.frombytes("RGB", im.size, im.convert("RGB").tobytes()).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def images(task):
+    # Resolve only role-local compound records. No paths or URIs supplied by a model.
+    spec = task.verifier_spec
+    result = [draw(s, spec["style"]) for s in spec["draw"]]
+    if tuple(hashlib.sha256(x).hexdigest() for x in result) != task.image_refs:
+        raise ValueError("image content/order mismatch")
+    return result
+
+
+def messages(task, extra=""):
+    parts = [{"type": "text", "text": task.prompt + extra}]
+    for img in images(task):
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,"
+                    + base64.b64encode(img).decode("ascii")
+                },
+            }
+        )
+    return [{"role": "user", "content": parts}]
+
+
+def split_drawing(smiles):
+    """Two labelled partial drawings from an existing record, with a checked round-trip."""
+    mol = Chem.MolFromSmiles(smiles)
+    best = None
+    for bond in mol.GetBonds():
+        if bond.IsInRing() or bond.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        if bond.GetBondDir() != Chem.BondDir.NONE:
+            continue
+        parts = Chem.FragmentOnBonds(mol, [bond.GetIdx()], dummyLabels=[(1, 1)])
+        sizes = [len(idx) - 1 for idx in Chem.GetMolFrags(parts)]
+        if len(sizes) != 2 or min(sizes) < 2 or (best and min(sizes) <= best[0]):
+            continue
+        try:
+            encoded = Chem.MolToSmiles(parts, isomericSmiles=True)
+            params = Chem.MolzipParams()
+            params.label = Chem.MolzipLabel.Isotope
+            rebuilt = Chem.molzip(Chem.MolFromSmiles(encoded), params)
+            if Chem.MolToSmiles(rebuilt, isomericSmiles=True) == Chem.MolToSmiles(
+                mol, isomericSmiles=True
+            ):
+                best = (min(sizes), encoded.split("."))
+        except (ValueError, RuntimeError):
+            continue
+    return best[1] if best else [smiles]
+
+
+def feature_counts(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    nums = [atom.GetAtomicNum() for atom in mol.GetAtoms()]
+    return {
+        "heavy_atoms": mol.GetNumHeavyAtoms(),
+        "nitrogens": nums.count(7),
+        "oxygens": nums.count(8),
+        "halogens": sum(n in (9, 17, 35, 53) for n in nums),
+    }
+
+
+class MedChemFamily:
+    name = "medchem"
+    kinds = ("medchem",)
+    scorer = "medchem"
+
+    def make(
+        self,
+        case,
+        skill,
+        seed,
+        *,
+        role="train",
+        gen=0,
+        parent="M0",
+        difficulty=1,
+        variant=0,
+        target_smiles=None,
+    ):
+        if skill not in SKILLS:
+            raise ValueError("unknown skill")
+        rng = random.Random(seed)
+        compounds = list(case["compounds"])
+        rng.shuffle(compounds)
+        compounds = compounds[: min(len(compounds), 4 + difficulty)]
+        endpoint, unit = case["endpoint"], case["unit"]
+        if target_smiles and not any(c["smiles"] == target_smiles for c in compounds):
+            match = next(
+                (v for v in case["compounds"] if v["smiles"] == target_smiles), None
+            )
+            if not match:
+                raise ValueError("unavailable target")
+            compounds[-1] = match
+        labels = list("ABCDEFGH"[: len(compounds)])
+        rows = dict(zip(labels, compounds))
+        values = {k: v["value"] for k, v in rows.items()}
+        style = 3 if role in ("sealed", "l2_holdout") else rng.randrange(3)
+        target = next(
+            (k for k in labels if rows[k]["smiles"] == target_smiles),
+            rng.choice(labels),
+        )
+        # Each task has a primary component. Hard examples also ask for a structure.
+        required = [skill]
+        if difficulty >= 2 and skill != "structure":
+            required.append("structure")
+        shown = labels if skill != "structure" else [target]
+        drawings = [rows[k]["smiles"] for k in shown]
+        if skill == "structure" and variant % 2:
+            drawings = split_drawing(drawings[0])
+        refs = tuple(hashlib.sha256(draw(s, style)).hexdigest() for s in drawings)
+        text = [
+            f"Images in order: {', '.join(shown)}. Return only one JSON object with the requested keys."
+        ]
+        if len(drawings) > len(shown):
+            text[0] = (
+                f"Both panels belong to compound {target}. Replace the two matching starred "
+                "attachment marks with one single bond between their neighbours. "
+                "Return only one JSON object with the requested keys."
+            )
+        expected = {}
+        if "structure" in required:
+            text.append(
+                f'Give "smiles" for {target}, preserving specified stereochemistry and isotopes.'
+            )
+            expected["smiles"] = rows[target]["smiles"]
+        hidden = []
+        if skill == "prediction":
+            hidden = [target]
+        if skill == "ranking" and difficulty >= 1:
+            hidden = labels[-min(3, len(labels) - 1) :]
+        measurements = [k for k in labels if k not in hidden]
+        if skill != "structure":
+            evidence = {
+                k: f"E{i + 1}"
+                for i, k in enumerate(rng.sample(measurements, len(measurements)))
+            }
+            text.append(
+                f"Same assay. Recorded {endpoint} ({unit}): "
+                + "; ".join(f"{evidence[k]} {k} = {values[k]}" for k in measurements)
+                + "."
+            )
+        if skill == "rationale":
+            # The claim must identify the supporting rows and the direction, with
+            # the correct magnitude. A detached quotation cannot earn full credit.
+            a, b = target, rng.choice([x for x in labels if x != target])
+            delta = values[a] - values[b]
+            text.append(
+                f'Compare {a} to {b}. Supply "direction" (higher/lower/equal), '
+                f'"difference" ({a} minus {b} in the stated unit), "unit", and '
+                '"evidence" (the two supporting evidence IDs).'
+            )
+            expected.update(
+                direction="higher" if delta > 0 else "lower" if delta < 0 else "equal",
+                difference=delta,
+                unit=unit,
+                evidence=[evidence[a], evidence[b]],
+            )
+            if variant % 2 or difficulty >= 2:
+                left, right = (feature_counts(rows[t]["smiles"]) for t in (a, b))
+                text.append(
+                    f'Ground the comparison in the two drawings. Give "structural_delta" as '
+                    f"an object of signed integer count differences ({a} minus {b}) with keys "
+                    "heavy_atoms, nitrogens, oxygens and halogens (F, Cl, Br, I)."
+                )
+                expected["structural_delta"] = {k: left[k] - right[k] for k in left}
+        elif skill == "ranking":
+            candidates = hidden or labels
+            if hidden:
+                text.append(
+                    "Infer the withheld measurements from the earlier observations and drawings."
+                )
+            text.append("Candidates: " + ", ".join(candidates) + ".")
+            if variant % 2:
+                threshold = values[rng.choice(measurements)]
+                constraint = ""
+                allowed = candidates
+                if difficulty >= 1:
+                    sizes = {
+                        k: feature_counts(rows[k]["smiles"])["heavy_atoms"]
+                        for k in candidates
+                    }
+                    cutoff = sorted(sizes.values())[len(sizes) // 2]
+                    constraint = f" and with at most {cutoff} non-hydrogen atoms"
+                    allowed = [k for k in candidates if sizes[k] <= cutoff]
+                text.append(
+                    f'Give "selected", all candidate IDs at or above {threshold} {unit}{constraint}, as an array.'
+                )
+                expected["selected"] = [k for k in allowed if values[k] >= threshold]
+            else:
+                text.append(
+                    'Give "order", all candidate IDs highest first. Group ties in a nested array.'
+                )
+                expected["order"] = []
+                for value in sorted({values[k] for k in candidates}, reverse=True):
+                    group = [k for k in candidates if values[k] == value]
+                    expected["order"].append(group if len(group) > 1 else group[0])
+        elif skill == "prediction":
+            if variant % 2:
+                threshold = values[rng.choice(measurements)]
+                text.append(
+                    f'Predict whether {target} is at or above {threshold} {unit}, as boolean "above".'
+                )
+                expected["above"] = values[target] >= threshold
+            else:
+                text.append(
+                    f'Predict the missing {endpoint} of {target} as numerical "value" and string "unit".'
+                )
+                expected.update(value=values[target], unit=unit)
+        if role in ("sealed", "l2_holdout"):
+            text.insert(
+                0,
+                "Interpret this retrospective series using only the supplied observations.",
+            )
+        spec = {
+            "draw": drawings,
+            "style": style,
+            "expected": expected,
+            "skills": required,
+            "values": values,
+            "log": endpoint in LOGS,
+            "labels": hidden or labels,
+        }
+        prompt = "\n".join(text)
+        return Task(
+            task_id=digest([VERSION, case["group"], prompt, refs, seed]),
+            group_id=case["group"],
+            domain="medchem",
+            kind=self.name,
+            prompt=prompt,
+            verifier_spec=spec,
+            gen=gen,
+            seed=seed,
+            proposer_ckpt=parent,
+            image_refs=refs,
+            est_difficulty=float(difficulty),
+        )
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def number(v):
+    return type(v) in (float, int) and math.isfinite(v)
+
+
+def canonical(value):
+    if (
+        not isinstance(value, str)
+        or len(value) > 1024
+        or any(c.isspace() for c in value)
+        or "|" in value
+    ):
+        return None
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(value)
+    return Chem.MolToSmiles(mol, isomericSmiles=True) if mol else None
+
+
+def rank_score(answer, spec):
+    valid = set(spec["labels"])
+    if "selected" in spec["expected"]:
+        xs = answer["selected"]
+        if type(xs) is not list or len(set(xs)) != len(xs) or set(xs) - valid:
+            return 0.0
+        ref = set(spec["expected"]["selected"])
+        return len(ref & set(xs)) / len(ref | set(xs)) if ref or xs else 1.0
+    order = answer["order"]
+    if type(order) is not list:
+        return 0.0
+    flat = [
+        (k, i)
+        for i, group in enumerate(order)
+        for k in (group if type(group) is list else [group])
+    ]
+    ranks = dict(flat)
+    if len(flat) != len(valid) or set(ranks) != valid or [] in order:
+        return 0.0
+    v = spec["values"]
+    scores = [
+        0.5 if ranks[x] == ranks[y] else float((v[x] > v[y]) == (ranks[x] < ranks[y]))
+        for x, y in combinations(sorted(valid), 2)
+        if v[x] != v[y]
+    ]
+    return mean(scores) if scores else float(len(set(ranks.values())) == 1)
+
+
+def component(skill, a, spec):
+    ref = spec["expected"]
+    if skill == "structure":
+        return float(canonical(a["smiles"]) == canonical(ref["smiles"]))
+    if skill == "ranking":
+        return rank_score(a, spec)
+    if skill == "rationale":
+        if type(a["evidence"]) is not list or sorted(a["evidence"]) != sorted(
+            ref["evidence"]
+        ):
+            return 0.0
+        ok = a["direction"] == ref["direction"] and a["unit"] == ref["unit"]
+        exact = number(a["difference"]) and math.isclose(
+            a["difference"], ref["difference"], abs_tol=1e-8, rel_tol=1e-4
+        )
+        if "structural_delta" in ref:
+            delta = a["structural_delta"]
+            grounded = (
+                type(delta) is dict
+                and delta == ref["structural_delta"]
+                and all(type(x) is int for x in delta.values())
+            )
+            return float(ok) * (0.5 * grounded + 0.5 * exact)
+        return float(ok) * (0.5 + 0.5 * exact)
+    if "above" in ref:
+        return float(a["above"] is ref["above"])
+    p, t = a["value"], ref["value"]
+    if not number(p) or a["unit"] != ref["unit"]:
+        return 0.0
+    if spec["log"]:
+        return 10.0 ** (-abs(p - t))
+    return min(p, t) / max(p, t) if p > 0 else 0.0
+
+
+class MedChemScorer:
+    id, version = "medchem", VERSION
+
+    def score(self, verifier_spec, answer, *, attempt_id="", tool_calls=()):
+        spec = verifier_spec
+        flags = []
+        scores = {s: 0.0 for s in spec["skills"]}
+        try:
+            a = json.loads(answer, object_pairs_hook=unique)
+            if (
+                tool_calls
+                or type(a) is not dict
+                or set(a) != set(spec["expected"])
+                or not dumps(a)
+            ):
+                raise ValueError("invalid answer contract")
+            scores = {s: component(s, a, spec) for s in scores}
+        except (TypeError, KeyError, ValueError, OverflowError, RecursionError):
+            flags.append("parse_error")
+        flags.extend(s for s in scores if scores[s] < 1)
+        return Verdict(
+            attempt_id=attempt_id,
+            passed=not flags,
+            verifier_id=self.id,
+            verifier_version=VERSION,
+            evidence_hash=digest(spec),
+            flags=tuple(flags),
+            credit=mean(scores.values()),
+            component_scores=scores,
+        )

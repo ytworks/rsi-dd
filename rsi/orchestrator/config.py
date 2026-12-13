@@ -648,7 +648,9 @@ def load_config(path: str | os.PathLike[str], data_root_override: str | None = N
     if cfg.domain is not None:  # an unknown scorer / family / tool or an inconsistent profile stops here
         from rsi.domain.profile import check_profile
 
-        problems = check_profile(cfg.domain_profile())
+        profile = cfg.domain_profile()
+        imported = cfg.eval.isolation.enabled and cfg.domain_pin()["data_version"] is not None
+        problems = check_profile(profile, source_files=not imported)
         if problems:
             raise ConfigError(f"{p}: domain {cfg.domain!r} cannot be used:\n" + "\n".join(f"  {x}" for x in problems))
     if cfg.track_b is not None:  # checked now, not at the first stage that asks for the Track B settings

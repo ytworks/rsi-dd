@@ -16,7 +16,7 @@ owner's instruction 1/2, step 2).
    common role, the most protected role any of them allows wins and the items whose source does not
    allow it are dropped (counted in the manifest);
 3. scans every training-side item for protected content - the whole text of an item of the
-   evaluation package, its answer and each hidden verifier field as a whole (evidence, tool history,
+   evaluation package, its answer and whole and nested hidden verifier fields (evidence, tool history,
    expected state; at least ``MIN_PROTECTED_CHARS`` normalised characters) and every canary - and
    drops the items that carry any (counted), so the training side holds none of it by construction;
 4. writes the TRAINING SIDE, ``<data_root>/domains/<id>/<data_version>/``: ``train.jsonl``,
@@ -24,7 +24,8 @@ owner's instruction 1/2, step 2).
    ``shared.jsonl`` (tool specs), ``exclusion.idx`` / ``exclusion.json`` (every item that is not
    ``train`` as the keyed hashes of ``dedup.PublicIndex``, the canaries as a keyed
    ``dedup.CanarySet``; never text; the key is ``near_filter.key`` next to them),
-   ``assignment.json`` (hashed item key -> role) and ``manifest.json`` (per-file sha256, source
+   ``assignment.json`` (hashed item key -> role), ``protected.json`` (cross-version fingerprints)
+   and ``manifest.json`` (per-file sha256, source
    versions, licences and purposes, per role its purpose and sources, counts per role / skill /
    kind / source, what was dropped, ``data_version``);
 5. hands the EVALUATION PACKAGE - the full items of ``gate`` and ``sealed`` (and ``steer`` under
@@ -56,7 +57,7 @@ import tarfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, Protocol
 
@@ -81,7 +82,7 @@ __all__ = ["DataVersionChanged", "DomainManifest", "EvalSink", "ExclusionIndex",
            "run_pin", "summary", "write_tar"]
 
 SPLIT_SALT = "rsi-domain-split-v1"  # changing it reshuffles every split: never change it
-IMPORT_FORMAT = 1
+IMPORT_FORMAT = 2
 DOMAINS_DIR = "domains"  # <data_root>/domains/<id>/<data_version>/: the training side
 LOCAL_EVAL_DIR = "domain_eval"  # <data_root>/domain_eval/<id>/<data_version>/: evaluation package without a box
 CURRENT = "CURRENT"
@@ -90,8 +91,8 @@ PACKAGE_META = "domain.json"
 SHARED = "shared"  # tool specs: no answers, read by both sides
 MIN_PROTECTED_CHARS = 16  # shorter answers ("はい", "2026-11-01") are too common to scan the training side for
 HIDDEN = ("answer", "evidence", "tool_history", "expected_state", "verifier")  # benchmark fields never shown
-_TIERS = (("sealed", "gate"), ("steer",), ("meta_dev", "train_dev"), ("train",))  # most protected first
-_ORDER = ("sealed", "gate", "steer", "meta_dev", "train_dev", "train")
+_TIERS = (("sealed", "gate", "holdout"), ("steer",), ("meta_dev", "train_dev"), ("train",))
+_ORDER = tuple(role for tier in _TIERS for role in tier)
 _HEX = re.compile(r"[0-9a-f]{16}\Z")
 _UNKEYED = ("exclusion.idx", "exclusion.json")  # sealed with a random key: verified, not part of data_version
 
@@ -256,7 +257,8 @@ def _item(profile: DomainProfile, src: SourceSpec, rec: dict, where: str, skills
     if unknown := sorted(set(tags) - skills):
         raise DomainError(f"{at}: unknown skill(s) {unknown}")
     meta = {k: v for k, v in rec.items()
-            if k not in ("id", "skills", "text", "rows", "template", "spec", "prompt", "question", *HIDDEN)}
+            if k not in ("id", "skills", "text", "rows", "template", "spec", "prompt", "question",
+                         "_component", *HIDDEN)}
     for k in ("version", "revision"):
         if rec.get(k) not in (None, ""):
             meta["version"] = str(rec[k])
@@ -297,7 +299,10 @@ def _item(profile: DomainProfile, src: SourceSpec, rec: dict, where: str, skills
         verifier = {k: rec[k] for k in HIDDEN if k != "answer" and k in rec}
         if verifier:
             meta["verifier"] = verifier
-        hidden = [_whole(answer), *(_whole(v) for v in verifier.values())]
+        # An assistant may quote the answer or the evidence text without the
+        # surrounding record, including its source/version and other fields.
+        hidden = [_whole(answer), *(_whole(v) for v in verifier.values()),
+                  *_hidden_values(answer), *_hidden_values(verifier)]
         dedup_text = text + ("\n" + _dumps(rec["input"]) if "input" in rec else "")
     groups = [(g, _dumps(rec[g])) for g in src.group_by if rec.get(g) not in (None, "")]
     date = None
@@ -311,6 +316,18 @@ def _item(profile: DomainProfile, src: SourceSpec, rec: dict, where: str, skills
     mat = Material(id=f"{src.id}/{rid}", source_id=src.id, source_version=src.version, kind=src.kind,
                    skill_ids=tuple(tags), text=text, rows=rows, template=template, meta=meta, answer=answer)
     return _Item(mat.id, src, mat, groups, date, dedup_text, hidden)
+
+
+def _hidden_values(value: Any) -> Iterator[str]:
+    """Only the string values, never JSON field names shared across examples."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _hidden_values(v)
+    elif isinstance(value, list | tuple):
+        for v in value:
+            yield from _hidden_values(v)
 
 
 # --- grouping and roles --------------------------------------------------------------------------------
@@ -408,6 +425,12 @@ def _assign(profile: DomainProfile, items: list[_Item]) -> _Split:
     dropped: Counter = Counter()
     for group in members.values():
         anchor = min([f"0{k}={v}" for it in group for k, v in it.groups] + [f"1{it.key}" for it in group])
+        # Keep this identity through import, evidence sizing and paired resampling.
+        # The prefix names one representative, never each mirror separately.
+        first_source = next((it.source.id for it in group if it.source.kind == "benchmark"), group[0].source.id)
+        component = f"{first_source}:{_sha(anchor)[:24]}"
+        for it in group:
+            it.material = replace(it.material, meta={**it.material.meta, "_component": component})
         u = _unit(profile.id, anchor)
         late = cutoff is not None and any(it.date is not None and it.date > cutoff for it in group)
         limit = set(EVAL_ROLES) if late else set(ROLES)
@@ -417,8 +440,15 @@ def _assign(profile: DomainProfile, items: list[_Item]) -> _Split:
             for tier in _TIERS:
                 if (role := _pick(union & set(tier), fr, u)) is not None:
                     break
+        seen_questions = set()
         for it in group:
             if role is not None and role in allowed[it.key]:
+                if it.source.kind == "benchmark":
+                    identity = (dedup.normalize(it.dedup_text), tuple(it.hidden))
+                    if identity in seen_questions:
+                        dropped["mirrored_question"] += 1
+                        continue
+                    seen_questions.add(identity)
                 role_of[it.key] = role
             else:
                 dropped["role_conflict" if role is not None else "no_role"] += 1
@@ -481,11 +511,12 @@ class ExclusionIndex:
 
     index: dedup.PublicIndex
     canaries: dedup.CanarySet
+    hidden: dedup.CanarySet = field(default_factory=dedup.CanarySet)
 
     def is_near(self, text: str, *, threshold: float = dedup.THRESHOLD,
                 min_item_hits: int = dedup.MIN_ITEM_HITS) -> bool:
-        return self.canaries.found_in(text) or self.index.is_near(text, threshold=threshold,
-                                                                  min_item_hits=min_item_hits)
+        return (self.canaries.found_in(text) or self.hidden.found_in(dedup.normalize(text))
+                or self.index.is_near(text, threshold=threshold, min_item_hits=min_item_hits))
 
     def blocks(self, text: str) -> bool:
         return self.is_near(text)
@@ -497,11 +528,18 @@ def _write_exclusion(directory: Path, items: Sequence[_Item], role_of: Mapping[s
             if role_of.get(it.key) not in (None, "train", SHARED) and it.dedup_text]
     dedup.PublicIndex.build(docs).save(directory / "exclusion.idx")
     canaries = dedup.CanarySet(dedup.filter_key(directory))
+    hidden = dedup.CanarySet(dedup.filter_key(directory))
+    for it in items:
+        if role_of.get(it.key) not in (None, "train", SHARED):
+            for val in it.hidden:
+                norm = dedup.normalize(val)
+                if len(norm) >= MIN_PROTECTED_CHARS:
+                    hidden.add(norm)
     for s in profile.sources:
         if s.canary:
             canaries.add(s.canary)
-    (directory / "exclusion.json").write_text(_dumps({"canaries": canaries.entries(), "documents": len(docs)}) + "\n",
-                                              encoding="utf-8")
+    meta = {"canaries": canaries.entries(), "hidden": hidden.entries(), "documents": len(docs)}
+    (directory / "exclusion.json").write_text(_dumps(meta) + "\n", encoding="utf-8")
     return len(docs)
 
 
@@ -515,7 +553,12 @@ def exclusion_index(manifest: DomainManifest) -> ExclusionIndex:
     canaries = dedup.CanarySet(key)
     for entry in meta["canaries"]:
         canaries.add_entry(entry)
-    return ExclusionIndex(dedup.PublicIndex.load(manifest.dir / "exclusion.idx", key=key), canaries)
+    if "hidden" not in meta:
+        raise DomainError("this index predates hidden-answer filtering; re-import the domain")
+    hidden = dedup.CanarySet(key)
+    for entry in meta["hidden"]:
+        hidden.add_entry(entry)
+    return ExclusionIndex(dedup.PublicIndex.load(manifest.dir / "exclusion.idx", key=key), canaries, hidden)
 
 
 # --- sinks for the evaluation package ----------------------------------------------------------------
@@ -730,7 +773,7 @@ def gate_evidence(profile: DomainProfile, items: Sequence[_Item], role_of: Mappi
     gate = [it for it in items if role_of.get(it.key) == "gate" and it.source.kind == "benchmark"]
 
     def group(it: _Item) -> str:
-        return f"{it.source.id}:{'|'.join(v for _, v in it.groups) or it.key}"
+        return it.material.meta["_component"]
 
     per: dict[str, dict[str, set]] = {sk.id: {"items": set(), "groups": set()} for sk in profile.skills}
     for it in gate:
@@ -780,13 +823,54 @@ def _read_items(profile: DomainProfile) -> list[_Item]:
     return items
 
 
+def _fingerprints(it: _Item) -> set[str]:
+    """Cross-version identities independent of role, record numbering and source name."""
+    ids = {"item:" + _sha(it.key)[:16]}
+    ids.update("group:" + _sha(_dumps(g)) for g in it.groups)
+    for text in (it.dedup_text, it.material.text if it.source.kind == "document" else ""):
+        if text and (norm := dedup.normalize(text)):
+            ids.add("text:" + _sha(norm))
+    return ids
+
+
+def _check_history(profile: DomainProfile, data_root: str | os.PathLike[str], side: Sequence[_Item]) -> None:
+    top = _domain_dir(data_root, profile.id)
+    protected, indexed, legacy = set(), set(), []
+    # Never trust just CURRENT. An omitted record may reappear after several versions.
+    for d in sorted(top.iterdir()) if top.is_dir() else ():
+        if not _HEX.fullmatch(d.name):
+            continue
+        old = load_manifest(profile.id, data_root, d.name)
+        if "protected.json" in old.data["files"]:
+            protected.update(json.loads(_verified(old, "protected.json")))
+            indexed.add(_sha(_dumps([old.data["profile"], old.data["sources"]])))
+        else:
+            legacy.append(old)
+            roles = old.data["eval_package"]["roles"]
+            protected.update("item:" + k for k, role in json.loads(_verified(old, "assignment.json")).items()
+                             if role in roles)
+    for old in legacy:
+        # V1 knew only record IDs. Reimport the original files before editing them.
+        if _sha(_dumps([old.data["profile"], old.data["sources"]])) in indexed:
+            continue
+        if old.data["profile"] != profile.identity() or any(
+            prev["files"] != _source_files(profile, profile.source(prev["id"])) for prev in old.data["sources"]
+        ):
+            raise DomainError(f"{old.dir}: legacy protection index. Re-import its original sources before updating")
+    moved = sum(not protected.isdisjoint(_fingerprints(it)) for it in side)
+    if moved:
+        raise DomainError(f"domain {profile.id!r}: this import would move {moved} item(s) of a historical evaluation "
+                          "package into training-side roles. Check record, text and source group identities "
+                          "or pass --force to override knowingly")
+
+
 def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, eval_sink: EvalSink | None = None,
                   force: bool = False) -> DomainManifest:
     """Import the data of ``profile`` (see the module docstring). Returns the new manifest.
 
     ``eval_sink`` receives the evaluation package (default ``LocalEvalSink(data_root)``; a
     ``TarEvalSink`` hands it to the eval box). Refuses, unless ``force``, an import that would move an
-    item of the current version's evaluation package into a training-side role (an evaluation item
+    item of any previous version's evaluation package into a training-side role (an evaluation item
     must never become training material). Importing unchanged data again gives the same
     ``data_version`` and leaves the training side as it is.
     """
@@ -801,6 +885,13 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
     side_roles = tuple(r for r in TRAIN_SIDE_ROLES if r not in box_roles)
     box = [it for it in items if role_of.get(it.key) in box_roles]
     side = [it for it in items if role_of.get(it.key) in side_roles]
+    for it in side:
+        if role_of[it.key] == "steer" and it.source.canary:
+            # A standalone metadata tag on a public steer row is not part of
+            # the problem. A canary in any actual text or answer still blocks it.
+            meta = {k: v for k, v in it.material.meta.items()
+                    if not (k in ("canary", "canary_note") and v == it.source.canary)}
+            it.material = replace(it.material, meta=meta)
     for key in sorted(_carriers(side, _protected(box, profile))):
         del role_of[key]
         split.dropped["carries_protected_content"] += 1
@@ -817,18 +908,10 @@ def import_domain(profile: DomainProfile, data_root: str | os.PathLike[str], *, 
                                        if role_of.get(it.key) == role) for role in box_roles}
     package[f"{SHARED}.jsonl"] = files[f"{SHARED}.jsonl"]
 
-    current = current_data_version(profile.id, data_root)
-    if current is not None and not force:
-        try:
-            old = json.loads(_verified(load_manifest(profile.id, data_root, current), "assignment.json"))
-        except DomainError:
-            old = {}
-        moved = [k for k, r in assignment.items() if r in side_roles and old.get(k) in box_roles]
-        if moved:
-            raise DomainError(f"domain {profile.id!r}: this import would move {len(moved)} item(s) of the current "
-                              f"evaluation package ({', '.join(box_roles)}) into training-side roles (their groups, "
-                              "dates or sources changed). An evaluation item must never become training material: "
-                              "fix the data, or pass --force to accept it knowingly")
+    if not force:
+        _check_history(profile, data_root, side)
+    protected = sorted({fp for it in box for fp in _fingerprints(it)})
+    files["protected.json"] = (_dumps(protected) + "\n").encode()
 
     sources = [{"id": s.id, "kind": s.kind, "version": s.version, "license": s.license, "trainable": s.trainable,
                 "roles": list(s.roles), "purpose": s.purpose, "files": _source_files(profile, s)}
@@ -915,6 +998,8 @@ def require_data(profile: DomainProfile, data_root: str | os.PathLike[str]) -> D
     """The current imported version, checked to belong to this profile and to be unchanged on disk;
     raises ``DomainError`` when a run could not use it."""
     manifest = load_manifest(profile, data_root)
+    if manifest.data.get("format") != IMPORT_FORMAT:
+        raise DomainError("re-import the original domain data to upgrade its protection index")
     if manifest.profile_hash != profile.profile_hash:
         raise DomainError(f"the imported data of domain {profile.id!r} ({manifest.data_version}) belongs to another "
                           f"version of the profile; run `rsi domain import {profile.id}`")

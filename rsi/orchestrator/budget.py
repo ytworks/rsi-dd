@@ -121,8 +121,10 @@ class BudgetLedger:
                 continue
         return out
 
-    def total(self) -> Usage:
-        return sum((Usage(e["gpu_s"], e["tokens"]) for e in self.entries()), Usage())
+    def total(self, *, physical: bool = False) -> Usage:
+        """Logical cost includes a sibling's shared stages. Only new work draws down a reservation."""
+        return sum((Usage(e["gpu_s"], e["tokens"]) for e in self.entries()
+                    if not physical or not e.get("shared_from")), Usage())
 
     def by_state(self) -> dict[str, Usage]:
         out: dict[str, Usage] = {}
@@ -234,10 +236,11 @@ class GenerationBudget:
         keys: set[str] = set()
         legacy = False
         for e in entries:
-            use = Usage(e["gpu_s"], e["tokens"])
-            spent = spent + use
-            if e["state"] == state and e["input_hash"] == input_hash:
-                mine = mine + use
+            if not e.get("shared_from"):
+                use = Usage(e["gpu_s"], e["tokens"])
+                spent = spent + use
+                if e["state"] == state and e["input_hash"] == input_hash:
+                    mine = mine + use
             if "key" in e:
                 keys.add(e["key"])
             legacy = legacy or "v" not in e
@@ -309,13 +312,34 @@ def _write_atomic(path: Path, obj: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def recover_jobs(budget: Any, work_dir: Path) -> list[dict]:
+def recover_jobs(budget: Any, work_dir: Path, *, completed: Mapping[str, Any] | None = None) -> list[dict]:
     """Settle the GPU jobs of this execution that a killed process left unsettled (their journals),
     with the elapsed time their last heartbeat recorded. A job that was settled already (the
     process stopped between settling and removing its journal) is not entered again: settlement
     is keyed by the execution id. Returns the journals found. May raise `BudgetExceeded` once
     they are entered."""
     d = Path(work_dir) / JOURNAL_DIR
+    # A completed call record is a more recent reading of the same job than the
+    # heartbeat. Settle once under its original key, even if the inputs have changed.
+    if completed and completed.get("exec_id"):
+        key = completed["exec_id"]
+        path = d / f"{key.replace(':', '_')}.json"
+        if path.parent != d:
+            raise ValueError("invalid execution id in training record")
+        cost = float(completed["gpu_s"])
+        if path.is_file():
+            with contextlib.suppress(ValueError, OSError):
+                beat = json.loads(path.read_text(encoding="utf-8"))
+                cost = max(cost, float(beat.get("wall_s") or 0) * int(beat.get("gpus") or 1))
+        if not getattr(budget, "settled", lambda _: False)(key):
+            try:
+                settle_on(budget, key, gpu_s=cost, detail={
+                    "kind": completed["kind"], "gpu_job": True, "exec_id": key, "outcome": "ok",
+                    "recovered": True, **completed.get("detail", {})})
+            finally:
+                path.unlink(missing_ok=True)
+        else:
+            path.unlink(missing_ok=True)
     found = []
     for p in sorted(d.glob("*.json")) if d.is_dir() else ():
         try:
@@ -324,7 +348,7 @@ def recover_jobs(budget: Any, work_dir: Path) -> list[dict]:
             continue
         found.append(j)
         gpu_s = float(j.get("wall_s") or 0.0) * int(j.get("gpus") or 1)
-        detail = {"kind": j.get("kind"), "exec_id": j.get("exec_id"), "outcome": "interrupted",
+        detail = {"kind": j.get("kind"), "gpu_job": True, "exec_id": j.get("exec_id"), "outcome": "interrupted",
                   "wall_s": round(float(j.get("wall_s") or 0.0), 3), "gpus": int(j.get("gpus") or 1),
                   "reserved_gpu_s": gpu_s, "pid": j.get("pid"), "started": j.get("started"),
                   "note": "the process was killed; elapsed time up to its last heartbeat"}
@@ -415,7 +439,7 @@ class MeteredRun:
                 self.budget.check(gpu_s=gpu_s)
             except BudgetExceeded:
                 self.outcome = "overrun"
-        detail: dict[str, Any] = {"kind": self.kind, "exec_id": self.exec_id, "outcome": self.outcome,
+        detail: dict[str, Any] = {"kind": self.kind, "gpu_job": True, "exec_id": self.exec_id, "outcome": self.outcome,
                                   "wall_s": round(self.elapsed, 3), "gpus": self.gpus, "reserved_gpu_s": gpu_s,
                                   "started": self._started}
         io1 = process_io()

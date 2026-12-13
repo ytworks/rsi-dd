@@ -79,6 +79,14 @@ class Task(Record):
     novelty: float | None = None
     est_difficulty: float | None = None
     parent_ids: tuple[str, ...] = ()
+    image_refs: tuple[str, ...] = ()  # ordered SHA256 references into the role's PNG store
+    group_id: str | None = None
+
+    def digest(self) -> str:
+        # Preserve identifiers in pre-multimodal generation records.
+        if not self.image_refs and self.group_id is None:
+            return content_hash(self.model_dump(mode="json", exclude={"image_refs", "group_id"}))
+        return super().digest()
 
 
 class Attempt(Record):
@@ -103,7 +111,21 @@ class Verdict(Record):
     verifier_id: str
     verifier_version: str
     evidence_hash: str
+    credit: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    component_scores: dict[str, float] = {}
+
+    def model_post_init(self, context: Any, /) -> None:
+        if self.credit is None:
+            object.__setattr__(self, "credit", float(self.passed))
+        if any(not 0 <= v <= 1 for v in self.component_scores.values()):
+            raise ValueError("component score outside [0,1]")
+
     flags: tuple[str, ...] = ()
+
+    def digest(self) -> str:
+        if not self.component_scores and self.credit == float(self.passed):
+            return content_hash(self.model_dump(mode="json", exclude={"component_scores", "credit"}))
+        return super().digest()
 
 
 class Experience(Record):

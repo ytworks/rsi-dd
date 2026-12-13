@@ -1,0 +1,25 @@
+# Fixed before M0. No evaluation or budget fields are in the META search space.
+seed: 4261
+generations: 6
+hours: 72
+gpu_hours: 576
+allocation: {setup: 24, generation: 240, train: 60, gate: 108, meta: 44, final: 72, reserve: 28}
+meta_fraction: 0.1
+rank: 16
+grad_accum: 16
+lr: 0.0001
+max_seq_len: 8192
+max_tokens: 4096
+effort: medium
+student_samples: 4
+teacher_samples: [4, 8]
+teacher_revisions: 2
+top_k: 256
+train_limit: 2048
+concurrency: 32
+eval_concurrency: 16
+# Each held-out entry is one distinct document/series, selected BEFORE drawing tasks.
+sizes: {steer: 32, train_dev: 64, meta_dev: 64, gate: 192, sealed: 99, l2_holdout: 99}
+final_seeds: 10
+gate_seeds: 3
+min_train: 128

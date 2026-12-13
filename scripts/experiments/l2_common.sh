@@ -66,7 +66,9 @@ l2_parse() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --run|--gens|--seeds|--depth|--budget-gpu-s|--split|--eval-seed|--n-per-template|--inference-seeds|--urls|--train-gpu|--set)
-        [[ $# -ge 2 ]] || l2_die "$1 needs a value" ;;&
+        [[ $# -ge 2 ]] || l2_die "$1 needs a value" ;;
+    esac
+    case "$1" in
       --run) RUN="$2"; shift 2 ;;
       --gens) GENS="$2"; shift 2 ;;
       --seeds) SEEDS="$2"; shift 2 ;;
@@ -104,7 +106,7 @@ l2_in() {
   local image="$1" name="$2"; shift 2
   local env=(-e "RSI_CKPT_DIR=/data/ckpt/pipeline/$name" -e "RSI_CKPT_SERVE_PREFIX=/ckpt/pipeline/$name"
              -e "RSI_REPLICA_URLS=$URLS" -e "RSI_CONTAINER=$image") v
-  for v in RSI_CODE_VERSION RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_VERIFY_CONCURRENCY; do
+  for v in RSI_CODE_VERSION RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_VERIFY_CONCURRENCY RSI_ENTRY_GPU_S RSI_ENTRY_STARTED_AT; do
     if [[ -n "${!v:-}" ]]; then env+=(-e "$v=${!v}"); fi
   done
   if [[ "$image" == train ]]; then
@@ -128,6 +130,11 @@ l2_branch() {
 # l2_drive SUB SEED [UNTIL]: the generation driver on the sub-run. Status 2 (no candidate) is returned, not fatal.
 l2_drive() {
   local args=(--gen "$2" --run "$1" --config "$(l2_conf "$1")" --until "${3:-BUILD}" --train-gpu "$TRAIN_GPU") rc=0
+  if [[ $DRY -eq 0 && -n "${RSI_ENTRY_GPU_S:-}" ]]; then
+    local cap
+    cap="$(l2_in dev "$1" python -c 'import sys; from rsi.orchestrator.ledger import trial_cap; print(trial_cap(sys.argv[1], int(sys.argv[2])))' "$1" "$2")" || exit 4
+    args+=(--set "budgets.generation.gpu_s=$cap")
+  fi
   if [[ -n "$URLS" ]]; then args+=(--urls "$URLS"); fi
   l2_do scripts/run_generation.sh "${args[@]}" || rc=$?
   if [[ $rc -ne 0 && $rc -ne 2 ]]; then echo "$L2_NAME: sub-run $1 stopped with status $rc" >&2; exit "$rc"; fi
@@ -161,6 +168,11 @@ l2_report() {
   if [[ $DRY -eq 1 ]]; then rc=3; fi                  # show the isolated steps as well
   if [[ $rc -eq 3 ]]; then
     l2_log "$measure: isolated run - the eval box evaluates every model on items drawn with its secret"
+    if [[ $DRY -eq 0 && -n "${RSI_ENTRY_GPU_S:-}" ]]; then
+      local remaining
+      remaining="$(l2_in dev "$RUN" python -c 'from rsi.orchestrator.ledger import entry_remaining; print(entry_remaining())')" || exit 4
+      env+=(-e "RSI_ENTRY_GPU_S=$remaining")
+    fi
     for v in RSI_EVAL_REPLICA_URLS RSI_MAX_LORAS RSI_MAX_CONCURRENCY; do
       if [[ -n "${!v:-}" ]]; then env+=(-e "$v=${!v}"); fi
     done

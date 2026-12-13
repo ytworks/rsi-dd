@@ -99,3 +99,31 @@ def test_a_finished_loop_is_not_computed_again_and_another_one_starts_fresh(no_g
     model, data = setup()
     got = train(model, data, loss_fn_of(model))
     assert "resumed_from_step" not in got
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_metered_loop_only_resumes_the_same_input(no_gpu, tmp_path, monkeypatch, changed):
+    from rsi.orchestrator.stages import State
+    from rsi.pipeline.metered import train_call
+    from rsi.pipeline.testing import make_ctx
+
+    monkeypatch.setenv("RSI_TRAIN_CHECKPOINT_S", "0")
+    path = tmp_path / "train.jsonl"
+    path.write_text("1\n")
+
+    def call(stop_at):
+        def trainer(path, out):
+            model, data = setup(seed=int(path.read_text()))
+            return train(model, data, loss_fn_of(model, stop_at=stop_at, seen=[]))
+
+        ctx = make_ctx(tmp_path, State.TRAIN, parent="base", strategy_id="s")
+        return train_call(ctx, "sft", trainer, path, tmp_path / "out", {},
+                          slim=lambda m, _: m, cleanup=lambda: None)
+
+    with pytest.raises(Stop):
+        call(9)  # four complete updates, 8 of 12 micro-batches
+    if changed:
+        path.write_text("2\n")  # same path, file size and tensor shapes
+    result = call(None)
+    assert result["steps_reused"] == (0 if changed else 4)
+    assert result["steps_recomputed"] == (6 if changed else 2)

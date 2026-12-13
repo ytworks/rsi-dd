@@ -528,6 +528,7 @@ def test_old_logps_of_the_used_rows_only_give_the_same_round(no_gpu):
     assert (s_all["old_logp_rows"], s_used["old_logp_rows"]) == (len(encoded), len(used))
     assert s_used["rollouts_unused"] == s_all["rollouts_unused"] == len(encoded) - len(used)
     assert s_used["old_logp_tokens"] == sum(encoded[i].n_output for i in used)
+    assert s_used["label_tokens"] == s_all["label_tokens"] == sum(encoded[i].n_output for b in idx for i in b)
     with pytest.raises(ValueError, match="old_logps"):
         G.grpo_round(_tiny_lm(torch), encoded, old_logps="some", **kw)
 
@@ -798,6 +799,7 @@ def test_train_opsd_gives_the_same_adapter_with_and_without_the_cache(no_gpu, mo
 
     on = opsd.train_opsd(f, tmp_path / "on", teacher_cache_dir=tmp_path / "cache", **kw)
     assert on["adapter_sha256"] == off["adapter_sha256"] and curve(on) == curve(off)
+    assert 0 < on["label_tokens"] == off["label_tokens"] < on["tokens"]
     assert (on["eval_kl_before"], on["eval_kl_after"]) == (off["eval_kl_before"], off["eval_kl_after"])
     assert on["eval_kl_after"] < on["eval_kl_before"]
     # every rollout is scored once (by the first evaluation); only the drift probes run the teacher after that

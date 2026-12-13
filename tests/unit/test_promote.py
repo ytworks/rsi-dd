@@ -208,6 +208,24 @@ def spec_of(results, *, skills=(), min_items=1, min_clusters=1, insufficient=())
                       tuple(insufficient))
 
 
+def test_explicit_retention_suites_need_independent_noninferiority_evidence():
+    rng = random.Random(89)
+    gp = general_results(rng, {"math": 1.0}, n=40)
+    tp = target_results(rng, {"x": 0.0}, n=40)
+    tc = target_results(rng, {"x": 1.0}, n=40)
+    spec = dataclasses.replace(spec_of(tp), retain={"multiturn:tool_use": 2.0})
+    spec = TargetSpec.from_json(spec.to_json())
+    assert decide(gp + tc, gp + tp, config=FAST, target=spec).branch == INSUFFICIENT
+    all_general = dataclasses.replace(spec, retain={"procedural_gate": 2.0})
+    assert decide(gp + tc, gp + tp, config=FAST, target=all_general).branch == INSUFFICIENT
+    tools = [dataclasses.replace(r, task_id="tools/" + r.task_id, domain="retain:multiturn:tool_use")
+             for r in gp]
+    assert decide(gp + tc + tools, gp + tp + tools, config=FAST, target=spec).promote
+    broken = [dataclasses.replace(r, correct=False) for r in tools]
+    d = decide(gp + tc + broken, gp + tp + tools, config=FAST, target=spec)
+    assert not d.promote and not d.check("retain.multiturn:tool_use").passed
+
+
 def test_a_general_only_gain_is_not_a_specialised_promotion():
     """Review 4810811440: 40 general and 40 target items; the target stays at 50%, the general gate goes
     50% -> 100%. The old rule promoted through `main` (macro over both); the target alone decides now."""

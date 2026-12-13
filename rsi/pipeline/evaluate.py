@@ -387,6 +387,21 @@ class BenchGatePlan:
     base_note: str = ""
     digest: str = ""
     data_digests: dict[str, str] = field(default_factory=dict)
+    retain: dict[str, float] = field(default_factory=dict)
+    episodes: dict[str, list[Task]] = field(default_factory=dict)
+    max_tool_calls: int = 0
+    steer: list[Any] = field(default_factory=list)
+    steer_seeds: list[int] = field(default_factory=list)
+    steer_version: str = ""
+
+    def cells(self, label: str) -> set[tuple[str, int]]:
+        ids = [it.item_id for it in self.items_for(label)]
+        if label != BASE_LABEL:
+            ids.extend(t.task_id for tasks in self.episodes.values() for t in tasks)
+        cells = {(i, s) for i in ids for s in self.seeds}
+        if label in ("cand", "parent"):
+            cells.update((it.item_id, s) for it in self.steer for s in self.steer_seeds)
+        return cells
 
     @property
     def all_items(self) -> list:
@@ -404,7 +419,10 @@ class BenchGatePlan:
         return [it for it in self.all_items if it.benchmark in names] if self.with_base else []
 
     def n_requests(self, labels: Sequence[str]) -> int:
-        return sum(it.n_attempts for label in labels for it in self.items_for(label)) * len(self.seeds)
+        steer = sum(it.n_attempts for it in self.steer) * len(self.steer_seeds) * sum(
+            x in ("cand", "parent") for x in labels)
+        episodes = sum(map(len, self.episodes.values())) * sum(x != BASE_LABEL for x in labels)
+        return steer + (episodes + sum(it.n_attempts for label in labels for it in self.items_for(label))) * len(self.seeds)
 
     def target_spec(self) -> Any:
         """The `rsi.eval.promote.TargetSpec` of this plan, or None without a designated target."""
@@ -414,7 +432,7 @@ class BenchGatePlan:
 
         ids = {it.item_id for it in self.all_items}
         return TargetSpec(tuple(self.required), {k: v for k, v in self.skill_of.items() if k in ids},
-                          tuple(self.insufficient))
+                          tuple(self.insufficient), self.retain)
 
 
 def bench_gate_plan(names: Sequence[str], *, gen: int, seeds_per_item: int, max_requests: int, n_models: int,
@@ -435,9 +453,15 @@ def bench_gate_plan(names: Sequence[str], *, gen: int, seeds_per_item: int, max_
     answers the target items (one more model on them) when that fits after the minimum; else it is
     left out and `base_note` says why. `code`: digests of the benchmark code (`benchmark_code`),
     pinned with the data's into `digest`."""
+    from rsi.domain import bench as domains
     from rsi.eval.benchmarks import base, plugins, target
 
     plan = BenchGatePlan(seeds=[derive_seed(gen, "EVAL", "bench", i) for i in range(seeds_per_item)])
+    for name in names:
+        if built := domains.registered(name):
+            plan.retain.update(built.retain)
+    retained = [s.removeprefix("benchmark:") for s in plan.retain if s.startswith("benchmark:")]
+    names = list(dict.fromkeys([*names, *retained]))
     for name in names:
         user = plugins.is_user(name)
         if plugins.get(name).uses_sandbox:
@@ -477,7 +501,9 @@ def bench_gate_plan(names: Sequence[str], *, gen: int, seeds_per_item: int, max_
     plan.data_digests = {name: items_digest(v) for name, v in sorted(plan.items.items())}
     plan.digest = content_hash({"data": plan.data_digests, "code": dict(sorted((code or {}).items())),
                                 "v": 1})
-    res = target.reserve(plan.items, plan.required, floor_items=floors[0], floor_clusters=floors[1],
+    from rsi.eval.promote import SuiteRequirement
+    retained_suites = [SuiteRequirement(f"retain:{name}", (name,), 2, 2) for name in retained]
+    res = target.reserve(plan.items, (*plan.required, *retained_suites), floor_items=floors[0], floor_clusters=floors[1],
                          salt=BENCH_SALT)
     plan.reserved, plan.skill_of = res.counts, res.skill_of
     plan.insufficient = list(res.insufficient)
@@ -536,18 +562,36 @@ async def bench_gate_run(solvers: dict[str, Any], ckpts: dict[str, str], plan: B
 
     async def side(label: str) -> list[ItemResult]:
         items = plan.items_for(label)
-        if not items:
+        want = plan.cells(label)
+        if not want:
             return []
-        want = {(it.item_id, s) for it in items for s in plan.seeds}
         done = load(label)
         if _covers(done, want, ckpts[label]):
             return done
         res = await runner.evaluate_bench(solvers[label], items, config, plan.seeds, ckpts[label],
                                           concurrency=concurrency, sandbox_workers=sandbox_workers)
+        if label != BASE_LABEL:
+            from rsi.eval.multiturn import evaluate_suite
+
+            for suite, tasks in plan.episodes.items():
+                rows = await evaluate_suite(solvers[label], suite, tasks, config, plan.seeds, ckpts[label],
+                                            concurrency=concurrency, max_tool_calls=plan.max_tool_calls)
+                res += [dataclasses.replace(r, domain=f"retain:multiturn:{suite}") for r in rows]
+        if plan.steer and label in ("cand", "parent"):
+            # Private store only. Keep steering separate even when mandatory
+            # gate evidence is insufficient or a gate call failed.
+            measured = await runner.evaluate_bench(solvers[label], plan.steer, config, plan.steer_seeds,
+                                                    ckpts[label], concurrency=concurrency,
+                                                    sandbox_workers=sandbox_workers)
+            if sum(r.failed for r in measured) > MAX_FAILED_FRACTION * len(measured):
+                raise BenchGateError(f"too many protected steer requests failed for {label}")
+        else:
+            measured = []
         n_failed = sum(r.failed for r in res)
         if n_failed > MAX_FAILED_FRACTION * len(res):
             raise BenchGateError(f"{n_failed} of {len(res)} benchmark gate requests of the {label} model failed, "
                                  f"e.g. {next(r.error for r in res if r.failed)!r}; rerun to repeat them")
+        res += measured
         save(label, res)
         return res
 
@@ -557,7 +601,7 @@ async def bench_gate_run(solvers: dict[str, Any], ckpts: dict[str, str], plan: B
 
 def bench_done(plan: BenchGatePlan, label: str, ckpt: str, load: Callable[[str], list[ItemResult] | None]) -> bool:
     """Whether `label`'s stored results cover its planned items (a finished model needs no server)."""
-    want = {(it.item_id, s) for it in plan.items_for(label) for s in plan.seeds}
+    want = plan.cells(label)
     return not want or _covers(load(label), want, ckpt)
 
 
@@ -609,13 +653,28 @@ def bench_decision_inputs(results: dict[str, list[ItemResult]], bench: dict[str,
     from rsi.eval.benchmarks import target
 
     labels = [x for x in bench if x != BASE_LABEL]
+    steer = {}
+    if plan.steer:
+        steer_ids = {it.item_id for it in plan.steer}
+        for label in ("cand", "parent"):
+            measured = [r for r in bench[label] if r.task_id in steer_ids]
+            if measured:
+                steer[label] = {"ckpt": measured[0].ckpt, "data_version": plan.steer_version,
+                                "skills": target.steer_skills(measured, plan.steer)}
+        bench = {x: [r for r in rows if r.task_id not in steer_ids] for x, rows in bench.items()}
+    extra = {x: [r for r in bench[x] if r.domain.startswith("retain:")] for x in labels}
+    bench = {x: [r for r in rows if not r.domain.startswith("retain:")] for x, rows in bench.items()}
+    for x in labels:
+        extra[x].extend(dataclasses.replace(r, domain=f"retain:benchmark:{r.domain}",
+                                            task_id=f"retain:{r.task_id}") for r in bench[x]
+                        if f"benchmark:{r.domain}" in plan.retain)
     pi = target.promotion_inputs(bench["cand"], bench["parent"], plan.all_items,
                                  best_ancestor=bench.get("ancestor"), alpha=promo.alpha, n_boot=promo.n_boot,
                                  seed=promo.boot_seed, by=main_by)
     main = {"cand": pi.main_cand, "parent": pi.main_parent}
     if "ancestor" in results:
         main["ancestor"] = pi.main_ancestor or []
-    merged = {label: list(results[label]) + list(main.get(label, [])) for label in results}
+    merged = {label: list(results[label]) + list(main.get(label, [])) + extra[label] for label in results}
     bound = target.strictest(pi.public_bench, bundled_bound)
     ev = pi.main
     report = {
@@ -630,9 +689,12 @@ def bench_decision_inputs(results: dict[str, list[ItemResult]], bench: dict[str,
             "per_domain": {d: {"estimate": b.estimate, "lower": b.lower} for d, b in sorted(ev.per_domain.items())}},
         "veto": bench_bound_json(pi.public_bench), "public_bench": bench_bound_json(bound),
         "aggregates": pi.report,
+        "retention": {"margins_pp": plan.retain, "episodes": {k: len(v) for k, v in plan.episodes.items()}},
         "digest": plan.digest, "data_digests": dict(plan.data_digests),
     }
     spec = plan.target_spec()
+    if steer:
+        report["steer"] = steer
     if spec is not None:
         targets = set(plan.target_names)
         tmain = {label: [r for r in rs if r.task_id.split("/", 1)[0] in targets] for label, rs in main.items()}
@@ -671,7 +733,8 @@ def bundled_veto_names(configured: Sequence[str], names: Sequence[str] | None) -
 
 
 # what turns a domain's evaluation items into tasks and scores them (pinned like a plug-in's module)
-DOMAIN_BENCH_MODULES = ("rsi.domain.bench", "rsi.domain.scorers", "rsi.curriculum.families.domain_common",
+DOMAIN_BENCH_MODULES = ("rsi.domain.bench", "rsi.domain.scorers", "rsi.domain.schema_check", "rsi.eval.multiturn",
+                        "rsi.curriculum.families.domain_common",
                         "rsi.curriculum.families.doc_qa", "rsi.curriculum.families.struct_transform",
                         "rsi.verify.toolsim")
 
@@ -726,20 +789,58 @@ def lineage_base(rt: Runtime, ckpt_id: str) -> str | None:
 
 
 def gate_bench_plan(cfg: Any, names: Sequence[str], *, gen: int, n_models: int, base_extra: bool,
-                    root: str | None = None, sandbox_ok: bool | None = None) -> BenchGatePlan:
+                    root: str | None = None, sandbox_ok: bool | None = None,
+                    gate_seed: int | None = None, in_box: bool = False) -> BenchGatePlan:
     """`bench_gate_plan` as the run configuration `cfg` sets it: seeds, budget, required suites (with a
     domain profile's), the promotion config's evidence floors, M0 on the target (`base_extra`: M0 is
     neither the parent nor the best ancestor, so it would be one more model) and the code digests."""
-    from rsi.eval.benchmarks import target
+    from rsi.domain import bench as domains
+    from rsi.eval import multiturn
+    from rsi.eval.benchmarks import base, target
+    from rsi.pipeline.runtime import tool_call_cap
 
     bg = cfg.benchmark_eval.gate
     promo = cfg.promotion.resolve()
-    return bench_gate_plan(names, gen=gen, seeds_per_item=bg.seeds_per_item or cfg.gate.seeds_per_item,
-                           max_requests=bg.max_requests, n_models=n_models, root=root, sandbox_ok=sandbox_ok,
+    n_seeds = bg.seeds_per_item or cfg.gate.seeds_per_item
+    seed = derive_seed(gate_seed, gen, "retention")
+    count = min(10, cfg.gate.items_per_domain)
+    required = {s for b in domains.registered_all() if b.name in names for s in b.retain}
+    episodes = {}
+    cap = tool_call_cap(cfg) if "multiturn:tool_use" in required else 0
+    if "multiturn:revision" in required:
+        episodes["revision"] = gate_tasks(seed, count)
+    if "multiturn:tool_use" in required:
+        episodes["tool_use"] = multiturn.tool_tasks("gate", seed, count)
+    reserved = n_models * n_seeds * sum(len(tasks) * (cap + 1 if s == "tool_use" else multiturn.DEFAULT_REVISION_TURNS)
+                                       for s, tasks in episodes.items())
+    plan = bench_gate_plan(names, gen=gen, seeds_per_item=n_seeds,
+                           max_requests=max(0, bg.max_requests - reserved), n_models=n_models, root=root,
+                           sandbox_ok=sandbox_ok,
                            required=target.configured_suites(cfg),
                            floors=(promo.min_target_items, promo.min_target_clusters),
                            base_reference=bool(getattr(bg, "base_reference", True)) and base_extra,
                            code=benchmark_code(names, cfg.benchmark_plugins))
+    if episodes and not plan.insufficient:
+        plan.episodes = episodes
+        plan.max_tool_calls = cap
+        plan.available_requests += reserved
+        plan.digest = content_hash([plan.digest, plan.retain, cap, {s: [t.digest() for t in tasks]
+                                                                   for s, tasks in episodes.items()}])
+    if in_box:
+        # The next generation may train from either checkpoint. Measure both
+        # before releasing the servers, and export just the per-skill summary.
+        sc = cfg.benchmark_eval.steer
+        for built in domains.registered_all():
+            if built.name not in names or not built.protect_steer:
+                continue
+            n = min(sc.items, sc.max_requests // (2 * sc.seeds_per_item))
+            plan.steer = base.stable_sample(target.steer_items(built.name, root), n, salt=f"analyze-steer:{gen+1}")
+            if plan.steer:
+                plan.steer_seeds = [derive_seed(gen + 1, "ANALYZE", "steer", i) for i in range(sc.seeds_per_item)]
+                plan.steer_version = built.data_version
+                plan.digest = content_hash([plan.digest, items_digest(plan.steer), plan.steer_seeds])
+            break
+    return plan
 
 
 class Evaluate:
@@ -775,7 +876,7 @@ class Evaluate:
         if rt.benchmark_names:
             try:
                 bplan = gate_bench_plan(rt.config, rt.benchmark_names, gen=ctx.gen, n_models=len(models),
-                                        base_extra=base_extra)
+                                        base_extra=base_extra, gate_seed=inp.gate_seed)
             except BenchGateError as e:
                 raise StageFailure(f"the configured benchmarks cannot be evaluated: {e}") from e
             bstore = DigestedResults(cache, bplan.digest, name=lambda label: f"bench-{label}",
@@ -1181,7 +1282,8 @@ def box_run(store: Any, request: dict, *, serving: Any, client_factory: Callable
     if bench_names:  # the configured benchmarks' gate roles: items, outputs and results stay in the store
         try:
             bplan = gate_bench_plan(cfg, bench_names, gen=gen, n_models=len(labels),
-                                    base_extra=base_entry is not None, root=broot, sandbox_ok=sandbox_ok)
+                                    base_extra=base_entry is not None, root=broot, sandbox_ok=sandbox_ok,
+                                    gate_seed=gate.seed, in_box=True)
         except BenchGateError as e:
             raise iso.IsolationError(f"the configured benchmarks cannot be evaluated: {e}") from e
         bdir = store.dir("gates", lineage, gdir.name, "benchmarks")

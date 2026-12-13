@@ -394,6 +394,13 @@ def _measured(rows: Sequence[_Row], n_request_failed: int) -> dict[str, Any]:
     return part
 
 
+def steer_skills(results: Sequence[Any], items: Sequence[BenchItem]) -> dict[str, dict]:
+    """Only per-skill counts and rates leave the protected steer environment."""
+    rows, _ = _rows(results, items)
+    return {key: {"n_tasks": summary["n_tasks"], "pass_rate": summary["pass_rate"]}
+            for key, summary in _grouped(rows, _category).items()}
+
+
 def capability_profile(results: Sequence[Any], items: Sequence[BenchItem], *, gen: int = 0) -> dict[str, Any]:
     """Capability profile of a model on the steer items of the target benchmark(s).
 

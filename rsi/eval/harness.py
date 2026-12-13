@@ -53,7 +53,14 @@ class ItemResult:
     # procedure:order_violated), so grounding and tool correctness are reported beside the solve rate.
     flags: tuple[str, ...] = ()
 
-    def __post_init__(self) -> None:  # a result read back from JSON has a list
+    credit: float | None = None
+    component_scores: dict[str, float] | None = None
+
+    def __post_init__(self) -> None:
+        if self.credit is None:
+            object.__setattr__(self, "credit", float(self.correct))
+        if not 0 <= self.credit <= 1:
+            raise ValueError("invalid item credit")
         if not isinstance(self.flags, tuple):
             object.__setattr__(self, "flags", tuple(self.flags))
 

@@ -29,7 +29,7 @@ eval "$(scripts/runs/layout.sh env)"
 | `TRAIN_GPU` | 学習（train コンテナ）の GPU。1枚 |
 | `RSI_EVAL_REPLICA_URLS` | 評価専用のサーバーがこの割り当ての外にあるときだけ、その URL（`.env` からだけ読む。`EVAL_GPUS` とは併用しない） |
 
-レプリカは `INFER_GPUS` と `EVAL_GPUS` を合わせて最大4つ（compose の `vllm0`〜`vllm3`）。
+レプリカは `INFER_GPUS` と `EVAL_GPUS` を合わせて最大7つ（compose の `vllm0`〜`vllm6`）。
 
 | 構成 | `INFER_GPUS` | `EVAL_GPUS` | `TRAIN_GPU` | 使えるドライバ |
 |---|---|---|---|---|

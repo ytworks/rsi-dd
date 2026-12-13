@@ -1036,7 +1036,25 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
     names = {label: iso.box_adapter_name(a.sha256) for label, a in admitted.items()} | {"base": base_model}
     served = sorted({a.sha256 for a in admitted.values()})
 
-    key = hashlib.sha256(json.dumps({"served": served, "conditions": cond}, sort_keys=True).encode()).hexdigest()[:16]
+    exclude = box_earlier_gate_prompts(store, lineage, 10 ** 9)
+    domain_items = None
+    identity = {"served": served, "conditions": cond, "config": pinned, "code": code}
+    if cfg.domain is not None:
+        from rsi.eval.compare import CompareError, domain_holdout
+        from rsi.orchestrator.config import ConfigError
+        from rsi.pipeline.evaluate import benchmark_code, box_domain_benchmark
+        from rsi.pipeline.runtime import load_domain_benchmark
+
+        try:
+            name = box_domain_benchmark(store, request, cfg, load_domain_benchmark)
+            domain_items = domain_holdout(name)
+        except (ConfigError, CompareError) as e:
+            raise iso.IsolationError(str(e)) from e
+        if any(prompt_hash(it.prompt) in exclude for it in domain_items):
+            raise iso.IsolationError("a fixed domain holdout prompt was already used at a gate")
+        identity["domain"] = {"pin": request["domain"], "code": benchmark_code([name]),
+                              "items": [(it.item_id, it.cluster, prompt_hash(it.prompt)) for it in domain_items]}
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     mdir = store.dir("l2", lineage, measure, key)
     draws = store.path("l2", lineage, measure, "draws.jsonl")
     with store.locked(store.path("l2", lineage, measure, ".draws.lock")):
@@ -1045,15 +1063,23 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
             store.append_jsonl(draws, {"key": key, "n_models": len(served), "at": time.time()})
             rows = store.read_jsonl(draws)
     budget = iso.BoxBudget.resume(store, mdir / "usage.json")
+    from rsi.orchestrator.ledger import entry_remaining
+
+    allowance = entry_remaining()
+    initial = budget.spent_gpu_s
+    if allowance is not None:
+        budget.gpu_s = initial + allowance
+    cost_name = hashlib.sha256(f"{lineage}:{measure}:{key}:{time.time_ns()}".encode()).hexdigest()
 
     def save_usage() -> None:
         budget.save(store, mdir / "usage.json")
+        if allowance is not None:
+            store.export(f"l2-cost/{cost_name}.json", {"ts": time.time(), "gpu_s": budget.spent_gpu_s - initial})
 
     inference = cfg.inference.standard.to_inference_config()
     gens = sorted({m["g"] for m in models})
     commitments, n_tasks, n_excluded = {}, {}, {}
     results: dict[int, dict[str, list[ItemResult]]] = {}
-    exclude = box_earlier_gate_prompts(store, lineage, 10 ** 9)  # every gate the lineage drew in the box so far
     try:
         for g in gens:
             gs = items_seed(store.secret(), lineage=lineage, measure=measure, gen=g, served=served, conditions=cond)
@@ -1096,11 +1122,13 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
                 if not iso.chunks_done(gdir, group, len(tasks), BOX_CHUNK_TASKS):
                     serving.ensure([admitted[x] for x in group if x != "base"], base_model if "base" in group else None)
                 results[g] |= asyncio.run(run_pass(group))
-        domain_results = _box_domain(store, request, cfg, mdir, models, names, admitted, serving, client_factory,
-                                     budget, inference, base_model, concurrency) if cfg.domain is not None else None
+        domain_results = (_box_domain(store, request, domain_items, mdir, models, names, admitted, serving,
+                                      client_factory, budget, inference, base_model, concurrency, save_usage)
+                          if domain_items else None)
     finally:
         save_usage()
         serving.release()
+    budget.check(0)
     for a in admitted.values():  # what was served is still what was checked
         verify(a.dir, a.sha256, spec, base_model)
 
@@ -1159,8 +1187,19 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
         except ValueError as e:
             scale_state = {"status": "failed", "reason": f"the ability scale could not be applied: {e}"}
 
+    missing = missing_seeds(tree, plan)
     domain_block = None
-    if domain_results is not None:  # the specialised accuracy: the same measures on the domain's items
+    if domain_results is not None and domain_results["failed"]:
+        # No arm, even a control, can contribute a score from a partial set of completed requests.
+        n, total = domain_results["failed"], domain_results["cells"]
+        missing.append(f"domain: {n} of {total} requests failed; rerun to retry failed cells")
+        domain_block = {"benchmark": domain_results["benchmark"], "n_items": domain_results["n_items"],
+                        "failed": n, "request_failure_rate": n / total, "status": INCOMPLETE,
+                        "missing": list(missing)}
+        if measure == "l2c":
+            domain_block.update(measure_report(measure, {}, plan, **kw))
+            domain_block[measure]["missing"] = list(missing)
+    elif domain_results is not None:  # the specialised accuracy: the same measures on the domain's items
         dby: dict[int, dict[str, dict[int, Results]]] = {}
         dstart: dict[int, Results] = {}
         for m in models:
@@ -1177,7 +1216,6 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
         domain_block = {"benchmark": domain_results["benchmark"], "n_items": domain_results["n_items"],
                         **measure_report(measure, _complete(dby, MEASURES[measure], plan["seeds"]), plan, **dextra, **kw)}
 
-    missing = missing_seeds(tree, plan)
     report_ = {
         "v": 1, "kind": "l2", "lineage": lineage, "measure": measure, "per_item": "kept in the eval box",
         "alpha": alpha, "n_boot": n_boot, "plan": plan, "conditions": cond, "commitments": commitments,
@@ -1187,7 +1225,7 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
                     "evaluated_as": names[m["label"]],
                     **{k: v for k, v in iso.rates(results[m["g"]][m["label"]]).items()
                        if k in ("n", "accuracy", "mean_tokens", "failed", "truncated")}} for m in models],
-        **accuracy, "scale": scale_state, "ability": ability, "domain": domain_block,
+        **accuracy, "scale": scale_state, "ability": ability, "domain": domain_block, "domain_pin": request.get("domain"),
         "strategy_costs": request.get("strategy_costs") or {}, "usage": budget.usage(),
         "pins": {"config": hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest(),
                  "evaluator_code": hashlib.sha256(json.dumps(code, sort_keys=True).encode()).hexdigest()},
@@ -1197,50 +1235,62 @@ def box_measure(store: Any, request: Mapping[str, Any], *, serving: Any, client_
     return report_
 
 
-def _box_domain(store: Any, request: Mapping[str, Any], cfg: Any, mdir: Path, models: Sequence[Mapping[str, Any]],
+def _box_domain(store: Any, request: Mapping[str, Any], items: Sequence[Any], mdir: Path, models: Sequence[Mapping[str, Any]],
                 names: Mapping[str, str], admitted: Mapping[str, Any], serving: Any,
                 client_factory: Callable[[str], Any], budget: Any, inference: Any, base_model: str,
-                concurrency: int) -> dict:
-    """Every model of a Level 2 request on the target domain's gate items (the box's own package for the
-    data version the request names), the same seeds for all; per-item results stay under `mdir/domain`
-    (a finished model is reused). Returns {"benchmark", "n_items", "results": label -> results}."""
+                concurrency: int, save_usage: Callable[[], None]) -> dict:
+    """Evaluate the protected holdout. Only successful cells of an exact cache match are reused."""
     import asyncio
 
     from rsi.eval import isolation as iso
-    from rsi.eval.benchmarks import target
     from rsi.eval.benchmarks.runner import evaluate_bench
-    from rsi.orchestrator.config import ConfigError
-    from rsi.pipeline.evaluate import box_domain_benchmark
-    from rsi.pipeline.runtime import load_domain_benchmark
     from rsi.store.schemas import derive_seed
 
-    try:
-        name = box_domain_benchmark(store, request, cfg, load_domain_benchmark)
-    except ConfigError as e:
-        raise iso.IsolationError(str(e)) from e
-    items = target.gate_items(name)
+    name = items[0].benchmark
     seeds = [derive_seed("l2-domain", request["measure"], i) for i in range(int(request["conditions"]["inference_seeds"]))]
+    want = {(it.item_id, s): it.cluster for it in items for s in seeds}
+    if not want or len(want) != len(items) * len(seeds):
+        raise iso.IsolationError("the domain holdout needs unique items and inference seeds")
     ddir = store.dir("l2", *mdir.relative_to(store.root / "l2").parts, "domain")
     out: dict[str, list[ItemResult]] = {}
     labels = list(dict.fromkeys(m["label"] for m in models))
     for lab in labels:
         path = ddir / f"{lab}.jsonl"
+        cells = {}
         if path.is_file():
-            out[lab] = load_results(path)
-            continue
+            old = load_results(path)
+            if (len(old) != len(want) or {(r.task_id, r.seed): r.cluster for r in old} != want
+                    or any(r.domain != name or r.ckpt != lab for r in old)):
+                raise iso.IsolationError(f"{path.name} does not match the planned domain items, seeds or model")
+            cells = {(r.task_id, r.seed): r for r in old if not r.failed}
+            if len(cells) == len(want):
+                out[lab] = old
+                continue
+        budget.check(0)
         serving.ensure([admitted[lab]] if lab != "base" else [], base_model if lab == "base" else None)
 
-        async def one(lab: str = lab) -> list[ItemResult]:
+        async def one(lab: str = lab, cells: dict = cells) -> list[ItemResult]:
             solver = iso.RecordingSolver(client_factory(names[lab]), budget)
             try:
-                return await evaluate_bench(solver, items, inference, seeds, lab, concurrency=min(concurrency, 64))
+                for s in seeds:
+                    pending = [it for it in items if (it.item_id, s) not in cells]
+                    for i in range(0, len(pending), BOX_CHUNK_TASKS):
+                        budget.check(0)
+                        rows = await evaluate_bench(solver, pending[i:i + BOX_CHUNK_TASKS], inference, [s], lab,
+                                                    concurrency=min(concurrency, 64))
+                        solver.drain()
+                        cells.update({(r.task_id, r.seed): r for r in rows})
+                        save_usage()
+                        solver.raise_if_exceeded()
+                        budget.check(0)
+                return [cells[key] for key in want]
             finally:
                 await solver.aclose()
 
         out[lab] = asyncio.run(one())
-        store.write_bytes(path, "".join(json.dumps(dataclasses.asdict(r), sort_keys=True) + "\n"
-                                        for r in out[lab]).encode())
-    return {"benchmark": name, "n_items": len(items), "results": out}
+        store.write_bytes(path, iso.dump_results(out[lab]))
+    return {"benchmark": name, "n_items": len(items), "results": out, "cells": len(labels) * len(want),
+            "failed": sum(r.failed for rows in out.values() for r in rows)}
 
 
 def fetch(request_file: Path, home: str | None = None) -> dict:
@@ -1254,6 +1304,8 @@ def fetch(request_file: Path, home: str | None = None) -> dict:
     rep = read_outbox(h, outbox_name(req["lineage"], req["measure"]))
     if (rep.get("kind"), rep.get("lineage"), rep.get("measure")) != ("l2", req["lineage"], req["measure"]):
         raise ValueError("the box's report is not the one of this request")
+    if rep.get("domain_pin") != req.get("domain"):
+        raise ValueError("the box's report is for another domain profile or data version")
     out = box_report_path(Path(req["run_root"]) / "l2", req["measure"])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rep, indent=1, sort_keys=True), encoding="utf-8")
@@ -1274,6 +1326,15 @@ def merge_box(summary: dict, l2_dir: Path) -> dict:
                 summary[k] = rep[k]
         summary.setdefault("box", {})[m] = {k: rep.get(k) for k in (
             "commitments", "n_tasks", "n_excluded", "conditions", "draws", "missing", "complete", "scale", "usage")}
+        if rep.get("domain") is not None:
+            domain = summary.setdefault("domain", {"pin": rep.get("domain_pin")})
+            if (domain["pin"] != rep.get("domain_pin")
+                    or any(k in domain and domain[k] != rep["domain"][k] for k in ("benchmark", "n_items"))):
+                raise ValueError("cannot merge Level 2 domain results from different holdouts")
+            domain.update({k: v for k, v in rep["domain"].items() if k in ("benchmark", "n_items", m, f"{m}_coverage")})
+            if rep["domain"].get("failed"):
+                domain.setdefault("failures", {})[m] = {k: rep["domain"][k] for k in
+                                                        ("failed", "request_failure_rate", "missing", "status")}
         if rep.get("ability"):
             ab = summary.setdefault("ability", {"alpha": rep.get("alpha"), "n_boot": rep.get("n_boot"),
                                                 "scale": "ability"})
@@ -1302,7 +1363,8 @@ def _box_main(a: argparse.Namespace) -> int:
         serving = iso.BoxServing(urls, serve_dir, (env.get("RSI_EVAL_SERVE_PREFIX") or str(serve_dir)).rstrip("/"),
                                  max_loras=int(env.get("RSI_MAX_LORAS") or 2))
         rep = box_measure(store, request, serving=serving,
-                          client_factory=lambda model: Client(list(urls), max_concurrency=conc, model=model),
+                          client_factory=lambda model: Client(list(urls), max_concurrency=conc, model=model,
+                                                              meter_dir=False if "RSI_ENTRY_GPU_S" in env else None),
                           accept_config=a.accept_config, accept_code=a.accept_code, concurrency=conc,
                           n_boot=a.n_boot)
     except (iso.IsolationError, AdapterRejected) as e:

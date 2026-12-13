@@ -44,9 +44,9 @@ __all__ = ["DATA_SUFFIXES", "EVAL_ROLES", "KINDS", "ROLES", "ROLE_PURPOSE", "TRA
            "DomainProfile", "check_profile", "data_files", "load_profile", "profile_path", "profiles_dir",
            "retain_suites"]
 
-ROLES: tuple[str, ...] = ("train", "steer", "train_dev", "meta_dev", "gate", "sealed")
-EVAL_ROLES: tuple[str, ...] = ("gate", "sealed")  # always in the eval box when isolation is configured
+EVAL_ROLES: tuple[str, ...] = ("gate", "sealed", "holdout")  # never available to the training side
 TRAIN_SIDE_ROLES: tuple[str, ...] = ("train", "steer", "train_dev", "meta_dev")
+ROLES = TRAIN_SIDE_ROLES + EVAL_ROLES
 KINDS: tuple[str, ...] = ("document", "table", "task_template", "tool_spec", "benchmark")
 ROLE_PURPOSE: dict[str, str] = {  # recorded per role in the data manifest
     "train": "material the proposer builds training tasks from; the only role a trainer input may come from",
@@ -55,6 +55,7 @@ ROLE_PURPOSE: dict[str, str] = {  # recorded per role in the data manifest
     "meta_dev": "choosing the improvement strategy (META)",
     "gate": "promotion evidence, evaluated in the eval box",
     "sealed": "milestone reports only, evaluated in the eval box; no automated decision",
+    "holdout": "fixed final comparison and Level 2 only; never used for model or strategy selection",
 }
 DATA_SUFFIXES: tuple[str, ...] = (".jsonl", ".json", ".csv", ".md", ".txt")
 PROFILES_ENV = "RSI_DOMAINS_DIR"  # default: <repo>/configs/domains
@@ -62,7 +63,7 @@ _ID = re.compile(r"[a-z0-9_]{1,64}\Z")
 _LANG = re.compile(r"[a-z]{2,3}([-_][A-Za-z0-9]{2,8})*\Z")
 _SPACE = re.compile(r"\s+")
 
-Role = Literal["train", "steer", "train_dev", "meta_dev", "gate", "sealed"]
+Role = Literal["train", "steer", "train_dev", "meta_dev", "gate", "sealed", "holdout"]
 Kind = Literal["document", "table", "task_template", "tool_spec", "benchmark"]
 
 
@@ -126,7 +127,8 @@ class SplitSpec(_Strict):
     meta_dev: float = Field(default=0.0, ge=0.0, le=1.0)
     gate: float = Field(default=0.0, ge=0.0, le=1.0)
     sealed: float = Field(default=0.0, ge=0.0, le=1.0)
-    time_cutoff: str | None = None  # ISO date: items dated after it only in gate / sealed
+    holdout: float = Field(default=0.0, ge=0.0, le=1.0)
+    time_cutoff: str | None = None  # ISO date: later items only in the evaluation package
 
     @field_validator("time_cutoff", mode="before")
     @classmethod
@@ -195,7 +197,10 @@ class DomainProfile(_Strict):
         if self.io.output_schema:
             p = self.resolve(self.io.output_schema)
             files[self.io.output_schema] = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
-        return {"profile": self.model_dump(mode="json"), "files": files}
+        profile = self.model_dump(mode="json")
+        if self.splits.holdout == 0:
+            profile["splits"].pop("holdout")  # pre-holdout profile pins stay valid
+        return {"profile": profile, "files": files}
 
     def identity(self) -> dict[str, Any]:
         """What binds a lineage, a task or a checkpoint to this profile."""
@@ -298,11 +303,13 @@ def _tool_names(path: Path) -> list[str]:
     return [str(r.get("tool")) for r, _ in read_records(path, "tool_spec")]
 
 
-def check_profile(profile: DomainProfile, *, registries: bool = True) -> list[str]:
+def check_profile(profile: DomainProfile, *, registries: bool = True, source_files: bool = True) -> list[str]:
     """Everything wrong with ``profile`` (empty: usable). Reads the files it names but not the model.
 
     ``registries=False`` leaves out the scorer / family / tool / retain-suite lookups, for importing
     data before the implementations are installed; a run always checks with them.
+    An isolated run after import uses ``source_files=False`` because the raw evaluation
+    sources must be unmounted. The scoring schema remains required.
     """
     p: list[str] = []
     if not _ID.match(profile.id):
@@ -334,8 +341,8 @@ def check_profile(profile: DomainProfile, *, registries: bool = True) -> list[st
             p.append(f"splits.time_cutoff {profile.splits.time_cutoff!r} is not an ISO date (YYYY-MM-DD)")
         if not any(s.time_field for s in profile.sources):
             p.append("splits.time_cutoff is set but no source has a time_field")
-        if fr["gate"] + fr["sealed"] == 0:
-            p.append("splits.time_cutoff is set but gate and sealed are empty: later items would have no role")
+        if not any(fr[role] for role in EVAL_ROLES):
+            p.append("splits.time_cutoff is set but all evaluation roles are empty: later items would have no role")
     if fr["gate"] <= 0:
         p.append("splits.gate is 0: the domain would have no promotion evidence")
 
@@ -371,6 +378,8 @@ def check_profile(profile: DomainProfile, *, registries: bool = True) -> list[st
             p.append(f"{where}: group_by must list distinct field names")
         if s.canary is not None and len(_SPACE.sub("", s.canary)) < 12:
             p.append(f"{where}: canary must have at least 12 non-space characters")
+        if not source_files:
+            continue
         path = profile.resolve(s.path)
         if not path.exists():
             p.append(f"{where}: {path} does not exist")

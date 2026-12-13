@@ -13,7 +13,7 @@
 #                eval.isolation.replica_urls), the services after those: vllm<n>, vllm<n+1>, ... A
 #                formal experiment (E8, E9) needs them: its evaluation may share no server with the
 #                replicas that generate and train (rsi.cli.formal_problems). Not with TRAIN_GPU.
-#                At most 4 replicas in all (docker/compose.yaml defines vllm0 .. vllm3).
+#                At most 7 replicas in all (docker/compose.yaml defines vllm0 .. vllm6).
 #   TRAIN_GPU    the GPU of the train container (the trainers use one GPU)
 #   RSI_EVAL_REPLICA_URLS  (read from the env file only) evaluation servers that are not replicas of
 #                this layout, e.g. on another host; instead of EVAL_GPUS
@@ -51,7 +51,7 @@
 set -euo pipefail
 
 LAYOUT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LAYOUT_MAX_REPLICAS=4      # docker/compose.yaml defines vllm0 .. vllm3
+LAYOUT_MAX_REPLICAS=7      # docker/compose.yaml defines vllm0 .. vllm6
 LAYOUT_PORT_BASE=8000
 
 # layout_file_get NAME: the last NAME=... line of the env file (.env, else .env.example; the same

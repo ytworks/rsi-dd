@@ -121,7 +121,7 @@ async def run_bench(
         if on_output is not None:
             on_output(item, seed, [a.text for a in attempts], sc)
         return Scored(
-            ItemResult(**base, correct=sc.correct, out_tokens=out_tokens, wall_s=wall_s, truncated=truncated,
+            ItemResult(**base, correct=sc.correct, credit=sc.credit, component_scores=dict(sc.component_scores), out_tokens=out_tokens, wall_s=wall_s, truncated=truncated,
                        format_violation=sc.format_violation and not truncated, n_api_calls=n_api,
                        n_tool_calls=n_tools, flags=tuple(sc.flags)),
             item.half, tuple(sc.flags), dict(sc.detail),

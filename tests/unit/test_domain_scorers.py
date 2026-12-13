@@ -91,6 +91,19 @@ def test_a_plausible_wrong_answer_is_rejected():
     assert score(doc_spec(), answer("7営業日")).flags == ("wrong_answer",)        # well cited, wrong value
 
 
+@pytest.mark.parametrize("quote", ["。\n提出が遅れる場合", "する。\n提出が遅れる場合", "住所変更届を人事課へ"])
+def test_a_quote_must_support_the_answer(quote):
+    assert score(doc_spec(), answer("5営業日", evidence=quote)).flags == ("evidence_mismatch",)
+
+
+@pytest.mark.parametrize("number", ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"])
+def test_nonfinite_answer_is_not_a_match(number):
+    spec = {**struct_spec(False), "expected": {"x": 17}, "schema": {"type": "object"}, "float_tol": 1e-9}
+    assert score(spec, '{"x": 17.000000001}').passed
+    assert score(spec, '{"x": ' + number + '}').flags == ("schema_violation", "wrong_answer")
+    assert not sc.json_equal(10 ** 400, 17.0, 1e-9)
+
+
 def test_asserting_on_insufficient_evidence_is_rejected_and_only_abstention_passes():
     spec = doc_spec(answerable=False, reference=None, document=None)
     assert score(spec, answer("5営業日")).flags == ("should_abstain",)

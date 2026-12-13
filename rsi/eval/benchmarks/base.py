@@ -100,6 +100,15 @@ class Score:
     flags: tuple[str, ...] = ()
     detail: Mapping[str, Any] = field(default_factory=dict)  # counts and statuses only
 
+    credit: float | None = None
+    component_scores: Mapping[str, float] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.credit is None:
+            object.__setattr__(self, "credit", float(self.correct))
+        if not 0 <= self.credit <= 1:
+            raise ValueError("invalid score")
+
     def __bool__(self) -> bool:
         return self.correct
 

@@ -857,6 +857,12 @@ def evaluate_ckpts(rt: Runtime, models: Sequence[tuple[str, str]], *, split: str
     if isolated and split in BOX_SPLITS:
         raise StageFailure(f"the {split} split of an isolated run is drawn and scored only in the eval box "
                            "(rsi.eval.l2 request / box); it is not evaluated on the training side")
+    if budget is None and "RSI_ENTRY_GPU_S" in os.environ:
+        from rsi.orchestrator.ledger import entry_remaining
+
+        ledger = BudgetLedger(out_dir / "budget.jsonl")
+        cap = ledger.total().gpu_s + entry_remaining()
+        budget = GenerationBudget(Allotment(gpu_s=cap), {}, ledger).open("L2", content_hash([seed, models])), ledger
     tasks = generate(split, seed, n_per_template)
     seeds = [derive_seed("eval", split, seed, i) for i in range(n_seeds)]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1064,7 +1070,12 @@ def train_fixed(rt: Runtime, strategy: StrategySpec, examples: Path, gen: int) -
     ihash = content_hash(["train-fixed", gen, ref, sid, parent])
     work = rt.root / "work" / "fixed" / f"TRAIN-{ihash}"
     work.mkdir(parents=True, exist_ok=True)
-    budget = GenerationBudget(Allotment(), {}, BudgetLedger(rt.root / "fixed" / "budget.jsonl")).open("TRAIN", ihash)
+    from rsi.orchestrator.ledger import entry_remaining
+
+    fixed = BudgetLedger(rt.root / "fixed" / "budget.jsonl")
+    remaining = entry_remaining()
+    limit = None if remaining is None else fixed.total().gpu_s + remaining
+    budget = GenerationBudget(Allotment(gpu_s=limit), {}, fixed).open("TRAIN", ihash)
     ctx = StageContext(gen=gen, state=State.TRAIN, track=rt.config.track, parent_ckpt=parent,
                        best_ancestor_ckpt=parent, strategy_id=sid, seed=derive_seed(gen, "TRAIN", "lr_scale=1"),
                        code_version=code_version(), input_hash=ihash, work_dir=work, budget=budget,

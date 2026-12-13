@@ -4,7 +4,7 @@ phase: 4
 hypothesis: >-
   On a target domain (dev instruction 1/2 step 4), the adaptive curriculum - ANALYZE's skill quotas for
   unlearned, rare and new skills in PROPOSE and their minimum slots in SELECT - teaches the domain more per
-  GPU-hour than a fixed mix; mixing earlier-verified examples back in keeps general ability without
+  GPU-hour than a fixed mix; mixing a fixed bank of verified arithmetic examples in keeps general ability without
   losing the domain; and where the knowledge is missing from the weights, continued pretraining on the
   licensed training documents before SFT (DAPT, Gururangan et al. 2020) adds to SFT alone. DAPT is
   adopted only if this experiment measures it to help on Inkling.
@@ -30,7 +30,7 @@ driver: generation
 # `rsi domain import <id> --to-box | <evalbox> python -m rsi.eval.isolation import-domain`); the gate of
 # every arm and the common evaluation then rest on the domain's evaluation package in the eval box.
 formal: true
-overrides: [eval.isolation.enabled=true]   # every arm (formal)
+overrides: [eval.isolation.enabled=true, strategy.select.params.retention_bank=arithmetic_v1]
 arms:
   adaptive:
     control: true
@@ -39,7 +39,7 @@ arms:
     description: The profile's family and skill weights only - no skill quotas, no per-skill floors.
     overrides: [strategy.curriculum.params.skill_quota_fraction=0.0, strategy.select.params.skill_floors=false]
   adaptive-retain:
-    description: The control plus 20 % earlier-verified examples (select.params.retain_mix).
+    description: The control plus 20 % verified arithmetic examples. Missing the quota invalidates the trial.
     overrides: [strategy.select.params.retain_mix=0.2]
   dapt-then-sft:
     description: Continued pretraining on the domain's train-role documents (rsi.train.dapt), then the same SFT.

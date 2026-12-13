@@ -564,7 +564,7 @@ class BoxBudget:
         for what, limit, spent, ask in (("tokens", self.tokens, self.spent_tokens, max_tokens),
                                         ("gpu_s", self.gpu_s, self.spent_gpu_s, 0.0),
                                         ("requests", self.requests, self.spent_requests, 1)):
-            if limit is not None and spent + ask > limit:
+            if limit is not None and (spent + ask > limit or (what == "gpu_s" and spent >= limit)):
                 raise BoxBudgetExceeded(f"eval box budget exceeded: {what} limit {limit:g}, spent {spent:g}")
 
     def usage(self) -> dict:
@@ -626,10 +626,14 @@ class RecordingSolver:
         self.budget.spent_requests += 1
         kw = dict(task_id=task_id, prompt=prompt, config=config, seed=seed, role=role, level=level, ckpt=ckpt,
                   messages=messages, tools=tools)
-        if hasattr(self.inner, "complete_full"):
-            full = await self.inner.complete_full(**kw)
-        else:
-            full = Completion(attempt=await self.inner.complete(**kw))
+        try:
+            if hasattr(self.inner, "complete_full"):
+                full = await self.inner.complete_full(**kw)
+            else:
+                full = Completion(attempt=await self.inner.complete(**kw))
+        except BaseException as err:
+            self.budget.spent_gpu_s += float(getattr(err, "gpu_s", 0.0) or 0.0)
+            raise
         att = full.attempt
         self.budget.spent_tokens += att.out_tokens
         self.budget.spent_gpu_s += att.gpu_s

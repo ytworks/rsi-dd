@@ -24,7 +24,8 @@ of the driver loses nothing and a rerun sees what earlier runs used):
   in the eval box the exported report carries it);
 * host and dev arms (E0, E10, the Level-2 scripts): the time windows of their commands - every request
   logged on the replicas' meters (`rsi.serve.meter`) in the windows, plus the training-GPU jobs
-  (`d.kind` train / select / loopcd) that any run's ledger settled in them. The driver runs one command
+  (`d.gpu_job`) that any run's ledger settled in them, plus the eval box's exported costs.
+  The driver runs one command
   at a time; traffic of other users of the same replicas in a window is counted too (an upper bound).
 
 BEFORE EACH COMMAND (`ExperimentLedger.begin`): free = limit - spent by all entries - what the other
@@ -51,6 +52,7 @@ import math
 import os
 import shlex
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -68,7 +70,7 @@ LEDGER_FILE = "ledger.jsonl"
 # file gives no reservation.
 EST_OUTPUT_TOKENS = 6554
 EST_TOK_PER_S = 1500.0
-TRAIN_KINDS = ("train", "select", "loopcd")  # ledger lines of jobs on the training GPU
+TRAIN_KINDS = {"train", "select", "loopcd", "sft", "srt", "opsd", "grpo", "dapt", "loop_sd"}  # legacy jobs
 EXIT_REFUSED, EXIT_SKIP = 4, 5
 _EPS = 1e-6
 _NO_CANDIDATE = ("insufficient_experiences", "train_diverged", "stopped")
@@ -102,6 +104,46 @@ def _gens(args: Sequence[str]) -> int:
 
 
 EST_TOOL_CALLS = 6  # tool calls of a tool-use episode (the family's reference programs need 2-5)
+# (mean output tokens, tok/s) at medium effort on the varloop checkpoint,
+# docs/compat.md "推論予算と精度". Planning proxies, not measurements of a new domain.
+VARLOOP = {1: (11120, 3474), 3: (7476, 1629), 5: (7725, 1096)}
+
+
+def _domain_count(cfg: Any, role: str) -> int:
+    if not cfg.domain:
+        return 0
+    from rsi.domain.data import load_manifest
+
+    manifest = load_manifest(cfg.domain_profile(), cfg.domain_root())
+    return int(manifest.counts.get(role, {}).get("by_kind", {}).get("benchmark", 0))
+
+
+def _arg(cmd: Sequence[str], option: str, default: str) -> str:
+    """The driver's last flag wins, e.g. an arm can stop before the experiment's --until."""
+    return next((cmd[i + 1] for i in reversed(range(len(cmd) - 1)) if cmd[i] == option), default)
+
+
+def _pass_cost(passes: int, cap: int) -> float:
+    if passes not in VARLOOP:
+        raise LedgerError(f"no measured cost for {passes} passes")
+    tokens, rate = VARLOOP[passes]
+    return min(cap, tokens) / rate
+
+
+def _common_passes(spec: Any, cfg: Any, n_models: int, seeds: int | None) -> dict[int, int]:
+    """Each Track B arm also answers the common suite at its teacher count, with M0 for that count."""
+    if cfg.track.value != "B":
+        return {}
+    from rsi.cli import trackb_arm
+    from rsi.eval.compare import experiment_arms
+    from rsi.pipeline.trackb import trackb_config
+
+    counts = {trackb_config(cfg).student_passes: n_models}
+    for name in experiment_arms(spec, spec.common_eval.arms):
+        arm_cfg, _ = trackb_arm(spec, name)
+        p = arm_cfg.teacher_passes
+        counts[p] = counts.get(p, 1) + (seeds or spec.all_arms()[name].seeds or spec.seeds)
+    return counts
 
 
 def common_eval_estimate(spec: Any, n_models: int, seeds: int | None = None) -> float:
@@ -116,14 +158,12 @@ def common_eval_estimate(spec: Any, n_models: int, seeds: int | None = None) -> 
     from rsi.orchestrator.config import load_config
     from rsi.pipeline.runconfig import derive
 
-    import tempfile
-
     ce = compare._common_eval_settings(spec)
     with tempfile.TemporaryDirectory() as tmp:
         cfg, _ = load_config(derive(compare._experiment_base_config(spec), Path(tmp), list(spec.overrides)))
     sizes = compare._sizes(ce, cfg, {})
     n_seeds = sizes.inference_seeds
-    req = 0
+    req = _domain_count(cfg, "holdout") * n_seeds
     if "standard" in sizes.suites:
         req += len(DOMAINS) * sizes.items_per_domain * n_seeds
     if "revision" in sizes.suites:
@@ -134,6 +174,8 @@ def common_eval_estimate(spec: Any, n_models: int, seeds: int | None = None) -> 
         req += len(TOOL_TEMPLATES) * sizes.tool_per_template * n_seeds * (min(sizes.max_tool_calls, EST_TOOL_CALLS) + 1)
     if getattr(sizes, "retention", False):
         req += int(getattr(sizes, "retention_max_requests", 0))
+    if passes := _common_passes(spec, cfg, n_models, seeds):
+        return req * sum(n * _pass_cost(p, cfg.inference.standard.max_tokens) for p, n in passes.items())
     tokens = min(cfg.inference.standard.to_inference_config().max_tokens, EST_OUTPUT_TOKENS)
     return n_models * req * tokens / EST_TOK_PER_S
 
@@ -167,76 +209,183 @@ def generation_estimate(cfg: Any, strategy: Any, *, n_models_eval: int = 3) -> d
     n_examples = int(tasks * EST_SELECTED_SHARE)
     if "max_examples" in strategy.select.params:
         n_examples = min(n_examples, int(strategy.select.params["max_examples"]))
-    try:
+    gate_req = len(DOMAINS) * cfg.gate.items_per_domain * cfg.gate.seeds_per_item * n_models_eval
+    bench = cfg.benchmark_eval.gate
+    gate_req += min(bench.max_requests, _domain_count(cfg, "gate") * (bench.seeds_per_item or cfg.gate.seeds_per_item)
+                    * (n_models_eval + int(bench.base_reference)))
+    if cfg.track.value == "B":
+        from rsi.pipeline.trackb import trackb_config, train_plan
+        from rsi.pipeline.train import MODEL_LOAD_S
+
+        tb = trackb_config(cfg)
+        plan = train_plan(tb, strategy, cfg.base_model)
+        cap = cfg.inference.standard.max_tokens
+        student = _pass_cost(tb.student_passes, cap)
+        teacher = _pass_cost(tb.teacher_passes, cap)
+        est["STUDENT"] = tasks * samples * student
+        est["TEACH"] = tasks * EST_TEACH_SHARE * strategy.teacher.b_max_tokens / VARLOOP[tb.student_passes][1]
+        est["MORE_PASSES"] = tasks * EST_TEACH_SHARE * sum(
+            step.samples * _pass_cost(step.passes, cap) for step in tb.steps())
+        est["ROLLOUT"] = min(tasks, plan.max_tasks or tasks) * plan.rollouts_per_task * plan.rounds * student
+        # Proxy for Loop-SD: one second per uncached step at 3 passes (rsi/train/loop_sd.py).
+        est["TRAIN"] = plan.rounds * (plan.est_gpu_s or MODEL_LOAD_S + plan.steps_per_round * teacher /
+                                      _pass_cost(3, cap))
+        est["EVAL"] = gate_req * student
+        if tb.eval.teacher_passes_check:
+            est["TEACHER_EVAL"] = gate_req * teacher
+    else:
         est["TRAIN"] = estimate_train_gpu_s(TrainSettings.from_spec(strategy), dict(strategy.train.params),
                                             [float(out_tok)] * max(1, n_examples))
-    except Exception:  # noqa: BLE001 - a strategy the trainers would refuse: no estimate
-        est["TRAIN"] = 0.0
-    gate_req = len(DOMAINS) * cfg.gate.items_per_domain * cfg.gate.seeds_per_item * n_models_eval
-    est["EVAL"] = gate_req * out_tok / EST_TOK_PER_S
+        est["EVAL"] = gate_req * out_tok / EST_TOK_PER_S
     if strategy.meta.enabled and cfg.budgets.generation.gpu_s is not None:
         est["META"] = strategy.meta.budget_fraction * cfg.budgets.generation.gpu_s
     est["total"] = sum(est.values())
     return {k: round(v, 1) for k, v in est.items()}
 
 
-def experiment_estimate(spec: Any, seeds: int | None = None) -> dict[str, Any]:
-    """The whole experiment before it runs: per generation arm and seed the estimate of `generation_estimate`
-    under the arm's derived configuration (a fork of an earlier arm's identical pre-training stages counts
-    only TRAIN onwards), the common evaluation with its sizing design, and the total against the budget."""
-    import tempfile
+def _l2_estimate(cmd: list[str], parent: Any) -> dict[str, Any]:
+    """Upper budget of every launched training trial plus the models scored by l2_common.sh."""
+    from rsi.eval.holdout_gen import templates_for
 
-    from rsi.cli import experiment_commands
-    from rsi.orchestrator.config import load_config
+    script = Path(cmd[1]).stem
+    defaults = {"l2_branch": ("1 2 3 4 5 6", "2"), "l2_improver": ("0 3 6", "3"), "l2_self_gain": ("", "1")}
+    default_gens, default_seeds = defaults[script]
+    gens = [int(g) for g in _arg(cmd, "--gens", default_gens).split()]
+    if not gens:
+        raise LedgerError("missing branch generations")
+    seeds = int(_arg(cmd, "--seeds", default_seeds))
+    depth = int(_arg(cmd, "--depth", "1"))
+    budget = float(_arg(cmd, "--budget-gpu-s", "90000"))
+    n = len(gens) * seeds
+    trials, units, models = n, n, 2 * n
+    if script == "l2_branch":
+        arms = [("evolved", 1), ("gen0", 1), ("random", 1)]
+        trials = units = len(arms) * n * depth
+        models = trials + len(gens)  # M_g shared across seeds
+    elif script == "l2_improver":
+        # Upper bound: the matched control needs every doubling, 1, 2, 4, ...
+        levels = int(_arg(cmd, "--max-mult", "8")).bit_length()
+        arms = [("improver", 1)] + [(f"control-x{2**i}", 2**i) for i in range(levels)]
+        trials, units, models = n * (1 + levels), n * (2 ** levels), 3 * n
+    else:
+        arms = [("self-gain", 1)]
+    items = len(templates_for(_arg(cmd, "--split", "gate"))) * int(_arg(cmd, "--n-per-template", "150"))
+    if parent is not None:
+        items += _domain_count(parent, "gate")
+    cost = models * items * int(_arg(cmd, "--inference-seeds", "3")) * EST_OUTPUT_TOKENS / EST_TOK_PER_S
+    trial_plan = [{"gen": g, "seed": seed, "arm": arm, "depth": d, "gpu_s": budget * scale}
+                  for g in gens for seed in range(seeds) for arm, scale in arms for d in range(1, depth + 1)]
+    return {"generations": gens, "seeds": seeds, "depth": depth, "trials": trials, "models": models,
+            "trial_plan": trial_plan,
+            "trial_gpu_s": budget, "TRIALS": units * budget, "EVAL": round(cost, 1),
+            "total": round(cost + units * budget, 1)}
+
+
+def _generation_row(cmd: list[str], cfg: Any, strategy: Any, gen: int) -> dict[str, Any]:
+    from rsi.eval.holdout_gen import DOMAINS
+
+    est = generation_estimate(cfg, strategy)
+    fork = _arg(cmd, "--fork-from", "")
+    stages = ("ANALYZE", "PROPOSE", "STUDENT", "TEACH", "VERIFY", "SELECT", "TRAIN", "BUILD", "EVAL", "PROMOTE", "META")
+    until = stages.index(_arg(cmd, "--until", "META"))
+    owner = {"ROLLOUT": "TRAIN", "MORE_PASSES": "TEACH", "TEACHER_EVAL": "EVAL"}
+    for k in est.keys() - {"total"}:
+        pos = stages.index(owner.get(k, k))
+        if pos > until or (fork and pos < stages.index("TRAIN")):
+            est[k] = 0.0
+    row: dict[str, Any] = {"gen": gen, "forked_from": fork or None}
+    if cfg.track.value == "B":
+        from rsi.pipeline.trackb import trackb_config
+
+        tb = trackb_config(cfg)
+        costs = {tb.student_passes: sum(est[k] for k in ("PROPOSE", "STUDENT", "TEACH", "ROLLOUT", "EVAL")),
+                 tb.teacher_passes: est.get("TEACHER_EVAL", 0)}
+        steps = [(s.passes, s.samples * _pass_cost(s.passes, cfg.inference.standard.max_tokens)) for s in tb.steps()]
+        denom = sum(weight for _, weight in steps)
+        for passes, weight in steps:
+            costs[passes] = costs.get(passes, 0) + est["MORE_PASSES"] * weight / denom
+        row.update(student_passes=tb.student_passes, teacher_passes=tb.teacher_passes,
+                   inference_gpu_s_by_pass={p: round(v, 1) for p, v in costs.items()})
+    if cmd[1] == "scripts/run_lineage.sh":
+        draws = sum(g in cfg.lineage.sealed_generations for g in ([0, 1] if gen == 0 else [gen + 1]))
+        n = len(DOMAINS) * cfg.gate.items_per_domain + _domain_count(cfg, "sealed")
+        est["SEALED"] = round(draws * n * cfg.gate.seeds_per_item * EST_OUTPUT_TOKENS / EST_TOK_PER_S, 1)
+    est["total"] = round(sum(v for k, v in est.items() if k != "total"), 1)
+    return {**row, **est}
+
+
+def experiment_estimate(spec: Any, seeds: int | None = None) -> dict[str, Any]:
+    """Follow the actual command plan, without executing formal preflights. Unknown work never fits."""
+    from rsi.cli import experiment_commands, experiment_entries
+    from rsi.eval import compare
+    from rsi.eval.holdout_gen import DOMAINS, templates_for
+    from rsi.orchestrator.config import ConfigError, load_config
     from rsi.pipeline.runconfig import derive
 
     repo = Path(__file__).resolve().parents[2]
-    cmds = experiment_commands(spec, None, seeds) if not spec.formal else _formal_free_commands(spec, seeds)
+    plain = spec.model_copy(update={"formal": False})
+    cmds = experiment_commands(plain, None, seeds)
+    names = experiment_entries(plain, cmds, seeds)
+    entries = {e.name: e for e in plan_entries(plain, seeds=seeds, limit_gpu_s=math.inf, estimate=lambda *_: 0)}
     rows: list[dict[str, Any]] = []
-    for cmd in cmds:
-        if cmd[:2] != ["host", "scripts/run_generation.sh"]:
+    unknown: dict[str, str] = {}
+    parents: dict[str, Any] = {}
+    for name, cmd in zip(names, cmds, strict=True):
+        if name in ("-", "common_eval"):
             continue
-        sets = [cmd[i + 1] for i, w in enumerate(cmd) if w == "--set"]
-        run = cmd[cmd.index("--run") + 1]
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg, strategy = load_config(derive(repo / "configs" / "base.yaml", Path(tmp), sets))
-        est = generation_estimate(cfg, strategy)
-        forked = "--fork-from" in cmd
-        if forked:
-            est = {**est, **{k: 0.0 for k in ("PROPOSE", "STUDENT", "TEACH")}}
-            est["total"] = round(sum(v for k, v in est.items() if k != "total"), 1)
-        rows.append({"run": run, "forked_from": cmd[cmd.index("--fork-from") + 1] if forked else None, **est})
-    out: dict[str, Any] = {"experiment": spec.id, "budget_gpu_h": spec.budget_gpu_hours, "runs": rows}
+        e = entries[name]
+        row = {"entry": name, "run": e.run or name, "seed": e.seed}
+        try:
+            if e.kind in ("generation", "lineage"):
+                sets = [cmd[i + 1] for i, w in enumerate(cmd) if w == "--set"]
+                base = repo / _arg(cmd, "--config", "configs/base.yaml")
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg, strategy = load_config(derive(base, Path(tmp), sets))
+                parents[e.run] = cfg
+                for gen in (range(e.gens) if e.kind == "lineage" else [e.seed]):
+                    rows.append({**row, **_generation_row(cmd, cfg, strategy, gen)})
+            elif Path(cmd[1]).stem in ("l2_branch", "l2_improver", "l2_self_gain"):
+                rows.append({**row, **_l2_estimate(cmd, parents.get(_arg(cmd, "--run", "")))})
+            elif "scripts/run_eval.py" in cmd:
+                from rsi.eval.multiturn import TOOL_TEMPLATES
+
+                suite = _arg(cmd, "--suite", "standard")
+                templates = TOOL_TEMPLATES if suite == "tool_use" else templates_for(_arg(cmd, "--split", "dev"))
+                turns = {"tool_use": 1 + EST_TOOL_CALLS, "revision": 3}.get(suite, 1)
+                req = len(templates) * int(_arg(cmd, "--n-per-template", "30")) * turns
+                req *= len(_arg(cmd, "--seeds", "0,1,2").split(","))
+                cost = round(req * EST_OUTPUT_TOKENS / EST_TOK_PER_S, 1)
+                rows.append({**row, "EVAL": cost, "total": cost})
+            else:
+                unknown[name] = shlex.join(cmd[:3])
+        except (ConfigError, LedgerError, OSError, ValueError, KeyError) as err:
+            unknown[name] = str(err)
+    out: dict[str, Any] = {"experiment": spec.id, "budget_gpu_h": spec.budget_gpu_hours, "runs": rows,
+                           "unestimated": unknown}
     total = sum(r["total"] for r in rows)
-    if getattr(spec, "common_eval", None) is not None:
-        from rsi.eval import compare
-
+    if spec.common_eval is not None:
         ce = spec.common_eval
-        n_models = len(rows) + 1
-        gpu = (ce.reserve_gpu_hours * 3600.0) if ce.reserve_gpu_hours is not None else common_eval_estimate(spec, n_models,
-                                                                                                         seeds)
-        info: dict[str, Any] = {"models": n_models, "gpu_s": round(gpu, 1)}
-        if ce.power is not None:
-            from rsi.eval import sizing
-            from rsi.eval.holdout_gen import DOMAINS
-
+        chosen = set(compare.experiment_arms(spec, ce.arms))
+        n_models = 1 + sum(e.kind in ("generation", "lineage") and e.arm in chosen for e in entries.values())
+        try:
+            gpu = common_eval_estimate(spec, n_models, seeds)
+            info: dict[str, Any] = {"models": n_models, "gpu_s": round(gpu, 1)}
             with tempfile.TemporaryDirectory() as tmp:
                 cfg, _ = load_config(derive(compare._experiment_base_config(spec), Path(tmp), list(spec.overrides)))
-            info["design"] = sizing.plan(ce.power, groups=list(DOMAINS),
-                                         seeds=ce.inference_seeds or cfg.gate.seeds_per_item)
-        out["common_eval"] = info
-        total += gpu
+            if passes := _common_passes(spec, cfg, n_models, seeds):
+                info["models_by_pass"] = passes
+            if ce.power is not None:
+                from rsi.eval import sizing
+
+                info["design"] = sizing.plan(ce.power, groups=list(DOMAINS),
+                                             seeds=ce.inference_seeds or cfg.gate.seeds_per_item)
+            out["common_eval"] = info
+            total += gpu
+        except (ConfigError, LedgerError, OSError, ValueError, KeyError) as err:
+            unknown["common_eval"] = str(err)
     out["total_gpu_h"] = round(total / 3600.0, 1)
-    out["fits"] = total <= spec.budget_gpu_hours * 3600.0
+    out["fits"] = bool(rows) and not unknown and total <= spec.budget_gpu_hours * 3600.0
     return out
-
-
-def _formal_free_commands(spec: Any, seeds: int | None) -> list[list[str]]:
-    """The generation commands of a formal experiment without its preflight checks (they need the eval box)."""
-    from rsi.cli import experiment_commands
-
-    plain = spec.model_copy(update={"formal": False})
-    return [c for c in experiment_commands(plain, None, seeds)]
 
 
 def plan_entries(spec: Any, *, seeds: int | None = None, arm: str | None = None,
@@ -353,8 +502,7 @@ def run_spent(data_root: Path, run: str) -> Spent:
 
 def _all_run_ledgers(data_root: Path) -> list[Path]:
     base = Path(data_root) / "pipeline"
-    return [f for root in sorted(base.iterdir()) if root.is_dir() for f in _ledger_files(root)] \
-        if base.is_dir() else []
+    return [*sorted(base.glob("*/orchestrator/gen_*/budget.jsonl")), *sorted(base.glob("*/fixed/budget.jsonl"))]
 
 
 def window_spent(data_root: Path, windows: Sequence[tuple[float, float]], meter_dir: Path | None = None) -> Spent:
@@ -374,8 +522,14 @@ def window_spent(data_root: Path, windows: Sequence[tuple[float, float]], meter_
                 out.add(float(x["gpu_s"]), 0, "request" if x.get("status") == "ok" else f"request:{x.get('status')}")
     for f in _all_run_ledgers(data_root):
         for line in BudgetLedger(f).entries():
-            if (line.get("d") or {}).get("kind") in TRAIN_KINDS and inside(float(line["ts"])):
+            d = line.get("d") or {}
+            if not line.get("shared_from") and (d.get("gpu_job") or d.get("kind") in TRAIN_KINDS) \
+                    and inside(float(line["ts"])):
                 out.add(float(line["gpu_s"]), int(line["tokens"]), _line_kind(line))
+    for path in (Path(data_root) / "evalbox/outbox/l2-cost").glob("*.json"):
+        rec = json.loads(path.read_text())
+        if inside(float(rec["ts"])):
+            out.add(float(rec["gpu_s"]), 0, "eval box")
     return out
 
 
@@ -391,7 +545,11 @@ def common_eval_spent(data_root: Path, experiment: str) -> Spent:
             with contextlib.suppress(ValueError, KeyError):
                 x = json.loads(line)
                 out.add(float(x["gpu_s"]), int(x.get("tokens") or 0), "kept" if x.get("kept", True) else "discarded")
-    for box in sorted(top.rglob(BOX_SPEND)) if top.is_dir() else ():
+    # The box publishes its running cost before fetch, even for failed chunks.
+    # The fetched copy and published total refer to the same commitment.
+    boxes = {p.parent.name: p for p in top.rglob(BOX_SPEND)}
+    boxes.update({p.stem: p for p in (Path(data_root) / "evalbox/outbox/common-cost" / experiment).glob("*.json")})
+    for box in boxes.values():
         with contextlib.suppress(ValueError, KeyError):
             x = json.loads(box.read_text(encoding="utf-8"))
             out.add(float(x["gpu_s"]), int(x.get("tokens") or 0), "eval box")
@@ -516,16 +674,22 @@ class ExperimentLedger:
                 status = "skip" if own <= _EPS and self.ever_ended(entry, recs) else "refused"
                 self._append({"kind": "refused", "entry": entry, "status": status, "reason": why, **out})
                 return {**out, "status": status, "reason": why}
-            self._append({"kind": "begin", "entry": entry, **out})
-            return {**out, "status": "ok", "reason": ""}
+            begin = self._append({"kind": "begin", "entry": entry, **out})
+            return {**out, "status": "ok", "reason": "", "started_at": begin["ts"]}
 
     def end(self, entry: str, status: int, plan: Sequence[PlanEntry] | None = None) -> dict:
         with self._lock():
             rec: dict[str, Any] = {"kind": "end", "entry": entry, "status": status}
             if plan is not None and entry in {e.name for e in plan}:
                 e = next(x for x in plan if x.name == entry)
-                s = self.spent(e, [*self.records(), {"kind": "end", "entry": entry, "ts": time.time()}])
+                records = self.records()
+                s = self.spent(e, [*records, {"kind": "end", "entry": entry, "ts": time.time()}])
                 rec |= {"spent_gpu_s": s.gpu_s, "by_kind": s.by_kind}
+                begin = next((r for r in reversed(records) if r.get("entry") == entry and r["kind"] == "begin"), None)
+                if begin is not None:
+                    excess = s.gpu_s - begin["spent_gpu_s"] - begin["allowed_gpu_s"]
+                    if excess > _EPS:
+                        rec |= {"overrun_gpu_s": excess, "status": status or EXIT_REFUSED}
             return self._append(rec)
 
 
@@ -537,7 +701,7 @@ def _run_root(data_root: Path, run: str) -> Path:
 
 def _gen_spent(root: Path, gen: int) -> float:
     f = root / "orchestrator" / f"gen_{gen:04d}" / "budget.jsonl"
-    return BudgetLedger(f).total().gpu_s if f.is_file() else 0.0
+    return BudgetLedger(f).total(physical=True).gpu_s if f.is_file() else 0.0
 
 
 def _finished(root: Path, gen: int) -> bool:
@@ -572,9 +736,9 @@ def _config_generation_limit(spec: Any, arm: str) -> float | None:
 
 def cap_overrides(spec: Any, data_root: Path, e: PlanEntry, allowed_gpu_s: float,
                   config_limit: float | None = None) -> list[str]:
-    """`--set` words that keep a generation or lineage arm within what it may use (module docstring)."""
+    """Generation override, or a shared limit conveyed by run_experiment to host and box processes."""
     if e.kind not in ("generation", "lineage"):
-        return []
+        return ["--entry-gpu-s", str(allowed_gpu_s)]
     root = _run_root(data_root, e.run)
     if e.kind == "generation":
         cap = _gen_spent(root, e.seed) + allowed_gpu_s
@@ -588,6 +752,36 @@ def cap_overrides(spec: Any, data_root: Path, e: PlanEntry, allowed_gpu_s: float
     if config_limit is not None:
         cap = min(cap, config_limit)
     return ["--set", f"budgets.generation.gpu_s={cap:.3f}"]
+
+
+def entry_remaining() -> float | None:
+    """After prior trials of this host command. Its begin allowance already excludes previous commands."""
+    from rsi.store.artifacts import data_root
+
+    if "RSI_ENTRY_GPU_S" not in os.environ:
+        return None
+    remaining = float(os.environ["RSI_ENTRY_GPU_S"])
+    if "RSI_ENTRY_STARTED_AT" in os.environ:
+        start = float(os.environ["RSI_ENTRY_STARTED_AT"])
+        remaining -= window_spent(data_root(), [(start, time.time())]).gpu_s
+    if not math.isfinite(remaining) or remaining <= _EPS:
+        raise LedgerError(f"experiment entry has no GPU budget left ({remaining:g} GPU-s)")
+    return remaining
+
+
+def trial_cap(run: str, gen: int) -> float:
+    """Limit a branch generation to its own budget or what is left of its entry, whichever is lower."""
+    from rsi.orchestrator.config import load_config
+    from rsi.store.artifacts import data_root
+
+    remaining = entry_remaining()
+    root = _run_root(data_root(), run)
+    cfg, _ = load_config(root / "branch/base.yaml")
+    cap = cfg.budgets.generation.gpu_s
+    if remaining is None:
+        raise LedgerError("missing experiment entry limit")
+    available = _gen_spent(root, gen) + remaining
+    return min(cap, available) if cap is not None else available
 
 
 # ================================================================ roll-ups
@@ -686,19 +880,23 @@ def efficiency(*, gpu_s: float, gain_pp: float | None = None, verified_tokens: f
     return out
 
 
-def verified_train_tokens(data_root: Path, run: str) -> int:
-    """Tokens that entered the training loss (the trainers' `label_tokens` / `tokens`), from the ledger
-    lines of the run's training jobs: every settled trainer call (`rsi.pipeline.metered`, kind sft / srt /
-    opsd / grpo / dapt / ...) that carries `train_tokens`."""
-    total = 0
+def _training_tokens(data_root: Path, run: str) -> tuple[int, int]:
+    """Updated loss positions and total logical input positions in the optimiser's micro-batches."""
+    labels = processed = 0
     base = Path(data_root) / "pipeline"
     for root in [base / run, *sorted(base.glob(f"{run}.meta-g*"))]:
         for f in _ledger_files(root):
             for line in BudgetLedger(f).entries():
                 d = line.get("d") or {}
-                if "train_tokens" in d and d.get("outcome") in ("ok", "overrun"):
-                    total += int(d.get("train_tokens") or 0)
-    return total
+                if not line.get("shared_from") and d.get("outcome") in ("ok", "overrun"):
+                    labels += int(d.get("train_tokens") or 0)
+                    processed += int(d.get("processed_tokens") or 0)
+    return labels, processed
+
+
+def verified_train_tokens(data_root: Path, run: str) -> int:
+    """Loss positions in every settled training call, including repeated batches."""
+    return _training_tokens(data_root, run)[0]
 
 
 def _common_eval_accuracy(data_root: Path, experiment: str) -> dict[str, float]:
@@ -725,8 +923,9 @@ def report(spec: Any, data_root: Path, plan: Sequence[PlanEntry], limit_gpu_s: f
         spent = st["entries"][e.name]["spent_gpu_s"]
         gain = None if base is None or e.run not in acc else (acc[e.run] - base) * 100.0
         curve = _gate_curve(data_root, e.run) if target is not None else ()
-        measures[e.name] = efficiency(gpu_s=spent, gain_pp=gain, verified_tokens=verified_train_tokens(data_root, e.run),
-                                      curve=curve, target=target)
+        labels, processed = _training_tokens(data_root, e.run)
+        measures[e.name] = efficiency(gpu_s=spent, gain_pp=gain, verified_tokens=labels, curve=curve, target=target)
+        measures[e.name]["processed_train_tokens"] = processed
     return {"ledger": st, "rollup": r, "rollup_problems": check_rollup(r), "measures": measures,
             "replicas": replica_rollup(Path(data_root) / "meter" / "replicas")}
 
@@ -815,7 +1014,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not a.entry:
         p.error(f"{a.action} needs an entry")
     if a.action == "end":
-        led.end(a.entry, a.status, plan)
+        rec = led.end(a.entry, a.status, plan)
+        if "overrun_gpu_s" in rec:
+            print(f"rsi experiment-ledger: {a.entry} exceeded its allowance by {rec['overrun_gpu_s']:.3f} GPU-s",
+                  file=sys.stderr)
+            if not a.status:
+                return EXIT_REFUSED
         return 0
     res = led.begin(plan, limit, a.entry)
     if res["status"] != "ok":
@@ -824,6 +1028,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     e = next(x for x in plan if x.name == a.entry)
     words = cap_overrides(spec, root, e, res["allowed_gpu_s"],
                           _config_generation_limit(spec, e.arm) if e.kind in ("generation", "lineage") else None)
+    if words[0] == "--entry-gpu-s":
+        words.extend(["--entry-started-at", str(res["started_at"])])
     print(f"rsi experiment-ledger: {spec.id} {a.entry}: may use {_h(res['allowed_gpu_s'])} GPU-h "
           f"(reserved {_h(e.reserve_gpu_s)}, spent {_h(res['spent_gpu_s'])}, free {_h(res['free_gpu_s'])})",
           file=sys.stderr)

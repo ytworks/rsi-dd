@@ -153,15 +153,16 @@ class TargetSpec:
     suites: tuple[SuiteRequirement, ...]
     skill_of: Mapping[str, str] = field(default_factory=dict)
     insufficient: tuple[str, ...] = ()
+    retain: Mapping[str, float] = field(default_factory=dict)  # suite to allowed drop in pp
 
     def to_json(self) -> dict[str, Any]:
         return {"suites": [s.to_json() for s in self.suites], "skill_of": dict(sorted(self.skill_of.items())),
-                "insufficient": list(self.insufficient)}
+                "insufficient": list(self.insufficient), "retain": dict(self.retain)}
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> TargetSpec:
         return cls(tuple(SuiteRequirement.from_json(s) for s in d["suites"]), dict(d.get("skill_of", {})),
-                   tuple(d.get("insufficient", ())))
+                   tuple(d.get("insufficient", ())), dict(d.get("retain", {})))
 
 
 @dataclass(frozen=True)
@@ -407,6 +408,14 @@ def evidence_checks(cand: Sequence[ItemResult], parent: Sequence[ItemResult], sp
     return out
 
 
+def _retained(rows: Sequence[ItemResult], suite: str) -> list[ItemResult]:
+    if suite in ("procedural_gate", "multiturn:standard"):
+        return [r for r in rows if not is_target(r) and not r.domain.startswith("retain:")]
+    if suite.startswith("procedural_gate:"):
+        return [r for r in rows if r.domain == suite.split(":", 1)[1]]
+    return [r for r in rows if r.domain == f"retain:{suite}"]
+
+
 def _decide_specialised(cand: list[ItemResult], parent: list[ItemResult], best_ancestor: list[ItemResult] | None,
                         public_bench: PublicBenchBound | None, cfg: PromotionConfig,
                         spec: TargetSpec | None) -> Decision:
@@ -414,6 +423,23 @@ def _decide_specialised(cand: list[ItemResult], parent: list[ItemResult], best_a
     tp, gp = _split(parent)
     spec = spec if spec is not None else implicit_spec(tc + tp)
     evidence = evidence_checks(tc, tp, spec, cfg)
+    retention: list[Check] = []
+    for name, margin in sorted(spec.retain.items()):
+        c, p = _retained(cand, name), _retained(parent, name)
+        cells = {(r.task_id, r.seed, r.cluster, r.domain) for r in c}
+        enough = (len(cells) == len(c) == len(p) and _counts(c)[1] >= 2
+                  and not any(r.failed for r in c + p)
+                  and cells == {(r.task_id, r.seed, r.cluster, r.domain) for r in p})
+        if name in ("procedural_gate", "multiturn:standard"):
+            from rsi.eval.holdout_gen import templates_for
+
+            enough = enough and {t.domain for t in templates_for("gate")} <= {r.domain for r in c}
+        evidence.append(Check(f"evidence.retain.{name}", enough, float(len(cells)), float(_counts(c)[1]),
+                              2.0, "matching completed cells in at least two clusters", f"{name}: {len(cells)} cells"))
+        if enough:
+            est, lo, _ = _accuracy(c, p, cfg)
+            retention.append(Check(f"retain.{name}", lo >= -margin / 100, est, lo, -margin / 100,
+                                   "bound >= threshold", "profile retention versus parent"))
     missing = [c for c in evidence if not c.passed]
     if missing:
         reasons = ["insufficient evidence on the designated target, by the pre-registered rule: "
@@ -423,7 +449,11 @@ def _decide_specialised(cand: list[ItemResult], parent: list[ItemResult], best_a
 
     n_items, n_clusters = _counts(tc)
     where = f"on the designated target ({n_items} items in {n_clusters} clusters)"
-    checks: list[Check] = list(evidence)
+    checks: list[Check] = [*evidence, *retention]
+    # Additional retention suites have their own thresholds, and never add
+    # votes to the procedural gate or the main score.
+    gc = [r for r in gc if not r.domain.startswith("retain:")]
+    gp = [r for r in gp if not r.domain.startswith("retain:")]
     t_est, t_low, t_per = _accuracy(tc, tp, cfg)
     main = _gt("main", t_est, t_low, cfg.main_margin, where)
     acc_ni = _gt("efficiency.accuracy", t_est, t_low, cfg.efficiency_acc_margin, where)
@@ -439,6 +469,8 @@ def _decide_specialised(cand: list[ItemResult], parent: list[ItemResult], best_a
         checks.append(_gt(f"domain.{d}", e, lo, cfg.domain_margin))
 
     ta, ga = _split(best_ancestor) if best_ancestor is not None else (None, None)
+    if ga:
+        ga = [r for r in ga if not r.domain.startswith("retain:")]
     if ta is None:
         checks.append(_gt("ancestor", t_est, t_low, cfg.ancestor_margin, "parent is the best ancestor; " + where))
     else:

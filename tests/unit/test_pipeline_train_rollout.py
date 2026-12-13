@@ -162,3 +162,20 @@ def test_sample_rollouts_stops_at_the_budget(tmp_path):
         ro.sample_rollouts(runtime(server), c, model="m", ckpt="c", tasks=[task(i) for i in range(1, 30)], k=1,
                            config=CONFIG, seed=1, verify=False, cache_dir=c.work_dir / "s")
     assert not list((c.work_dir / "s").glob("*.jsonl")) and c.budget.spent.tokens <= 250
+
+
+def test_overrun_response_is_cached_and_settled_once_before_stopping(tmp_path):
+    from rsi.orchestrator.budget import BudgetLedger, Usage
+
+    server = Server()
+    c = ctx(tmp_path, stage=Allotment(gpu_s=0.1))
+    kw = {"model": "m", "ckpt": "c", "tasks": [task(1)], "k": 1, "config": CONFIG, "seed": 1,
+          "verify": False, "cache_dir": c.work_dir / "s"}
+    for _ in range(2):
+        with pytest.raises(BudgetExceeded):
+            ro.sample_rollouts(runtime(server), c, **kw)
+    ledger = BudgetLedger(tmp_path / "orchestrator/gen_0000/budget.jsonl")
+    assert len(server.calls) == 1 and ledger.total() == Usage(0.25, 10)
+    resumed = ctx(tmp_path, stage=Allotment(gpu_s=1.0))
+    assert ro.sample_rollouts(runtime(server), resumed, **kw)[0]["answer"] == "2"
+    assert len(server.calls) == 1 and ledger.total() == Usage(0.25, 10)

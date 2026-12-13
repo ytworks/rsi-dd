@@ -325,7 +325,7 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
                max_public_requests: int = 4000, public_benchmarks: Sequence[str] | None = None,
                budget: BoxBudget | None = None, limit: int | None = None, concurrency: int = 256,
                bench_root: str | None = None, sandbox_ok: bool | None = None,
-               benchmarks: Sequence[str] = ()) -> dict:
+               benchmarks: Sequence[str] = (), domain_pin: Mapping[str, Any] | None = None) -> dict:
     """One sealed use for one model (`adapter=None`: the base model). Returns the exported report.
 
     `benchmarks`: registered user benchmarks whose sealed role is part of this use (see the module
@@ -358,10 +358,13 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
     bench_items = _user_sealed_items(names, bench_root)
     bench_file = out_dir / "benchmarks.jsonl"
     # a rerun continues this use only as the evaluation it was started as (nothing is sent before this)
-    resume_use(store, out_dir, use_definition(
+    definition = use_definition(
         model_id=model_id, ckpt=ckpt, served_as=name, tasks=tasks, seeds=seeds, inference=inference,
         items_per_domain=items_per_domain, limit=limit, plan=plan, max_public_requests=max_public_requests,
-        public_benchmarks=public_benchmarks, names=names, bench_items=bench_items), tasks)
+        public_benchmarks=public_benchmarks, names=names, bench_items=bench_items)
+    if domain_pin is not None:
+        definition["domain"] = dict(domain_pin)
+    resume_use(store, out_dir, definition, tasks)
     limits = budget or BoxBudget()
     budget = BoxBudget.resume(store, out_dir / "usage.json", tokens=limits.tokens, gpu_s=limits.gpu_s,
                               requests=limits.requests)
@@ -448,6 +451,12 @@ def run_sealed(store: ProtectedStore, *, lineage: str, milestone: str, ckpt: str
             "results": {k: {kk: vv for kk, vv in rates(v).items() if kk != "accuracy_by_domain"}
                         for k, v in sorted(own_by.items())},
             "outside_uses": len(outside), "ledger": mirrored}
+    if domain_pin is not None:
+        from rsi.domain.bench import bench_name
+
+        domain = bench_name(domain_pin["id"])
+        report["domain"] = {**domain_pin, "benchmark": domain, "n_items": report["benchmarks"]["items"][domain],
+                            "results": report["benchmarks"]["results"].get(domain)}
     store.write_json(out_dir / "report.json", report)
     store.export(f"{lineage}/sealed-use{use['n']}.json", report)
     return report
@@ -487,6 +496,40 @@ def _user_sealed_items(names: Sequence[str], root: str | None) -> list:
 
 
 
+def _sealed_domain(store: ProtectedStore, lineage: str, run_cfg: Any, cfg: Any) -> tuple[str, dict]:
+    """Pin the box's package and scorer once, even if CURRENT changes between milestones."""
+    from rsi.domain.bench import bench_name
+    from rsi.pipeline.evaluate import benchmark_code, box_domain_benchmark
+    from rsi.pipeline.runtime import load_domain_benchmark
+
+    pin_path = store.path("pins", "sealed", lineage, "domain.json")
+    profile = run_cfg.domain_profile()
+    name = bench_name(profile.id)
+    if pin_path.is_file():
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+        if pin["profile_hash"] != profile.profile_hash or pin["id"] != profile.id:
+            raise IsolationError("sealed milestones must keep their pinned domain profile")
+    else:
+        pin = run_cfg.domain_pin()
+        # When available, use the same package as the lineage's gate, also on a read-only eval host.
+        gate = store.path("pins", "benchmark_code", f"{lineage}.json")
+        package = json.loads(gate.read_text()).get(f"{name}:package") if gate.is_file() else None
+        if package is not None:
+            if not package.startswith(f"domain:{profile.profile_hash}:"):
+                raise IsolationError("the gate was evaluated with a different domain profile")
+            pin["data_version"] = package.rsplit(":", 1)[1]
+        if not pin["data_version"]:
+            candidates = [p.parent.name for p in (store.root / "domains" / profile.id).glob("*/domain.json")
+                          if json.loads(p.read_text())["profile"]["profile_hash"] == profile.profile_hash]
+            if len(candidates) != 1:
+                raise IsolationError("no unambiguous data version for the sealed domain; import its pinned package")
+            pin["data_version"] = candidates[0]
+    name = box_domain_benchmark(store, {"domain": pin}, cfg, load_domain_benchmark)
+    store.pin(f"sealed/{lineage}/domain", pin)
+    store.pin(f"sealed/{lineage}/code", benchmark_code([name]))
+    return name, pin
+
+
 def _split_urls(value: str | None) -> tuple[str, ...]:
     return tuple(u.strip() for u in (value or "").split(",") if u.strip())
 
@@ -516,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--urls", default=None,
                     help="evaluation servers; default: $RSI_EVAL_REPLICA_URLS, then the config's "
                          "eval.isolation.replica_urls, then $RSI_REPLICA_URLS, then replicas.urls")
-    ap.add_argument("--no-public", action="store_true", help="procedural items only")
+    ap.add_argument("--no-public", action="store_true", help="omit bundled public benchmarks")
     ap.add_argument("--max-public-requests", type=int, default=4000)
     ap.add_argument("--limit", type=int, default=None, help="smoke runs: only this many procedural items "
                                                             "(the use is consumed all the same)")
@@ -524,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     old_umask = os.umask(0o077)
     try:
-        from rsi.orchestrator.config import load_config
+        from rsi.orchestrator.config import ConfigError, load_config
         from rsi.serve.client import Client
 
         store = ProtectedStore.open(a.home)
@@ -548,6 +591,11 @@ def main(argv: list[str] | None = None) -> int:
             configured = plugins.load_configured(cfg.benchmark_entries(), plugin_modules=cfg.benchmark_plugins,
                                                  root=bench_root_for_box(store))
             own = [n for n in configured if plugins.is_user(n)]
+        pin = None
+        if cfg.domain is not None:
+            domain, pin = _sealed_domain(store, a.lineage, run_cfg, cfg)
+            if domain not in own:
+                own.append(domain)
         stage = run_cfg.budgets.stages.get("EVAL")
         report = run_sealed(
             store, lineage=a.lineage, milestone=a.milestone,
@@ -557,14 +605,15 @@ def main(argv: list[str] | None = None) -> int:
             serving=serving, client_factory=lambda model: Client(list(urls), max_concurrency=conc, model=model),
             public=not a.no_public, max_public_requests=a.max_public_requests,
             budget=BoxBudget(tokens=stage.tokens if stage else None, gpu_s=stage.gpu_s if stage else None),
-            limit=a.limit, concurrency=conc, benchmarks=own)
-    except (IsolationError, ValueError, OSError) as e:
+            limit=a.limit, concurrency=conc, benchmarks=own, domain_pin=pin)
+    except (IsolationError, ConfigError, ValueError, OSError) as e:
         print(f"sealed: {e}", file=sys.stderr)
         return 1
     finally:
         os.umask(old_umask)
     print(json.dumps({k: report[k] for k in ("lineage", "milestone", "use", "uses_left", "n_tasks", "procedural",
-                                             "ability", "usage")}, indent=1, sort_keys=True))
+                                             "ability", "usage", "domain", "benchmarks") if k in report},
+                     indent=1, sort_keys=True))
     return 0
 
 

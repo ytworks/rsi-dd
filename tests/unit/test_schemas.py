@@ -34,3 +34,14 @@ def test_records_are_frozen_and_strict():
 def test_derive_seed_is_deterministic():
     assert derive_seed(1, "EVAL", "t1") == derive_seed(1, "EVAL", "t1")
     assert derive_seed(1, "EVAL", "t1") != derive_seed(2, "EVAL", "t1")
+
+
+def test_optional_multimodal_fields_preserve_existing_ids():
+    from rsi.store.schemas import Verdict, content_hash
+
+    t = task()
+    assert t.digest() == content_hash(t.model_dump(mode="json", exclude={"image_refs", "group_id"}))
+    assert t.digest() != task(image_refs=("abc",)).digest()
+    v = Verdict(attempt_id="a", passed=False, verifier_id="test", verifier_version="1", evidence_hash="ok")
+    assert v.digest() == content_hash(v.model_dump(mode="json", exclude={"credit", "component_scores"}))
+    assert v.digest() != v.model_copy(update={"credit": .5}).digest()

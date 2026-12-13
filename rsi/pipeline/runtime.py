@@ -145,21 +145,31 @@ def load_domain_benchmark(config: Any, package_dir: str | os.PathLike[str] | Non
     """Register the target domain's evaluation package as the benchmark `domain-<id>` (`use: main`,
     `rsi.domain.bench`) when the run configuration has a domain and the package is readable here:
     `package_dir`, else the local package of the current data version (an import without a box). With
-    the package in the eval box only, nothing is registered on the training side (the box registers it
-    from its own copy). Returns the benchmark name or None."""
+    the package in the eval box only, the training side registers at most the public steer items.
+    Returns the benchmark name or None."""
     if getattr(config, "domain", None) is None:
         return None
     from rsi.domain import bench
-    from rsi.domain.data import DomainError
+    from rsi.domain.data import DomainError, require_data
     from rsi.orchestrator.config import ConfigError
 
     if package_dir is None:
+        from rsi.pipeline.evaluate import isolation_enabled
+
         prof = config.domain_profile()
         pin = config.domain_pin()
         if pin["data_version"] is None:  # nothing imported yet: the stages that need the data say so
             return None
         package_dir = bench.local_package_dir(config.domain_root(), prof.id, pin["data_version"])
-        if not (Path(package_dir) / "domain.json").is_file():
+        if not prof.protect_steer and any(s.kind == "benchmark" and "steer" in s.roles for s in prof.sources):
+            try:
+                local = package_dir if not isolation_enabled(config) and (package_dir / "domain.json").is_file() else None
+                built = bench.register_steer(prof, require_data(prof, config.domain_root()),
+                                             config=config, directory=local)
+                return built.name if built is not None else None
+            except (DomainError, ValueError, OSError) as e:
+                raise ConfigError(f"domain {prof.id} steer data: {e}") from e
+        if isolation_enabled(config) or not (Path(package_dir) / "domain.json").is_file():
             return None
         profile = prof
     try:

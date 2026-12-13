@@ -150,6 +150,8 @@ class ProfileView:
     def group_key(self, m: MaterialView) -> str:
         """Materials with the same key are revisions / copies of one item (the source's ``group_by``
         fields, as the import groups them; else ``meta.group`` / ``meta.doc_id``; else the id)."""
+        if component := m.meta.get("_component"):
+            return str(component)
         rule = self.sources.get(m.source_id)
         fields = rule.group_by if rule else ()
         vals = [json.dumps(m.meta.get(g), ensure_ascii=False, sort_keys=True) for g in fields

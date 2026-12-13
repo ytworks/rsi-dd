@@ -71,3 +71,20 @@ generation:       ## 1世代（scripts/runs/generation.sh：割り当てどお�
 lineage:          ## 系譜（scripts/run_lineage.sh。GENS 必須。専用構成のみ）
 	@test -n "$(GENS)" || { echo "make lineage needs GENS=N" >&2; exit 64; }
 	$(LAYOUT_DEDICATED) scripts/run_lineage.sh --run $(RUN) --gens $(GENS) $(ARGS)
+
+.PHONY: medchem-check medchem-prepare medchem-8gpu medchem-report medchem-control
+medchem-check:
+	scripts/medchem.sh check
+medchem-prepare:
+	scripts/medchem.sh prepare
+medchem-8gpu:
+	scripts/medchem.sh main
+medchem-report:
+	scripts/medchem.sh report
+medchem-control:
+	scripts/medchem.sh control
+
+.PHONY: medchem-rollback
+medchem-rollback:
+	@test "$(origin GEN)" != file || { echo "make medchem-rollback GEN=N" >&2; exit 64; }
+	scripts/medchem.sh rollback "$(GEN)"

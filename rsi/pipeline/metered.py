@@ -16,7 +16,7 @@ the recorded result is used: no training, a ledger line with `outcome: reused` a
 seconds. A changed input (another fingerprint) trains again.
 
 Resume. While the trainer runs, `rsi.train._runtime.run_loop` keeps a checkpoint of the
-optimisation under `<out_dir>/resume` (trainable weights, optimiser and schedule position,
+optimisation under `<out_dir>/resume/<fingerprint>` (trainable weights, optimiser and schedule position,
 RNG states, the step reached); a call made again after an interruption continues from it, and
 the ledger line says how many steps were taken over (`steps_reused`) and how many computed
 (`steps_recomputed`). The checkpoint is removed once the call's result is recorded.
@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from rsi.orchestrator.budget import MeteredRun, check_start_on, settle_on
+from rsi.orchestrator.budget import MeteredRun, check_start_on, recover_jobs, settle_on
 from rsi.orchestrator.stages import StageContext, StageFailure, TrainDiverged
 
 CALL_RECORD = ".call.json"
@@ -50,9 +50,19 @@ def _file_digest(path: Path) -> str | None:
 
 def call_fingerprint(kind: str, data: Path, kw: Mapping[str, Any]) -> str:
     """What makes two training calls the same call: the trainer, the data (path and content) and
-    the arguments (paths by name; an init adapter's content is fixed by its hash-named directory)."""
+    the arguments, including the actual initial and teacher adapter tensors and configuration."""
+    weights = {}
+    for name in ("init_adapter", "teacher_adapter", "base"):
+        if kw.get(name) is None:
+            continue
+        path = Path(kw[name])
+        if path.is_file():
+            weights[name] = _file_digest(path)
+        elif path.is_dir():
+            weights[name] = {p.name: _file_digest(p) for p in sorted(path.iterdir())
+                             if p.suffix in {".safetensors", ".bin"} or p.name in {"adapter_config.json", "config.json"}}
     blob = json.dumps({"v": RECORD_VERSION, "kind": kind, "data": str(data), "data_sha256": _file_digest(Path(data)),
-                       "kw": {k: kw[k] for k in sorted(kw)}}, sort_keys=True, default=str)
+                       "weights": weights, "kw": dict(kw)}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -60,9 +70,10 @@ def _train_detail(m: Mapping[str, Any]) -> dict[str, Any]:
     """What a trainer's metrics say about the job, for the ledger line."""
     out = {k: m.get(k) for k in ("peak_vram_gb", "peak_vram_reserved_gb", "load_s", "train_s", "steps",
                                  "steps_reused", "steps_recomputed", "resumed_from_step")}
-    tok = m.get("label_tokens", m.get("tokens"))
-    if tok is not None:
-        out["train_tokens"] = tok
+    # The numerator counts updated loss positions only. Input and teacher
+    # context are useful throughput measurements, never supervision.
+    out["train_tokens"] = m.get("label_tokens")
+    out["processed_tokens"] = m.get("processed_tokens", m.get("tokens"))
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -83,6 +94,8 @@ def train_call(ctx: StageContext, kind: str, fn: Callable[..., Any], data: Path,
             rec = json.loads(rec_path.read_text(encoding="utf-8"))
         except ValueError:
             rec = None
+    if rec is not None:
+        recover_jobs(ctx.budget, ctx.work_dir, completed=rec)
     if rec is not None and rec.get("fingerprint") == fingerprint:
         check_start_on(ctx.budget)  # an execution past its limit stays stopped, even for a free reuse
         settle_on(ctx.budget, None, detail={"kind": kind, "outcome": "reused", "reused_exec_id": rec.get("exec_id"),
@@ -91,7 +104,7 @@ def train_call(ctx: StageContext, kind: str, fn: Callable[..., Any], data: Path,
         return dict(rec["metrics"])
     with MeteredRun(ctx.budget, ctx.work_dir, kind, est_gpu_s=est_gpu_s) as job:
         try:
-            with trt.resumable(out_dir / RESUME_DIR):
+            with trt.resumable(out_dir / RESUME_DIR / fingerprint):
                 metrics = fn(data, out_dir, **kw)
         except FloatingPointError as e:  # rsi.train._runtime.run_loop: non-finite loss
             raise TrainDiverged(str(e)) from e
@@ -105,7 +118,8 @@ def train_call(ctx: StageContext, kind: str, fn: Callable[..., Any], data: Path,
         out_dir.mkdir(parents=True, exist_ok=True)
         tmp = rec_path.with_name(rec_path.name + ".tmp")
         tmp.write_text(json.dumps({"v": RECORD_VERSION, "fingerprint": fingerprint, "exec_id": job.exec_id,
-                                   "kind": kind, "gpu_s": round(job.so_far(), 3), "metrics": m}, sort_keys=True),
+                                   "kind": kind, "gpu_s": job.so_far(), "metrics": m,
+                                   "detail": _train_detail(metrics)}, sort_keys=True),
                        encoding="utf-8")
         tmp.replace(rec_path)
     shutil.rmtree(out_dir / RESUME_DIR, ignore_errors=True)

@@ -264,6 +264,43 @@ def test_sealed_is_report_only_by_construction():
     assert "max_uses" not in inspect.signature(sealed.claim_use).parameters  # the limit is not an argument
 
 
+def test_domain_only_config_loads_the_same_protected_sealed_package_at_every_milestone(
+        tmp_path, store, holdout_profile, monkeypatch, capsys):
+    from rsi.domain import bench, data
+    from rsi.pipeline.runconfig import derive
+    from rsi.serve import client
+
+    class Sink:
+        location = "box"
+
+        def put(self, pid, dv, files):
+            iso.import_domain_package(store, dict(files))
+
+    monkeypatch.setenv("RSI_DATA_ROOT", str(tmp_path / "data"))
+    manifest = data.import_domain(holdout_profile, tmp_path / "data", eval_sink=Sink())
+    conf = derive(Path("configs/base.yaml"), tmp_path / "conf", [
+        f"domain={holdout_profile.path}", "base_model=base", "gate.items_per_domain=4", "gate.seeds_per_item=2"])
+    box = Box(store, tmp_path)
+    original = box.answer
+    box.answer = lambda call: "回答: 保留" if call["task_id"].startswith("domain-") else original(call)
+    monkeypatch.setattr(sealed, "BoxServing", lambda *a, **kw: box.serving)
+    monkeypatch.setattr(client, "Client", lambda *args, model, **kw: box.client(model))
+    for milestone in ("G0", "G3", "G6"):
+        assert sealed.main(["--home", str(store.home), "--lineage", LINEAGE, "--config", str(conf),
+                            "--milestone", milestone, "--base", "--no-public", "--limit", "2"]) == 0
+        domain = json.loads(capsys.readouterr().out)["domain"]
+        assert domain["n_items"] == 3 and domain["data_version"] == manifest.data_version
+        assert domain["results"]["n"] == 6 and not domain["results"]["failed"]
+        if milestone == "G0":
+            # After a re-import, the G0 data pin is still used, even though CURRENT has changed.
+            path = holdout_profile.dir / "data" / "faq_eval.jsonl"
+            path.write_text(path.read_text().replace('"id": "q', '"id": "new-q'))
+            assert data.import_domain(holdout_profile, tmp_path / "data", eval_sink=Sink()).data_version != manifest.data_version
+    registered = bench.registered(domain["benchmark"])
+    assert {c["task_id"] for c in box.calls if c["task_id"].startswith("domain-")} == {
+        it.item_id for it in registered.items if it.role == "sealed"}
+
+
 def test_sealed_runs_prefer_evaluation_servers_over_the_stages_replicas():
     from rsi.eval.sealed import sealed_urls
 

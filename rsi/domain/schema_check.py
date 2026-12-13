@@ -16,6 +16,7 @@ import datetime
 import math
 import re
 from collections.abc import Mapping
+from fractions import Fraction
 from typing import Any
 
 __all__ = ["check_schema", "validate"]
@@ -33,7 +34,7 @@ _KNOWN = (_ANNOTATIONS | _SCHEMA_KEYS | _SCHEMA_LISTS | _SCHEMA_MAPS | _NONNEG_I
 
 
 def _is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return type(v) is int or (type(v) is float and math.isfinite(v))
 
 
 def _resolve(root: Any, ref: str) -> Any:
@@ -173,6 +174,18 @@ def validate(instance: Any, schema: Any) -> list[str]:
     """Where ``instance`` breaks ``schema`` (empty: valid). Assumes ``check_schema(schema) == []``."""
     out: list[str] = []
 
+    # json.loads can return infinities even for a syntactically valid
+    # number (e.g. 1e400). Check unrestricted and extra properties too.
+    todo = [(instance, "")]
+    while todo:
+        val, path = todo.pop()
+        if isinstance(val, float) and not math.isfinite(val):
+            return [f"{path or '/'}: not a finite JSON number"]
+        if isinstance(val, Mapping):
+            todo.extend((v, f"{path}/{k}") for k, v in val.items())
+        elif isinstance(val, list | tuple):
+            todo.extend((v, f"{path}/{k}") for k, v in enumerate(val))
+
     def _walk(value: Any, node: Any, where: str, errs: list[str]) -> None:
         here = where or "/"
         if node is True:
@@ -201,8 +214,8 @@ def validate(instance: Any, schema: Any) -> list[str]:
             if "exclusiveMaximum" in node and value >= node["exclusiveMaximum"]:
                 errs.append(f"{here}: not below {node['exclusiveMaximum']}")
             if "multipleOf" in node:
-                q = value / node["multipleOf"]
-                if not math.isfinite(q) or abs(q - round(q)) > 1e-9:
+                q = Fraction(value) / Fraction(node["multipleOf"])
+                if abs(q - round(q)) > 1e-9:
                     errs.append(f"{here}: not a multiple of {node['multipleOf']}")
         if isinstance(value, str):
             if "minLength" in node and len(value) < node["minLength"]:

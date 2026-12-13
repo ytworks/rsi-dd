@@ -68,6 +68,18 @@ services:
     <<: *vllm
     ports: ["127.0.0.1:8003:8000"]
     deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_3:-3}"]}]}}}
+  vllm4:
+    <<: *vllm
+    ports: ["127.0.0.1:8004:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_4:-4}"]}]}}}
+  vllm5:
+    <<: *vllm
+    ports: ["127.0.0.1:8005:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_5:-5}"]}]}}}
+  vllm6:
+    <<: *vllm
+    ports: ["127.0.0.1:8006:8000"]
+    deploy: {resources: {reservations: {devices: [{<<: *gpu, device_ids: ["${INFER_GPU_6:-6}"]}]}}}
 
   # 任意のチェックポイントを任意のGPUで配信する（候補モデルの評価など）。
   # 例: VLLM_GPU=4 docker compose ... run -d -p 127.0.0.1:8020:8000 vllm-adhoc /ckpt/<dir> --served-model-name cand

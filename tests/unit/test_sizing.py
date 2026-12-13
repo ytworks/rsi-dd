@@ -47,3 +47,27 @@ def test_the_whole_experiment_is_estimated_before_it_runs():
     assert runs["E3-opsd-s0"]["STUDENT"] == 0.0 < runs["E3-sft-s0"]["STUDENT"]  # shared stages counted once
     assert e3["common_eval"]["design"]["mde_pp"] == 3.0 and e3["common_eval"]["models"] == len(runs) + 1
     assert e3["total_gpu_h"] > 0 and e3["fits"] in (True, False)
+
+
+def test_estimate_includes_lineage_generations_branch_points_and_training_seeds():
+    e8 = experiment_estimate(load_experiment("E8"), seeds=1)
+    assert e8["common_eval"]["models"] == 3
+    assert {r["gen"] for r in e8["runs"] if r["entry"] == "lineage"} == set(range(6))
+    e9 = experiment_estimate(load_experiment("E9"))
+    assert len([r for r in e9["runs"] if r["entry"] in ("fixed", "evolving")]) == 12
+    trial = next(r for r in e9["runs"] if r["entry"] == "branch-points/s0")
+    assert trial["trials"] == 36 and trial["TRIALS"] == 36 * 90000
+    assert len({(t["gen"], t["seed"], t["arm"]) for t in trial["trial_plan"]}) == 36
+    assert not e9["unestimated"] and e9["total_gpu_h"] > 900
+    e10 = experiment_estimate(load_experiment("E10"))
+    assert e10["unestimated"] and not e10["fits"]
+
+
+def test_track_b_pass_estimates_follow_each_arm_configuration():
+    e5 = experiment_estimate(load_experiment("E5"), seeds=1)
+    assert not e5["unestimated"] and len(e5["runs"]) == 4
+    for row in e5["runs"]:
+        passes = 5 if row["entry"] == "teacher5/s0" else 3
+        assert set(row["inference_gpu_s_by_pass"]) == {1, passes}
+        assert all(cost > 0 for cost in row["inference_gpu_s_by_pass"].values())
+    assert e5["common_eval"]["models_by_pass"] == {1: 5, 3: 4, 5: 2}

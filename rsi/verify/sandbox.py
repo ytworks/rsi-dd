@@ -16,7 +16,7 @@ What the sandbox enforces
   RLIMIT_FSIZE, RLIMIT_NOFILE, no core dumps, and a wall-clock limit enforced
   by the parent, which kills the whole PID namespace.
 - **Syscalls**: a seccomp deny-list (namespaces, mount, ptrace, bpf, keyring,
-  io_uring, kernel modules, ...). x86_64 only.
+  io_uring, kernel modules, ...). x86_64 and Linux aarch64.
 
 Not enforced: there is no cgroup, so memory is limited per process, not for
 the sandbox as a whole (worst case ``max_pids * memory_mb`` plus ``tmp_mb``),
@@ -108,6 +108,7 @@ class SandboxResult:
 # --- seccomp -----------------------------------------------------------------
 
 _AUDIT_ARCH_X86_64 = 0xC000003E
+_AUDIT_ARCH_AARCH64 = 0xC00000B7
 _RET_ALLOW = 0x7FFF0000
 _RET_KILL = 0x80000000
 _RET_ERRNO = 0x00050000
@@ -137,6 +138,13 @@ _DENIED_SYSCALLS = (
     425, 426, 427,  # io_uring_*
     428, 429, 430, 431, 432, 433, 442,  # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, mount_setattr
 )
+# Same operations in the order above, verified against libseccomp. Linux arm64
+# has mknodat but no mknod, iopl or ioperm. Reject all other ABIs before dispatch.
+_DENIED_AARCH64 = (
+    117, 116, 33, 92, 58, 41, 171, 170, 112, 266, 51, 89, 40, 39, 224, 225, 142,
+    161, 162, 105, 106, 273, 60, 104, 294, 217, 218, 219, 97, 241, 264, 265, 268,
+    270, 271, 272, 280, 282, 425, 426, 427, 428, 429, 430, 431, 432, 433, 442,
+)
 _CLONE_NS_MASK = 0x7E020000  # CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}
 
 
@@ -146,23 +154,24 @@ def _seccomp_program() -> bytes:
 
     ld_arch, ld_nr, ld_arg0 = ins(0x20, 0, 0, 4), ins(0x20, 0, 0, 0), ins(0x20, 0, 0, 16)
     eperm = ins(0x06, 0, 0, _RET_ERRNO | errno.EPERM)
+    arm = platform.machine() == "aarch64"
     prog = [
         ld_arch,
-        ins(0x15, 1, 0, _AUDIT_ARCH_X86_64),
+        ins(0x15, 1, 0, _AUDIT_ARCH_AARCH64 if arm else _AUDIT_ARCH_X86_64),
         ins(0x06, 0, 0, _RET_KILL),
         ld_nr,
         ins(0x35, 0, 1, 0x40000000),  # x32 ABI
         eperm,
     ]
-    for nr in _DENIED_SYSCALLS:
+    for nr in (_DENIED_AARCH64 if arm else _DENIED_SYSCALLS):
         prog += [ins(0x15, 0, 1, nr), eperm]
     # clone3 hides its flags behind a pointer: report ENOSYS so libc uses clone.
     prog += [ins(0x15, 0, 1, 435), ins(0x06, 0, 0, _RET_ERRNO | errno.ENOSYS)]
     # clone: refuse new namespaces.
-    prog += [ins(0x15, 0, 3, 56), ld_arg0, ins(0x45, 0, 1, _CLONE_NS_MASK), eperm, ld_nr]
+    prog += [ins(0x15, 0, 3, 220 if arm else 56), ld_arg0, ins(0x45, 0, 1, _CLONE_NS_MASK), eperm, ld_nr]
     # socket: only AF_UNIX(1), AF_INET(2), AF_INET6(10).
     prog += [
-        ins(0x15, 0, 5, 41),
+        ins(0x15, 0, 5, 198 if arm else 41),
         ld_arg0,
         ins(0x15, 3, 0, 1),
         ins(0x15, 2, 0, 2),
@@ -179,8 +188,8 @@ def _bwrap_path() -> str:
     path = shutil.which("bwrap")
     if path is None:
         raise SandboxUnavailable("bwrap not found on PATH (install bubblewrap)")
-    if platform.machine() != "x86_64":
-        raise SandboxUnavailable("the seccomp filter is only defined for x86_64")
+    if platform.machine() not in ("x86_64", "aarch64"):
+        raise SandboxUnavailable("the seccomp filter is only defined for x86_64 and aarch64")
     return path
 
 

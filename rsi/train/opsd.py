@@ -760,6 +760,7 @@ def train_opsd(rollouts_path: str | Path, out_dir: str | Path, *, base: str = rt
         "divergence": divergence, "jsd_beta": jsd_beta if jsd else None,
         "n_rollouts": len(encoded), "n_dropped_too_long": n_dropped, "n_cut_to_fit": n_cut,
         "max_len_tokens": max(lengths), "rollout_tokens": sum(r.n_output for r in encoded),
+        "label_tokens": sum(r.n_output for batch in micro for r in batch),
         "template_check": check.n_checked,
         "eval_rollouts": len(diag) if eval_kl else 0, "eval_tokens": sum(r.n_output for r in diag) if eval_kl else 0,
         "eval_kl_before": before.get("reverse_kl"), "eval_kl_after": after.get("reverse_kl"),

@@ -71,3 +71,40 @@ def test_other_conditions_are_refused_and_computed(tmp_path):
     d, _ = mod.make(tmp_path / "D")
     with pytest.raises(ForkRefused, match="has no generation 1"):
         fork_pretrain(a.root, d.root, 1, d.start(1))
+
+
+def test_only_pretraining_artifacts_and_records_of_one_generation_are_imported(tmp_path):
+    from rsi.store.schemas import Task
+
+    mod = orch()
+    a, _ = mod.make(tmp_path / "A")
+    a.run(0)
+    a.run(1)
+    extra = a.artifacts.put_bytes(b"never referenced")
+    a.registry.put(Task(task_id="not-shared", gen=0, domain="arith", kind="k", prompt="irrelevant",
+                        verifier_spec={"type": "exact", "answer": 4}, proposer_ckpt="x", seed=0), 0)
+    b, _ = mod.make(tmp_path / "B")
+    fork_pretrain(a.root, b.root, 0, b.start(0))
+    assert not b.artifacts.exists(extra)
+    assert "not-shared" not in {t.task_id for t in b.registry.iter_records(Task, 0)}
+    for gen in (0, 1):
+        for state, _, ref in a.registry.done_states(gen):
+            assert b.artifacts.exists(ref) == (gen == 0 and state in PRETRAIN_STATES)
+
+
+def test_shared_cost_is_logical_only_even_before_first_train_and_on_resume(tmp_path):
+    from rsi.orchestrator.budget import Allotment, BudgetLedger, GenerationBudget, Usage
+
+    path = tmp_path / "pipeline" / "dst" / "orchestrator/gen_0000/budget.jsonl"
+    book = BudgetLedger(path)
+    book.append("STUDENT", "a", Usage(15, 100), key="shared")
+    path.write_text(json.dumps({**book.entries()[0], "shared_from": "src"}) + "\n")
+    entry = ledger.PlanEntry("dst/s0", "generation", seed=0, run="dst")
+    budget = GenerationBudget(Allotment(gpu_s=10), {}, book)
+    assert ledger.cap_overrides(None, tmp_path, entry, 10)[1].endswith("=10.000")
+    first = budget.open("TRAIN", "b")
+    assert first.remaining().gpu_s == 10 and first.settled("shared")
+    first.settle("own", gpu_s=3)
+    assert budget.open("TRAIN", "b").remaining().gpu_s == 7
+    assert ledger.cap_overrides(None, tmp_path, entry, 7)[1].endswith("=10.000")
+    assert book.total() == Usage(18, 100) and book.total(physical=True) == Usage(3, 0)

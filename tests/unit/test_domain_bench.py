@@ -126,6 +126,107 @@ def test_the_profile_gives_the_required_suite(tmp_path):
     assert res.insufficient  # the sample data is far below the profile's minimum: insufficient evidence
 
 
+def test_tool_retention_is_evaluated_and_is_not_main_evidence(tmp_path):
+    import asyncio
+
+    from rsi.orchestrator.config import load_config
+    from rsi.pipeline import evaluate as ev
+    from rsi.pipeline.runconfig import derive
+
+    profile, d = package(tmp_path, "struct_convert")
+    name = bench.register(profile, d).name
+    cfg, _ = load_config(derive(REPO / "configs" / "base.yaml", tmp_path / "conf", [
+        "domain=struct_convert", "gate.items_per_domain=1", "gate.seeds_per_item=1",
+        "benchmark_eval.gate.required=[{name: small, benchmarks: [domain-struct_convert]}]"]),
+        str(tmp_path / "data"))
+    plan = ev.gate_bench_plan(cfg, [name], gen=0, n_models=2, base_extra=False, gate_seed=7)
+    assert not plan.insufficient and plan.episodes["tool_use"]
+    solvers = {label: ScriptedClient(lambda _: "wrong") for label in ("cand", "parent")}
+    rows = asyncio.run(ev.bench_gate_run(solvers, {x: x for x in solvers}, plan, STD,
+                                         load=lambda _: None, save=lambda *_: None))
+    merged, _, _, spec = ev.bench_decision_inputs({x: [] for x in solvers}, rows, plan,
+                                                  cfg.promotion.resolve(), main_by="benchmark")
+    assert spec.retain["multiturn:tool_use"] == 2.0
+    for rs in merged.values():
+        assert sum(r.domain == "retain:multiturn:tool_use" for r in rs) == len(plan.episodes["tool_use"])
+        assert sum(r.domain.startswith("target:") for r in rs) == len(plan.all_items)
+
+
+def test_a_mirror_is_not_independent_evidence(tmp_path):
+    profile = load_profile("ja_procedures")
+    mirror = profile.source("faq_eval").model_copy(update={"id": "mirror"})
+    for p in (profile, profile.model_copy(update={"sources": (*profile.sources, mirror)})):
+        m = data.import_domain(p, tmp_path / "data")
+        built = bench.register(p, bench.local_package_dir(tmp_path / "data", p.id, m.data_version))
+        gate = [it for it in built.items if it.role == "gate"]
+        assert m.data["gate_evidence"]["groups"] == len({it.cluster for it in gate})
+        if p is profile:
+            expected = (m.data["gate_evidence"], [(it.item_id, it.cluster) for it in built.items])
+        else:
+            assert (m.data["gate_evidence"], [(it.item_id, it.cluster) for it in built.items]) == expected
+
+
+@pytest.mark.parametrize("protect", [False, True])
+def test_only_steer_skills_reach_the_next_curriculum(tmp_path, monkeypatch, protect):
+    import asyncio
+    from types import SimpleNamespace
+
+    from rsi.orchestrator.config import load_config
+    from rsi.pipeline import analyze as an
+    from rsi.pipeline import evaluate as ev
+    from rsi.pipeline.runconfig import derive
+    from rsi.pipeline.runtime import load_benchmarks
+
+    path = copy_profile(tmp_path, "ja_procedures")
+    definition = yaml.safe_load(path.read_text())
+    definition["protect_steer"] = protect
+    definition["sources"][1]["roles"] = ["steer"]
+    definition["splits"].pop("time_cutoff")
+    path.write_text(yaml.safe_dump(definition, allow_unicode=True))
+    profile, directory = package(tmp_path, "ja_procedures", path)
+    # The source files may only be mounted in the import environment.
+    (profile.dir / "data").rename(tmp_path / "unmounted-sources")
+    cfg, strategy = load_config(derive(REPO / "configs" / "base.yaml", tmp_path / "conf", [
+        f"domain={path}", f"data_root={tmp_path / 'data'}", "eval.isolation.enabled=true", "gate.items_per_domain=1",
+        "strategy.curriculum.params.n_proposals=100"]), str(tmp_path / "data"))
+    m = data.require_data(profile, tmp_path / "data")
+    names = load_benchmarks(cfg)
+    ctx = SimpleNamespace(gen=1, work_dir=tmp_path)
+    rt = SimpleNamespace(config=cfg, domain=lambda: (profile, m), benchmark_names=names,
+                         role_ckpt=lambda *_: "cand", strategy=lambda *_: strategy)
+    table = {sk.id: {"p_s": 1, "selected": 30, "tasks": 40} for sk in profile.skills}
+    result = {"state": {"source_gen": 0}, "domain_skills": table, "skill_quotas": {}}
+    assert not an.skill_quotas(profile, table, strategy)
+    if protect:
+        assert not names
+        with pytest.raises(data.RoleViolation):
+            data.materials(profile, m, "steer")
+        built = bench.register(bench.profile_from_package(directory), directory)
+        assert len(target.steer_items(built.name)) == 6
+        plan = ev.gate_bench_plan(cfg, [built.name], gen=0, n_models=2, base_extra=False, in_box=True)
+        assert not plan.all_items and len(plan.steer) == 6
+        solvers = {label: ScriptedClient(lambda _: "wrong") for label in ("cand", "parent")}
+        rows = asyncio.run(ev.bench_gate_run(solvers, {x: x for x in solvers}, plan, STD,
+                                             load=lambda _: None, save=lambda *_: None))
+        merged, _, report, _ = ev.bench_decision_inputs({x: [] for x in solvers}, rows, plan,
+                                                        cfg.promotion.resolve(), main_by="benchmark")
+        assert merged == {"cand": [], "parent": []}
+        assert not any(it.item_id in json.dumps(report) or it.prompt in str(report) for it in plan.steer)
+        monkeypatch.setattr(an, "stage_runs", lambda *_: [({}, {"report_ref": "report"})])
+        rt.get_json = lambda _: {"benchmarks": report}
+        an.measure(rt, ctx, result)
+        assert not (tmp_path / "analyze" / "steer.jsonl").exists()
+    else:
+        assert names and not target.gate_items(names[0])
+        plan = an.steer_plan(rt, 1)
+        assert len(plan.all_items) == 6
+        rows = asyncio.run(run_bench(ScriptedClient(lambda _: "wrong"), plan.all_items, STD,
+                                     plan.seeds, "cand"))
+        an._domain_steer(rt, ctx, result, plan, rows)
+    assert table["deadline"]["steer_p_s"] == 0
+    assert result["skill_quotas"]["doc_qa"]["deadline"] > 0
+
+
 def test_a_bad_item_is_dropped_and_counted(tmp_path):
     path = copy_profile(tmp_path, "ja_procedures")
     f = path.parent / "ja_procedures" / "data" / "faq_eval.jsonl"
@@ -172,14 +273,19 @@ def test_a_run_configuration_with_a_domain_registers_its_package_and_suite(tmp_p
     assert [target.suite_from(s).name for s in target.configured_suites(cfg2)] == ["own"]
 
 
-def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_target(tmp_path):
+def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_target(tmp_path, holdout_profile):
     """Dev instruction 1/2 step 5: every arm and the base model on the same domain items, same seeds and
     conditions; the domain is the target column of the per-model table, the procedural suite general ability."""
     from rsi.eval import compare as cmp
 
-    profile, d = package(tmp_path, "ja_procedures")
+    profile, d = package(tmp_path, "ja_procedures", holdout_profile.path)
     name = bench.register(profile, d).name
-    items = target.gate_items(name)
+    items = cmp.domain_holdout(name)
+    assert items and target.gate_items(name)
+    assert {it.cluster for it in items}.isdisjoint(it.cluster for it in plugins.load_items(name) if it.role != "holdout")
+    from rsi.pipeline.evaluate import prompt_hash
+
+    seen = {prompt_hash(it.prompt) for it in target.gate_items(name)}
     right = {it.prompt: cite(it.payload.verifier_spec) for it in items}
 
     class Solver:
@@ -210,7 +316,7 @@ def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_targe
     sizes = cmp.Sizes(items_per_domain=1, inference_seeds=2, suites=("standard",))
     seed = cmp.common_seed({"experiment": "X", "served": ["h"]})
     clients = {}
-    results = cmp.run_common(models, seed=seed, exclude=set(), sizes=sizes, standard=STD, out_dir=tmp_path / "ce",
+    results = cmp.run_common(models, seed=seed, exclude=seen, sizes=sizes, standard=STD, out_dir=tmp_path / "ce",
                              serving=serving, client_factory=lambda m: clients.setdefault(m, Solver(m)),
                              manifest={"kind": "experiment", "experiment": "X", "arms": {"a": {"control": True}}},
                              domain_items=items)
@@ -226,6 +332,20 @@ def test_the_common_evaluation_answers_the_domain_items_and_makes_them_the_targe
     assert table["target_suite"] == cmp.DOMAIN
     assert table["rows"]["a-s0"]["target_accuracy"] == 1.0 and table["rows"][cmp.BASE_LABEL]["target_accuracy"] == 0.0
     assert "general_accuracy" in table["rows"]["a-s0"]
+    with pytest.raises(cmp.CompareError, match="already used"):
+        cmp.build_items(seed.seed, sizes, {prompt_hash(items[0].prompt)}, domain_items=items)
+    with pytest.raises(cmp.CompareError, match="complete fixed"):
+        cmp.run_common(models, seed=seed, exclude=seen, sizes=sizes, standard=STD, out_dir=tmp_path / "ce2",
+                       serving=serving, client_factory=Solver, manifest={"kind": "experiment"},
+                       domain_items=target.gate_items(name))
+
+
+def test_the_domain_holdout_cannot_be_replaced_by_gate_or_sealed(tmp_path):
+    from rsi.eval import compare as cmp
+
+    profile, directory = package(tmp_path, "ja_procedures")
+    with pytest.raises(cmp.CompareError, match="no fixed holdout"):
+        cmp.domain_holdout(bench.register(profile, directory).name)
 
 
 def test_the_host_script_pipes_a_domain_package_and_a_private_benchmark_into_the_box():

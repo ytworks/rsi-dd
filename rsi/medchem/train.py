@@ -1,0 +1,288 @@
+"""Multimodal loss path sharing the PR's attention LoRA runtime, head and resumable optimizer."""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+
+from PIL import Image
+
+from rsi.eval.adapter_check import AdapterSpec, check_file
+from rsi.store.schemas import Task
+from rsi.train import _runtime as rt
+from rsi.train import heads, opsd
+from rsi.train.adapter_convert import convert
+from rsi.train.data import render_target
+
+from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
+from .tasks import images
+
+
+@dataclass
+class Example:
+    task: Task
+    answer: str
+    reasoning: str | None = None
+    privileged: str | None = None
+    sampled_ids: list[int] | None = None
+
+    def key(self):
+        return digest(
+            [
+                self.task.digest(),
+                self.answer,
+                self.reasoning,
+                self.privileged,
+                self.sampled_ids,
+            ]
+        )
+
+
+def encode(proc, ex, cfg, teacher=False):
+    """Use the actual served template. Expand images before constructing shifted labels."""
+    import torch
+
+    task = ex.task
+    text = task.prompt
+    if teacher:
+        text += "\nVerified reference for your private use: " + ex.privileged
+    pics = [Image.open(io.BytesIO(b)).convert("RGB") for b in images(task)]
+    msg = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": text}]
+            + [{"type": "image"} for _ in pics],
+        }
+    ]
+    prompt = proc.apply_chat_template(
+        msg, tokenize=False, add_generation_prompt=True, reasoning_effort=cfg["effort"]
+    )
+    data = proc(text=prompt, images=pics, add_special_tokens=False, return_tensors="pt")
+    n = data.input_ids.shape[1]
+    if int((data.input_ids == proc.image_token_id).sum()) != int(
+        data.image_grid_thw.prod(-1).sum()
+    ):
+        raise ValueError("image token count mismatch")
+    target = (
+        ex.sampled_ids
+        if ex.sampled_ids is not None
+        else proc.tokenizer.encode(
+            render_target(ex.answer, ex.reasoning), add_special_tokens=False
+        )
+    )
+    if (
+        not target
+        or proc.image_token_id in target
+        or any(type(t) is not int or t < 0 or t >= len(proc.tokenizer) for t in target)
+    ):
+        raise ValueError("invalid model turn")
+    if n + len(target) > cfg["max_seq_len"]:
+        raise TooLong
+    labels = torch.tensor(target, dtype=torch.long)
+    ids = torch.cat([data.input_ids, labels[None]], dim=1)
+    return {
+        "ids": ids,
+        "labels": labels,
+        "cols": torch.arange(n - 1, ids.shape[1] - 1),
+        "pixel_values": data.pixel_values,
+        "image_grid_thw": data.image_grid_thw,
+    }
+
+
+class TooLong(ValueError):
+    pass
+
+
+def positions(model, batch, fn, extra, *, chunk=64):
+    import torch
+
+    device = next(model.parameters()).device
+    ids, cols = batch["ids"].to(device), batch["cols"].to(device)
+    return heads.apply_at(
+        model,
+        ids,
+        torch.ones_like(ids),
+        torch.zeros_like(cols),
+        cols,
+        fn,
+        extra=extra,
+        head="positions",
+        head_chunk=chunk,
+        use_cache=False,
+        pixel_values=batch["pixel_values"].to(device),
+        image_grid_thw=batch["image_grid_thw"].to(device),
+    )
+
+
+def loss(model, batch, teacher=None, *, top_k=256, chunk=64):
+    import torch
+
+    targets = batch["labels"].to(next(model.parameters()).device)
+    if teacher is None:
+        losses = positions(model, batch, heads.nll, (targets,), chunk=chunk)
+    else:
+        if not torch.equal(teacher["labels"], batch["labels"]):
+            raise ValueError("distillation must score the same rollout")
+        with torch.no_grad(), rt.teacher_mode(model, True):
+            tpl = positions(
+                model, teacher, lambda z: opsd.teacher_topk(z, top_k), (), chunk=chunk
+            )
+        losses = positions(model, batch, opsd.kl_from_teacher, tpl, chunk=chunk)
+    return losses.sum(), targets.numel(), {}
+
+
+class Trainer:
+    def __init__(self, root, cfg, hf, *, lineage="main"):
+        self.lineage = lineage
+        self.cfg, self.root, self.hf = cfg, root, hf
+        self.proc = None
+
+    def _load(self, start, seed):
+        cfg = self.cfg
+        model, _, info = rt.load_model(
+            base="unsloth/Inkling-2-Mini",
+            max_seq_len=cfg["max_seq_len"],
+            rank=cfg["rank"],
+            attention_only=True,
+            seed=seed,
+            gc_keep_layers=0,
+            reuse=True,
+            init_adapter=self.adapter(start),
+        )
+        if self.proc is None:
+            from transformers import AutoProcessor
+
+            self.proc = AutoProcessor.from_pretrained(
+                str(
+                    self.hf
+                    / "hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+                    / MODEL_REV
+                ),
+                local_files_only=True,
+            )
+        return model, info
+
+    def adapter(self, name):
+        if name == "M0":
+            return None
+        path = self.root / name
+        record = read(path / "binding.json")
+        if (
+            record["key"] != name
+            or record["lineage"] != self.lineage
+            or record["peft_config"] != sha(path / "adapter/adapter_config.json")
+            or record["served_config"] != sha(path / "vllm/adapter_config.json")
+            or record["config"] != digest(self.cfg)
+            or record["peft"] != rt.tensors_sha256(path / "adapter")
+            or record["code"] != version()
+            or record["served"] != sha(path / "vllm/adapter_model.safetensors")
+        ):
+            raise ValueError("checkpoint hash or code changed")
+        return path / "adapter"
+
+    def train(self, examples, start, lr, seed, budget_check):
+        import math
+
+        key = digest(
+            [
+                version(),
+                self.lineage,
+                digest(self.cfg),
+                MODEL_REV,
+                TRAIN_REV,
+                start,
+                lr,
+                seed,
+                [ex.key() for ex in examples],
+            ]
+        )
+        path = self.root / key
+        if (path / "binding.json").exists():
+            self.adapter(key)
+            return key
+        budget_check()
+        model, info = self._load(start, seed)
+        distill = any(x.privileged is not None for x in examples)
+        if distill:
+            if start == "M0":
+                raise ValueError("OPSD requires the frozen SFT adapter")
+            rt.add_frozen_teacher(model, self.adapter(start))
+        cfg = self.cfg
+        # A validation pass bounds host memory, even for thousands of images.
+        batches = []
+        for ex in examples:
+            budget_check()
+            try:
+                length = len(encode(self.proc, ex, cfg)["labels"])
+                if ex.privileged is not None:
+                    encode(self.proc, ex, cfg, True)
+                batches.append((ex, length))
+            except TooLong:
+                continue
+        if not batches:
+            raise ValueError(
+                "no complete training example fits the image-expanded sequence limit"
+            )
+
+        def step(mb):
+            budget_check()
+            ex = mb[0]
+            return loss(
+                model,
+                encode(self.proc, ex, cfg),
+                encode(self.proc, ex, cfg, True) if ex.privileged is not None else None,
+                top_k=cfg["top_k"],
+            )
+
+        with rt.resumable(path / "resume", every_s=120):
+            stats = rt.run_loop(
+                model,
+                batches,
+                step,
+                lr=lr,
+                grad_accum=cfg["grad_accum"],
+                norm_fn=lambda mb: mb[1],
+                log_every=10,
+            )
+        if not stats["steps"] or any(
+            not math.isfinite(x["loss"]) for x in stats["curve"]
+        ):
+            raise FloatingPointError("training did not produce a valid update")
+        import torch
+
+        if not all(
+            torch.isfinite(p).all() for p in model.parameters() if p.requires_grad
+        ):
+            raise FloatingPointError("invalid adapter weights")
+        saved = rt.save_adapter(model, path)
+        if not saved["servable"] or saved["adapter_sha256"] == info.get(
+            "init_adapter_sha256"
+        ):
+            raise ValueError("unchanged or unservable adapter")
+        convert(path / "adapter", path / "vllm")
+        checked = check_file(
+            path / "vllm/adapter_model.safetensors", AdapterSpec(rank=cfg["rank"])
+        )
+        write(
+            path / "binding.json",
+            {
+                "key": key,
+                "peft_config": sha(path / "adapter/adapter_config.json"),
+                "served_config": sha(path / "vllm/adapter_config.json"),
+                "parent": start,
+                "code": version(),
+                "lineage": self.lineage,
+                "train_revision": TRAIN_REV,
+                "model_revision": MODEL_REV,
+                "peft": saved["adapter_sha256"],
+                "served": checked.sha256,
+                "examples": len(batches),
+                "dropped": len(examples) - len(batches),
+                "runtime": info,
+                "metrics": stats,
+                "config": digest(cfg),
+                "loss": "opsd" if distill else "sft",
+            },
+        )
+        self.adapter(key)
+        return key

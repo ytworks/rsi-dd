@@ -358,6 +358,11 @@ def _l2_lines(l2: dict) -> list[str]:
         if "status" in c:
             lines.append(f"  L2c branch-point judgement{f' at depth {depth}' if depth > 1 else ''}: {c['status']}"
                          + (f"; missing: {', '.join(c['missing'])}" if c.get("missing") else ""))
+    if domain := l2.get("domain"):
+        lines.append(f"  Domain {domain['benchmark']} ({domain['n_items']} holdout items)")
+        lines.extend(f"  {line}" for line in _l2_lines(domain))
+        for m, failure in domain.get("failures", {}).items():
+            lines.append(f"    {m}: incomplete ({', '.join(failure['missing'])})")
     return lines
 
 
@@ -758,7 +763,10 @@ def _experiment(args) -> int:
 
         est = experiment_estimate(spec, args.seeds)
         print(json.dumps(est, indent=1, sort_keys=True))
-        if not est["fits"]:
+        if est["unestimated"]:
+            print(f"rsi: experiment {spec.id} has unestimated entries: {', '.join(est['unestimated'])}. "
+                  "The reported total excludes these entries.", file=sys.stderr)
+        elif not est["fits"]:
             print(f"rsi: experiment {spec.id} is estimated at {est['total_gpu_h']} GPU-h, over its budget of "
                   f"{spec.budget_gpu_hours:g}: raise budget_gpu_hours, accept a larger detectable difference "
                   "(common_eval.power.mde_pp) or fewer seeds - the decision is the owner's", file=sys.stderr)

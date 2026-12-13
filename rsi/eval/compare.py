@@ -251,7 +251,7 @@ def inference_seeds(seed: int, n: int) -> list[int]:
 TARGET = "standard"  # the suite of the target domains: the gate generator's domains, which the gate promotes on
 RETENTION = "retention"  # general retention: the gate halves of the fetched public benchmarks (rsi.eval.public_veto)
 # A run configuration with a target domain (`domain:`, docs/DOMAINS.md): the operator's evaluation items of its
-# gate role (rsi.domain.bench), answered through the domain family's tool loop and scored by its scorer. It is
+# holdout role for final comparisons, gate role for per-generation diagnostics. It is
 # then the target column of the per-model table; "standard" stays as general ability.
 DOMAIN = "domain"
 
@@ -291,7 +291,7 @@ def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = fr
     """(suite -> tasks, information about the draw). Standard items avoid the prompts in `exclude`.
     With `sizes.retention` the RETENTION suite holds the public benchmarks' gate halves found under
     `bench_root` (default: the fetched ones); when there is none, `info["retention"]` says why.
-    `domain_items`: the target domain's gate items (`rsi.domain.bench`), the DOMAIN suite."""
+    `domain_items`: the target domain's evaluation items (`rsi.domain.bench`), the DOMAIN suite."""
     from rsi.pipeline.evaluate import (
         fresh_gate,  # the gate's own generator and ledger rules
     )
@@ -320,8 +320,18 @@ def build_items(seed: int, sizes: Sizes, exclude: set[str] | frozenset[str] = fr
         else:
             info[RETENTION]["not_measured"] = "no public benchmark is available to the evaluation"
     if domain_items is not None:
+        from rsi.pipeline.evaluate import benchmark_code, prompt_hash
+
+        role = {it.role for it in domain_items}
+        if role not in ({"gate"}, {"holdout"}):
+            raise CompareError("the domain suite needs one nonempty gate or holdout set")
+        if role == {"holdout"} and any(prompt_hash(it.prompt) in exclude for it in domain_items):
+            raise CompareError("a fixed domain holdout prompt was already used at a gate")
         out[DOMAIN] = sorted(domain_items, key=lambda it: it.item_id)
-        info[DOMAIN] = {"benchmark": out[DOMAIN][0].benchmark if out[DOMAIN] else None,
+        name = out[DOMAIN][0].benchmark
+        identity = [benchmark_code([name]), [(it.item_id, it.cluster, prompt_hash(it.prompt)) for it in out[DOMAIN]]]
+        info[DOMAIN] = {"benchmark": name, "role": next(iter(role)),
+                        "digest": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
                         "items": len(out[DOMAIN]), "clusters": len({it.cluster for it in out[DOMAIN]})}
     info["n_items"] = {s: len(t) for s, t in out.items()}
     return out, info
@@ -334,7 +344,7 @@ def suite_budget(suite: str, standard: InferenceConfig, sizes: Sizes) -> dict:
                 "max_tokens_per_episode": standard.max_tokens, "items": "gate halves of the public benchmarks"}
     if suite == DOMAIN:
         return {"suite": suite, "request": standard.model_dump(mode="json"),
-                "items": "the target domain's evaluation items (gate role); a procedure item is a tool-calling "
+                "items": "the target domain's evaluation items; a procedure item is a tool-calling "
                          "episode with the tool-call cap of its procedure"}
     return budget(suite, standard, max_turns=sizes.revision_turns, max_tool_calls=sizes.max_tool_calls)
 
@@ -496,12 +506,12 @@ def _usage(client: Any) -> dict | None:
     return dict(f()) if callable(f) else None
 
 
-def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | None, client: Any, kept: bool) -> None:
+def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | None, client: Any, kept: bool) -> float:
     """One line of `SPEND_LOG`: the GPU seconds of a chunk's requests (`rsi.serve.client.Client.usage`), also
     of a chunk that was not kept (too many failed requests) or was interrupted by an error."""
     after = _usage(client)
     if before is None or after is None:
-        return
+        return 0.0
     line = {"ts": time.time(), "suite": suite, "model": m.name, "chunk": k, "kept": kept,
             **{key: after[key] - before[key] for key in ("gpu_s", "gpu_s_failed", "wait_s", "n_requests", "n_failed",
                                                           "n_tries", "shared_responses")
@@ -509,6 +519,7 @@ def _record_spend(out_dir: Path, suite: str, m: Model, k: int, before: dict | No
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / SPEND_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(line) + "\n")
+    return float(line.get("gpu_s", 0))
 
 
 def spend_totals(out_dir: Path) -> dict:
@@ -531,12 +542,23 @@ def spend_totals(out_dir: Path) -> dict:
 
 def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *, standard: InferenceConfig,
                     seeds: Sequence[int], sizes: Sizes, out_dir: Path, serving: Serving,
-                    client_factory: Callable[[str], Any], concurrency: int = 256) -> dict[str, dict[str, list]]:
+                    client_factory: Callable[[str], Any], concurrency: int = 256,
+                    on_spend: Callable[[float], None] | None = None) -> dict[str, dict[str, list]]:
     """Every model on every suite's items with the same seeds and config. A model id that two labels share
     (the same adapter) is evaluated once. Finished (suite, model, chunk) files under out_dir/chunks are
     kept, so a rerun only evaluates what is missing; within a pass the models' chunks are interleaved on
     the same replicas so that they see the same load. Returns suite -> label -> results."""
     seeds = list(seeds)
+    # begin supplied a fresh allowance net of earlier attempts. Preserve their
+    # cost in the export, while enforcing this allowance on new work only.
+    limit = float(os.environ.get("RSI_ENTRY_GPU_S", "inf"))
+    previous = spend_totals(out_dir)["gpu_s"] if on_spend else 0.0
+    spent = 0.0
+
+    def check_limit() -> None:
+        if not spent < limit:
+            raise CompareError(f"common evaluation exhausted GPU budget: {spent:g} of {limit:g} GPU-s")
+
     unique: dict[str, Model] = {}
     for m in models:
         unique.setdefault(m.name, m)
@@ -546,6 +568,7 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
         return out_dir / "chunks" / suite / f"{_key(m.name)}-{k:05d}.jsonl"
 
     async def one(client: Any, suite: str, m: Model, k: int, chunk: list[Task]) -> None:
+        nonlocal spent
         p = path(suite, m, k)
         if p.is_file():  # kept from an earlier run: reused, not computed again (and not charged again)
             return
@@ -565,7 +588,9 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
             _write(p, _dump(res))
             kept = True
         finally:  # the experiment's GPU ledger counts every chunk's cost (rsi.orchestrator.ledger)
-            _record_spend(out_dir, suite, m, k, before, client, kept)
+            spent += _record_spend(out_dir, suite, m, k, before, client, kept)
+            if on_spend:
+                on_spend(previous + spent)
 
     async def run(group: list[Model]) -> None:
         # the revision suite's first turns are the standard suite's requests: answered once (`SharedResponses`)
@@ -573,7 +598,9 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
         try:
             for suite, chunks in chunked.items():
                 for k, chunk in enumerate(chunks):
+                    check_limit()
                     await asyncio.gather(*[one(clients[m.name], suite, m, k, chunk) for m in group])
+                    check_limit()  # an overrun in the final chunk also fails the command
         finally:
             for c in clients.values():
                 if (close := getattr(c, "aclose", None)) is not None:
@@ -598,12 +625,16 @@ def evaluate_models(models: Sequence[Model], items: Mapping[str, list[Task]], *,
 def run_common(models: Sequence[Model], *, seed: GateSeed, exclude: set[str] | frozenset[str], sizes: Sizes,
                standard: InferenceConfig, out_dir: Path, serving: Serving, client_factory: Callable[[str], Any],
                manifest: Mapping[str, Any], concurrency: int = 256,
+               on_spend: Callable[[float], None] | None = None,
                bench_root: str | None = None, domain_items: Sequence[Any] | None = None) -> dict[str, dict[str, list]]:
     """Draw the items of `seed`, write the manifest (refusing a directory that holds another evaluation)
     and evaluate. The seed itself is not written; the manifest has its commitment."""
     labels = [m.label for m in models]
     if len(set(labels)) != len(labels):
         raise ValueError("model labels must be unique")
+    if (domain_items is not None and manifest.get("kind") == "experiment"
+            and (not domain_items or list(domain_items) != domain_holdout(domain_items[0].benchmark))):
+        raise CompareError("a final experiment must use its complete fixed domain holdout")
     items, info = build_items(seed.seed, sizes, exclude, bench_root=bench_root, domain_items=domain_items)
     seeds = inference_seeds(seed.seed, sizes.inference_seeds)
     full = {**manifest, "commitment": seed.commitment, "inference": standard.model_dump(mode="json"),
@@ -621,7 +652,7 @@ def run_common(models: Sequence[Model], *, seed: GateSeed, exclude: set[str] | f
         _write(mpath, json.dumps({**full, "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
                                  indent=1, sort_keys=True).encode())
     return evaluate_models(models, items, standard=standard, seeds=seeds, sizes=sizes, out_dir=out_dir,
-                           serving=serving, client_factory=client_factory, concurrency=concurrency)
+                           serving=serving, client_factory=client_factory, concurrency=concurrency, on_spend=on_spend)
 
 
 def read_results(out_dir: Path) -> tuple[dict, dict[str, dict[str, list]]]:
@@ -1098,8 +1129,26 @@ def _experiment_cmd(a: argparse.Namespace) -> int:
     return 0
 
 
-def domain_items(cfg: Any, package_dir: Any = None, profile: Any = None) -> list | None:
-    """The gate items of the run configuration's target domain (registered from its evaluation package:
+def domain_holdout(name: str) -> list:
+    """Only the import's dedicated, cluster-disjoint final set. Never borrow from gate or sealed."""
+    from rsi.domain import bench
+    from rsi.pipeline.evaluate import prompt_hash
+
+    registered = bench.registered(name)
+    items = registered.items if registered else []
+    holdout = [it for it in items if it.role == "holdout"]
+    if not holdout:
+        raise CompareError(f"{name}: no fixed holdout. Import a profile with splits.holdout and sources "
+                           "allowing holdout before the experiment")
+    other = [it for it in items if it.role != "holdout"]
+    for key_of in (lambda it: it.item_id, lambda it: it.cluster, lambda it: prompt_hash(it.prompt)):
+        if {key_of(it) for it in other}.intersection(key_of(it) for it in holdout):
+            raise CompareError(f"{name}: holdout overlaps another role by item, source cluster or prompt")
+    return sorted(holdout, key=lambda it: it.item_id)
+
+
+def domain_items(cfg: Any, package_dir: Any = None, profile: Any = None, *, generation: bool = False) -> list | None:
+    """The holdout (gate for generation diagnostics) of the target domain (registered from its evaluation package:
     the local one, or `package_dir` in the eval box), None without a domain. `CompareError` when the run
     has a domain whose package cannot be read here."""
     if getattr(cfg, "domain", None) is None:
@@ -1115,7 +1164,7 @@ def domain_items(cfg: Any, package_dir: Any = None, profile: Any = None) -> list
     if name is None:
         raise CompareError("the target domain's evaluation package is not readable here; import it (`rsi domain "
                            "import`, with --to-box for an isolated experiment)")
-    return target.gate_items(name)
+    return target.gate_items(name) if generation else domain_holdout(name)
 
 
 # ================================================================ experiments in the eval box
@@ -1204,12 +1253,11 @@ def box_common(store: Any, request: Mapping[str, Any], *, serving: Any, client_f
         entries.append((run, e, info))
     models, admitted = _box_models(store, serving, _box_spec(cfg, spec), base_model, entries, request)
     dom_items = None
-    if cfg.domain is not None:  # the target domain's gate items from the box's own package (the request's version)
-        from rsi.eval.benchmarks import target
+    if cfg.domain is not None:  # fixed before any model was selected, in the box's own package
         from rsi.pipeline.evaluate import box_domain_benchmark
         from rsi.pipeline.runtime import load_domain_benchmark
 
-        dom_items = target.gate_items(box_domain_benchmark(store, request, cfg, load_domain_benchmark))
+        dom_items = domain_holdout(box_domain_benchmark(store, request, cfg, load_domain_benchmark))
     hashes = sorted({a.sha256 for a in admitted.values()})
     seed = common_seed({"experiment": exp, "base_model": base_model, "served": hashes}, secret=store.secret())
     out_dir = store.dir("common_eval", exp, seed.commitment[:16])
@@ -1278,10 +1326,15 @@ def _box_evaluate(store: Any, cfg: Any, models: Sequence[Model], admitted: dict[
 
     sizes = Sizes(**{**request["sizes"], "suites": tuple(request["sizes"]["suites"]),
                      "max_tool_calls": tool_call_cap(cfg)})
+
+    def publish_cost(gpu_s: float) -> None:
+        store.export(f"common-cost/{request['experiment']}/{seed.commitment[:16]}.json", {"gpu_s": gpu_s})
+
     results = run_common(models, seed=seed, exclude=exclude, sizes=sizes,
                          standard=cfg.inference.standard.to_inference_config(), out_dir=out_dir,
                          serving=_BoxGroups(serving, admitted, cfg.base_model), client_factory=client_factory,
                          manifest=manifest, concurrency=concurrency, bench_root=iso.bench_root_for_box(store),
+                         on_spend=publish_cost if "RSI_ENTRY_GPU_S" in os.environ and "experiment" in request else None,
                          domain_items=domain_items)
     full = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     report = build_report(full, results)
@@ -1496,7 +1549,7 @@ def _generation_cmd(a: argparse.Namespace) -> int:
         results = run_common(models, seed=seed, exclude=earlier_gate_prompts(rt, a.gen + 1, write=False), sizes=sizes,
                              standard=rt.standard, out_dir=out_dir, serving=serving, client_factory=rt.client_factory,
                              manifest=manifest, concurrency=rt.max_concurrency,
-                             domain_items=domain_items(cfg))  # the target domain's items too (parent = M0 at gen 0)
+                             domain_items=domain_items(cfg, generation=True))  # parent = M0 at gen 0
     finally:
         reg.close()
     report = build_report(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")), results,

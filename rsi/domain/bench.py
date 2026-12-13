@@ -36,11 +36,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rsi.domain.data import LOCAL_EVAL_DIR, PACKAGE_META, SHARED, DomainError, package_items
+from rsi.domain.data import (
+    LOCAL_EVAL_DIR,
+    PACKAGE_META,
+    SHARED,
+    DomainError,
+    package_items,
+)
 from rsi.domain.profile import EVAL_ROLES
 
 __all__ = ["BENCH_PREFIX", "DomainBench", "bench_name", "build", "forget", "local_package_dir",
-           "profile_from_package", "register", "registered", "registered_all", "required_suites"]
+           "profile_from_package", "register", "register_steer", "registered", "registered_all", "required_suites"]
 
 BENCH_PREFIX = "domain-"
 MIN_SKILL_CLUSTERS = 2  # per important skill, unless the profile asks for fewer items than that
@@ -115,29 +121,33 @@ class DomainBench:
     canary: str | None = None
     skills: tuple[Any, ...] = ()
     min_clusters: int = 0
+    retain: dict[str, float] = field(default_factory=dict)
+    protect_steer: bool = False
 
     def per_role(self) -> dict[str, int]:
         return dict(sorted(Counter(it.meta["role"] for it in self.items).items()))
 
 
-def build(profile: Any, directory: str | Path, *, roles: Sequence[str] = EVAL_ROLES) -> DomainBench:
+def build(profile: Any, directory: str | Path, *, roles: Sequence[str] = (*EVAL_ROLES, "steer")) -> DomainBench:
     """The ``DomainBench`` of an evaluation package (``profile``: a ``DomainProfile`` or the mapping of
     ``profile_from_package``)."""
+    d = Path(directory)
+    meta = json.loads((d / PACKAGE_META).read_text(encoding="utf-8"))
+    shared = package_items(d, SHARED) if f"{SHARED}.jsonl" in meta.get("files", {}) else []
+    materials = {r: package_items(d, r) + shared for r in roles if f"{r}.jsonl" in meta.get("files", {})}
+    return _from_roles(profile, str(meta["data_version"]), materials)
+
+
+def _from_roles(profile: Any, data_version: str, materials: Mapping[str, list]) -> DomainBench:
     from rsi.curriculum.families.domain_common import MaterialView, ProfileView
     from rsi.eval.benchmarks.base import BenchItem
 
-    d = Path(directory)
-    meta = json.loads((d / PACKAGE_META).read_text(encoding="utf-8"))
     pv = ProfileView.of(profile)
     fam = _evaluating_family(pv)
     name = bench_name(pv.id)
-    shared = package_items(d, SHARED) if f"{SHARED}.jsonl" in meta.get("files", {}) else []
     items, dropped = [], Counter()
-    for role in roles:
-        if f"{role}.jsonl" not in meta.get("files", {}):
-            continue
-        mats = package_items(d, role)
-        context = [m for m in mats if m.kind != "benchmark"] + list(shared)
+    for role, mats in materials.items():
+        context = [m for m in mats if m.kind != "benchmark"]
         for m in sorted((m for m in mats if m.kind == "benchmark"), key=lambda m: m.id):
             task = fam.eval_task(profile, m, context)
             if isinstance(task, str):
@@ -151,10 +161,13 @@ def build(profile: Any, directory: str | Path, *, roles: Sequence[str] = EVAL_RO
                       "source_id": m.source_id, "tools": bool(fam.eval_attempt_needs_tools(task))}))
     canaries = sorted({str(pget_canary(s)) for s in (_get(profile, "sources") or ()) if pget_canary(s)})
     req = _get(profile, "required") or {}
-    return DomainBench(name=name, profile_id=pv.id, data_version=str(meta["data_version"]), profile_hash=pv.hash,
+    return DomainBench(name=name, profile_id=pv.id, data_version=data_version, profile_hash=pv.hash,
                        items=items, dropped=dict(sorted(dropped.items())), canary=canaries[0] if canaries else None,
                        skills=tuple(_get(profile, "skills") or ()),
-                       min_clusters=int(_get(req, "min_clusters") or 0))
+                       min_clusters=int(_get(req, "min_clusters") or 0),
+                       protect_steer=bool(_get(profile, "protect_steer")),
+                       retain={_get(r, "suite"): float(_get(r, "margin_pp"))
+                               for r in _get(profile, "retain") or ()})
 
 
 def _get(obj: Any, key: str) -> Any:
@@ -174,7 +187,7 @@ def _score(item: Any, attempts: Sequence[Any]) -> Any:
     v = scorers.score_answer(task.verifier_spec, att.text, attempt_id=getattr(att, "attempt_id", ""),
                              tool_calls=tuple(getattr(att, "tool_calls", ()) or ()))
     flags = tuple(v.flags)
-    return Score(correct=v.passed, format_violation=bool({"no_answer", "parse_error"} & set(flags)), flags=flags)
+    return Score(correct=v.passed, credit=v.credit, component_scores=v.component_scores, format_violation=bool({"no_answer", "parse_error"} & set(flags)), flags=flags)
 
 
 def _solver(run_config: Any) -> Any:
@@ -201,17 +214,36 @@ def _solver(run_config: Any) -> Any:
     return solve
 
 
+def register_steer(profile: Any, manifest: Any, *, config: Any, directory: Path | None = None) -> DomainBench | None:
+    """Public steer only, optionally alongside a local package. Never read protected steer here."""
+    from rsi.domain.data import materials
+
+    public = _from_roles(profile, manifest.data_version, {"steer": materials(profile, manifest, "steer")})
+    if directory is None:
+        return _register(public, config) if public.items else None
+    built = build(profile_from_package(directory, profile), directory, roles=EVAL_ROLES)
+    if built.data_version != public.data_version:
+        raise DomainError("steer and evaluation data versions differ")
+    built.items.extend(public.items)
+    built.dropped = dict(Counter(built.dropped) + Counter(public.dropped))
+    return _register(built, config)
+
+
 def register(profile: Any, directory: str | Path, *, config: Any = None) -> DomainBench:
     """Register the package's benchmark (``use: main``; replaces another data version of the same
     domain registered earlier in this process). ``config``: the run configuration (tool-call caps of
     procedure items). Returns the build (its ``dropped`` counts are for the operator's report)."""
+    return _register(build(profile, directory), config)
+
+
+def _register(built: DomainBench, config: Any) -> DomainBench:
     from rsi.eval.benchmarks import base, plugins
     from rsi.eval.benchmarks.base import Benchmark
 
-    built = build(profile, directory)
     with _LOCK:
         old = _BUILT.get(built.name)
-        if old is not None and (old.data_version, old.profile_hash) == (built.data_version, built.profile_hash):
+        if (old is not None and plugins.is_user(built.name) and old.per_role() == built.per_role()
+                and (old.data_version, old.profile_hash) == (built.data_version, built.profile_hash)):
             return old
         items = list(built.items)
         bench = Benchmark(name=built.name, dirname=f"{LOCAL_EVAL_DIR}/{built.profile_id}",

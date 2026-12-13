@@ -36,6 +36,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from rsi.orchestrator.budget import BudgetLedger
 from rsi.orchestrator.state_machine import (
     PRETRAIN_STATES,
     GenManifest,
@@ -49,7 +50,6 @@ from rsi.store.schemas import Attempt, Experience, Task, Verdict
 
 COMPARED = ("gen", "track", "parent_ckpt", "best_ancestor_ckpt", "result_config_hash", "code_version",
             "pretrain_key", "rejections_before")
-RECORD_TYPES = (Task, Attempt, Verdict, Experience)
 
 
 class ForkRefused(RuntimeError):
@@ -83,6 +83,64 @@ def _link_tree(src: Path, dst: Path) -> int:
     return n
 
 
+def _transfer(src: ArtifactStore, dst: ArtifactStore, executions: list[tuple[str, str, str]], work: Path,
+              *, tasks: set[str], attempts: set[str], experiences: set[str]) -> int:
+    """Follow typed references in the stage outputs. Never treat generated text as a reference."""
+    copied = 0
+    seen: set[str] = set()
+
+    def blob(ref: str) -> bytes:
+        nonlocal copied
+        raw = src.get_bytes(ref)
+        if ref not in seen and not dst.exists(ref):
+            target = dst.path(ref)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(src.get_path(ref), target)
+            except OSError:
+                dst.put_bytes(raw)
+            copied += 1
+        seen.add(ref)
+        return raw
+
+    for state, ihash, ref in executions:
+        env = json.loads(blob(ref))
+        if env["state"] != state or env["input_hash"] != ihash:
+            raise ForkRefused("completion marker does not match its stage envelope")
+        for field, digest in (env.get("output") or {}).items():
+            if not field.endswith("_ref") or not digest:
+                continue
+            raw = blob(digest)
+            if field == "selected_set_ref":
+                experiences.update(json.loads(row).get("id") for row in raw.splitlines() if row.strip())
+                continue
+            obj = json.loads(raw)
+            if state == "PROPOSE":
+                tasks.update(obj.get("task_ids", []))
+                for proposal in obj.get("records", []):
+                    if proposal.get("attempt_id"):
+                        attempts.add(proposal["attempt_id"])
+                for key in ("buffer_ref", "prompts_ref"):
+                    if obj.get(key):
+                        blob(obj[key])
+            elif state == "STUDENT":
+                for ids in obj.get("attempts", {}).values():
+                    attempts.update(ids)
+            elif state == "TEACH":
+                for tid, result in obj.get("results", {}).items():
+                    tasks.add(tid)
+                    attempts.update(result["attempts"])
+                    attempts.update((result.get("carried") or {}).get("student_attempt_ids", []))
+        if state == "SELECT":
+            summary = work / f"{state}-{ihash}" / "select_summary.json"
+            if summary.is_file():
+                for name, digest in json.loads(summary.read_bytes())["files"].items():
+                    raw = blob(digest)
+                    if name == "experiences.jsonl":
+                        experiences.update(json.loads(row)["id"] for row in raw.splitlines() if row.strip())
+    return copied
+
+
 def fork_pretrain(src_root: Path, dst_root: Path, gen: int, dst_manifest: GenManifest, *,
                   src_run: str | None = None) -> dict[str, Any]:
     """Copy the source's ANALYZE..SELECT of `gen` into the destination (see the module docstring), whose
@@ -101,10 +159,28 @@ def fork_pretrain(src_root: Path, dst_root: Path, gen: int, dst_manifest: GenMan
         ok = [d for d in done if read_envelope(src_art, d[2]).get("status") == "ok"]
         if not any(state == "SELECT" for state, _, _ in ok):
             raise ForkRefused(f"generation {gen} of {src_root.name} has not completed SELECT")
-        counts: dict[str, Any] = {"artifacts": _link_tree(src_root / "artifacts", dst_root / "artifacts")}
-        for cls in RECORD_TYPES:
-            recs = list(src_reg.iter_records(cls, gen))
-            counts[cls.__name__.lower()] = dst_reg.put_many(recs, gen)
+        work = src_root / "work" / f"gen_{gen:04d}"
+        tasks, attempts, experiences = set(), set(), set()
+        copied = _transfer(src_art, ArtifactStore(dst_root), done, work,
+                           tasks=tasks, attempts=attempts, experiences=experiences)
+        # Includes requests made inside tool episodes, which are separate from the aggregate attempt.
+        executions = {(s, h) for s, h, _ in done}
+        entries = BudgetLedger(gen_dir(src_root, gen) / "budget.jsonl").entries()
+        attempts.update(e["key"] for e in entries if e.get("key") and (e["state"], e["input_hash"]) in executions)
+        exps = [r for r in src_reg.iter_records(Experience, gen) if r.exp_id in experiences]
+        for exp in exps:
+            tasks.add(exp.task_id)
+            attempts.add(exp.teacher_attempt_id)
+            attempts.update(exp.student_attempt_ids)
+        counts: dict[str, Any] = {
+            "artifacts": copied,
+            "experience": dst_reg.put_many(exps, gen),
+            "task": dst_reg.put_many([r for r in src_reg.iter_records(Task, gen) if r.task_id in tasks], gen),
+            "attempt": dst_reg.put_many([r for r in src_reg.iter_records(Attempt, gen)
+                                         if r.attempt_id in attempts], gen),
+            "verdict": dst_reg.put_many([r for r in src_reg.iter_records(Verdict, gen)
+                                         if r.attempt_id in attempts], gen),
+        }
         mine = {(s, h) for s, h, _ in dst_reg.done_states(gen)}
         for state, ihash, ref in done:
             if (state, ihash) not in mine:
@@ -113,16 +189,16 @@ def fork_pretrain(src_root: Path, dst_root: Path, gen: int, dst_manifest: GenMan
     finally:
         src_reg.close()
         dst_reg.close()
-    extra_src = src_root / "pipeline" / f"gen_{gen:04d}" / "attempt_extra.jsonl"
-    extra_dst = extra_src.parent.relative_to(src_root)
-    if extra_src.is_file() and not (dst_root / extra_dst / extra_src.name).is_file():
-        (dst_root / extra_dst).mkdir(parents=True, exist_ok=True)
-        shutil.copy2(extra_src, dst_root / extra_dst / extra_src.name)
-    work = src_root / "work" / f"gen_{gen:04d}"
+    from rsi.pipeline.runtime import ExtraStore
+
+    extras = ExtraStore(dst_root)
+    missing = attempts - extras.load(gen, attempts).keys()
+    for aid, row in ExtraStore(src_root).load(gen, missing).items():
+        extras.append(gen, aid, row["reasoning"], row["finish_reason"])
     n_work = 0
     for state, ihash, _ in done:
-        for d in work.glob(f"{state}-{ihash}*"):
-            n_work += _link_tree(d, dst_root / "work" / f"gen_{gen:04d}" / d.name)
+        d = work / f"{state}-{ihash}"
+        n_work += _link_tree(d, dst_root / "work" / f"gen_{gen:04d}" / d.name)
     counts["work_files"] = n_work
     # the source's consumption of these executions, entered as shared (logical in the destination)
     src_ledger, dst_ledger = gen_dir(src_root, gen) / "budget.jsonl", gen_dir(dst_root, gen) / "budget.jsonl"

@@ -297,3 +297,65 @@ def test_replica_time_by_day(tmp_path):
     r = L.replica_rollup(tmp_path)["http_loopback_8000"]
     assert r["2025-12-05"] == {"gpu_s": 10.0, "failed_gpu_s": 6.0, "orphan_s": 0.0, "n_tries": 2}
     assert r["2025-12-06"]["orphan_s"] == 1.5
+
+
+def test_l2_budget_is_shared_by_trials_and_counts_every_gpu_job_once(spec, tmp_path, monkeypatch):
+    monkeypatch.setenv("RSI_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("RSI_ENTRY_STARTED_AT", "0")
+    monkeypatch.setenv("RSI_ENTRY_GPU_S", "20")
+    for kind in ("host", "common_eval"):
+        assert L.cap_overrides(spec, tmp_path, L.PlanEntry("entry", kind), 1) == ["--entry-gpu-s", "1"]
+    for kind in ("sft", "opsd", "grpo", "loop_sd"):
+        spend(tmp_path, "branch", 2, detail={"kind": kind, "outcome": "ok"})
+    spend(tmp_path, "branch", 1, detail={"kind": "sft", "outcome": "error"})
+    spend(tmp_path, "branch", 2, detail={"kind": "future", "gpu_job": True, "outcome": "interrupted"})
+    spend(tmp_path, "branch", 4, detail={"kind": "request"})  # handled by the replica meters
+    assert L.window_spent(tmp_path, [(0, time.time())]).gpu_s == 11
+    assert L.entry_remaining() == 9
+    from rsi.pipeline.runconfig import derive
+
+    derive(Path(__file__).parents[2] / "configs/base.yaml", tmp_path / "pipeline/next/branch",
+           ["budgets.generation.gpu_s=100"])
+    assert L.trial_cap("next", 0) == 9
+    spend(tmp_path, "branch", 9, detail={"kind": "opsd", "outcome": "ok"})
+    with pytest.raises(L.LedgerError, match="no GPU budget"):
+        L.trial_cap("next", 0)
+
+
+def test_last_command_overrun_fails_and_is_recorded(spec, tmp_path):
+    path = str(tmp_path / "X1.yaml")
+    args = ["experiment-ledger", path]
+    opts = ["common_eval", "--data-root", str(tmp_path)]
+    assert cli.main([*args, "begin", *opts]) == 0
+    box = tmp_path / "evalbox/outbox/common-cost/X1/abcd.json"
+    box.parent.mkdir(parents=True)
+    box.write_text(json.dumps({"gpu_s": 901.0}))
+    assert cli.main([*args, "end", *opts]) == L.EXIT_REFUSED
+    end = L.ExperimentLedger(tmp_path, "X1").records()[-1]
+    assert end["overrun_gpu_s"] == 1.0 and end["status"] == L.EXIT_REFUSED
+    # Fetch of the same commitment must not bill it a second time.
+    fetched = tmp_path / "experiments/X1/common_eval/abcd/spend_box.json"
+    fetched.parent.mkdir(parents=True)
+    fetched.write_text(box.read_text())
+    assert L.common_eval_spent(tmp_path, "X1").gpu_s == 901
+
+
+def test_common_budget_stops_before_another_chunk_and_publishes_partial_cost(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rsi.eval import compare as cmp
+    from rsi.store.schemas import InferenceConfig, Task
+
+    monkeypatch.setenv("RSI_ENTRY_GPU_S", "0.4")
+    monkeypatch.setattr(cmp, "CHUNK_TASKS", 1)
+    tasks = [Task(task_id=f"t{i}", gen=0, domain="arith", kind="k", prompt=f"what is {i}?",
+                  verifier_spec={"type": "exact", "answer": i, "template": "tpl", "difficulty": 0},
+                  proposer_ckpt="x", seed=0) for i in range(2)]
+    solver, published = MeteredSolver(), []
+    with pytest.raises(cmp.CompareError, match="exhausted GPU budget"):
+        cmp.evaluate_models([cmp.Model("base", "m0", "base", None)], {"standard": tasks},
+                            standard=InferenceConfig(reasoning_effort=0.7, max_tokens=64), seeds=[0],
+                            sizes=cmp.Sizes(items_per_domain=2, inference_seeds=1, suites=("standard",)),
+                            out_dir=tmp_path, serving=SimpleNamespace(max_loras=4, ensure=lambda models: None),
+                            client_factory=lambda _: solver, on_spend=published.append)
+    assert solver.usage()["n_requests"] == 1 and published == [0.5]

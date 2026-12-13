@@ -916,6 +916,16 @@ class _Execution:
             lines = [e.to_dict() for e in selected]
         lines += [e.to_dict() for e in extra]
         clean = _clean_lines(lines, rt)
+        if self.select_params.get("retention_bank") and self.select_params.get("retain_mix"):
+            from rsi.pipeline.select import retention_minimum
+
+            prefix = f"retain-mix:{self.select_params['retention_bank']}:"
+            retained = len({row["id"] for row in clean if str(row.get("id", "")).startswith(prefix)})
+            minimum = retention_minimum(len(clean) - retained, float(self.select_params["retain_mix"]))
+            if (retained < max(1, minimum) or len(clean) != len(lines)
+                    or self.params.get("max_steps") is not None):
+                raise StageFailure("fixed retention comparison requires every selected example and complete epochs")
+            info["retention_examples"] = retained
         if cfg.loss in SRT_PHASE:
             info.update(n_srt_records=len(records),
                         n_revision=sum(str(d.get("id", "")).endswith(":rev") for d in clean))
@@ -941,6 +951,8 @@ class _Execution:
                 kw["max_seq_len"] = lane
             m = self._call("sft", path, out_dir, lr=self.inp.learning_rate, seed=ctx.seed, attention_only=True,
                            init_adapter=None if current is None else current.peft, **kw)
+            if info.get("retention_examples") and m.get("n_dropped_too_long", 0):
+                raise StageFailure("incomplete fixed retention mix: SFT dropped examples")
             return {**m, "data": info}
 
         m = self.steps.run("sft", fn, container="train")

@@ -164,3 +164,65 @@ def test_the_pre_start_check_refuses_an_exhausted_budget(tmp_path, clock):
     with pytest.raises(BudgetExceeded):
         ctx2.budget.check_start(gpu_s=1.5)  # the estimate would pass it
     ctx2.budget.check_start(gpu_s=0.5)
+
+
+def test_completed_call_restores_unsettled_cost_before_reuse(tmp_path, clock, call_of):
+    data, out = tmp_path / "d.jsonl", tmp_path / "out"
+    data.write_text("{}\n")
+    trainer = Trainer(clock)
+    call_of(ctx_for(tmp_path, 10.0), trainer)(data, out)
+    rec = json.loads((out / ".call.json").read_text())
+    # Crash between writing the successful result and settlement. Keep a final heartbeat.
+    ledger(tmp_path).path.write_text("")
+    recovered = ctx_for(tmp_path, 1.0)
+    j = recovered.work_dir / B.JOURNAL_DIR / (rec["exec_id"].replace(":", "_") + ".json")
+    j.write_text(json.dumps({"exec_id": rec["exec_id"], "kind": rec["kind"], "gpus": 1, "wall_s": 5.0}))
+    with pytest.raises(BudgetExceeded):
+        call_of(recovered, trainer)(data, out)
+    (line,) = ledger(tmp_path).entries()
+    assert (line["key"], line["gpu_s"], line["d"]["train_tokens"]) == (rec["exec_id"], 5.0, 1000)
+    assert not j.exists()
+    call_of(ctx_for(tmp_path, 10.0), trainer)(data, out)
+    assert trainer.calls == 1 and ledger(tmp_path).total().gpu_s == 5.0
+
+
+@pytest.mark.parametrize("change", ["data", "seed", "init_adapter", "teacher_adapter"])
+def test_optimizer_resume_slots_follow_call_fingerprint(tmp_path, change):
+    from rsi.pipeline.metered import train_call
+    from rsi.train import _runtime as runtime
+
+    data, out = tmp_path / "d", tmp_path / "out"
+    data.write_text("a")
+    kw = {"seed": 7, "init_adapter": tmp_path / "student", "teacher_adapter": tmp_path / "teacher"}
+    for path in (kw["init_adapter"], kw["teacher_adapter"]):
+        path.mkdir()
+        (path / "adapter_model.safetensors").write_bytes(b"first")
+    slots = []
+
+    def interrupt(*args, **kwargs):
+        slots.append(runtime._resume_slot()[0])
+        raise KeyboardInterrupt
+
+    def start():
+        with pytest.raises(KeyboardInterrupt):
+            train_call(ctx_for(tmp_path, 100), "opsd", interrupt, data, out, kw,
+                       slim=lambda m, _: m, cleanup=lambda: None)
+
+    start()
+    start()
+    if change == "data":
+        data.write_text("b")  # identical length
+    elif change == "seed":
+        kw["seed"] += 1
+    else:
+        (kw[change] / "adapter_model.safetensors").write_bytes(b"other")
+    start()
+    assert slots[0] == slots[1] != slots[2]
+
+
+def test_loss_tokens_do_not_include_teacher_context():
+    from rsi.pipeline.metered import _train_detail
+
+    for n in (256, 4096):
+        assert _train_detail({"tokens": n, "label_tokens": 10}) == {"train_tokens": 10, "processed_tokens": n}
+    assert "train_tokens" not in _train_detail({"tokens": 4000})

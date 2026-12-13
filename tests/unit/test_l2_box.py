@@ -161,6 +161,19 @@ def test_the_box_scores_every_model_on_private_items_and_only_aggregates_leave(t
     assert box.run(req)["commitments"] == out["commitments"] and len(box.requests) == n
 
 
+def test_entry_limit_stops_the_l2_box_and_bills_partial_work(tmp_path, monkeypatch):
+    from rsi.eval.isolation import BoxBudgetExceeded
+    from rsi.orchestrator.ledger import window_spent
+
+    box = Box(tmp_path)
+    req = l2c_request(box, seeds=1)
+    monkeypatch.setenv("RSI_ENTRY_GPU_S", "0.01")
+    with pytest.raises(BoxBudgetExceeded):
+        box.run(req, concurrency=1)
+    assert len(box.requests) == 1
+    assert window_spent(tmp_path, [(0, float("inf"))]).gpu_s == pytest.approx(0.05)
+
+
 def test_the_box_judges_branch_lines_at_their_planned_depth(tmp_path):
     """L2c with --depth 2: the models after one generation of every line (<arm>_d1) are evaluated on the
     same items; the judgement is made at depth 2 and depth 1 is reported apart as the immediate effect."""
@@ -324,20 +337,13 @@ def test_in_the_data_root_layout_a_run_costs_what_the_experiment_ledger_says(tmp
     assert got["gpu_s"] == 130.0 and "run_spent" in got["source"] and got["by_state"] == {"TRAIN": 100.0}
 
 
-def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(tmp_path):
-    """Dev instruction 1/2 step 5, Level 2: fixed, evolved and random strategies from the same model and budget,
-    compared on the domain's evaluation items in the box as well (the specialised accuracy), with the GPU time."""
-    import shutil
-
+@pytest.fixture
+def domain_box(tmp_path, holdout_profile):
     from rsi.domain import bench, data
-    from rsi.domain.profile import load_profile
     from rsi.eval import isolation as iso
-    from rsi.eval.benchmarks import target
+    from rsi.eval.compare import domain_holdout
 
-    src = tmp_path / "prof"
-    shutil.copytree(REPO / "configs" / "domains" / "ja_procedures", src / "ja_procedures")
-    shutil.copy(REPO / "configs" / "domains" / "ja_procedures.yaml", src / "ja_procedures.yaml")
-    profile = load_profile(src / "ja_procedures.yaml")
+    profile = holdout_profile
 
     class Sink:
         location = "box"
@@ -346,13 +352,20 @@ def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(tmp
             self.files = dict(files)
 
     sink = Sink()
-    manifest = data.import_domain(profile, tmp_path / "data", eval_sink=sink)
     box = Box(tmp_path)
-    iso.import_domain_package(box.store, sink.files)
-    box.cfg = box.cfg.model_copy(update={"domain": str(src / "ja_procedures.yaml")})
+    box.cfg = box.cfg.model_copy(update={"domain": str(profile.path)})
     req = l2c_request(box)
     req["config"] = result_config(box.cfg)
-    req["domain"] = {**profile.identity(), "data_version": manifest.data_version}
+    box.domain_calls = []
+    box.failing = set()
+    box.fail_once = False
+
+    def import_data():
+        manifest = data.import_domain(profile, tmp_path / "data", eval_sink=sink)
+        iso.import_domain_package(box.store, sink.files)
+        req["domain"] = {**profile.identity(), "data_version": manifest.data_version}
+
+    import_data()
 
     def cite(spec):
         if not spec["answerable"]:
@@ -369,12 +382,17 @@ def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(tmp
         class Solver:
             async def complete_full(self, *, task_id, prompt, config, seed, **kw):
                 name = bench.bench_name("ja_procedures")
-                items = {it.prompt: it for it in target.gate_items(name)} if bench.registered(name) else {}
+                items = {it.prompt: it for it in domain_holdout(name)} if bench.registered(name) else {}
                 if prompt not in items:
                     return await inner.complete_full(task_id=task_id, prompt=prompt, config=config, seed=seed, **kw)
                 from rsi.serve.client import Completion
 
-                ok = u(task_id, seed) < box.p[model]
+                box.domain_calls.append((model, task_id, seed))
+                if model in box.failing:
+                    if box.fail_once:
+                        box.failing.remove(model)
+                    raise TimeoutError("domain outage")
+                ok = box.p[model] == P["gen0"]  # Opposite conclusions for general and domain L2c.
                 text = cite(items[prompt].payload.verifier_spec) if ok else "回答: 不明 | 出典: x 第1版 | 根拠: 「x」"
                 return Completion(Attempt(attempt_id=f"{model}:{task_id}:{seed}", task_id=task_id, ckpt="", role=Role.student,
                                           config=config, level=0, text=text, n_api_calls=1, out_tokens=10, wall_s=0.1,
@@ -389,15 +407,85 @@ def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(tmp
         return Solver()
 
     box.factory = factory
-    try:
-        rep = box.run(req)
-    finally:
-        for b in bench.registered_all():
-            bench.forget(b.name)
+    return box, req, import_data
+
+
+def test_with_a_target_domain_the_box_also_measures_the_specialised_accuracy(domain_box, tmp_path):
+    from rsi.cli import _l2_lines
+
+    box, req, _ = domain_box
+    rep = box.run(req)
     dom = rep["domain"]
-    assert dom["benchmark"] == "domain-ja_procedures" and dom["n_items"] == 3
+    assert dom["benchmark"] == "domain-ja_procedures" and dom["n_items"] == 2
     general = {k: v for k, v in rep.items() if k in dom and k not in ("benchmark", "n_items")}
     assert general and set(general) == set(dom) - {"benchmark", "n_items"}  # the same measures, on the domain items
     files = sorted(p.name for p in (box.store.root / "l2" / "L" / "l2c").rglob("domain/*.jsonl"))
     assert len(files) == len({m["served_hash"] for m in req["models"]})  # one per model (base included), in the box
     assert "per_item" in rep and rep["per_item"] == "kept in the eval box"
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(req))
+    l2.fetch(request, str(box.store.home))
+    directory = Path(req["run_root"]) / "l2"
+    assert l2.main(["report", "--dir", str(directory)]) == 0
+    summary = json.loads((directory / "summary.json").read_text())
+    assert summary["l2c"]["status"] == "supported"
+    assert summary["domain"]["l2c"]["status"] == "not_supported"
+    assert summary["domain"]["l2c"]["pooled_vs_gen0"] == dom["l2c"]["pooled_vs_gen0"]
+    lines = "\n".join(_l2_lines(summary))
+    assert "domain-ja_procedures (2 holdout items)" in lines and "not_supported" in lines
+
+
+@pytest.mark.parametrize("only_control", [False, True])
+def test_domain_outage_never_decides_l2_and_only_failed_cells_are_retried(domain_box, only_control):
+    box, req, _ = domain_box
+    box.failing = {m for m, p in box.p.items() if not only_control or p == P["gen0"]}
+    rep = box.run(req)
+    assert not rep["complete"] and rep["domain"]["l2c"]["status"] == "incomplete"
+    assert not rep["domain"]["l2c"]["supported"]
+    failed = [call for call in box.domain_calls if call[0] in box.failing]
+    assert rep["domain"]["failed"] == len(failed) > 0
+    n = len(box.requests)
+    box.domain_calls.clear()
+    box.failing.clear()
+    assert box.run(req)["complete"]
+    assert box.domain_calls == failed and len(box.requests) == n
+    box.domain_calls.clear()
+    assert box.run(req)["complete"] and not box.domain_calls
+
+
+def test_a_single_failed_domain_cell_does_not_invalidate_its_siblings(domain_box):
+    box, req, _ = domain_box
+    box.failing = {next(m for m, p in box.p.items() if p == P["gen0"])}
+    control, = box.failing
+    box.fail_once = True
+    partial = box.run(req)
+    assert not partial["complete"] and partial["domain"]["failed"] == 1
+    first = next(call for call in box.domain_calls if call[0] == control)
+    box.domain_calls.clear()
+    assert box.run(req)["complete"] and box.domain_calls == [first]
+
+
+def test_domain_draw_is_scoped_to_the_data_and_scorer_and_checks_the_cached_cells(
+        domain_box, holdout_profile, monkeypatch):
+    from rsi.pipeline import evaluate
+
+    box, req, import_data = domain_box
+    first = box.run(req)
+    path = holdout_profile.dir / "data" / "faq_eval.jsonl"
+    path.write_text(path.read_text().replace('"id": "q', '"id": "new-q'))
+    import_data()
+    box.domain_calls.clear()
+    second = box.run(req)
+    assert second["domain_pin"] != first["domain_pin"] and first["draw_key"] != second["draw_key"]
+    assert box.domain_calls and all("new-q" in tid for _, tid, _ in box.domain_calls)
+    old = evaluate.benchmark_code
+    monkeypatch.setattr(evaluate, "benchmark_code", lambda names: {**old(names), "changed": "digest"})
+    box.domain_calls.clear()
+    third = box.run(req)
+    assert third["draw_key"] != second["draw_key"] and box.domain_calls
+    cached = box.store.root / "l2" / "L" / "l2c" / third["draw_key"] / "domain" / "base.jsonl"
+    rows = box.store.read_jsonl(cached)
+    rows[0]["seed"] += 1
+    cached.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(IsolationError, match="planned domain items"):
+        box.run(req)

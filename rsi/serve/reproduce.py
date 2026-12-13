@@ -18,8 +18,8 @@ tasks with the same seeds without reusing any stored response, and compares with
 accuracy of both, the share of (task, seed) cells with the same verdict, and the cells it lost (right
 then, wrong now) and gained. Sampling on these servers is not reproducible even with the same seed
 (measured: 2 of 11 outputs identical sent one at a time, none under concurrent batching; docs/compat.md),
-so the verdicts are compared, not the texts: the checkpoint is reproduced when it lost no more cells than
-it gained beyond chance (one-sided exact McNemar test at `--alpha`) and no cell is missing; `--tolerance T`
+so we require a paired non-inferiority lower bound above -10 pp at `--alpha`, at least 30 independent
+clusters and complete results. McNemar's p-value is diagnostic only. `--tolerance T`
 also requires at least 1 - T of the cells to have the same verdict (for servers that sample reproducibly).
 Exit 0 when reproduced, 1 otherwise, 2 on an error. The report goes to stdout (JSON) and to
 `serve/gen_NNNN/reproduced-<time>.json`.
@@ -30,14 +30,21 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import math
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
 from rsi.eval.harness import ItemResult
 from rsi.orchestrator.stages import StageContext, StageFailure
-from rsi.pipeline.runtime import RecordingClient, Runtime, adapter_name, write_json_atomic
+from rsi.pipeline.runtime import (
+    RecordingClient,
+    Runtime,
+    adapter_name,
+    write_json_atomic,
+)
 from rsi.store.schemas import Task, derive_seed
 
 REFERENCE = "reference.jsonl"
@@ -45,6 +52,8 @@ REFERENCE_TASKS = "reference_tasks.jsonl"
 MAX_TASKS = 32
 PROPOSAL_CALLS = 16
 REFERENCE_SEEDS = 3  # inference seeds per reference task: the verdicts are compared, so more cells than tasks
+MIN_CLUSTERS = 30
+MARGIN = 0.10  # smoke check for a broken reload, independent of stricter promotion tests
 
 
 def serve_dir(root: Path, gen: int) -> Path:
@@ -66,7 +75,26 @@ def _domain_tasks(rt: Runtime, ctx: StageContext, out: Path) -> list[Task]:
             domain_dev.build_tasks(rt, ctx, "train_dev", n_calls=PROPOSAL_CALLS, proposer_ckpt=ctx.parent_ckpt,
                                    path=out, seed=derive_seed(ctx.gen, "reference"))
         tasks = domain_dev.load_tasks(out)
-    return sorted(tasks, key=lambda t: t.task_id)[:MAX_TASKS]
+    return _independent_domain_tasks(tasks, rt.domain_materials("train_dev"))
+
+
+def _independent_domain_tasks(tasks: Sequence[Task], materials: Sequence) -> list[Task]:
+    """At most one question per imported source component, even across copies and revisions."""
+    components = {m.id: m.meta["_component"] for m in materials if m.meta.get("_component")}
+    seen = set()
+    kept = []
+    for task in sorted(tasks, key=lambda t: t.task_id):
+        spec = task.verifier_spec
+        ids = ([spec["operator_item"]] if spec.get("operator_item") else
+               spec.get("material_ids") or [row["material_id"] for row in spec.get("shown", [])])
+        groups = {components.get(mid, "unknown") for mid in ids} or {"unknown"}
+        # A source of unknown provenance counts at most once across the entire reference.
+        if seen.isdisjoint(groups):
+            seen.update(groups)
+            kept.append(task)
+            if len(kept) == MAX_TASKS:
+                break
+    return kept
 
 
 def _procedural_tasks(gen: int) -> list[Task]:
@@ -116,6 +144,7 @@ def record_reference(rt: Runtime, ctx: StageContext, adapter_hash: str) -> dict:
                                                            for i in range(1, REFERENCE_SEEDS)]
     res = answer(rt, ctx, model=adapter_name(adapter_hash), ckpt=adapter_hash, tasks=tasks, seeds=seeds)
     summary = {"adapter_hash": adapter_hash, "n_tasks": len(tasks), "seeds": seeds,
+               "min_clusters": MIN_CLUSTERS, "noninferiority_margin": MARGIN,
                "accuracy": round(sum(r.correct for r in res) / max(len(res), 1), 6),
                "standard_inference": rt.standard.model_dump(mode="json"), "set": "domain:train_dev"
                if rt.domain() is not None else "procedural:dev"}
@@ -133,20 +162,57 @@ def loss_p_value(lost: int, gained: int) -> float:
     return 1.0 if n == 0 else round(sum(comb(n, k) for k in range(lost, n + 1)) / 2 ** n, 6)
 
 
-def compare(reference: Sequence[ItemResult], again: Sequence[ItemResult]) -> dict:
+def _paired_bounds(deltas: Sequence[float], alpha: float) -> tuple[float, float]:
+    """One-sided bounds for independent cluster differences in [-1, 1], including all ties.
+
+    For mean <= m, E[prod(1 + b*D_i)] <= (1 + b*m)**n by independence and AM-GM.
+    Invert Markov's inequality at alpha. Reflect D for the upper bound. Fix b in advance,
+    just below 1 so a single complete loss cannot zero the whole product.
+    """
+    b = 0.98
+
+    def lower(sign: int) -> float:
+        log_product = math.fsum(math.log1p(sign * b * d) for d in deltas)
+        return max(-1.0, math.expm1((math.log(alpha) + log_product) / len(deltas)) / b)
+
+    return lower(1), -lower(-1)
+
+
+def compare(reference: Sequence[ItemResult], again: Sequence[ItemResult], *, alpha: float = 0.05,
+            tolerance: float | None = None) -> dict:
     """Accuracy of both, the share of (task, seed) cells with the same verdict, and the cells lost (right
     in the reference, wrong now) and gained, with the p-value of losing that many by chance."""
+    if not 0 < alpha < 0.5 or (tolerance is not None and not 0 <= tolerance <= 1):
+        raise ValueError("alpha must be in (0, 0.5) and tolerance in [0, 1]")
     ref = {(r.task_id, r.seed): r for r in reference}
     now = {(r.task_id, r.seed): r for r in again}
     cells = sorted(set(ref) & set(now))
     same = sum(ref[c].correct == now[c].correct for c in cells)
     lost = sum(ref[c].correct and not now[c].correct for c in cells)
     gained = sum(now[c].correct and not ref[c].correct for c in cells)
+    failed = sum(ref[c].failed or now[c].failed for c in cells)
+    complete = (bool(cells) and len(cells) == len(reference) == len(again) and not failed
+                and len({(r.task_id, r.cluster) for r in reference}) == len({r.task_id for r in reference})
+                and all(ref[c].cluster == now[c].cluster and ref[c].domain == now[c].domain for c in cells))
+    clusters = defaultdict(list)
+    for c in cells:
+        clusters[ref[c].cluster].append(int(now[c].correct) - int(ref[c].correct))
+    deltas = [sum(ds) / len(ds) for ds in clusters.values()]
+    lower, upper = _paired_bounds(deltas, alpha) if complete and deltas else (None, None)
+    status = "inconclusive"
+    if complete and len(clusters) >= MIN_CLUSTERS:
+        if upper < -MARGIN:
+            status = "degraded"
+        elif lower > -MARGIN and (tolerance is None or same / len(cells) >= 1 - tolerance):
+            status = "reproduced"
 
     def acc(rs: Sequence[ItemResult]) -> float | None:
         return round(sum(r.correct for r in rs) / len(rs), 6) if rs else None
 
-    return {"cells": len(cells), "missing": len(set(ref) - set(now)), "agreement": round(same / len(cells), 6)
+    return {"status": status, "reproduced": status == "reproduced", "complete": complete, "failed": failed,
+            "clusters": len(clusters), "min_clusters": MIN_CLUSTERS, "noninferiority_margin": MARGIN,
+            "lower": lower, "upper": upper, "delta": sum(deltas) / len(deltas) if deltas else None,
+            "cells": len(cells), "missing": len(set(ref) - set(now)), "agreement": round(same / len(cells), 6)
             if cells else None, "accuracy_reference": acc(list(reference)), "accuracy_now": acc(list(again)),
             "mean_tokens_reference": round(sum(r.out_tokens for r in reference) / max(len(reference), 1), 2),
             "mean_tokens_now": round(sum(r.out_tokens for r in again) / max(len(again), 1), 2),
@@ -166,6 +232,7 @@ def gen_of(rt: Runtime, served_hash: str) -> int | None:
 
 def reproduce(rt: Runtime, ckpt_spec: str = "current", *, alpha: float = 0.05, tolerance: float | None = None,
               reset_prefix_cache: bool = False) -> dict:
+    from rsi.pipeline.build import checkpoint_hashes
     from rsi.pipeline.meta import resolve_ckpt
 
     ckpt = resolve_ckpt(rt, ckpt_spec)
@@ -183,13 +250,31 @@ def reproduce(rt: Runtime, ckpt_spec: str = "current", *, alpha: float = 0.05, t
              if x.strip()]
     reference = [ItemResult(**json.loads(x)) for x in (d / REFERENCE).read_text(encoding="utf-8").splitlines()
                  if x.strip()]
-    seeds = sorted({r.seed for r in reference})
+    summary = json.loads((d / "reference_summary.json").read_text())
+    seeds = summary["seeds"]
+    if (summary.get("min_clusters") != MIN_CLUSTERS or summary.get("noninferiority_margin") != MARGIN):
+        raise StageFailure("the BUILD reference does not pin these non-inferiority criteria")
+    if (summary["adapter_hash"] != ck.adapter_hash or summary["standard_inference"] != rt.standard.model_dump(mode="json")
+            or len(tasks) != summary["n_tasks"] or len(reference) != len(tasks) * len(seeds)
+            or {(r.task_id, r.seed) for r in reference} != {(t.task_id, s) for t in tasks for s in seeds}):
+        raise StageFailure("reference does not match the checkpoint, inference settings or planned cells")
+    if not rt.urls:
+        raise StageFailure("no replicas to reload")
+    _, served_hash = checkpoint_hashes(rt.config.base_model, ck.adapter_hash, rt.adapter_dir(ck.adapter_hash) / "vllm")
+    if served_hash != ck.served_hash:
+        raise StageFailure("the adapter file changed after BUILD")
     name = adapter_name(ck.adapter_hash)
     for url in rt.urls:  # load it again from its file
         try:
-            rt.unload_adapter(url, name)
-        except Exception:  # noqa: BLE001 - it may not have been loaded
-            pass
+            if name in rt.list_models(url):
+                rt.unload_adapter(url, name)
+                if name in rt.list_models(url):
+                    raise StageFailure(f"{name} is still listed after unload")
+            rt.load_adapter(url, name, rt.serve_path(ck.adapter_hash))
+            if name not in rt.list_models(url):
+                raise StageFailure(f"{name} is missing after load")
+        except Exception as e:
+            raise StageFailure(f"{url} failed to reload {name} from disk: {e}") from e
         if reset_prefix_cache:
             import httpx
 
@@ -198,12 +283,9 @@ def reproduce(rt: Runtime, ckpt_spec: str = "current", *, alpha: float = 0.05, t
                 raise StageFailure(f"{url} does not serve POST /reset_prefix_cache: vLLM serves it only in dev mode "
                                    "(start the replica with VLLM_SERVER_DEV_MODE=1), or leave out --reset-prefix-cache")
             r.raise_for_status()
-    rt.ensure_served(adapter_hashes=[ck.adapter_hash])
     again = answer(rt, None, model=name, ckpt=ck.adapter_hash, tasks=tasks, seeds=seeds)
     report = {"ckpt": ckpt, "gen": gen, "served_hash": ck.served_hash, "alpha": alpha, "tolerance": tolerance,
-              **compare(reference, again)}
-    report["reproduced"] = report["agreement"] is not None and report["missing"] == 0 \
-        and report["loss_p_value"] >= alpha and (tolerance is None or report["agreement"] >= 1.0 - tolerance)
+              **compare(reference, again, alpha=alpha, tolerance=tolerance)}
     write_json_atomic(d / f"reproduced-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json", report)
     return report
 
@@ -214,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--data-root", default=None)
     ap.add_argument("--ckpt", default="current")
-    ap.add_argument("--alpha", type=float, default=0.05, help="one-sided level of the test for lost cells")
+    ap.add_argument("--alpha", type=float, default=0.05, help="one-sided level for the paired bounds")
     ap.add_argument("--tolerance", type=float, default=None,
                     help="also require this share of cells at most to change verdict (reproducible samplers)")
     ap.add_argument("--reset-prefix-cache", action="store_true")
@@ -225,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = reproduce(rt, a.ckpt, alpha=a.alpha, tolerance=a.tolerance,
                            reset_prefix_cache=a.reset_prefix_cache)
-    except (StageFailure, LookupError, ValueError) as e:
+    except (StageFailure, LookupError, ValueError, OSError) as e:
         print(f"rsi.serve.reproduce: {e}", file=sys.stderr)
         return 2
     finally:

@@ -1,5 +1,13 @@
 # rsi-dd
 
+## 8 GPU で MedChem を学習する
+
+Linux の RTX PRO 6000 Blackwell 96 GB × 8 で、リポジトリ直下から `make medchem-8gpu` を実行する。初回のデータ・重みの取得から6世代の学習、隔離した最終評価までを行う。途中で停止した場合も同じコマンドで再開できる。準備だけなら `make medchem-prepare`、GPU 不要のテストは `make medchem-check`、集計は `make medchem-report`。
+
+**評価は ChEMBL 37 から構築する独自の MedChem-Local-v1。** 公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
+
+## 汎用 RSI システム
+
 オープンウェイトの LLM「Inkling 2 Mini」を、外部のモデルや API を使わずに自分自身で改善させるローカルシステム（Python パッケージ `rsi`）。
 モデルが問題を作り、同じモデルが計算量を増やして解き、機械的な検証を通った解だけを選んで LoRA アダプタを学習し、独立した評価を通った候補だけを次の出発点にする。
 この一巡を「世代」と呼ぶ。世代を重ねてモデルを良くするループ（Level 1）と、世代の回し方（戦略）を小実験で入れ替えるループ（Level 2）の2段でできている。

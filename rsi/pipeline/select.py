@@ -79,7 +79,8 @@ effort. Steps, in order:
 6. Retention mix: `retain_mix` r > 0 adds r / (1 - r) earlier-verified examples per new one
    (examples SELECT kept in earlier generations, newest first, not of this generation's tasks,
    checked again like every example; `retention_mix`), after the new examples, as
-   `retain-mix:<gen>:<id>`; counts in the summary (`retain_mix`).
+   `retain-mix:<gen>:<id>`; counts in the summary (`retain_mix`). With a fixed
+   `retention_bank`, a fresh run draws from that bank and a shortfall stops the comparison.
 
 Length (before 3): an example longer than `max_seq_len` (4096) tokens - the served model's tokenizer when
 a replica answers /tokenize, else an estimate - is left out here instead of being dropped by the trainer,
@@ -542,6 +543,31 @@ def with_floors(order: Sequence[int], skills: Sequence[str | None], floors: Mapp
     return out[:total]
 
 
+def _arithmetic_bank(n: int) -> list[SFTExample]:
+    """Stable prefix of a training-only retention set. No eval templates or model labels."""
+    from rsi.eval.harness import score
+
+    rng = random.Random(11001)
+    examples = []
+    for i in range(n):
+        a, b, c = 1001 + i, rng.randint(2, 99), rng.randint(1, 999)
+        prompt = f"Compute ({a} + {c}) × {b}. End with Answer: <integer>."
+        answer = f"Answer: {(a + c) * b}"
+        if not score(answer, {"type": "exact", "answer": a * b + c * b})[0]:
+            raise StageFailure("arithmetic_v1 retention reference failed verification")
+        examples.append(SFTExample(messages=({"role": "user", "content": prompt},), answer=answer,
+                                   id=f"retain-mix:arithmetic_v1:{i}"))
+    return examples
+
+
+def retention_minimum(n_new: int, rate: float) -> int:
+    """Smallest integer count that achieves the specified share after mixing."""
+    from fractions import Fraction
+
+    r = Fraction(str(rate))
+    return math.ceil(n_new * r / (1 - r))
+
+
 def retention_mix(rt: Runtime, ctx: StageContext, params: Mapping[str, Any], n_new: int, current: set[str],
                   check: Callable[[list[SFTExample]], list[SFTExample]]) -> tuple[list[SFTExample], dict | None]:
     """Examples selected and verified in earlier generations, mixed into this generation's training set at
@@ -550,11 +576,22 @@ def retention_mix(rt: Runtime, ctx: StageContext, params: Mapping[str, Any], n_n
     seed, without the tasks of this generation, checked again like every training example (`check`), and
     marked `retain-mix:<gen>:<id>`. Returns the examples and what the summary records."""
     r = float(params.get("retain_mix", 0.0) or 0.0)
+    bank = params.get("retention_bank")
+    if bank not in (None, "arithmetic_v1"):
+        raise StageFailure(f"unknown select.params.retention_bank {bank!r}")
     if not 0.0 <= r < 1.0:
         raise StageFailure(f"select.params.retain_mix must be in [0, 1), got {r!r}")
     if r == 0.0 or n_new == 0:
         return [], ({"rate": r, "n": 0} if r else None)
     want = int(r / (1.0 - r) * n_new)
+    if bank:
+        want = retention_minimum(n_new, r)
+        pool_size = min(2 * want, 8192)
+        fixed = check(_arithmetic_bank(pool_size))[:want]
+        if len(fixed) < want:
+            raise StageFailure(f"insufficient retention data: {len(fixed)}/{want} verified examples")
+        return fixed, {"rate": r, "wanted": want, "n": len(fixed), "pool": pool_size, "bank": bank,
+                       "digest": content_hash([ex.to_dict() for ex in fixed])}
     pool: list[tuple[int, SFTExample]] = []
     seen: set[str] = set()
     for g in range(ctx.gen - 1, -1, -1):

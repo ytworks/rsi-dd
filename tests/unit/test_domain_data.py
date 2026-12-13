@@ -260,13 +260,28 @@ def test_the_exclusion_index_blocks_evaluation_items_and_canaries_only(tmp_path)
     assert "経費精算".encode() not in raw and b"RSI-CANARY" not in raw  # hashes only
 
 
+def test_hidden_answers_and_nested_evidence_are_filtered_after_generation(tmp_path):
+    answer, evidence = "unique-secret-answer-123456", "evidence-only-text-987654"
+    qa = [{"id": "q", "question": "What is the code?", "answer": {"value": answer},
+           "evidence": {"span": evidence}}, {"id": "short", "question": "OK?", "answer": "はい"}]
+    p = make_profile(tmp_path, [doc_source(roles=["train"]), bench_source()],
+                     {"docs.jsonl": [{"id": "doc", "text": JA}], "qa.jsonl": qa})
+    m = data.import_domain(p, tmp_path / "data")
+    ex = data.exclusion_index(m)
+    for secret in (answer, evidence):
+        assert ex.blocks(f"prompt\nassistant: {secret.upper()} confirmed.")
+        assert all(secret.encode() not in path.read_bytes() for path in m.dir.iterdir())
+    assert not ex.blocks("はい")
+    assert not ex.blocks("回答: はい")
+
+
 def test_protect_steer_keeps_steer_text_off_the_training_side(tmp_path):
     rows = [{"id": f"o{i}", "text": t} for i, t in enumerate(OTHER)]
     p = make_profile(tmp_path, [doc_source(roles=["train", "steer", "gate", "sealed"])], {"docs.jsonl": rows},
                      splits={"train": 0.4, "steer": 0.3, "gate": 0.2, "sealed": 0.1}, protect_steer=True)
     m = data.import_domain(p, tmp_path / "data")
     assert m.counts["steer"]["items"] > 0 and not (m.dir / "steer.jsonl").exists()
-    assert m.data["eval_package"]["roles"] == ["gate", "sealed", "steer"]
+    assert m.data["eval_package"]["roles"] == [*EVAL_ROLES, "steer"]
     with pytest.raises(data.RoleViolation, match="protect_steer"):
         data.materials(p, m, "steer")
 
@@ -337,6 +352,22 @@ def test_an_import_may_not_move_evaluation_items_into_training(tmp_path):
     with pytest.raises(DomainError, match="would move 1 item"):
         data.import_domain(p, tmp_path / "data")
     assert role(data.import_domain(p, tmp_path / "data", force=True), "docs/x") == "train"
+
+
+@pytest.mark.parametrize("body,group", [(JA_COPY, "Y"), (OTHER[1], "X")])
+def test_renumbered_evaluation_source_cannot_return_after_a_gap(tmp_path, body, group):
+    sources = [doc_source(group_by=["doc_id"], roles=["train", "gate"]),
+               bench_source(group_by=["doc_id"], roles=["gate"])]
+    def version(rid, document, doc_id, question_group):
+        files = {"docs.jsonl": [{"id": rid, "doc_id": doc_id, "text": document}],
+                 "qa.jsonl": [{"id": "q", "doc_id": question_group, "question": "Where?", "answer": "A"}]}
+        return data.import_domain(make_profile(tmp_path, sources, files, splits={"train": 0.999999, "gate": 0.000001}),
+                                  tmp_path / "data")
+
+    assert role(version("old", JA, "X", "X"), "docs/old") == "gate"
+    assert role(version("gap", OTHER[0], "Z", "Q"), "docs/gap") == "train"
+    with pytest.raises(DomainError, match="would move 1 item"):
+        version("new", body, group, "Q")
 
 
 # --- the evaluation package into the eval box ---------------------------------------------------------

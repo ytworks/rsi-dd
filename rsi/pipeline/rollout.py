@@ -56,20 +56,27 @@ is checked again before it is trained on (`rsi.pipeline.train`).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
 from rsi.curriculum.families.tool_use import turn_digest, turn_message
 from rsi.eval.harness import evaluate
 from rsi.eval.holdout_gen import generate, split_of
-from rsi.orchestrator.budget import BudgetExceeded
+from rsi.orchestrator.budget import BudgetExceeded, check_start_on, settle_on
 from rsi.orchestrator.stages import StageContext, StageFailure
-from rsi.pipeline.runtime import RecordingClient, Runtime, family_for, verify_answer, with_tool_calls
+from rsi.pipeline.runtime import (
+    RecordingClient,
+    Runtime,
+    family_for,
+    verify_answer,
+    with_tool_calls,
+)
 from rsi.pipeline.select import direct_reply_id, final_turn_id, offered_tools
 from rsi.serve.client import Completion
 from rsi.store.schemas import Attempt, InferenceConfig, Role, Task, Verdict, derive_seed
@@ -139,8 +146,9 @@ class Sampler:
     what it produced is charged afterwards; once a charge is refused every later call raises it.
     """
 
-    def __init__(self, ctx: StageContext, inner: Any):
+    def __init__(self, ctx: StageContext, inner: Any, *, model: str = ""):
         self.ctx, self.inner = ctx, inner
+        self.model = model
         self.exceeded: BudgetExceeded | None = None
 
     async def aclose(self) -> None:
@@ -149,24 +157,44 @@ class Sampler:
             await close()
 
     async def request(self, **kw: Any) -> Completion:
-        """One request (the keyword arguments of `complete`), checked against and charged to the budget."""
+        """Persist the response before settling. Recovery of the same key never pays or samples twice."""
         if self.exceeded is not None:
             raise self.exceeded
+        budget = self.ctx.budget
+        spec = {**kw, "config": kw["config"].model_dump(mode="json"), "model": self.model,
+                "input_hash": self.ctx.input_hash}
+        digest = hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        key = f"rollout:{digest}"
+        path = self.ctx.work_dir / "rollout_responses" / digest[:2] / f"{digest}.json"
         try:
-            self.ctx.budget.check(tokens=kw["config"].max_tokens)
+            cached = path.is_file()
+            if cached:
+                row = json.loads(path.read_bytes())
+                full = Completion(attempt=Attempt.model_validate(row.pop("attempt")), **row)
+            else:
+                check_start_on(budget)
+                budget.check(tokens=kw["config"].max_tokens)
+                try:
+                    if hasattr(self.inner, "complete_full"):
+                        full = await self.inner.complete_full(**kw)
+                    else:
+                        full = Completion(attempt=await self.inner.complete(**kw))
+                except Exception as err:
+                    if cost := getattr(err, "gpu_s", 0):
+                        settle_on(budget, None, gpu_s=cost, detail={"kind": "request", "outcome": "failed"})
+                    raise
+                row = {f.name: getattr(full, f.name, None) for f in fields(Completion)
+                       if f.name != "attempt" and hasattr(full, f.name)}
+                row["attempt"] = full.attempt.model_dump(mode="json")
+                _write(path, json.dumps(row, ensure_ascii=False).encode())
+            if not cached or (hasattr(budget, "settle") and not budget.settled(key)):
+                settle_on(budget, key, tokens=full.attempt.out_tokens, gpu_s=full.attempt.gpu_s,
+                          detail={"kind": "request", "outcome": "ok", "rollout": True})
+            budget.check()  # a cached response must not bypass an earlier overrun
+            return full
         except BudgetExceeded as e:
             self.exceeded = e
             raise
-        if hasattr(self.inner, "complete_full"):
-            full = await self.inner.complete_full(**kw)
-        else:
-            full = Completion(attempt=await self.inner.complete(**kw))
-        try:
-            self.ctx.budget.charge(tokens=full.attempt.out_tokens, gpu_s=full.attempt.gpu_s)
-        except BudgetExceeded as e:
-            self.exceeded = e
-            raise
-        return full
 
     async def sample(self, *, task: Task, config: InferenceConfig, seed: int, ckpt: str) -> Completion:
         """One plain request with the task prompt, no tools."""
@@ -356,7 +384,7 @@ def sample_rollouts(rt: Runtime, ctx: StageContext, *, model: str, ckpt: str, ta
     chunks = [list(tasks[i:i + CHUNK_TASKS]) for i in range(0, len(tasks), CHUNK_TASKS)]
 
     async def main() -> list[dict]:
-        client = Sampler(ctx, rt.client_factory(model))
+        client = Sampler(ctx, rt.client_factory(model), model=model)
         sem = asyncio.Semaphore(rt.verify_concurrency)
 
         async def one(task: Task, i: int) -> dict | None:

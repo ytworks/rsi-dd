@@ -65,11 +65,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-ID=""; ARGS=(); LARGS=(); DRY=0; LIST=0; KEEP=0
+ID=""; ARGS=(); LARGS=(); ESTARGS=(); DRY=0; LIST=0; KEEP=0
 die() { echo "run_experiment: $*" >&2; exit 64; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arm|--seeds) [[ $# -ge 2 ]] || die "$1 needs a value"; ARGS+=("$1" "$2"); LARGS+=("$1" "$2"); shift 2 ;;
+    --arm|--seeds) [[ $# -ge 2 ]] || die "$1 needs a value"; ARGS+=("$1" "$2"); LARGS+=("$1" "$2")
+                   if [[ "$1" == --seeds ]]; then ESTARGS+=("$1" "$2"); fi
+                   shift 2 ;;
     --common-eval) ARGS+=("$1"); shift ;;
     --list) LIST=1; shift ;;
     --dry-run) DRY=1; shift ;;
@@ -107,7 +109,7 @@ plan="$("${RSI[@]}" experiment "$ID" --entries ${ARGS[@]+"${ARGS[@]}"})"
 # before anything runs: the whole pipeline's estimate (every generation's stages, the common evaluation with
 # its power design, the total against the budget; dev instruction 2/2 item 7) - shown, the owner decides
 echo "run_experiment: estimate of experiment $ID (rsi experiment $ID --estimate):" >&2
-"${RSI[@]}" experiment "$ID" --estimate >&2 || true
+"${RSI[@]}" experiment "$ID" --estimate ${ESTARGS[@]+"${ESTARGS[@]}"} >&2 || exit 4
 # the experiment's GPU ledger: reservations of every entry before anything starts
 if [[ $DRY -eq 1 ]]; then "${LEDGER[@]}" open --dry-run < /dev/null || true
 else "${LEDGER[@]}" open < /dev/null || { echo "run_experiment: the experiment's GPU budget does not allow it; nothing is started" >&2; exit 4; }
@@ -133,11 +135,22 @@ while IFS= read -r line; do
       failed=$((failed + 1)); [[ $KEEP -eq 1 ]] || exit 4; continue
     fi
     declare -a cap="($capw)"
-    cmd+=(${cap[@]+"${cap[@]}"})
+    if [[ "${cap[0]:-}" == --entry-gpu-s ]]; then
+      limit=(env "RSI_ENTRY_GPU_S=${cap[1]}" "RSI_ENTRY_STARTED_AT=${cap[3]}")
+      if [[ "$where" == dev ]]; then
+        cmd=("${DEV[@]}" "${limit[@]}" "${words[@]:2}")
+      else
+        cmd=("${limit[@]}" "${cmd[@]}")
+      fi
+    else
+      cmd+=(${cap[@]+"${cap[@]}"})
+    fi
   fi
   printf '[run_experiment %s] %s\n' "$(date +%H:%M:%S)" "${cmd[*]}" >&2
   rc=0; "${cmd[@]}" < /dev/null || rc=$?
-  if [[ "$entry" != "-" ]]; then "${LEDGER[@]}" end "$entry" --status "$rc" < /dev/null || echo "run_experiment: the ledger did not record the end of $entry" >&2; fi
+  if [[ "$entry" != "-" ]]; then
+    "${LEDGER[@]}" end "$entry" --status "$rc" < /dev/null || rc=$?
+  fi
   if [[ $rc -ne 0 ]]; then
     echo "run_experiment: command $n ended with status $rc" >&2
     if [[ $fatal -eq 1 ]]; then echo "run_experiment: the check before the next commands failed; nothing more is started" >&2; exit "$rc"; fi

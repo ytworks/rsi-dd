@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 # agent worktrees and local Claude Code state
 .claude/
+
+.venv-medchem/

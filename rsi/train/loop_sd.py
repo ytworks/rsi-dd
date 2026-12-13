@@ -724,6 +724,8 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
             curve.append({"round": rnd, **c})
         rec.update({k: v for k, v in loop.items() if k != "curve"},
                    n_rollouts=len(encoded), rollout_tokens=sum(r.n_output for r in encoded),
+                   label_tokens=sum(r.n_output for batch in micro for r in batch),
+                   processed_tokens=sum(len(r.student_ids) + len(r.teacher_ids) for batch in micro for r in batch),
                    max_len_tokens=max(lengths),
                    loss_first=loop["curve"][0]["loss"] if loop["curve"] else None,
                    loss_last=loop["curve"][-1]["loss"] if loop["curve"] else None,
@@ -759,6 +761,9 @@ def train_loop_sd(data_path: str | Path, out_dir: str | Path, *, base: str = lu.
         "heldout_rollouts_improved": improved,
         "base_teacher_drift_max_abs_logit": drift,
         "steps": sum(r["steps"] for r in round_records),
+        "tokens": sum(r["tokens"] for r in round_records),
+        "label_tokens": sum(r["label_tokens"] for r in round_records),
+        "processed_tokens": sum(r["processed_tokens"] for r in round_records),
         "step_s_median": round_records[-1].get("step_s_median"),
         "peak_vram_gb": max((r["peak_vram_gb"] or 0.0) for r in round_records) or None,
         "rounds": round_records, "wall_s": round(time.perf_counter() - t_wall, 1),

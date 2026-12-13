@@ -1,0 +1,27 @@
+FROM python:3.12.16-slim AS base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN apt-get update && apt-get install -y --no-install-recommends libxrender1 libxext6 libgl1 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/rsi
+ENV PYTHONPATH=/opt/rsi HOME=/tmp
+
+FROM base AS cpu
+COPY docker/medchem-cpu.lock /tmp/packages
+RUN pip install --no-deps --no-cache-dir -r /tmp/packages
+COPY rsi rsi
+COPY configs configs
+COPY docker/medchem* docker/Dockerfile.medchem docker/
+RUN python -c "from rsi.medchem import tasks, evaluation, prepare"
+
+FROM base AS train
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/medchem-train.lock /tmp/packages
+# The recipe in docs/compat.md runs transformers above Unsloth's declared
+# ceiling. Use the explicit override in the lock rather than re-resolving it.
+RUN pip install --no-deps --no-cache-dir -r /tmp/packages
+COPY rsi rsi
+COPY configs configs
+COPY docker/medchem* docker/Dockerfile.medchem docker/
+RUN python -c "from rsi.medchem import train; import torch, torchvision; from transformers import AutoProcessor"
+WORKDIR /tmp

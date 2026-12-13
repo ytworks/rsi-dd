@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Dedicated offline networks. Do not reuse the generic vLLM services or their HF cache.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/runs/layout.sh
+export MC_ROOT="${RSI_MEDCHEM_ROOT:-$(layout_get RSI_DATA_ROOT /mnt/nvme/rsi-dd)/medchem}"
+export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
+[[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
+dc=(docker compose -f docker/medchem.yaml)
+case "${1:-}" in
+    check)
+        "${dc[@]}" --profile prepare config -q
+        INFER_GPUS=0,1,2,3,4 EVAL_GPUS=5,6 TRAIN_GPU=7 scripts/runs/layout.sh check --dedicated
+        export CUDA_VISIBLE_DEVICES=""
+        if [[ -n "${RSI_TEST_PYTHON:-}" ]]; then py="$RSI_TEST_PYTHON"
+        elif [[ -x .venv-medchem/bin/python ]]; then py=.venv-medchem/bin/python
+        elif [[ -x .venv/bin/python ]]; then py=.venv/bin/python
+        else py=python3; fi
+        if ! "$py" -c 'import rdkit,torch,torchvision,transformers,pytest,rsi' >/dev/null 2>&1; then
+            py=.venv-medchem/bin/python
+            if command -v uv >/dev/null; then
+                [[ -x "$py" ]] || uv venv --python 3.12 .venv-medchem
+                uv pip install --python "$py" -e '.[dev,medchem,medchem-test]'
+            else
+                [[ -x "$py" ]] || python3 -m venv .venv-medchem
+                "$py" -m pip install -e '.[dev,medchem,medchem-test]'
+            fi
+        fi
+        export HF_HUB_OFFLINE=1
+        "$py" -m rsi.medchem check
+        exec "$py" -m pytest -q tests/medchem
+        ;;
+    report)
+        exec "${dc[@]}" run --rm --no-deps -T admin report ;;
+    control) export MC_RUN=control ;;
+    main|prepare|rollback) ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|main|control|report|rollback'; exit 64 ;;
+esac
+[[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
+mkdir -p "$MC_ROOT"
+exec 9>"$MC_ROOT/run.lock"
+flock -n 9 || { echo 'Another MedChem run owns the GPU pool'; exit 1; }
+mkdir -p "$MC_ROOT"/{ckpt,hf,requests,reports,public,private,admitted,runs,evalstate}
+if [[ "$MC_RUN" == control && ! -f "$MC_ROOT/runs/main/state.json" ]]; then
+    echo 'Complete the evolving lineage before control'; exit 1
+fi
+admin() { "${dc[@]}" run --rm --no-deps -T admin "$@"; }
+if [[ "$1" == rollback ]]; then
+    admin rollback --gen "${2:?provide GEN}"
+    exit 0
+fi
+# Reuse pinned local images after preparation, including on disconnected hosts.
+source_hash() {
+    find rsi configs docker -type f \( -name '*.py' -o -name '*.yaml' -o -name 'medchem*' -o -name 'Dockerfile.medchem' \) \
+        -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+}
+images() { docker image inspect --format '{{.Id}}' rsi-medchem-cpu:local rsi-medchem-train:local; }
+fingerprint="$(source_hash)"
+if [[ "$1" == prepare || ! -s "$MC_ROOT/ready.json" || ! -s "$MC_ROOT/image-id" ]] ||
+    ! existing="$(images 2>/dev/null)" || [[ "$(cat "$MC_ROOT/image-id")" != "$fingerprint $existing" ]]; then
+    "${dc[@]}" --profile prepare build prepare worker
+    "${dc[@]}" pull vllm0
+    "${dc[@]}" run --rm --no-deps -T prepare
+    echo "$fingerprint $(images)" > "$MC_ROOT/image-id"
+fi
+[[ "$1" != prepare ]] || exit 0
+for gpu in {0..7}; do
+    mem=$(nvidia-smi -i "$gpu" --query-gpu=memory.free --format=csv,noheader,nounits)
+    [[ "$mem" =~ ^[0-9]+$ && $mem -ge 90000 ]] || { echo "GPU $gpu has too little free VRAM"; exit 1; }
+done
+[[ "$(nvidia-smi -i 0,1,2,3,4,5,6,7 --query-gpu=uuid --format=csv,noheader | sort -u | wc -l)" -eq 8 ]]
+seconds="$(admin preflight --run "$MC_RUN")"
+[[ "$seconds" =~ ^[0-9]+$ ]] || { echo "invalid budget $seconds"; exit 1; }
+if [[ "$seconds" == 0 ]]; then
+    admin report --run "$MC_RUN" --require-final
+    exit 0
+fi
+cleanup() { "${dc[@]}" down --timeout 30; }
+trap cleanup EXIT
+# Abort on loss of any replica or the private evaluator. The worker writes durable checkpoints.
+timeout --signal=TERM --kill-after=120 "${seconds}s" "${dc[@]}" up --pull never --no-build --abort-on-container-exit --exit-code-from worker \
+    vllm0 vllm1 vllm2 vllm3 vllm4 vllm5 vllm6 evaluator worker
+admin report --run "$MC_RUN" --require-final

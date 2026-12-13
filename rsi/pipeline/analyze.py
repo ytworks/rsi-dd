@@ -307,6 +307,10 @@ def check_evaluable(rt: Runtime, manifest: Any) -> None:
 
     if isolation_enabled(rt.config):
         return
+    if (manifest.data["roles"]["steer"]["where"] == "eval_package"
+            and manifest.data["counts"]["steer"]["by_kind"].get("benchmark")):
+        raise StageFailure("protect_steer requires an eval box for private measurement "
+                           "(eval.isolation.enabled: true and domain import --to-box)")
     d = Path(bench.local_package_dir(rt.config.domain_root(), manifest.profile_id, manifest.data_version))
     if not (d / "domain.json").is_file():
         raise StageFailure(
@@ -386,13 +390,16 @@ def skill_quotas(profile: Any, table: dict[str, dict], strategy: StrategySpec) -
     for sk in profile.skills:
         row = table.get(sk.id) or {}
         unlearned = row.get("p_s") is not None and row["p_s"] < low
+        weak_steer = row.get("steer_p_s") is not None and row["steer_p_s"] < low
         rare = int(row.get("selected") or 0) < sk.min_train_items
         new = not row.get("tasks")
-        if not (unlearned or rare or new):
+        if not (unlearned or rare or new or weak_steer):
             continue
         rate = (row["accepted"] / row["requested"]) if row.get("requested") else DEFAULT_ACCEPT_RATE
         rate = max(rate, 0.05)  # a skill that yielded nothing still gets a bounded number of calls
         want = max(sk.min_train_items - int(row.get("selected") or 0), 1)
+        if weak_steer:
+            want += max(1, sk.min_train_items // 2)
         need[sk.id] = int(-(-want // rate))  # ceil
     cap = int(n_calls * fraction)
     total = sum(need.values())
@@ -431,9 +438,14 @@ def steer_plan(rt: Runtime, gen: int) -> SteerPlan:
     plan = SteerPlan(seeds=tuple(derive_seed(gen, "ANALYZE", "steer", i) for i in range(sc.seeds_per_item)))
     if not rt.benchmark_names or sc.items <= 0:
         return plan
+    from rsi.domain import bench
     from rsi.eval.benchmarks import base, plugins, target
 
     for name in rt.benchmark_names:
+        built = bench.registered(name)
+        if built and built.protect_steer:
+            plan.skipped[name] = "protected steer is measured inside the eval box"
+            continue
         if plugins.policy(name).roles is None:
             plan.skipped[name] = "a bundled benchmark has no steer role"
             continue
@@ -509,12 +521,45 @@ def _check_failed(results: list, what: str) -> None:
                            f"{next(r.error for r in results if r.failed)!r}; rerun to retry them")
 
 
+def _domain_steer(rt: Runtime, ctx: StageContext, profile: dict, plan: SteerPlan, scored: list) -> None:
+    """Apply only measurements of this student and data version. Generation zero
+    has no preceding box report, so uses the initial quotas for private steer."""
+    if "domain_skills" not in profile or not rt.config.benchmark_eval.steer.items:
+        return
+    from rsi.domain.bench import bench_name
+    from rsi.eval.benchmarks import target
+
+    dom, manifest = rt.domain()
+    skills = {}
+    if dom.protect_steer:
+        prev_gen = profile["state"]["source_gen"]
+        if prev_gen is None:
+            return
+        ckpt = rt.role_ckpt(ctx, "student")
+        for _, out in stage_runs(rt, prev_gen, State.EVAL):
+            report = rt.get_json(out["report_ref"])
+            for row in report.get("benchmarks", {}).get("steer", {}).values():
+                if row["ckpt"] == ckpt and row["data_version"] == manifest.data_version:
+                    skills = row["skills"]
+    else:
+        items = plan.items.get(bench_name(dom.id), [])
+        ids = {it.item_id for it in items}
+        skills = target.steer_skills([s for s in scored if s.result.task_id in ids], items)
+    if skills:
+        table = profile["domain_skills"]
+        for sk in dom.skills:
+            if sk.id in skills:
+                table[sk.id].update(steer_p_s=skills[sk.id]["pass_rate"], steer_tasks=skills[sk.id]["n_tasks"])
+        profile["skill_quotas"] = skill_quotas(dom, table, rt.strategy(ctx))
+
+
 def measure(rt: Runtime, ctx: StageContext, profile: dict) -> dict:
     """`profile` with the configured measurements of the current checkpoint merged in (see the module
     docstring); `profile` itself when the configuration asks for none."""
     plan = steer_plan(rt, ctx.gen)
     diag = diagnostic_tasks(rt, ctx.gen)
     if not rt.benchmark_names and not diag:
+        _domain_steer(rt, ctx, profile, plan, [])
         return profile
     ckpt = rt.role_ckpt(ctx, "student")
     cache = ctx.work_dir / "analyze"
@@ -571,6 +616,7 @@ def measure(rt: Runtime, ctx: StageContext, profile: dict) -> dict:
             _write(diag_file, dump_results(new_results))
         scored, results = new_scored, new_results
     out = profile
+    _domain_steer(rt, ctx, out, plan, scored)
     if rt.benchmark_names:
         from rsi.eval.benchmarks import target
 

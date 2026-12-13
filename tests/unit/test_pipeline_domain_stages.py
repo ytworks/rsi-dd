@@ -297,6 +297,17 @@ def test_material_of_reads_both_domain_task_formats():
     assert sel.material_of(task({"type": "azr"})) is None
 
 
+def test_e11_retention_is_fixed_even_for_fresh_runs_and_fails_closed():
+    from rsi.pipeline import select as sel
+
+    params = {"retain_mix": 0.2, "retention_bank": "arithmetic_v1"}
+    got, stats = sel.retention_mix(None, None, params, 20, set(), lambda xs: xs)
+    assert len(got) == stats["n"] == stats["wanted"] == 5
+    assert got == sel.retention_mix(None, None, params, 20, set(), lambda xs: xs)[0]
+    with pytest.raises(StageFailure, match="insufficient retention data"):
+        sel.retention_mix(None, None, params, 20, set(), lambda xs: xs[:4])
+
+
 def test_the_retention_mix_takes_earlier_verified_examples_at_the_rate(env):
     from rsi.orchestrator.stages import SelectOutput
     from rsi.pipeline import select as sel

@@ -1,0 +1,116 @@
+name: rsi-medchem
+# No external egress or published management endpoints on either runtime network.
+networks:
+  rollout: {internal: true}
+  assessment: {internal: true}
+
+x-common: &common
+  user: "${MC_UID}:${MC_GID}"
+  init: true
+  environment: &offline
+    HF_HOME: /hf
+    USER: rsi
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    HF_DATASETS_OFFLINE: "1"
+    HF_HUB_DISABLE_TELEMETRY: "1"
+    TOKENIZERS_PARALLELISM: "false"
+    WANDB_MODE: disabled
+    UNSLOTH_DISABLE_STATISTICS: "1"
+    UNSLOTH_DISABLE_CPU_FALLBACK: "1"
+    UNSLOTH_COMPILE_LOCATION: /tmp/unsloth-compiled
+x-vllm: &vllm
+  image: vllm/vllm-openai@sha256:9224f65cc0f6526e5c4f964cd0bf818cfb3d3dd23095a9183942c4458c25c9b2
+  shm_size: 8gb
+  environment:
+    <<: *offline
+    VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+  networks: [rollout]
+  volumes:
+    - ${MC_ROOT}/hf:/hf:ro
+    - ${MC_ROOT}/ckpt:/ckpt:ro
+  command:
+    - thinkingmachines/Inkling-2-Mini
+    - --tensor-parallel-size=1
+    - --reasoning-parser=inkling
+    - --seed=0
+    - --enable-lora
+    - --max-lora-rank=16
+    - --max-loras=2
+    - --max-model-len=16384
+    - --max-num-seqs=64
+    - --limit-mm-per-prompt={"image":8}
+x-judge: &judge
+  <<: *vllm
+  networks: [assessment]
+  volumes:
+    - ${MC_ROOT}/hf:/hf:ro
+    - ${MC_ROOT}/admitted:/admitted:ro
+
+services:
+  prepare:
+    image: rsi-medchem-cpu:local
+    build: {context: .., dockerfile: docker/Dockerfile.medchem, target: cpu}
+    user: "${MC_UID}:${MC_GID}"
+    profiles: [prepare]
+    environment: {HF_HOME: /assets/hf}
+    volumes: ["${MC_ROOT}:/assets"]
+    command: ["python", "-m", "rsi.medchem", "prepare"]
+  admin:
+    image: rsi-medchem-cpu:local
+    profiles: [prepare]
+    network_mode: none
+    user: "${MC_UID}:${MC_GID}"
+    volumes:
+      - ${MC_ROOT}:/assets:ro
+      - ${MC_ROOT}/runs:/runs
+      - ${MC_ROOT}/ckpt:/ckpt:ro
+    entrypoint: ["python", "-m", "rsi.medchem"]
+  evaluator:
+    <<: *common
+    image: rsi-medchem-cpu:local
+    networks: [assessment]
+    volumes:
+      - ${MC_ROOT}/private:/private:ro
+      - ${MC_ROOT}/ckpt:/ckpt:ro
+      - ${MC_ROOT}/admitted:/admitted
+      - ${MC_ROOT}/requests:/requests:ro
+      - ${MC_ROOT}/reports:/reports
+      - ${MC_ROOT}/evalstate:/evalstate
+    command: ["python", "-m", "rsi.medchem", "evaluator"]
+  worker:
+    <<: *common
+    image: rsi-medchem-train:local
+    build: {context: .., dockerfile: docker/Dockerfile.medchem, target: train}
+    shm_size: 8gb
+    networks: [rollout]
+    volumes:
+      - ${MC_ROOT}/hf:/hf:ro
+      - ${MC_ROOT}/ckpt:/ckpt
+      - ${MC_ROOT}/public:/public:ro
+      - ${MC_ROOT}/requests:/requests
+      - ${MC_ROOT}/reports:/reports:ro
+      - ${MC_ROOT}/runs:/runs
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["7"], capabilities: [gpu]}]}}}
+    command: ["python", "-m", "rsi.medchem", "${MC_RUN:-main}"]
+  vllm0:
+    <<: *vllm
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["0"], capabilities: [gpu]}]}}}
+  vllm1:
+    <<: *vllm
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["1"], capabilities: [gpu]}]}}}
+  vllm2:
+    <<: *vllm
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["2"], capabilities: [gpu]}]}}}
+  vllm3:
+    <<: *vllm
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["3"], capabilities: [gpu]}]}}}
+  vllm4:
+    <<: *vllm
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["4"], capabilities: [gpu]}]}}}
+  vllm5:
+    <<: *judge
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["5"], capabilities: [gpu]}]}}}
+  vllm6:
+    <<: *judge
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["6"], capabilities: [gpu]}]}}}

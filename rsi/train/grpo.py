@@ -412,6 +412,7 @@ def grpo_round(model: Any, encoded: Sequence[EncodedGRPO], *, steps: int, lr: fl
              "old_logp_tokens": n_tokens, "rollouts_unused": len(encoded) - len(used_rows(idx))}
     micro = micro_batches(idx, encoded, old)
     stats["micro_batches"] = len(micro)
+    stats["label_tokens"] = sum(batch.n_output for batch in micro)
 
     def loss_fn(mb: GRPOBatch):
         # sums over this micro-batch; run_loop divides them by the output tokens of the step

@@ -41,7 +41,7 @@ done
 ENV_FILE=.env; [[ -f .env ]] || ENV_FILE=.env.example
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker/compose.yaml)
 PASS=()
-for v in RSI_REPLICA_URLS RSI_EVAL_REPLICA_URLS RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_CODE_VERSION; do
+for v in RSI_REPLICA_URLS RSI_EVAL_REPLICA_URLS RSI_MAX_LORAS RSI_MAX_CONCURRENCY RSI_CODE_VERSION RSI_ENTRY_GPU_S; do
   if [[ -n "${!v:-}" ]]; then PASS+=(-e "$v=${!v}"); fi
 done
 DEV=("${COMPOSE[@]}" --profile dev run --rm -T ${PASS[@]+"${PASS[@]}"} dev)

@@ -23,9 +23,11 @@ is checked. A ``check_profile`` may return problems or raise ``ValueError``.
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any, Protocol, runtime_checkable
 
 from rsi.store.schemas import Verdict
@@ -402,8 +404,12 @@ def json_equal(a: Any, b: Any, float_tol: float = 0.0) -> bool:
     if type(a) is bool or type(b) is bool:
         return type(a) is type(b) and a == b
     if type(a) in (int, float) and type(b) in (int, float):
+        if any(isinstance(x, float) and not math.isfinite(x) for x in (a, b, float_tol)):
+            return False
         if float_tol > 0:
-            return abs(a - b) <= float_tol * max(1.0, abs(a), abs(b))
+            # Both the difference and the scale can overflow a binary float.
+            x, y = Fraction(a), Fraction(b)
+            return abs(x - y) <= Fraction(float_tol) * max(1, abs(x), abs(y))
         return a == b
     if type(a) is dict and type(b) is dict:
         return a.keys() == b.keys() and all(json_equal(a[k], b[k], float_tol) for k in a)
@@ -455,7 +461,7 @@ class DocGroundedScorer:
     ``document`` (the text of the cited document version, or the part of it the task stores).
     """
     id = "doc_grounded"
-    version = "1.0.0"
+    version = "1.1.0"
     task_type = "knowledge"
     min_evidence_chars = 4
     max_evidence_factor = 2.5    # a quote may be at most this many times the reference span (normalised) ...
@@ -516,7 +522,17 @@ class DocGroundedScorer:
         evidence["spans"] = spans
         if not spans:
             return ["evidence_not_found"]
-        if not any(min(e, end) - max(s, start) > 0 for s, e in spans):
+        # A quote from the next sentence may start with this one's punctuation.
+        # Count only letters/numbers in the shared span. When the reference
+        # states the answer literally, the citation must include it as well.
+        def words(text: str) -> str:
+            return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+        ref = words(doc[start:end])
+        value = words(str(spec["reference"]["value"]))
+        overlaps = (words(doc[max(s, start):min(e, end)]) for s, e in spans if s < end and e > start)
+        if not ref or not any(len(part) >= min(self.min_evidence_chars, len(ref))
+                              and (value not in ref or value in part) for part in overlaps):
             return ["evidence_mismatch"]
         return []
 
@@ -529,7 +545,7 @@ class StructSchemaScorer:
     (None, or ``initial_state``, ``allowed``, ``required_sequence``, ``forbidden``, ``expected_state``).
     """
     id = "struct_schema"
-    version = "1.0.0"
+    version = "1.1.0"
     task_type = "procedural"
 
     def check_profile(self, profile: Any) -> list[str]:

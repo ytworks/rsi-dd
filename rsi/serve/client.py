@@ -135,6 +135,7 @@ class Completion:
     replica: str = ""
     n_http_tries: int = 1
     gpu_s_failed: float = 0.0  # the part of attempt.gpu_s that failed tries cost
+    token_ids: list[int] | None = None
     wait_s: float = 0.0  # waiting for a free slot of the client (its max_concurrency)
 
 
@@ -324,6 +325,7 @@ class Client:
         return Completion(
             attempt=attempt,
             reasoning=reasoning,
+            token_ids=choice.get("token_ids"),
             finish_reason=choice.get("finish_reason"),
             logprobs=choice.get("logprobs"),
             usage=usage,
