@@ -18,8 +18,17 @@ from rdkit.Chem.Draw import rdMolDraw2D
 
 from rsi.store.schemas import Task, Verdict, derive_seed
 
-from .common import SKILLS, VERSION, digest, dumps
+from . import analogue, physchem, tradeoff
+from . import evidence as evidence_tasks
+from .common import EXTENDED, SKILLS, VERSION, digest, dumps
 from .data import LOGS
+
+MODULES = {
+    "analogue": analogue,
+    "evidence": evidence_tasks,
+    "tradeoff": tradeoff,
+    "physchem": physchem,
+}
 
 # Rotate coordinates before RDKit fits the drawing. No bitmap transforms or
 # reflections. Keep styles 0–3 byte-compatible with the evaluation sets.
@@ -172,6 +181,7 @@ class MedChemFamily:
         difficulty=1,
         variant=0,
         target_smiles=None,
+        extended=False,
     ):
         if skill not in SKILLS:
             raise ValueError("unknown skill")
@@ -188,6 +198,11 @@ class MedChemFamily:
                 raise ValueError("unavailable target")
             compounds[-1] = match
         labels = list("ABCDEFGH"[: len(compounds)])
+        if role in ("sealed", "l2_holdout"):
+            # Use a separate permutation so the compound sample is unchanged.
+            labels = random.Random(derive_seed(seed, "labels")).sample(
+                "ABCDEFGHJKLMNP", len(labels)
+            )
         rows = dict(zip(labels, compounds))
         values = {k: v["value"] for k, v in rows.items()}
         style = 3 if role in ("sealed", "l2_holdout") else rng.randrange(3)
@@ -203,11 +218,11 @@ class MedChemFamily:
         )
         # Each task has a primary component. Hard examples also ask for a structure.
         required = [skill]
-        if difficulty >= 2 and skill != "structure":
+        if not extended and difficulty >= 2 and skill != "structure":
             required.append("structure")
-        shown = labels if skill != "structure" else [target]
+        shown = labels if extended or skill != "structure" else [target]
         drawings = [rows[k]["smiles"] for k in shown]
-        if skill == "structure" and variant % 2:
+        if not extended and skill == "structure" and variant % 2:
             drawings = split_drawing(drawings[0])
         refs = tuple(hashlib.sha256(draw(s, style)).hexdigest() for s in drawings)
         text = [
@@ -220,21 +235,25 @@ class MedChemFamily:
                 "Return only one JSON object with the requested keys."
             )
         expected = {}
-        if "structure" in required:
+        if not extended and "structure" in required:
             text.append(
                 f'Give "smiles" for {target}, preserving specified stereochemistry and isotopes.'
             )
             expected["smiles"] = rows[target]["smiles"]
         hidden = []
         candidates = labels
-        if skill == "prediction":
+        if not extended and skill == "prediction":
             hidden = [target]
-        if skill == "ranking" and (difficulty >= 1 or target_smiles is not None):
+        if (
+            not extended
+            and skill == "ranking"
+            and (difficulty >= 1 or target_smiles is not None)
+        ):
             candidates = ranking_candidates(labels, target, rng)
             if difficulty >= 1:
                 hidden = candidates
         measurements = [k for k in labels if k not in hidden]
-        if skill != "structure":
+        if not extended and skill != "structure":
             evidence = {
                 k: f"E{i + 1}"
                 for i, k in enumerate(rng.sample(measurements, len(measurements)))
@@ -244,7 +263,14 @@ class MedChemFamily:
                 + "; ".join(f"{evidence[k]} {k} = {values[k]}" for k in measurements)
                 + "."
             )
-        if skill == "rationale":
+        family = EXTENDED[skill] if extended else skill
+        if extended:
+            kwargs = {"panel": case.get("panel")} if skill == "ranking" else {}
+            instruction, expected, topic = MODULES[family].build(
+                rows, endpoint, unit, target, rng, difficulty, variant, **kwargs
+            )
+            text.append(instruction)
+        elif skill == "rationale":
             # The claim must identify the supporting rows and the direction, with
             # the correct magnitude. A detached quotation cannot earn full credit.
             counts = (
@@ -253,6 +279,7 @@ class MedChemFamily:
                 else {}
             )
             pair = comparison_pairs(rows, target, counts, rng) if counts else None
+            topic = "cross_check" if pair else "observation"
             a = target
             b = pair[0] if pair else rng.choice([x for x in labels if x != target])
             delta = values[a] - values[b]
@@ -305,6 +332,7 @@ class MedChemFamily:
                     "consistent": first == oriented_direction(contrast, change),
                 }
         elif skill == "ranking":
+            topic = "subset" if variant % 2 else "ordering"
             if hidden:
                 text.append(
                     "Infer the withheld measurements from the earlier observations and drawings."
@@ -335,6 +363,7 @@ class MedChemFamily:
                     group = [k for k in candidates if values[k] == value]
                     expected["order"].append(group if len(group) > 1 else group[0])
         elif skill == "prediction":
+            topic = "classification" if variant % 2 else "estimation"
             if variant % 2:
                 threshold = values[rng.choice(measurements)]
                 text.append(
@@ -346,12 +375,17 @@ class MedChemFamily:
                     f'Predict the missing {endpoint} of {target} as numerical "value" and string "unit".'
                 )
                 expected.update(value=values[target], unit=unit)
+        else:
+            topic = "reassembly" if len(drawings) == 2 else "transcription"
         if role in ("sealed", "l2_holdout"):
             text.insert(
                 0,
                 "Interpret this retrospective series using only the supplied observations.",
             )
         spec = {
+            "family": family,
+            "topic": topic,
+            "max_public_similarity": case.get("max_public_similarity"),
             "draw": drawings,
             "style": style,
             "expected": expected,
@@ -360,6 +394,8 @@ class MedChemFamily:
             "log": endpoint in LOGS,
             "labels": hidden or candidates,
         }
+        if topic == "classification":
+            spec["threshold"] = threshold
         prompt = "\n".join(text)
         return Task(
             task_id=digest([VERSION, case["group"], prompt, refs, seed]),
@@ -465,6 +501,8 @@ def cross_check_score(primary, answer, ref):
 
 def component(skill, a, spec):
     ref = spec["expected"]
+    if spec.get("family") in MODULES:
+        return MODULES[spec["family"]].score(a, ref)
     if skill == "structure":
         return float(canonical(a["smiles"]) == canonical(ref["smiles"]))
     if skill == "ranking":

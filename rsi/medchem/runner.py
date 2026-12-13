@@ -403,9 +403,15 @@ class Lineage:
             seed = derive_seed(self.cfg["seed"], g)
             if "weak" not in job:
                 with b.charge("gate", 2, g):
-                    job["weak"] = self.evaluate(
-                        "steer", {"current": start}, g, b.check
-                    )["stats"]["current"]["components"]
+                    steer = self.evaluate("steer", {"current": start}, g, b.check)[
+                        "stats"
+                    ]["current"]
+                    job["weak"] = steer["components"] | {
+                        "families": {
+                            family: x["primary_credit"]
+                            for family, x in steer["families"].items()
+                        }
+                    }
                 self.save()
             if "built" not in job:
                 with b.charge("generation", 5, g):

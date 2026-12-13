@@ -10,7 +10,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ("structure", "rationale", "ranking", "prediction")
-VERSION = "MedChem-Local-v2"
+EXTENDED = dict(
+    zip(SKILLS, ("analogue", "evidence", "tradeoff", "physchem"), strict=True)
+)
+VERSION = "MedChem-Local-v3"
 BASE = "thinkingmachines/Inkling-2-Mini"
 MODEL_REV = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
 TRAIN_REV = "78ac8edb76a2b7379a97067be7f1c4ac86d11c99"
@@ -36,6 +39,8 @@ def config():
     profile = yaml.safe_load((ROOT / "configs/medchem-profile.yaml").read_text())
     if (
         profile["title"] != VERSION
+        or profile["version"] != 3
+        or profile["extended"] != EXTENDED
         or tuple(s["id"] for s in profile["skills"]) != SKILLS
     ):
         raise ValueError("unexpected evaluation profile")

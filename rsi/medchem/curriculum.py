@@ -9,9 +9,16 @@ from statistics import mean
 
 from rsi.store.schemas import derive_seed
 
-from .common import SKILLS, digest, dumps
+from .common import EXTENDED, SKILLS, digest, dumps
 from .tasks import MedChemFamily, MedChemScorer
 from .train import Example
+
+_CHOICES = {
+    "analogue": "match drawing IDs to structure records or check local matched pairs",
+    "evidence": "bound differences or audit censored comparisons and conditions",
+    "tradeoff": "compare a reference axis at a row or a midpoint under a second objective",
+    "physchem": "interpret fold changes, idealized ionization, partition or elimination",
+}
 
 
 @dataclass(frozen=True)
@@ -117,34 +124,53 @@ class MedChemCurriculum:
             # A planner that always emits the same JSON should not be able
             # to starve a skill or format. No extra LLM call for these slots.
             block, slot = divmod(i, 16)
-            if block < count // 16 and slot < len(SKILLS):
+            if block < count // 16 and slot < 2 * len(SKILLS):
                 form = (gen - 1 + block + slot) % 4
                 task = self.family.make(
                     case,
-                    SKILLS[slot],
+                    SKILLS[slot % len(SKILLS)],
                     sub,
                     gen=gen,
                     parent=key,
                     difficulty=1 + form // 2,
                     variant=form % 2,
+                    extended=slot >= len(SKILLS),
                 )
                 tasks[i] = task
                 self.coverage.add(task.task_id)
                 continue
             if i < len(SKILLS):
                 skill = SKILLS[i]
-            elif strategy.focus in SKILLS and i % 4 == 0:
+            elif strategy.focus in SKILLS and slot in (8, 10, 12):
                 skill = strategy.focus
             else:
                 skill = rng.choices(SKILLS, weights)[0]
+            # Give both formats a chance even when one has a very low score.
+            ext = EXTENDED[skill]
+            basic = weak.get("families", {}).get(skill, weak[skill])
+            specific = weak.get("families", {}).get(ext, weak[skill])
+            extended = rng.random() < 0.5 + 0.3 * (basic - specific)
             draft = self.family.make(
-                case, skill, sub, gen=gen, parent=key, difficulty=strategy.difficulty
+                case,
+                skill,
+                sub,
+                gen=gen,
+                parent=key,
+                difficulty=strategy.difficulty,
+                extended=extended,
+            )
+            form_hint = (
+                _CHOICES[ext]
+                if extended
+                else "direct answer or fragment assembly, structural comparison, constrained set or classification"
             )
             task = proposal_task(
                 draft,
-                "Design a new retrospective " + skill + " question for these drawings. "
+                "Design a new retrospective "
+                + draft.verifier_spec["family"]
+                + " question for these drawings. "
                 "Choose the more informative target by zero-based image index, difficulty 0/1/2 and "
-                "variant 0 (direct) or 1 (fragment assembly, structural comparison, constrained set or classification). "
+                f"variant 0 or 1 ({form_hint}). "
                 'Return only JSON with integer values like {"target":0,"difficulty":1,"variant":1}. '
                 f"Current score {weak[skill]:.2f}, requested difficulty {strategy.difficulty}.",
             )
@@ -190,6 +216,7 @@ class MedChemCurriculum:
                 difficulty=level,
                 variant=var,
                 target_smiles=target,
+                extended=draft.verifier_spec["family"] == EXTENDED[skill],
             )
             if target is not None:
                 self.proposals[tasks[i].task_id] = Example(query[0], dumps(plan))
@@ -212,8 +239,12 @@ class MedChemCurriculum:
             if not adaptive:
                 return True
             spec = tasks[i].verifier_spec
-            if "value" in spec["expected"] and any(
-                v.component_scores.get("prediction", 0) > 0 for v, _, _ in batch
+            if (
+                spec["family"] == "prediction"
+                and "value" in spec["expected"]
+                and any(
+                    v.component_scores.get("prediction", 0) > 0 for v, _, _ in batch
+                )
             ):
                 return False
             if not revision and len(batch) >= 2:

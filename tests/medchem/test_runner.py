@@ -340,7 +340,7 @@ def test_rotation_and_focus_are_effective_at_small_budget(factory):
         tasks = curr.propose(
             "M0", 1, Strategy(focus=focus), weak, 16, run.budget.check, trial=True
         )
-        assert all(tasks[i].verifier_spec["skills"][0] == focus for i in (4, 8, 12))
+        assert all(tasks[i].verifier_spec["skills"][0] == focus for i in (8, 10, 12))
 
 
 def test_constant_proposer_cannot_starve_training_formats(factory):
@@ -353,11 +353,17 @@ def test_constant_proposer_cannot_starve_training_formats(factory):
         tasks = curr.propose("M0", g, st, dict.fromkeys(SKILLS, 0.5), 16, check)
         assert [t.verifier_spec["skills"][0] for t in tasks[:4]] == list(SKILLS)
         pool, metrics = curr.collect("M0", tasks, st, check)
-        assert metrics["coverage_tasks"] == 4 and metrics["planning"]["calls"] == 12
+        assert metrics["coverage_tasks"] == 8 and metrics["planning"]["calls"] == 8
+        assert [t.verifier_spec["family"] for t in tasks[4:8]] == [
+            "analogue",
+            "evidence",
+            "tradeoff",
+            "physchem",
+        ]
         assert metrics["proposal_valid"] == 1
         selected = curr.select(pool, st, 12)
         assert len(selected) == 12
-        assert {t.task_id for t in tasks[:4]} <= {x.task.task_id for x in selected}
+        assert {t.task_id for t in tasks[:8]} <= {x.task.task_id for x in selected}
         pred = tasks[3]
         seen.add((pred.est_difficulty, "above" in pred.verifier_spec["expected"]))
     assert seen == {(d, v) for d in (1, 2) for v in (True, False)}

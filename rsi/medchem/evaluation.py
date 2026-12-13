@@ -19,21 +19,33 @@ from rsi.store.schemas import derive_seed
 from .common import SKILLS, VERSION, config, digest, dumps, read, version, write
 from .data import load
 from .inference import Fleet, validate_key, wait_for_servers
-from .tasks import MedChemFamily, MedChemScorer
+from .tasks import MedChemFamily, MedChemScorer, component
 
 
 def task_set(records, role, seed):
     family = MedChemFamily()
+    # Allocate each source exactly once. Prefer two real observed panels
+    # for multi-objective tasks, based on availability only (never values).
+    ordered = list(records)
+    slots = range(6, len(ordered), 8)
+    donors = iter(i for i, c in enumerate(ordered) if i not in slots and c.get("panel"))
+    for i in slots:
+        if not ordered[i].get("panel"):
+            j = next(donors, None)
+            if j is None:
+                break
+            ordered[i], ordered[j] = ordered[j], ordered[i]
     return [
         family.make(
             c,
             SKILLS[i % 4],
             derive_seed(seed, role, i),
             role=role,
-            difficulty=1 + (i // 8) % 2,
-            variant=(i // 4) % 2,
+            extended=bool((i // 4) % 2),
+            difficulty=1 + (i // 16) % 2,
+            variant=(i // 8) % 2,
         )
-        for i, c in enumerate(records)
+        for i, c in enumerate(ordered)
     ]
 
 
@@ -62,6 +74,10 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
                 group=task.group_id,
                 seed=seed,
                 score=v.credit,
+                family=task.verifier_spec["family"],
+                topic=task.verifier_spec["topic"],
+                proximity=task.verifier_spec["max_public_similarity"],
+                primary=v.component_scores[task.verifier_spec["skills"][0]],
                 components=v.component_scores,
                 passed=v.passed,
                 invalid="parse_error" in v.flags,
@@ -72,6 +88,87 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
             )
         )
     return rows
+
+
+def breakdown(rows, field, *, minimum=1):
+    # A seed is a repeated draw. Never count it as another article.
+    result = {}
+    for value in sorted({r[field] for r in rows if r.get(field) is not None}):
+        selected = [r for r in rows if r[field] == value]
+        n = len({r["group"] for r in selected})
+        result[value] = {
+            "sources": n,
+            "primary_credit": mean(r["primary"] for r in selected)
+            if n >= minimum
+            else None,
+        }
+    return result
+
+
+def final_diagnostics(tasks, rows):
+    """Post hoc diagnostics for the frozen cohort. No influence on selection."""
+    naive = []
+    pairs = []
+    for task in tasks:
+        s = task.verifier_spec
+        if s["family"] == "prediction":
+            shown = [v for k, v in s["values"].items() if k not in s["labels"]]
+            if s["topic"] == "estimation":
+                ans = {"value": median(shown), "unit": s["expected"]["unit"]}
+            else:
+                ans = {"above": median(shown) >= s["threshold"]}
+            naive.append(component("prediction", ans, s))
+        if s["topic"] == "local_pairs":
+            pairs.append(not s["expected"]["partners"])
+    out = {
+        "median_prediction_credit": mean(naive) if naive else None,
+        "prediction_sources": len(naive),
+        "local_pair_sources": len(pairs),
+        "empty_partner_fraction": mean(pairs) if pairs else None,
+        "by_model": {},
+    }
+    for name, records in rows.items():
+        bins = [
+            dict(
+                r,
+                band="below_0.5"
+                if r["proximity"] < 0.5
+                else "0.5_to_below_0.8"
+                if r["proximity"] < 0.8
+                else "at_least_0.8",
+            )
+            for r in records
+            if r["proximity"] is not None
+        ]
+        out["by_model"][name] = {
+            "topic": breakdown(records, "topic", minimum=3),
+            "similarity": breakdown(bins, "band", minimum=8),
+        }
+    return out
+
+
+def forecast_comparison(rows, candidate, baseline, required):
+    """An independent reading of the blind questions, unaffected by transcription credit."""
+
+    def blind(key):
+        return [
+            dict(row, score=row["primary"])
+            for row in rows[key]
+            if row["family"] in {"prediction", "ranking"}
+        ]
+
+    a, b = blind(candidate), blind(baseline)
+    n = len({r["group"] for r in a})
+    result = {
+        "candidate": candidate,
+        "baseline": baseline,
+        "sources": n,
+        "descriptive_only": True,
+    }
+    if n >= 2:
+        result.update(paired(a, b, two_sided=True, alpha=0.05))
+        result["below_min_clusters"] = n < required
+    return result
 
 
 _COSTS = ("tokens", "calls", "seconds", "gpu_seconds")
@@ -187,6 +284,7 @@ def summary(rows):
     return {
         "credit": mean(r["score"] for r in rows),
         "components": parts,
+        "families": breakdown(rows, "family"),
         "items": len({r["t"] for r in rows}),
         "clusters": len({r["group"] for r in rows}),
         "responses": len(rows),
@@ -302,7 +400,11 @@ def evaluate(fleet, records, role, models, cfg, check):
     if role == "l2_holdout":
         result["evolved_vs_fixed"] = compare("evolved", "fixed")
     if role in {"sealed", "l2_holdout"}:
+        result["diagnostics"] = final_diagnostics(tasks, rows)
         candidate, baseline = ("G6", "M0") if role == "sealed" else ("evolved", "fixed")
+        result["diagnostics"]["blind_forecast"] = forecast_comparison(
+            rows, candidate, baseline, required
+        )
         # Four predeclared contrasts, Bonferroni-adjusted two-sided paired
         # bootstrap intervals. No skill result selects a checkpoint here.
         result["skill_comparison"] = {

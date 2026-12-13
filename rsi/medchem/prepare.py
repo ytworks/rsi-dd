@@ -11,17 +11,20 @@ from pathlib import Path
 
 from .common import (
     BASE,
+    EXTENDED,
     KERNEL_REV,
     MODEL_REV,
+    SKILLS,
     TRAIN_REV,
     WEIGHT_SHA,
     config,
     digest,
+    dumps,
     read,
     sha,
     write,
 )
-from .data import MedChemDatasetBuilder, load
+from .data import PUBLIC, MedChemDatasetBuilder, keys, load
 
 ARCHIVE = "chembl_37_sqlite.tar.gz"
 URL = (
@@ -303,8 +306,45 @@ def verify_assets(root):
     }
 
 
+def audit_questions(root, cfg):
+    """Fail before fetching weights if the exact fixed tasks or their keys are unusable."""
+    from .evaluation import task_set
+    from .tasks import MedChemScorer, images
+
+    scorer = MedChemScorer()
+    seen = set()
+    for role in ("train", *cfg["sizes"]):
+        records = load(root / ("public" if role in PUBLIC else "private"), role, cfg)
+        for record in records:
+            identifiers = keys(record)
+            if not seen.isdisjoint(identifiers):
+                raise ValueError(f"source, identity or series overlap in {role}")
+            seen.update(identifiers)
+        if role == "train":
+            if len(records) < cfg["min_train"]:
+                raise ValueError("training set too small")
+            continue
+        if len(records) != cfg["sizes"][role]:
+            raise ValueError(f"incomplete {role} cohort")
+        tasks = task_set(records, role, cfg["seed"])
+        if len({t.task_id for t in tasks}) != len(records):
+            raise ValueError(f"incomplete {role} tasks")
+        if len(tasks) >= 8 and {t.verifier_spec["family"] for t in tasks} != (
+            set(SKILLS) | set(EXTENDED.values())
+        ):
+            raise ValueError(f"missing problem families in {role}")
+        for task in tasks:
+            spec = task.verifier_spec
+            if (
+                not images(task)
+                or not scorer.score(spec, dumps(spec["expected"])).passed
+            ):
+                raise ValueError(f"ungradable question in {role}")
+
+
 def prepare():
     root = Path("/assets")
     print(datasets(root), flush=True)
+    audit_questions(root, config())
     models(root / "hf")
     write(root / "ready.json", verify_assets(root))

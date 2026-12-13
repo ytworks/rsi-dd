@@ -1,6 +1,6 @@
 """Build independent cases from recorded physicochemical and disposition data.
 
-One document per case. A case never crosses an assay, endpoint or unit. Resolve
+One document per case. Each panel uses one assay, endpoint and unit. Resolve
 cross-document conflicts before rendering prompts, so even an unshown molecule
 of an evaluation case cannot occur as a training compound.
 """
@@ -10,10 +10,11 @@ from __future__ import annotations
 import itertools
 import math
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
-from rdkit import Chem
+from rdkit import Chem, DataStructs
+from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
 from rdkit.Chem.Scaffolds.MurckoScaffold import MurckoScaffoldSmiles
 
 from .common import VERSION, digest, dumps, read, sha, write
@@ -48,6 +49,7 @@ WHERE a.assay_type IN ('A','P') AND x.standard_type IN ({})
 ORDER BY source, a.assay_id, x.standard_type, x.standard_units, s.molregno
 """.format(",".join("?" for _ in ENDPOINTS))
 LOGS = ("LogD", "LogP", "LogS")
+PUBLIC = ("train", "train_dev", "meta_dev")
 
 
 def molecule(smi):
@@ -96,7 +98,10 @@ def cases(rows):
             if not info:
                 continue
             ident = info["identity"]
-            if ident in by_id and by_id[ident]["value"] != value:
+            if ident in by_id and (
+                by_id[ident]["value"] != value
+                or by_id[ident]["smiles"] != info["smiles"]
+            ):
                 conflicts.add(ident)
             by_id[ident] = dict(info, value=value)
         compounds = [v for k, v in by_id.items() if k not in conflicts]
@@ -116,6 +121,50 @@ def keys(case):
     }
 
 
+def second_panel(case, alternatives):
+    """Join only identical stereochemical records in one other measured series.
+
+    Require coverage of every selected compound, so subsampling or changing an
+    anchor never changes the availability of the second property.
+    """
+    needed = {v["smiles"] for v in case["compounds"]}
+    for other in alternatives:
+        if (
+            other["group"] != case["group"]
+            or other["assay"] == case["assay"]
+            or other["endpoint"] == case["endpoint"]
+        ):
+            continue
+        values = {
+            v["smiles"]: v["value"] for v in other["compounds"] if v["smiles"] in needed
+        }
+        if values.keys() == needed:
+            return {k: other[k] for k in ("assay", "endpoint", "unit")} | {
+                "values": values
+            }
+    return None
+
+
+def audit_proximity(splits):
+    """Mark the closest public neighbour of each private series, never export structures."""
+    gen = GetMorganGenerator(radius=2, fpSize=2048, includeChirality=False)
+
+    def fingerprints(c):
+        return [
+            gen.GetFingerprint(Chem.MolFromSmiles(v["smiles"])) for v in c["compounds"]
+        ]
+
+    public = [fp for role in PUBLIC for c in splits[role] for fp in fingerprints(c)]
+    for role, records in splits.items():
+        if role in PUBLIC:
+            continue
+        for c in records:
+            c["max_public_similarity"] = max(
+                max(DataStructs.BulkTanimotoSimilarity(fp, public))
+                for fp in fingerprints(c)
+            )
+
+
 class MedChemDatasetBuilder:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -129,7 +178,10 @@ class MedChemDatasetBuilder:
                 [self.cfg["seed"], c["group"], c["assay"], c["endpoint"], c["unit"]]
             ),
         )
-        seen = set()
+        by_source = defaultdict(list)
+        for case in ordered:
+            by_source[case["group"]].append(case)
+        seen, independent = set(), []
         result = {role: [] for role in [*self.cfg["sizes"], "train"]}
         for c in ordered:
             if ("doc", c["group"]) in seen:
@@ -147,12 +199,22 @@ class MedChemDatasetBuilder:
             chosen = list(unique.values())[:8]
             chosen += [v for v in rest if v not in chosen][: 8 - len(chosen)]
             kept = dict(c, compounds=chosen)
+            panel = second_panel(kept, by_source[c["group"]])
+            if panel:
+                kept["panel"] = panel
+            independent.append(kept)
+            seen.update(keys(kept))
+        # Decouple assignment from greedy conflict resolution. Otherwise early
+        # roles systematically get first pick of the common scaffolds.
+        independent.sort(
+            key=lambda c: digest(["assignment", self.cfg["seed"], c["group"]])
+        )
+        for kept in independent:
             role = next(
                 (r for r, n in sorted(self.cfg["sizes"].items()) if len(result[r]) < n),
                 "train",
             )
             result[role].append(kept)
-            seen.update(keys(kept))
         if len(result["train"]) < self.cfg["min_train"]:
             raise ValueError(
                 f"insufficient disjoint cases: { {r: len(x) for r, x in result.items()} }"
@@ -165,6 +227,7 @@ class MedChemDatasetBuilder:
             Path(sqlite_path).resolve().as_uri() + "?mode=ro", uri=True
         ) as con:
             splits = self.split(cases(con.execute(QUERY, ENDPOINTS)))
+        audit_proximity(splits)
         manifest = {
             "benchmark": VERSION,
             "attribution": ATTRIBUTION,
@@ -174,9 +237,7 @@ class MedChemDatasetBuilder:
             "config": digest(self.cfg),
         }
         for role, records in splits.items():
-            directory = out / (
-                "public" if role in {"train", "train_dev", "meta_dev"} else "private"
-            )
+            directory = out / ("public" if role in PUBLIC else "private")
             directory.mkdir(parents=True, exist_ok=True)
             p = directory / (role + ".jsonl")
             with p.with_suffix(".tmp").open("w") as f:
