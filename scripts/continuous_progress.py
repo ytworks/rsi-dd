@@ -309,6 +309,44 @@ def _counts(c):
     )
 
 
+def _inference_stats(stats, *, show_truncated):
+    # Token means have different denominators. A server reporting zero
+    # reasoning tokens differs from one omitting usage details altogether.
+    total = stats.get("tokens")
+    reported = stats.get("reasoning_reported")
+    reasoning = stats.get("reasoning_tokens") if reported else None
+    generated = f"{total:,.1f} トークン" if total is not None else "未測定"
+    thought = f"{reasoning:,.1f} トークン" if reasoning is not None else "未測定"
+    coverage = reported if reported is not None else "不明"
+    line = (
+        f"平均総生成 {generated}  平均推論 {thought}（報告 {coverage}/{stats['responses']}）"
+        f"  形式不正 {_percent(stats.get('invalid'))}"
+    )
+    if show_truncated:
+        line += f"  打切率 {_percent(stats.get('truncated'))}"
+    return line
+
+
+def _latest_update(metrics):
+    parts = []
+    if metrics.get("loss_profile") is not None:
+        parts.append(f"損失設定 {metrics['loss_profile']}")
+    for key, name in (
+        ("thinking_examples", "思考学習"),
+        ("branch_examples", "推論開始の学習"),
+    ):
+        if metrics.get(key) is not None:
+            n = metrics.get("examples")
+            denominator = f"/{n}" if n is not None else ""
+            parts.append(f"{name} {metrics[key]}{denominator} 例")
+    for key, name in (("thinking_tokens", "思考"), ("answer_tokens", "回答")):
+        if metrics.get(key) is not None:
+            parts.append(f"{name} {metrics[key]:,} トークン")
+    if metrics.get("lr") is not None:
+        parts.append(f"学習率 {metrics['lr']:g}")
+    return "  ".join(parts)
+
+
 def _evaluation(row):
     ev = row["evaluation"]
     g = row["generation"]
@@ -442,12 +480,15 @@ def render(s, brief=False):
         lines.append(
             f"最新の重み {latest}  配信済み {served}  配信差 {s['step'] - s['served'].get('step', 0)} 更新"
         )
+        update = _latest_update(s["metrics"])
+        if update:
+            lines.append(f"直近の確定更新  {update}")
     if not brief:
         lines.append("学習教材の累計  " + _counts(s["totals"]))
         if s["within"]:
             lines.append(f"G{g} の教材  " + _counts(s["counts"]))
         m = s["metrics"]
-        if m:
+        if m.get("loss") is not None:
             lines.append(
                 f"直近の損失 {m['loss']:.5f}  対象 {m.get('tokens', 0):,} トークン  ピーク割当 {m.get('peak_vram_gb', 0):.2f} GiB"
             )
@@ -479,16 +520,18 @@ def render(s, brief=False):
             f"{task}  {name}  直近 {item.get('completed', 0)}/{item.get('total', '—')} 回答  {_when(item.get('updated_at'))}"
         )
     diagnostics = [r for r in s["gates"] if r.get("steer")]
-    for r in diagnostics[-1:]:
+    for r in diagnostics[-1:] if brief else diagnostics:
         diag = r["steer"]
         n = diag["responses"]
         lines.append(
             f"出題用の弱点診断（独立評価の対象外）  {_name(r['generation'])}  平均 {_credit(diag['credit'])} 点  完全正解 {round(n * diag['exact'])}/{n} ({_percent(diag['exact'])})"
         )
+        lines.append("       " + _inference_stats(diag, show_truncated=True))
     lines.extend(
         [
             "",
             f"独立評価  連続して採点済みの世代からの遅れ {s['eval_lag']} 世代  平均点・予測点は100点満点",
+            "総生成は推論を含む1回答あたりの平均。推論の平均は報告分のみ。形式不正には打切りも含む。",
             "世代   平均点   完全正解率（件数）     M0差   前代差   予測点   打切率",
         ]
     )
@@ -505,6 +548,10 @@ def render(s, brief=False):
         ):
             continue
         lines.append(_evaluation(row))
+        if ev["status"] == "scored":
+            lines.append(
+                "       " + _inference_stats(ev["stats"], show_truncated=False)
+            )
         if "stats" in ev and not brief:
             stats = ev["stats"]
             skills = stats.get("components", {})

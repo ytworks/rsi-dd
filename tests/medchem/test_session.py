@@ -221,3 +221,36 @@ def test_oom_replays_entire_batch_once_and_retains_the_tail(
     assert metrics["oom_retry_index"] == 1
     assert sum(sizes[3:]) == metrics["tokens"] == 40
     assert trainer.step == 1
+
+
+def test_new_loss_updates_across_windows_and_resumes_old_moments(
+    tmp_path, batch, monkeypatch
+):
+    trainer = session.TrainerSession(tmp_path, CFG, 42).start()
+    advance(trainer, batch, 1)
+    trainer = session.TrainerSession(tmp_path, CFG, 42).start(digest(1))
+    # The fixture uses no real tokenizer. Simulate a rejected sampled turn.
+    monkeypatch.setattr(session.reasoning, "verified_turn", lambda proc, ex: None)
+    first = []
+
+    def opening(*args):
+        first.append(True)
+        return torch.eye(20)[[0, 3]]
+
+    def positions(model, student, fn, extra):
+        logits = (model.b @ model.a).flatten().sum() * torch.arange(20).float()
+        return fn(logits.expand(len(student["labels"]), -1), *extra)
+
+    monkeypatch.setattr(session.reasoning, "opening_policy", opening)
+    monkeypatch.setattr(train, "positions", positions)
+    stats = trainer.train_step(
+        batch,
+        3e-5,
+        key=digest(2),
+        parent=digest(1),
+        metadata={"loss_profile": session.reasoning.PROFILE},
+    )
+    assert stats["step"] == 2 and stats["branch_examples"] == len(first) == 2
+    assert stats["thinking_examples"] == 0 and stats["discarded_turns"] == 1
+    assert stats["answer_tokens"] == 32
+    assert all(s["step"].item() == 2 for s in trainer.optimizer.state.values())

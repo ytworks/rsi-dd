@@ -339,10 +339,11 @@ def _run(request, cfg, opts, budget, folder, result):
                 )
                 session.train_step(
                     examples,
-                    recipe.lr,
+                    live.reasoning.learning_rate(recipe.lr),
                     key=child,
                     parent=key,
                     metadata={
+                        "loss_profile": live.reasoning.PROFILE,
                         "trial": request["generation"],
                         "arm": name,
                         "train_seed": seed,

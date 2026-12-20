@@ -318,3 +318,85 @@ def test_diagnostic_is_labeled_and_does_not_change_independent_score(tmp_path):
     assert "G1     未測定" in text
     save(tmp_path, path, key="other", stats=stats)
     assert "18/32" not in cli(tmp_path)
+
+
+def test_token_means_and_coverage_are_separate_for_each_diagnostic_and_gate(tmp_path):
+    save(tmp_path, "state/current.json", completed=2, step=24)
+    for g in range(3):
+        key = f"model-{g}" if g else "M0"
+        if g:
+            save(
+                tmp_path,
+                f"state/generations/{g:09d}.json",
+                key=key,
+                step=8 if g == 1 else 24,
+            )
+        stats = {
+            "credit": 0.5,
+            "exact": 0.25,
+            "responses": 576,
+            "tokens": 2000.5 + g,
+            "reasoning_tokens": (1900.5, None, 0)[g],
+            "reasoning_reported": (576, 0, 500)[g],
+            "invalid": 0.125,
+            "truncated": 0.0625,
+        }
+        save(tmp_path, f"reports/continuous/gate-{g:09d}.json", key=key, stats=stats)
+        diagnostic = dict(
+            stats,
+            responses=32,
+            tokens=700 + g,
+            reasoning_tokens=600 + g,
+            reasoning_reported=30,
+            invalid=0.25,
+            truncated=0.125,
+        )
+        save(tmp_path, f"reports/steer/steer-{g:09d}.json", key=key, stats=diagnostic)
+
+    full = cli(tmp_path)
+    steer, gate = full.split("独立評価  連続して")
+    for g in range(3):
+        assert (
+            f"平均総生成 {700 + g}.0 トークン  平均推論 {600 + g}.0 トークン（報告 30/32）"
+            in steer
+        )
+        assert f"平均総生成 2,00{g}.5 トークン" in gate
+    assert steer.count("形式不正 25.00%  打切率 12.50%") == 3
+    assert gate.count("形式不正 12.50%") == 3 and gate.count("6.25%") == 3
+    assert "平均推論 1,900.5 トークン（報告 576/576）" in gate
+    assert "平均推論 未測定（報告 0/576）" in gate
+    assert "平均推論 0.0 トークン（報告 500/576）" in gate
+    brief = cli(tmp_path, "--brief")
+    assert "平均推論 602.0" in brief and "平均推論 600.0" not in brief
+    assert "平均推論 0.0 トークン（報告 500/576）" in brief
+
+
+def test_training_details_use_only_latest_committed_metrics(tmp_path):
+    current = {"step": 1, "recipe": {"lr": 0.3}}
+    save(tmp_path, "state/current.json", **current, metrics={"loss": 0.7})
+    old = cli(tmp_path)
+    assert "直近の確定更新" not in old and "学習率" not in old
+    metrics = {
+        "loss_profile": "test_loss",
+        "examples": 16,
+        "thinking_examples": 3,
+        "thinking_tokens": 2134,
+        "answer_tokens": 504,
+        "branch_examples": 0,
+        "lr": 0.0001,
+    }
+    save(tmp_path, "state/current.json", **current, metrics=metrics)
+    for text in (cli(tmp_path), cli(tmp_path, "--brief")):
+        for term in (
+            "損失設定 test_loss",
+            "思考学習 3/16 例",
+            "推論開始の学習 0/16 例",
+            "思考 2,134 トークン",
+            "回答 504 トークン",
+            "学習率 0.0001",
+        ):
+            assert term in text
+        assert "学習率 0.3" not in text
+    save(tmp_path, "state/current.json", **current, metrics={"lr": 0.0001})
+    partial = cli(tmp_path)
+    assert "学習率 0.0001" in partial and "思考学習" not in partial

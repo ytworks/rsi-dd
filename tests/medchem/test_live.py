@@ -313,3 +313,32 @@ def test_mainline_persists_inflight_update_then_resumes_remaining_work(
     assert final["completed"] == final["target"] == 1
     assert final["totals"] == {"reference": 128}
     assert len(list((live.STATE / "generations").glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_pending_objective_is_durable_on_upgrade(run, monkeypatch, legacy):
+    ctrl = run.connect()
+    b = ctrl.provider.reserve(ctrl.ledger.state(), set())
+    assert b["loss_profile"] == live.reasoning.PROFILE
+    if legacy:
+        b.pop("loss_profile")
+        b["key"] = digest({k: v for k, v in b.items() if k not in ("key", "examples")})
+    ctrl.ledger.reserve(b)
+    update = run.trainer.train_step
+
+    def check(examples, lr, **kwargs):
+        assert lr == pytest.approx(b["recipe"]["lr"] * (1 if legacy else 0.3))
+        assert kwargs["metadata"].get("loss_profile") == b.get("loss_profile")
+        return update(examples, lr, **kwargs)
+
+    monkeypatch.setattr(run.trainer, "train_step", check)
+    assert ctrl.tick(active)["key"] == b["key"]
+
+
+def test_base_anchor_does_not_change_student_weaknesses(run):
+    for replica, key in enumerate(("M0", digest(123))):
+        write(
+            live.QUEUE / str(replica) / "last.json",
+            {"time": replica, "by_topic": {}, "key": key},
+        )
+    assert [r["key"] for r in live.observations()] == [digest(123)]

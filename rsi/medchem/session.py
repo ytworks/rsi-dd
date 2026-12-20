@@ -20,7 +20,7 @@ from pathlib import Path
 
 from rsi.train import _runtime as rt
 
-from . import train
+from . import reasoning, train
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
 from .inference import validate_key
 from .tasks import MedChemScorer, unique
@@ -153,8 +153,8 @@ def _restore_rng(rng):
     rt._set_rng_state(rng)
 
 
-def _target(ex):
-    """Only a verified final answer receives SFT loss. OPSD uses the rollout IDs."""
+def _target(ex, *, keep_turn=False):
+    """Verify the answer before independently checking a sampled turn's framing."""
     if ex.task.domain != "medchem":
         raise ValueError("unexpected training domain")
     if ex.supervision != "sft":
@@ -182,7 +182,7 @@ def _target(ex):
         or not MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
     ):
         raise ValueError("unverified answer")
-    return replace(ex, reasoning=None, sampled_ids=None)
+    return ex if keep_turn else replace(ex, reasoning=None, sampled_ids=None)
 
 
 class TrainerSession(train.Trainer):
@@ -243,14 +243,17 @@ class TrainerSession(train.Trainer):
         self.key = key
         return self
 
-    def _backward(self, examples, mode, *, shrink=None):
+    def _backward(self, examples, mode, *, profile=None, shrink=None):
         import torch
 
         count = windowed = 0
         mean_loss = 0.0
+        stats = Counter()
         for i, raw in enumerate(examples):
             try:
-                ex = _target(raw)
+                ex = _target(raw, keep_turn=bool(profile))
+                if profile:
+                    ex, thinking = reasoning.target(self.proc, ex)
                 a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
                 b = (
                     train.encode(self.proc, ex, self.cfg, True, allow_windows=True)
@@ -271,12 +274,31 @@ class TrainerSession(train.Trainer):
                 )
                 # Normalize over the full target once, even across many windows.
                 n = len(a["labels"])
+                if profile:
+                    weights = reasoning.partition(n, thinking)
+                    prior = reasoning.opening_policy(self.model, self.proc, a, thinking)
+                    stats["branch_examples"] += 1
+                    stats["thinking_examples"] += int(thinking > 0)
+                    stats["thinking_tokens"] += thinking
+                    stats["answer_tokens"] += n - (7 + thinking if thinking else 4)
+                    stats["discarded_turns"] += int(
+                        bool(raw.sampled_ids) and not thinking
+                    )
+                    stats["base_thinking_examples"] += int(
+                        thinking > 0 and ex.task.proposer_ckpt == "M0"
+                    )
                 seen = 0
                 for student, teacher in train.training_windows(a, b, limit):
-                    value, tokens, _ = train.loss(
-                        self.model, student, teacher, top_k=self.cfg["top_k"]
-                    )
-                    scaled = value / (n * len(examples))
+                    if profile:
+                        value, tokens = reasoning.window_loss(
+                            self.model, student, weights, prior, seen
+                        )
+                        scaled = value / len(examples)
+                    else:
+                        value, tokens, _ = train.loss(
+                            self.model, student, teacher, top_k=self.cfg["top_k"]
+                        )
+                        scaled = value / (n * len(examples))
                     if not torch.isfinite(scaled):
                         raise FloatingPointError("non-finite training loss")
                     scaled.backward()
@@ -288,7 +310,7 @@ class TrainerSession(train.Trainer):
                 count += n
             except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
                 raise InvalidExample(i, str(exc) or type(exc).__name__) from exc
-        return mean_loss, count, windowed
+        return mean_loss, count, windowed, dict(stats)
 
     def train_step(self, examples, lr, *, key, parent, metadata):
         import torch
@@ -302,6 +324,9 @@ class TrainerSession(train.Trainer):
         if len(modes) != 1:
             raise ValueError("one supervision mode per update")
         mode = modes.pop()
+        profile = metadata.get("loss_profile")
+        if profile is not None and (profile != reasoning.PROFILE or mode != "sft"):
+            raise ValueError("unsupported training objective")
         ids = [ex.key() for ex in examples]
         request = digest([self.lineage, key, parent, self.seed, lr, ids, metadata])
         target = self.root / key
@@ -339,7 +364,9 @@ class TrainerSession(train.Trainer):
             before_rng = _rng_state()
             retry = None
             try:
-                loss, tokens, windowed = self._backward(examples, mode)
+                loss, tokens, windowed, stats = self._backward(
+                    examples, mode, profile=profile
+                )
             except InvalidExample as exc:
                 if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
                     raise
@@ -351,7 +378,9 @@ class TrainerSession(train.Trainer):
                 if cuda:
                     torch.cuda.empty_cache()
                 _restore_rng(before_rng)
-                loss, tokens, windowed = self._backward(examples, mode, shrink=retry)
+                loss, tokens, windowed, stats = self._backward(
+                    examples, mode, profile=profile, shrink=retry
+                )
             norm = float(
                 torch.nn.utils.clip_grad_norm_(
                     self.params.values(),
@@ -384,6 +413,7 @@ class TrainerSession(train.Trainer):
             "examples": len(examples),
             "tokens": tokens,
             "loss": loss,
+            **({"loss_profile": profile, **stats} if profile else {}),
             "grad_norm": norm,
             "oom_retry_index": retry,
             "lr": lr,

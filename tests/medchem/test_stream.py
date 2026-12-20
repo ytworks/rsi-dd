@@ -53,6 +53,134 @@ class Simulated:
         return results
 
 
+class WithTurns:
+    """Token boundaries are checked separately using the trainer's processor."""
+
+    def __init__(self, mode="solve"):
+        self.mode = mode
+        self.calls = Counter()
+
+    def ask(self, key, queries, check):
+        ((task, _, extra),) = queries
+        self.calls[task.task_id] += 1
+        answer = task.verifier_spec["expected"]
+        truncated = False
+        if task.kind == "medchem_plan":
+            answer = {"target": 0, "difficulty": 1, "variant": 0}
+        elif self.mode == "revision" and not extra:
+            answer = {}
+        elif self.calls[task.task_id] == 1:
+            if self.mode == "retry":
+                truncated = True
+            if self.mode == "second":
+                answer = {}
+        n = 9000 if self.mode == "long" else 7
+        return [
+            {
+                "answer": " " + json.dumps(answer) + "\n",
+                "reasoning": "think " * n,
+                "ids": [45] * n,
+                "tokens": n + 1,
+                "truncated": truncated,
+            }
+        ]
+
+
+def with_turns(mode="solve", key="M0"):
+    ready = []
+    stats = rollout(
+        config(),
+        records(),
+        WithTurns(mode),
+        key,
+        1,
+        0,
+        Strategy(),
+        ready.append,
+        lambda: None,
+    )
+    assert stats["reasoning_published"] == sum("turn" in x["recipe"] for x in ready)
+    return json.loads(dumps(ready))
+
+
+@pytest.mark.parametrize("key", ["M0", "a" * 64])
+def test_verified_turns_prioritized_intact_and_deferred(key):
+    ready = with_turns("long", key)
+    turns = [row for row in ready if "turn" in row["recipe"]]
+    assert len(turns) >= 4
+    assert all(
+        "turn" not in row["recipe"]
+        for row in ready
+        if row["family"] in {"prediction", "ranking"}
+    )
+    # Equal priority uses arrival order even if the first turn cost more.
+    turns[0]["tokens"] *= 3
+    turns[0]["id"] = digest({k: turns[0][k] for k in _FIELDS})
+    by_task = {row["task_id"]: row for row in turns}
+    policy = Strategy(schedule="uniform", select="balanced")
+    stream = TrainStream(config(), records())
+    cursor = {"gen": 1, "block": 1}
+    # Fully verified canonical-only answers are also available.
+    ready.sort(key=lambda row: "turn" in row["recipe"])
+    for step in (1, 2):
+        examples, cursor, used = stream.reserve_batch(1, step, cursor, ready, policy)
+        selected = [ex for ex in examples if ex.reasoning is not None]
+        assert len(selected) == cursor["last"]["reasoning_examples"] == 2
+        assert cursor["last"]["m0_reasoning_examples"] == (2 if key == "M0" else 0)
+        assert used[:2] == [row["id"] for row in turns[2 * step - 2 : 2 * step]]
+        assert not cursor["last"]["retired_ids"] and not cursor["last"]["rejected_ids"]
+        for ex in selected:
+            row = by_task[ex.task.task_id]
+            turn = row["recipe"]["turn"]
+            assert ex.task.proposer_ckpt == key
+            assert ex.answer == turn["answer"] != row["answer"]
+            assert ex.reasoning == turn["reasoning"] == "think " * 9000
+            assert ex.sampled_ids == turn["ids"] == [45] * 9000
+        ready = [r for r in ready if r["id"] not in used]
+
+
+def test_trace_provenance_and_reverification():
+    ready = with_turns("second")
+    assert any(row["origin"] == "proposal" for row in ready)
+    assert all(
+        "turn" not in row["recipe"] for row in ready if row["origin"] == "proposal"
+    )
+    row = next(r for r in ready if "turn" in r["recipe"])
+    assert row["attempts"] == 2
+    stream = TrainStream(config(), records())
+    for patch in (
+        {},
+        {"answer": "{}"},
+        {"seed": -1},
+        {"version": 2},
+        {"reasoning": "<|end_message|>"},
+        {"ids": [True]},
+        {"finish_reason": "length"},
+        {"task_hash": ""},
+    ):
+        item = json.loads(dumps(row))
+        item["recipe"]["turn"].update(patch)
+        item["id"] = digest({k: item[k] for k in _FIELDS})
+        examples, _, used = stream.reserve_batch(1, 1, {"gen": 1}, [item], Strategy())
+        assert used == [item["id"]]
+        selected = next(x for x in examples if x.task.task_id == row["task_id"])
+        if patch:
+            assert selected.sampled_ids is selected.reasoning is None
+            assert selected.answer == row["answer"]
+        else:
+            assert selected.reasoning and selected.sampled_ids
+    changed = TrainStream(dict(config(), effort="medium"), records())
+    examples, _, used = changed.reserve_batch(1, 1, {"gen": 1}, [row], Strategy())
+    assert used == [row["id"]]
+    assert all(ex.sampled_ids is ex.reasoning is None for ex in examples)
+
+
+@pytest.mark.parametrize("mode", ["revision", "retry"])
+def test_feedback_and_retry_traces_are_never_relabelled(mode):
+    ready = with_turns(mode)
+    assert ready and all("turn" not in row["recipe"] for row in ready)
+
+
 def play(mode="solve", *, seq=0):
     fleet = Simulated(mode)
     queue = []

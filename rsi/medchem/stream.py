@@ -1,4 +1,4 @@
-"""MedChem training streams. Only IDs and reproducible, reverified answers cross queues."""
+"""MedChem training streams with reproducible prompts and reverified final answers."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .train import Example
 _FAMILY = MedChemFamily()
 _SCORER = MedChemScorer()
 _INVALID = (KeyError, ValueError, IndexError, TypeError, OverflowError, RecursionError)
+_TURN_SLOTS = 2
 
 
 def _train_only(records):
@@ -70,6 +71,51 @@ def _verified(task, answer):
     if "<|" in clean:
         raise ValueError("special token in target")
     return Example(task, clean)
+
+
+def _hidden(task):
+    family = task.verifier_spec["family"]
+    return family == "prediction" or (family == "ranking" and task.est_difficulty >= 1)
+
+
+def _complete(reply):
+    # Fleet returns a nonempty answer only for finish_reason=stop. Other
+    # providers can supply the finish reason explicitly.
+    return (
+        reply.get("finish_reason", "stop") == "stop"
+        and not reply.get("truncated")
+        and not reply.get("tool_calls")
+    )
+
+
+def _has_reasoning(reply):
+    # The trainer checks raw token boundaries with the actual Inkling tokenizer.
+    ids = reply.get("ids")
+    return (
+        all(
+            isinstance(reply.get(k), str) and reply[k].strip() and "<|" not in reply[k]
+            for k in ("answer", "reasoning")
+        )
+        and isinstance(ids, list)
+        and bool(ids)
+        and all(type(t) is int and t >= 0 for t in ids)
+    )
+
+
+def _with_turn(recipe, task, reply, seed):
+    # The recipe is covered by the queue ID. Keep the exact final string
+    # separately from the canonical JSON and never attach it to a planner.
+    turn = {
+        "version": 1,
+        "task_hash": task.digest(),
+        "seed": seed,
+        "finish_reason": "stop",
+        "answer": reply["answer"],
+        "reasoning": reply["reasoning"],
+        "ids": reply["ids"],
+        "tokens": reply["tokens"],
+    }
+    return dict(recipe, turn=turn)
 
 
 def _identity(task, origin):
@@ -131,7 +177,7 @@ def _record(task, recipe, origin, answer, first, attempts, tokens, effort):
     return dict(row, id=digest(row))
 
 
-def _restore(case, row):
+def _restore(case, row, *, effort="low"):
     """Rebuild each prompt, image and verifier from the local training source.
 
     Queued items never supply a verifier, free-form prompt or image. Even a
@@ -165,6 +211,33 @@ def _restore(case, row):
         if proposal is None or row["first_credit"] == 1:
             raise ValueError("unverified proposal")
         return proposal
+    turn = recipe.get("turn")
+    if (
+        row["origin"] == "self"
+        and row["effort"] == effort == "low"
+        and not _hidden(task)
+        and isinstance(turn, dict)
+        and type(turn.get("version")) is int
+        and turn["version"] == 1
+        and turn.get("finish_reason") == "stop"
+        and _complete(turn)
+        and turn.get("task_hash") == task.digest()
+        and type(row["attempts"]) is int
+        and row["attempts"] > 0
+        and turn.get("seed") == derive_seed(seed, "draw", row["attempts"] - 1)
+        and _has_reasoning(turn)
+    ):
+        try:
+            raw = _verified(task, turn["answer"])
+        except _INVALID:
+            return example
+        if raw.answer == example.answer:
+            return Example(
+                task,
+                turn["answer"],
+                reasoning=turn["reasoning"],
+                sampled_ids=turn["ids"],
+            )
     return example
 
 
@@ -193,6 +266,7 @@ class TrainStream:
         estimates = sy.signals(weak or dict.fromkeys(SKILLS, 0.5), history)
         used, selected, rejected, retired, errors = [], [], [], [], []
         sources, origins = set(), Counter()
+        turns = 0
 
         def blocked(ex):
             return ex.task.task_id in excluded or ex.key() in excluded
@@ -204,7 +278,12 @@ class TrainStream:
             if strategy.schedule == "adaptive":
                 value += estimates[topic]["priority"]
                 value += sy.PRIMARY[row["family"]] == strategy.focus
-            return value, row["generation"], -row["tokens"]
+            has_turn = (
+                row["origin"] == "self"
+                and row["effort"] == self.cfg.get("effort") == "low"
+                and "turn" in row["recipe"]
+            )
+            return has_turn, value, row["generation"]
 
         candidates = []
         for row in () if first else ready:
@@ -235,7 +314,7 @@ class TrainStream:
             "review": min(2, round(strategy.retention * 16)),
         }
         disabled = {k for k, quota in slots_left.items() if not quota}
-        for _, row in sorted(candidates, key=lambda x: x[0], reverse=True):
+        for priority, row in sorted(candidates, key=lambda x: x[0], reverse=True):
             group, origin = row["source_id"], row["origin"]
             bucket = "self" if origin == "proposal" else origin
             if bucket in disabled:
@@ -243,6 +322,9 @@ class TrainStream:
                 retired.append(row["id"])
                 continue
             if group in sources or row["semantic_id"] in consumed:
+                continue
+            if priority[0] and turns >= _TURN_SLOTS:
+                # Leave the entire verified turn in the queue for a later batch.
                 continue
             if origin == "proposal" and origins["proposal"]:
                 continue
@@ -253,13 +335,14 @@ class TrainStream:
                 if not slots_left[bucket]:
                     continue
             try:
-                ex = _restore(self.by_id[group], row)
+                ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
                 if blocked(ex):
                     raise ValueError("excluded example")
             except _INVALID:
                 rejected.append(row["id"])
                 continue
             slots_left[bucket] -= 1
+            turns += int(ex.reasoning is not None)
             sources.add(group)
             used.append(row["id"])
             selected.append(ex)
@@ -333,6 +416,11 @@ class TrainStream:
         counts.update(topics)
         last = {
             "origins": dict(origins),
+            "reasoning_examples": turns,
+            "m0_reasoning_examples": sum(
+                ex.reasoning is not None and ex.task.proposer_ckpt == "M0"
+                for ex in selected
+            ),
             "rejected_ids": rejected,
             "retired_ids": retired,
             "errors": errors,
@@ -400,6 +488,7 @@ def rollout(
         "revisions": 0,
         "corrected": 0,
         "published": 0,
+        "reasoning_published": 0,
         "calls": 0,
         "tokens": 0,
         "requests": 0,
@@ -440,9 +529,7 @@ def rollout(
         task = _make(case, slot, sub, gen, key, **options)
         spec = task.verifier_spec
         stats["started"] += 1
-        hidden = spec["family"] == "prediction" or (
-            spec["family"] == "ranking" and task.est_difficulty >= 1
-        )
+        hidden = _hidden(task)
         draws = 1 if hidden else cfg["student_samples"] + strategy.teacher
         revisions = 0 if hidden else cfg["teacher_revisions"]
         attempts, tokens = 0, 0
@@ -462,15 +549,12 @@ def rollout(
                     if previous.get("truncated"):
                         query = task.model_copy(update={"kind": "medchem_retry"})
                         effort = cfg["retry_effort"]
-                reply = yield (
-                    query,
-                    derive_seed(sub, "revision" if revision else "draw", j),
-                    extra,
-                )
+                draw_seed = derive_seed(sub, "revision" if revision else "draw", j)
+                reply = yield query, draw_seed, extra
                 count(reply, stats)
                 tokens += reply["tokens"]
                 attempts += 1
-                answer = "" if reply.get("truncated") else reply["answer"]
+                answer = reply["answer"] if _complete(reply) else ""
                 verdict = _SCORER.score(spec, answer)
                 if first is None:
                     first = verdict
@@ -480,16 +564,26 @@ def rollout(
                 if best is None or verdict.credit > best.credit:
                     best, best_answer = verdict, answer
                 if verdict.passed:
-                    # No unverified reasoning or failed answer in the SFT target.
                     # A matching value still comes from the experimental record.
                     clean = _verified(
                         task, dumps(spec["expected"]) if hidden else answer
                     )
                     origin = "revision" if revision else "self"
+                    solution = recipe
+                    if (
+                        not hidden
+                        and not revision
+                        and not extra
+                        and query is task
+                        and effort == "low"
+                        and _has_reasoning(reply)
+                    ):
+                        solution = _with_turn(recipe, task, reply, draw_seed)
+                        stats["reasoning_published"] += 1
                     publish(
                         _record(
                             task,
-                            recipe,
+                            solution,
                             origin,
                             clean.answer,
                             first,

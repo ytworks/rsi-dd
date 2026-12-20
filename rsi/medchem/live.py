@@ -17,6 +17,7 @@ from rsi.continuous.controller import RunController, steps_for
 from rsi.continuous.ledger import Ledger
 from rsi.store.schemas import Task
 
+from . import reasoning
 from .common import (
     MODEL_REV,
     ROOT,
@@ -186,6 +187,9 @@ def observations():
     result = []
     for p in QUEUE.glob("*/last.json"):
         row = optional(p)
+        # The anchor supplies examples, not a measure of student competence.
+        if row and p.parent.name == "0" and row.get("key") == "M0":
+            continue
         if row and "by_topic" in row:
             result.append(row)
     return sorted(result, key=lambda row: row["time"])
@@ -252,6 +256,7 @@ class MedChemProvider:
             topics[topic] = topics.get(topic, 0) + count
         ids = [x.key() for x in examples]
         b = {
+            "loss_profile": reasoning.PROFILE,
             "parent": state["latest"],
             "step": step,
             "generation": gen,
@@ -290,12 +295,17 @@ class MedChemProvider:
             {k: v for k, v in b.items() if k not in ("key", "examples")}
         ) != b["key"]:
             raise ValueError("reservation checksum mismatch")
+        # A pre-upgrade pending batch retains the exact original request and
+        # optimizer step. All newly reserved batches carry the new objective.
+        profile = b.get("loss_profile")
+        lr = b["recipe"]["lr"]
         return self.session.train_step(
             examples,
-            b["recipe"]["lr"],
+            reasoning.learning_rate(lr) if profile else lr,
             key=b["key"],
             parent=b["parent"],
             metadata={
+                **({"loss_profile": profile} if profile else {}),
                 "batch": b["key"],
                 "generation": b["generation"],
                 "recipe": b["recipe"],
@@ -541,7 +551,9 @@ def generate(replica):
             continue
         state = optional(STATE / "current.json", {})
         model = optional(SERVE / "latest.json", {})
-        key = model.get("key", "M0")
+        # A frozen copy of our own initial checkpoint continues supplying
+        # successful native turns while the student recovers its opening policy.
+        key = "M0" if replica == 0 else model.get("key", "M0")
         g = state.get("completed", 0) + 1
         seq = 5 * tracking["sequence"] + replica
         start = time.monotonic()
@@ -586,6 +598,7 @@ def generate(replica):
                 "revisions",
                 "verified_count",
                 "published",
+                "reasoning_published",
                 "recovered",
                 "unresolved",
                 "first_truncated",
