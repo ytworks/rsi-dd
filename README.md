@@ -8,7 +8,7 @@ Linux の RTX PRO 6000 Blackwell 96 GB × 8 で、リポジトリ直下から `m
 
 [6世代のカリキュラム](docs/medchem-curriculum.md) は20単元の前提関係、初回の得点、再考での回復、前回学習してからの間隔を使って出題を変える。16問のうち8問は全形式を網羅し、4問を重点練習に、4問をモデル自身の出題に使う。均等配分との比較も本線に含む。
 
-公式 MedChemBench の得点とは比較できない。今回の画像付き実験は8 GPU 実機で未検証。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
+公式 MedChemBench の得点とは比較できない。[8 GPU 実機検証](docs/medchem-hardware-20261220.md)では、画像付きの重み更新と評価用 GPU への配信を確認した。6世代での改善は未確認。実機の動作だけを試す場合は `make medchem-verify` を使う。固定戦略との比較は本線とは別予算の `make medchem-control` で行う。[構成、データの出典、採点、必要環境と再開手順](docs/MEDCHEM.md) を参照。
 
 ## 汎用 RSI システム
 
