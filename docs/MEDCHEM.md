@@ -141,8 +141,15 @@ python3 scripts/continuous_progress.py --root "${RSI_MEDCHEM_ROOT:-/mnt/nvme/rsi
 
 - `state/ledger.db` が確定した更新、親、次の教材位置、消費済み ID の原本。`status.json` と `heartbeat.json` は `state/` 以下にあり、古い工程記録だけで稼働中と判定しない。プロセス起動の失敗は `supervisor.log` と各サービスのログで確認する。
 - `ckpt/<キー>/train_binding.json` は学習用 LoRA と AdamW、乱数、教材、親を照合する。`serve_binding.json` と `vllm/` は配信用。配信や評価が失敗しても学習用状態を消さない。`make medchem-resume` は直近の確定状態から復帰する。
+- [保存容量の管理](../scripts/continuous_cache.py)は全更新の学習用 LoRA、各世代末の完全な状態、直近2更新の復旧状態を維持する。配信・確定の両方から128更新以上古い中間更新で、生成中・配信待ち・世代末を除き、変換元と台帳と配信時のハッシュを確認した場合だけ、再作成可能な `vllm/adapter_model.safetensors` を回収する。必要な場合は [export_adapter](../rsi/medchem/session.py) で復元できる。
+- 進捗欄の残り日数は直近最大3世代の更新速度と保存サイズから求めた概算。AdamW の常時保存は世代末だけとし、配信用コピーの回収とログ等は算入しない。残り3日または50 GiBを下回ると注意、1日または10 GiBを下回ると逼迫と表示する。表示による停止はない。全更新の学習用 LoRA は増え続けるので、長期的には容量の追加や保管先の確保が必要になる。
 - `reports/continuous/` には世代ごとの集計と進行件数のみを出す。個別の採点とエラー詳細は非公開の `evalstate/continuous/` に残る。`reports/steer/` には出題に使える集計だけを複製する。
 - [改訂計画](RSI_CONTINUOUS_PLAN.md)のうち、継続更新・配信・独立評価・小規模戦略比較はこの運転経路に含む。追加の独立評価群、全手法の比較、共通の生徒を使った教師能力の検証、複数シードでの同一費用の長期比較は別の研究課題である。従来の[8 GPU 実機測定](medchem-hardware-20261220.md)と CPU 試験だけから、継続的な精度改善や自己改善能力の向上は確認できない。
+
+### 本線と独立した追加試験
+
+* [実測値予測用の評価群](../scripts/medchem_forecast_cohort.py) は、評価側で用意したデータの別コピーに対して `python -m scripts.medchem_forecast_cohort --assets DATA --candidates UNUSED.jsonl` で作る。`UNUSED.jsonl` は同じ ChEMBL 37 の出典識別規則で作成した未使用系列。学習・評価の全分割から出典、化合物、骨格の重複を除き、順位、集合選択、二値分類、数値推定を各32出典まで選ぶ。不足時は `complete=false`。中央値と最近傍の基準は分類・数値推定に限る。既存の独立評価には混ぜない。
+* [自己改善能力の比較手順](medchem-l2.md)に従い、一定費用での伸び、共通の生徒を改善する能力、学習戦略の継承効果を別々に事前登録・解析できる。試験枝の実行と非公開評価は別途行う。これらの比較を連続学習の開始条件にしない。
 
 ## 実測例を使った CPU 動作確認
 

@@ -274,6 +274,7 @@ def shadow_step(root, services):
 
 def serve(root, epoch):
     # The file descriptor holding the GPU lease is inherited only by this supervisor.
+    cleaner = None
     while True:
         try:
             command = read(root / "state/command.json")
@@ -307,6 +308,22 @@ def serve(root, epoch):
                     traceback.print_exc()
                     shadow = "shadow" in services
                 required(root, services, shadow)
+                if current.get("step", 0) > 128 and (
+                    cleaner is None or cleaner.poll() is not None
+                ):
+                    cleaner = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "scripts.continuous_cache",
+                            "--root",
+                            str(root),
+                            "--watch-epoch",
+                            epoch,
+                            "--apply",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                    )
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             traceback.print_exc()
         time.sleep(10)

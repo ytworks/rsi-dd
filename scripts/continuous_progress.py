@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import re
 import shutil
+import stat
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -50,6 +52,101 @@ def _replicas(root):
     return replicas
 
 
+def _checkpoint_bytes(directory, key):
+    """Measure one committed step, without opening weights or scanning older steps."""
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+        return None
+    folder = directory / key
+    try:
+        if folder.is_symlink() or not (folder / "optimizer.pt").is_file():
+            return None
+        seen = set()
+        size = optimizer = 0
+        for path in folder.rglob("*"):
+            if any(p.startswith(".") for p in path.relative_to(folder).parts):
+                continue  # temporary serving exports
+            info = path.lstat()
+            inode = (info.st_dev, info.st_ino)
+            if not stat.S_ISREG(info.st_mode) or inode in seen:
+                continue
+            seen.add(inode)
+            allocated = (
+                info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+            )
+            size += allocated
+            if path == folder / "optimizer.pt":
+                optimizer = allocated
+        return (size, optimizer) if size else None
+    except OSError:
+        return None
+
+
+def _storage(root, command, current, served, gates):
+    directory = root / "ckpt"
+    try:
+        free = shutil.disk_usage(directory if directory.exists() else root).free
+    except OSError:
+        free = None
+    # Use up to three recent complete generation intervals. Never count a
+    # previous invocation's downtime or assume identical steps per generation.
+    requested = command.get("requested", 0)
+    samples = [
+        row["training"]
+        for row in gates[-4:]
+        if row["training"].get("updated", -1) >= requested
+    ]
+    if len(samples) < 2:
+        if current.get("created", -1) >= requested:
+            samples.insert(0, {"step": 0, "updated": current["created"]})
+        if len(samples) < 2 and current.get("updated", -1) >= requested:
+            samples.append(current)
+    steps = elapsed = 0
+    if len(samples) >= 2:
+        steps = samples[-1]["step"] - samples[0]["step"]
+        elapsed = samples[-1]["updated"] - samples[0]["updated"]
+    # The most recent training checkpoint may still be awaiting its vLLM
+    # export. Prefer the latest published step including that extra copy.
+    keys = []
+    if 0 < served.get("step", 0) <= current.get("step", 0):
+        keys.append(served.get("key"))
+    keys.append(current.get("latest"))
+    keys.extend(row["training"].get("key") for row in reversed(gates[-2:]))
+    size = sample_key = None
+    optimizer = 0
+    for key in keys:
+        sample = _checkpoint_bytes(directory, key)
+        if sample:
+            size, optimizer = sample
+            sample_key = key
+            break
+    rate = days = None
+    if steps > 0 and elapsed > 0 and size:
+        # AdamW is retained at generation boundaries and rolls over at the tip.
+        # Count all exports for a conservative, pre-reclamation estimate.
+        boundaries = sum(bool(s.get("key")) for s in samples[1:])
+        retained = (size - optimizer) * steps + optimizer * boundaries
+        rate = (retained or size * steps) * 86400 / elapsed / 2**30
+        if free is not None:
+            days = free / 2**30 / rate
+    pressure = "unknown"
+    if free is not None:
+        pressure = "normal"
+        if free < 10 * 2**30 or (days is not None and days < 1):
+            pressure = "critical"
+        elif free < 50 * 2**30 or (days is not None and days < 3):
+            pressure = "warning"
+    return {
+        "free_gib": round(free / 2**30, 1) if free is not None else None,
+        "checkpoint_key": sample_key,
+        "bytes_per_checkpoint": size,
+        "sample_steps": steps,
+        "elapsed_s": elapsed,
+        "gib_per_day": rate,
+        "days_remaining": days,
+        "pressure": pressure,
+    }
+
+
 def snapshot(root, now=None):
     root = Path(root)
     now = time.time() if now is None else now
@@ -95,7 +192,17 @@ def snapshot(root, now=None):
             else {"key": "M0", "step": 0}
         )
         score = _score(root, g, record.get("key"))
-        gates.append({"generation": g, "training": record, "evaluation": score})
+        steer = _read(root / "reports" / "steer" / f"steer-{g:09d}.json")
+        gates.append(
+            {
+                "generation": g,
+                "training": record,
+                "evaluation": score,
+                "steer": steer.get("stats")
+                if steer.get("key") == record.get("key")
+                else None,
+            }
+        )
         if score["status"] == "scored":
             if g == contiguous + 1:
                 contiguous = g
@@ -128,6 +235,8 @@ def snapshot(root, now=None):
             costs[k] += counter.get(k, 0)
         totals.update(counter.get("counts", {}))
     active_gen = completed + 1 if current.get("within") or target != completed else None
+    served = _read(root / "serve" / "latest.json")
+    storage = _storage(root, command, current, served, gates)
     return {
         "time": now,
         "health": health,
@@ -150,7 +259,7 @@ def snapshot(root, now=None):
         "metrics": current.get("metrics", {}),
         "recipe": current.get("recipe", {}),
         "last_trial": current.get("last_trial", 0),
-        "served": _read(root / "serve" / "latest.json"),
+        "served": served,
         "serve_error": _read(root / "serve" / "error.json"),
         "replicas": replicas,
         "rollout_cost": dict(costs),
@@ -165,9 +274,8 @@ def snapshot(root, now=None):
             k: _read(root / "meta" / (k + ".json"))
             for k in ("request", "progress", "decision")
         },
-        "free_gib": round(shutil.disk_usage(root).free / 2**30, 1)
-        if root.exists()
-        else None,
+        "free_gib": storage["free_gib"],
+        "storage": storage,
     }
 
 
@@ -189,6 +297,22 @@ def _credit(credit):
 
 def _percent(rate):
     return f"{rate:.2%}" if rate is not None else "—"
+
+
+def _storage_line(storage):
+    free = storage["free_gib"]
+    rate = storage["gib_per_day"]
+    days = storage["days_remaining"]
+    label = {
+        "normal": "保存先",
+        "unknown": "保存先",
+        "warning": "容量注意",
+        "critical": "容量逼迫",
+    }[storage["pressure"]]
+    available = f"{free:,.1f} GiB" if free is not None else "未確認"
+    pace = f"約 {rate:,.1f} GiB/日" if rate is not None else "計測待ち"
+    remaining = f"約 {days:,.2f} 日" if days is not None else "未算出"
+    return f"{label}  空き {available}  チェックポイント増加 {pace}  同じペースで残り {remaining}（配信コピー回収前、ログ等を除く）"
 
 
 def _difference(comparison):
@@ -318,6 +442,7 @@ def render(s, brief=False):
         f"MedChem-Local-v3  {health}  {target}",
         f"本学習  {location}  完了 {s['completed']} 世代  累積 {s['step']} 更新",
         f"直近の工程  {stage}  最終更新 {_when(s['updated'])}  生存通知 {pulse}",
+        _storage_line(s["storage"]),
     ]
     if s["health"] == "running" and s["limit"] and g:
         lines.append(
@@ -377,6 +502,13 @@ def render(s, brief=False):
         name = _name(item["generation"]) if "generation" in item else "—"
         lines.append(
             f"{task}  {name}  直近 {item.get('completed', 0)}/{item.get('total', '—')} 回答  {_when(item.get('updated_at'))}"
+        )
+    diagnostics = [r for r in s["gates"] if r.get("steer")]
+    for r in diagnostics[-1:]:
+        diag = r["steer"]
+        n = diag["responses"]
+        lines.append(
+            f"出題用の弱点診断（独立評価の対象外）  {_name(r['generation'])}  平均 {_credit(diag['credit'])} 点  完全正解 {round(n * diag['exact'])}/{n} ({_percent(diag['exact'])})"
         )
     lines.extend(
         [
@@ -440,9 +572,8 @@ def render(s, brief=False):
     lines.extend(_meta(s["meta"]))
     if not brief:
         costs = s["rollout_cost"]
-        free = f"{s['free_gib']:.1f} GiB" if s["free_gib"] is not None else "未確認"
         lines.append(
-            f"記録済み費用  学習 {s['train_gpu_seconds'] / 3600:.3f} GPU時  自己生成 {costs.get('gpu_seconds', 0) / 3600:.3f} GPU時  {costs.get('calls', 0):,} 呼出し  {costs.get('tokens', 0):,} 生成トークン  空き {free}"
+            f"記録済み費用  学習 {s['train_gpu_seconds'] / 3600:.3f} GPU時  自己生成 {costs.get('gpu_seconds', 0) / 3600:.3f} GPU時  {costs.get('calls', 0):,} 呼出し  {costs.get('tokens', 0):,} 生成トークン"
         )
     return "\n".join(lines)
 
