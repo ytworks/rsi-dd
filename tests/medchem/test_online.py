@@ -9,12 +9,14 @@ pytest.importorskip("rdkit")
 pytest.importorskip("PIL")
 
 from rsi.medchem import live, online, stream
+from rsi.medchem import teacher as teaching
 from rsi.medchem.common import config, digest, dumps, read, write
 
 
 class Pool:
     def __init__(self):
         self.calls = []
+        self.answers = {}
         self.last = None
 
     def ask_one(self, selector, query, *, follow_latest):
@@ -25,7 +27,7 @@ class Pool:
         if task.kind == "medchem_plan":
             answer = '{"difficulty":1,"target":0,"variant":1}'
         else:
-            answer = dumps(task.verifier_spec["expected"])
+            answer = self.answers[task.task_id]
         return key, {"answer": answer, "tokens": 31}
 
     def snapshot(self):
@@ -80,6 +82,14 @@ def test_producer_consumer_continues_after_one_outstanding_task(system):
     assert len(planner.pool.calls) == 4
     assert {key for key, _, _ in planner.pool.calls} == {digest(198)}
     assert not (planner.directory / "last.json").exists()
+    # The masked prediction request carries no answer, even in the simulated
+    # provider. Build the fixture responses separately from the train source.
+    hidden = 0
+    for path in (planner.work.root / "question").glob("*.json"):
+        spec = read(path)
+        task = teaching.build(spec, planner.data[spec["source"]], "M0")
+        planner.pool.answers[task.task_id] = dumps(task.verifier_spec["expected"])
+        hidden += stream._hidden(task)
     delayed = s2.next_job(0)
     for i in range(15):
         worker = (s1, s2, dev)[i % 3]
@@ -95,6 +105,11 @@ def test_producer_consumer_continues_after_one_outstanding_task(system):
     assert recovered[1] == delayed[1]
     s1.report("question", s1.solve(*recovered))
     assert planner.work.size("question") == 0
+    assert teacher.work.size("rescue") == hidden > 0
+    for _ in range(hidden):
+        op, job, handle = teacher.next_job(0)
+        teacher.report(op, teacher.solve(op, job, handle))
+    assert teacher.totals["blind_passed"] == hidden
     rows = list(live.ingest(SimpleNamespace(used=lambda _: False)))
     assert len(rows) == 16 and len({r["source_id"] for r in rows}) == 16
     for r in rows:
@@ -119,6 +134,40 @@ def test_nested_pins_and_missing_snapshot(tmp_path):
             pytest.fail("lost key admitted")
         assert read(claims.file)["pins"] == [key]
     assert read(claims.file)["pins"] == []
+
+
+@pytest.mark.parametrize("family", ["prediction", "structure"])
+def test_regressed_family_serves_history_once_without_replacing_the_student(
+    system, family
+):
+    planner, teacher, student, *_ = system.workers
+    history = digest("retained")
+    write(
+        planner.registry / "registry.json",
+        {
+            "review_bank": {family: {"key": history, "gap": 0.1}},
+        },
+    )
+    spec = next(
+        job
+        for job in (planner.plan() for _ in range(8))
+        if job["slot"]["family"] == family
+    )
+    task = teaching.build(spec, planner.data[spec["source"]], "M0")
+    planner.pool.answers[task.task_id] = dumps(task.verifier_spec["expected"])
+    planner.solve("plan", spec)
+    assert teacher.work.size("historical") == int(family == "structure")
+    student.solve(*student.next_job(0))
+    teacher.solve(*teacher.next_job(0))
+    assert planner.pool.calls == [
+        (digest(252), "medchem", True),
+        (history, "medchem", False),
+    ]
+    assert teacher.next_job(0) is None
+    rows = [read(p) for p in teacher.ready.glob("*.json")]
+    assert len(rows) == 1 and rows[0]["recipe"]["role"] == "historical"
+    restored = stream._restore(teacher.data[spec["source"]], rows[0])
+    assert restored.task.proposer_ckpt == history
 
 
 def test_held_out_source_cannot_enter_worker(system):

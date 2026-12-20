@@ -66,7 +66,7 @@ services:
   assessment:
     extends: {file: medchem.yaml, service: evaluator}
     restart: on-failure
-    command: ["python", "-m", "rsi.medchem.assessment"]
+    command: ["python", "-m", "rsi.medchem.forecast"]
   shadow:
     <<: *runtime
     image: rsi-medchem-train:local
@@ -124,13 +124,7 @@ services:
     command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "1"]
   generate2:
     <<: *generate
-    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "2"]
-  generate3:
-    <<: *generate
-    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "3"]
-  generate4:
-    <<: *generate
-    volumes:
+    volumes: &selection_volumes
       - ${MC_ROOT}/state:/state:ro
       - ${MC_ROOT}/retention.lock:/retention.lock:ro
       - ${MC_ROOT}/meta:/meta:ro
@@ -141,4 +135,11 @@ services:
       - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
       - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
       - ${MC_INPUT}/public/train_dev.jsonl:/public/train_dev.jsonl:ro
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "2"]
+  generate3:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "3"]
+  generate4:
+    <<: *generate
+    volumes: *selection_volumes
     command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "4"]

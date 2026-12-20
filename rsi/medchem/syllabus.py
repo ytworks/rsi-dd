@@ -75,7 +75,7 @@ def ancestry(generations, parent):
     return chain[::-1]
 
 
-def signals(weak, history):
+def signals(weak, history, *, best=None):
     """Shrink sparse first-draw estimates. Never equate fallback labels with success."""
     estimates = {}
     costs = {}
@@ -90,6 +90,10 @@ def signals(weak, history):
             if prior
             else 0.0
         )
+        # Student observation windows can repeat one steer result many times.
+        # Keep a shrunk family deficit even when those windows roll out.
+        peak = (best or {}).get(family, current)
+        deficit = max(0.0, peak - current) * support / (support + 4)
         credit, mass = 1 + current * support, 2 + support
         exposure = total = tokens = 0
         last = None
@@ -111,6 +115,7 @@ def signals(weak, history):
         estimates[topic] = {
             "estimate": credit / mass,
             "change": change,
+            "deficit": deficit,
             "seen": exposure,
             "last_trained": last,
             "recovery": total / (exposure + 2),
@@ -123,7 +128,7 @@ def signals(weak, history):
         # sources. The model never sees the hidden assessors' examples.
         gap = row["last_trained"]
         review = (0.0 if gap is None else min(1, (gap - 1) / 2)) + max(
-            0, -row["change"]
+            row["deficit"], -row["change"]
         )
         row["review"] = review
         transfer = sum(
@@ -166,6 +171,11 @@ def phase(gen):
     return "foundation" if gen <= 2 else "integration" if gen <= 4 else "transfer"
 
 
+def anchor_form(gen, block):
+    """The same four-block rotation drives measured queues and generated tasks."""
+    return (max(1, gen) - 1 + block) % 4
+
+
 def schedule(
     n, gen, strategy, estimates, seed, *, panels, block_offset=0, prior_counts=None
 ):
@@ -186,7 +196,7 @@ def schedule(
         # Four consecutive blocks span every (level, variant) for each family.
         if pos < 8:
             family = FAMILIES[(pos + block + gen - 1) % 8 if tail else pos]
-            form = (max(1, gen) - 1 + block) % 4
+            form = anchor_form(gen, block)
             topic = FORMS[family][form]
             slots.append(Slot(family, form, "anchor", topic))
             counts[topic] += 1
@@ -270,6 +280,52 @@ def schedule(
             directed.add(topic)
         counts[topic] += 1
     return slots
+
+
+def reference_slots(plan, size, estimates, trained):
+    """Fit the reference schedule around actual verified examples, never by slicing its tail."""
+    if not 10 <= size <= 16 or len(plan) != 16:
+        raise ValueError("invalid reference budget")
+    anchors = plan[:8]
+    uniform = plan[14].purpose == "uniform"
+    if uniform:
+        # Reserve one actual application already present in the rotation.
+        # Do not consult ability estimates when selecting the control arm.
+        application = next(
+            s
+            for s in plan[8:]
+            if PRIMARY[s.family] != "structure" and PREREQUISITES[s.topic]
+        )
+        transfer = Slot(
+            application.family, application.form, "transfer", application.topic
+        )
+        remaining = [s for s in plan[8:] if s is not application]
+    else:
+        transfer = plan[14]
+        remaining = [plan[i] for i in (12, 8, 10, 9, 11, 13, 15)]
+    chosen = [*anchors, transfer]
+    covered = {slot.topic for slot in chosen} | set(trained)
+    # All analogue questions require structure matching. Explicitly practise
+    # the complementary visual task when the queue has not supplied it.
+    for family in ("structure", "analogue"):
+        anchor = next(slot for slot in anchors if slot.family == family)
+        topic = FORMS[family][1 - anchor.form % 2]
+        if topic not in covered and len(chosen) < size:
+            harder = not uniform and estimates[topic]["estimate"] >= 0.65
+            form = FORMS[family].index(topic) + 2 * harder
+            chosen.append(Slot(family, form, "visual", topic))
+            if uniform:
+                remaining = [s for s in remaining if s.family != family]
+            covered.add(topic)
+    # Never leave a declining skill behind a surplus of planner suggestions.
+    # These are rendered directly, not credited as model-authored proposals.
+    for slot in remaining:
+        if len(chosen) == size:
+            break
+        if slot.purpose == "planner":
+            slot = Slot(slot.family, slot.form, "practice", slot.topic)
+        chosen.append(slot)
+    return chosen
 
 
 def window(records, count, offset, seed, gen):

@@ -71,7 +71,11 @@ def molecule(smi):
     }
 
 
-def cases(rows):
+def cases(rows, *, minimum=4):
+    # The optional three-row format is only used by the separate private
+    # forecast cohort. Every original split keeps at least four compounds.
+    if minimum not in (3, 4):
+        raise ValueError("invalid panel size")
     for key, records in itertools.groupby(rows, key=lambda row: row[:4]):
         source, assay, endpoint, unit = key
         if (
@@ -105,7 +109,7 @@ def cases(rows):
                 conflicts.add(ident)
             by_id[ident] = dict(info, value=value)
         compounds = [v for k, v in by_id.items() if k not in conflicts]
-        if len(compounds) >= 4 and len({v["value"] for v in compounds}) >= 3:
+        if len(compounds) >= minimum and len({v["value"] for v in compounds}) >= 3:
             yield {
                 "group": digest(source),
                 "assay": assay,

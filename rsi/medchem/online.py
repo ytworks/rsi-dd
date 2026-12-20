@@ -18,7 +18,7 @@ from . import champion, live, teacher
 from .adapter_pool import AdapterPool
 from .common import config, digest, read, write
 from .data import load
-from .inference import validate_key
+from .inference import Fleet, validate_key, wait_for_servers
 from .model_registry import read_registry
 from .stream import _train_only
 
@@ -66,7 +66,7 @@ class Work:
 
     def __init__(self, root):
         self.root = root
-        for name in ("question", "rescue", "review"):
+        for name in ("question", "rescue", "review", "historical"):
             (root / name).mkdir(exist_ok=True, parents=True)
 
     def size(self, kind):
@@ -136,10 +136,12 @@ class Worker:
     def latest():
         return live.optional(live.SERVE / "latest.json", {"key": "M0", "step": 0})
 
-    def who(self, role, skill):
+    def who(self, role, skill, family=None):
         if role == "student":
             return self.latest()["key"]
         reg = read_registry(self.registry)
+        if role == "historical":
+            return reg["review_bank"][family]["key"]
         if role in ("specialist", "review"):
             return reg["specialists"][skill]
         return reg[role]
@@ -149,7 +151,9 @@ class Worker:
 
         def ask(role, skill, query):
             key, reply = self.pool.ask_one(
-                lambda: self.who(role, skill), query, follow_latest=role == "student"
+                lambda: self.who(role, skill, job["slot"]["family"]),
+                query,
+                follow_latest=role == "student",
             )
             stats["tokens"] += reply["tokens"]
             stats["calls"] += reply.get("calls", 1)
@@ -159,16 +163,39 @@ class Worker:
         def publish(row):
             write(self.ready / (row["id"] + ".json"), row)
             stats["published"] += 1
-            stats["verified_count"] += int(row["origin"] != "proposal")
+            stats["verified_count"] += int(
+                row["origin"] not in ("proposal", "reference")
+            )
             stats["reasoning_published"] += int("turn" in row["recipe"])
 
         try:
             case = self.data[job["source"]]
             if op == "plan":
                 question = teacher.prepare(job, case, ask)
+                family = question["slot"]["family"]
+                past = read_registry(self.registry).get("review_bank", {}).get(family)
+                revisit = bool(past and past.get("gap", 0) > 0)
+                if (
+                    revisit
+                    and family in ("prediction", "ranking")
+                    and "blind_policy" in question
+                ):
+                    question["blind_specialist"] = "historical"
                 if self.work.put("question", question):
                     stats["planned"] += 1
                     stats["proposals"] += int("plan" in question)
+                    # Dispatch before the student's draw. The replay teacher
+                    # sees only a new training prompt, never a dev trajectory.
+                    if (
+                        revisit
+                        and family not in ("prediction", "ranking")
+                        and self.work.size("historical") < 16
+                    ):
+                        stats["historical_requested"] += int(
+                            self.work.put("historical", question)
+                        )
+            elif op == "historical":
+                stats.update(teacher.historical(job, case, self.cfg, ask, publish))
             elif op == "question":
                 result = teacher.student(
                     job, case, self.cfg, ask, publish, self.work.put
@@ -238,9 +265,11 @@ class Worker:
             return None
         self.clock += 1
         if self.replica in (0, 1):
-            kinds = (
-                ("review", "rescue") if self.clock % 3 == 0 else ("rescue", "review")
-            )
+            kinds = ("rescue", "review", "historical")
+            if self.clock % 5 == 0:
+                kinds = ("historical", "rescue", "review")
+            elif self.clock % 3 == 0:
+                kinds = ("review", "rescue", "historical")
         else:
             kinds = ("question",)
         for kind in kinds:
@@ -263,6 +292,7 @@ class Worker:
         row = dict(
             self.window,
             role=ROLES[self.replica],
+            selecting=self.selecting(),
             pool=snapshot,
             key=snapshot["last_key"] or "M0",
             block=self.tracking["sequence"] * 5 + self.replica,
@@ -332,6 +362,12 @@ class Worker:
         self.totals.update(stats)
         self.last_error = None
 
+    def selecting(self):
+        # The public GPU 2 replica takes over during drain and the entire
+        # shadow run. A nonblocking registry lease serializes the handoff.
+        draining = (live.META / "drain.json").exists()
+        return self.replica == (2 if draining else 4)
+
     def run(self):
         active = {}
         cap = min(24, self.cfg["concurrency"])
@@ -377,12 +413,13 @@ class Worker:
                     ack.unlink()
                 if now >= pause:
                     if (
-                        self.replica == 4
+                        self.selecting()
                         and now >= self.next_probe
                         and "select" not in active.values()
                     ):
                         active[workers.submit(self.select)] = "select"
-                    for _ in range(cap - len(active)):
+                    capacity = min(cap, 12) if self.selecting() else cap
+                    for _ in range(capacity - len(active)):
                         planning = sum(v == "plan" for v in active.values())
                         item = self.next_job(planning, len(active) - planning)
                         if not item:
@@ -394,7 +431,12 @@ class Worker:
 def serve(replica):
     cfg = config()
     records = load(live.INPUT, "train", cfg)
-    dev = load(live.INPUT, "train_dev", cfg) if replica == 4 else None
+    dev = load(live.INPUT, "train_dev", cfg) if replica in (2, 4) else None
     claims = Claims(live.QUEUE / "champions", replica, live.CKPT)
-    pool = AdapterPool(cfg, live.CKPT, f"http://vllm{replica}:8000/v1", claims)
+    url = f"http://vllm{replica}:8000/v1"
+    # Never take ownership of jobs before this replica can accept them.
+    fleet = Fleet(cfg, live.CKPT, Path("/tmp/rollout"))
+    fleet.urls = [url]
+    wait_for_servers(fleet)
+    pool = AdapterPool(cfg, live.CKPT, url, claims)
     Worker(replica, cfg, pool, claims, records, dev).run()

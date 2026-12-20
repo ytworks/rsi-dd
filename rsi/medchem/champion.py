@@ -18,6 +18,7 @@ from rsi.store.schemas import derive_seed
 from .common import MODEL_REV, SKILLS, VERSION, digest, read, write
 from .evaluation import task_set
 from .inference import validate_key
+from .syllabus import FAMILIES, PRIMARY
 from .tasks import MedChemScorer
 
 SIZE = 64
@@ -54,12 +55,43 @@ def _models(s):
 
 
 def _owners(s):
-    return {k for k in (*_models(s).values(), s["candidate"], s["queued"]) if k}
+    history = {row["key"] for row in s.get("review_bank", {}).values()}
+    return history | {
+        k for k in (*_models(s).values(), s["candidate"], s["queued"]) if k
+    }
+
+
+def _remember(s):
+    """Keep the best *confirmed specialist* per family, even after replacement.
+
+    Compare the same eight first-draw sources across tenures. Latest probes
+    have only two observations per family and can schedule practice, never
+    replace the bank. No generated answer is retained or replayed here.
+    """
+    bank = s.setdefault("review_bank", {})
+    probe = s.get("last_probe") or {}
+    for pos, family in enumerate(FAMILIES):
+        key = s["specialists"][PRIMARY[family]]
+        rows = s["scores"].get(key, {})
+        indices = range(pos, SIZE, len(FAMILIES))
+        if not all(str(i) in rows for i in indices):
+            continue
+        credit = mean(rows[str(i)][1] for i in indices)
+        if family not in bank or credit > bank[family]["credit"]:
+            bank[family] = {"key": key, "credit": credit, "sources": len(indices)}
+        best = bank[family]
+        recent = probe.get("primary_by_family", {}).get(family)
+        if recent is not None:
+            matched = mean(
+                s["scores"][best["key"]][str(i)][1] for i in indices if i < BATCH
+            )
+            best.update(gap=matched - recent, probe_step=probe["step"])
 
 
 def _save(path, s):
     # Bounded state: a single pending probe, a single active contest, and
-    # the five incumbents at most. Retain scalar outcomes, never generated text.
+    # the five incumbents and at most one prior winner per family.
+    _remember(s)
     s["pins"] = sorted(_owners(s))
     s["scores"] = {k: v for k, v in s["scores"].items() if k in s["pins"]}
     s["updated"] = time.time()
@@ -249,6 +281,12 @@ def _slice(path, s, latest, records, cfg, ask, pin):
             s["last_probe"] = {
                 "key": model,
                 "step": s["last_step"],
+                "primary_by_family": {
+                    family: mean(
+                        rows[str(i)][1] for i in range(pos, BATCH, len(FAMILIES))
+                    )
+                    for pos, family in enumerate(FAMILIES)
+                },
                 **_summary(list(rows.values())),
             }
             if not bootstrap:
@@ -276,7 +314,10 @@ def run_once(directory: Path, latest: dict, records: list, cfg: dict, ask, pin) 
         ["solver-v1", VERSION, MODEL_REV, cfg["seed"], cfg["effort"], ORDER, records]
     )
     with (directory / "selection.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
         if not path.exists():
             _save(path, _new(suite))
         s = read(path)

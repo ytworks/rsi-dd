@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import mean
 
@@ -264,6 +264,7 @@ def compare_roles(
                     parent=key,
                     metadata={
                         "loss_profile": reasoning.PROFILE,
+                        "recipe": asdict(recipe),
                         "trial": request["generation"],
                         "role": role,
                         "arm": arm,

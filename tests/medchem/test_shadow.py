@@ -74,6 +74,7 @@ def sandbox(tmp_path, monkeypatch):
 
 
 def test_real_comparison_uses_same_sources_isolated_arms(sandbox, monkeypatch):
+    write(live.META / "decision.json", {"experiment_index": 3})  # free proposal
     owners = {}
     training = defaultdict(list)
     eval_groups = defaultdict(set)
@@ -107,7 +108,7 @@ def test_real_comparison_uses_same_sources_isolated_arms(sandbox, monkeypatch):
                 )
                 return [{"answer": '{"lr":0.00005}'}]
             name = owners[checkpoint]
-            assert len(queries) == 64
+            assert len(queries) == 32
             response = []
             for task, seed, _ in queries:
                 assert task.group_id.startswith("meta_dev-")
@@ -141,6 +142,9 @@ def test_real_comparison_uses_same_sources_isolated_arms(sandbox, monkeypatch):
     assert result["winner"] == {**sandbox["recipe"], "lr": 5e-5}
     assert result["screened"] == "proposed"
     assert result["comparison"]["lower"] > 0
+    assert result["comparison"]["retained_gain"] > 0
+    assert sum(t["cells"] for t in result["trials"]) == 320
+    assert result["paired_eval_seeds"] == {"417": 53, "733": 97}
     for seed in result["train_seeds"]:
         expected = set(training[seed, "incumbent"])
         assert len(expected) == 32

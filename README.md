@@ -21,7 +21,7 @@ make medchem-progress
 
 **評価は ChEMBL 37 から構築する独自の MedChem-Local-v3。** 4技能を8形式で測る。構造図と記録の対応、局所的な構造差、測定条件の不一致、複数指標による選択、物性・薬物動態の計算を含む。設計根拠は[医薬化学の文献マップ](docs/medchem-review.md)、[測定の解釈](docs/medchem-evidence.md)、[物性と薬物動態](docs/medchem-physchem.md)にまとめた。
 
-[既存カリキュラム](docs/medchem-curriculum.md) の20単元と、16問中8問を全形式、4問を重点練習、4問を自己出題に充てる構成を維持する。出題と学習を独立に進めるため、自己生成に時間がかかっても参照解で学習が進む。
+[20単元のカリキュラム](docs/medchem-curriculum.md)で、生成担当は16問中8問を全形式、4問を重点練習、4問を自己出題に充てる。学習担当は初回に8形式を2例ずつ学ぶ。以降も1更新16例のうち各形式1例と応用1例を確保し、構造の転記・部分図復元・照合を分けて練習する。検証済みの自己解答・修正・出題・復習は合計最大6例。届いていない分は訓練用の参照解で補い、更新を続ける。
 
 公式 MedChemBench との点数比較はできない。[8 GPU 実機検証](docs/medchem-hardware-20261220.md) と[長文の試験](docs/medchem-budget-20261220.md)は画像付き学習・配信・文脈長の検証結果であり、世代間の精度向上を示すものではない。詳細は [MedChem 運用手順](docs/MEDCHEM.md) と [汎用 RSI の改訂計画](docs/RSI_CONTINUOUS_PLAN.md) を参照。
 

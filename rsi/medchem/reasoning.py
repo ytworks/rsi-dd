@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 
 from rsi.train import _runtime as rt
@@ -31,7 +32,50 @@ def target(proc, verified):
     return replace(verified, reasoning=None, sampled_ids=None), 0
 
 
-def partition(size, thinking):
+def example_masses(examples, objective):
+    """Mix equal per-example and equal per-group loss. Keep planners separate."""
+    n = len(examples)
+    if objective == "example":
+        return [1 / n] * n
+    if objective not in ("skill", "family"):
+        raise ValueError("unknown weighting objective")
+
+    def group(ex):
+        spec = ex.task.verifier_spec
+        if ex.task.kind == "medchem_plan":
+            return "planner"
+        return spec["skills"][0] if objective == "skill" else spec["family"]
+
+    groups = list(map(group, examples))
+    counts = Counter(groups)
+    return [0.5 / n + 0.5 / (len(counts) * counts[g]) for g in groups]
+
+
+def mask_gradients(params, targets):
+    """Skip AdamW including momentum and weight decay outside the tested LoRA subset."""
+    if targets == "all":
+        return len(params)
+    allowed = {
+        "qv": {"q_proj", "v_proj"},
+        "attention": {"q_proj", "k_proj", "v_proj", "o_proj"},
+    }
+    if targets not in allowed:
+        raise ValueError("unknown LoRA target set")
+    # Inkling nests the gate under o_proj. Match the exact linear submodule
+    # before the PEFT suffix, so attention never trains o_proj.gate_proj.
+    selected = {f".self_attn.{p}.linear." for p in allowed[targets]}
+    active = {name for name in params if any(p in "." + name for p in selected)}
+    if len(active) == len(params) or not all(
+        any(p in "." + name for name in active) for p in selected
+    ):
+        raise ValueError("unavailable LoRA subset")
+    for name, param in params.items():
+        if name not in active:
+            param.grad = None
+    return len(active)
+
+
+def partition(size, thinking, trace_mass=TRACE):
     """Return masses on the opening, thinking and final text respectively."""
     import torch
 
@@ -39,11 +83,11 @@ def partition(size, thinking):
     # or [model, text, ...answer..., end, eos]. No empty thinking block is inserted.
     start = 2
     end = 3 + thinking if thinking else start
-    if thinking < 0 or size <= end:
+    if thinking < 0 or size <= end or not 0 < trace_mass < 1 - OPENING:
         raise ValueError("invalid turn layout")
     weights = torch.empty(size, dtype=torch.float32)
     weights[:start] = OPENING / start
-    trace = TRACE if thinking else 0.0
+    trace = trace_mass if thinking else 0.0
     if thinking:
         weights[start:end] = trace / (end - start)
     weights[end:] = (1 - OPENING - trace) / (size - end)

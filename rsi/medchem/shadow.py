@@ -28,6 +28,7 @@ from .inference import Fleet, validate_key, wait_for_servers
 from .prepare import stage_cache
 from .session import TrainerSession, export_adapter
 from .stream import TrainStream
+from .syllabus import PRIMARY
 from .tasks import MedChemFamily, unique
 from .teaching_effect import ROLES, compare_roles, role_keys
 
@@ -104,11 +105,13 @@ def split_dev(records, seed):
 
 def alternatives(recipe, ready):
     available = {row.get("origin") for row in ready}
+    has_turn = any("turn" in row.get("recipe", {}) for row in ready)
     return {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
         for k in live.ONLINE_FIELDS
         if not (
             (k == "repair_slots" and "revision" not in available)
+            or (k in ("thought_slots", "trace_mass") and not has_turn)
             or (k == "self_slots" and not ({"self", "proposal"} & available))
             or (k == "select" and not available)
             or (k == "focus" and recipe.schedule != "adaptive")
@@ -135,13 +138,31 @@ def candidates(recipe, options, reply, seed):
     return arms
 
 
-def propose(fleet, request, incumbent, train, ready, weak, budget):
+def experiment_options(recipe, ready, previous):
+    """Interleave targeted one-factor trials with free model proposals."""
+    options = alternatives(recipe, ready)
+    rotation = ("trace_mass", "thought_slots", "objective", "targets", None)
+    start = previous.get("experiment_index", -1) + 1
+    for index in range(start, start + len(rotation)):
+        field = rotation[index % len(rotation)]
+        if field is None:
+            return index, options
+        if field in options:
+            return index, {field: options[field]}
+    raise AssertionError("missing free proposal")
+
+
+def propose(fleet, request, incumbent, train, ready, weak, budget, result):
     generation = request["generation"]
     seed = derive_seed("propose", generation, request["key"])
-    options = alternatives(incumbent, ready)
     scores = {k: weak[k] for k in SKILLS}
     # Only approved knobs and aggregate results of earlier completed comparisons.
     previous = live.optional(live.META / "decision.json", {})
+    if "trace_mass" in request["recipe"]:
+        index, options = experiment_options(incumbent, ready, previous)
+        result.update(experiment_index=index, fields=list(options))
+    else:
+        options = alternatives(incumbent, ready)
     history = []
     if previous.get("status") in ("adopted", "unchanged"):
         for name, raw in previous.get("arms", {}).items():
@@ -164,6 +185,9 @@ def propose(fleet, request, incumbent, train, ready, weak, budget):
         "Return one JSON object with exactly one key from the alternatives and "
         "one of that key's listed values. No other keys. Current recipe: "
         + dumps(asdict(incumbent))
+        + ". trace_mass controls verified reasoning loss per native turn. "
+        "thought_slots bounds such turns per 16 sources. objective mixes uniform "
+        "example and group weighting. targets selects LoRA projections to update."
         + ". Skill scores: "
         + dumps(scores)
         + ". Previous development results: "
@@ -224,7 +248,41 @@ def training_sets(request, cfg, opts, train, ready, weak, arms):
 
 
 def trial_fingerprint(steps, recipe):
-    return digest([recipe.lr, [[x.key() for x in batch] for batch in steps]])
+    # A nominal change in quotas is insufficient if both arms consume the
+    # same examples. Likewise a trace coefficient is inert without a turn.
+    return digest(
+        [
+            recipe.lr,
+            recipe.targets,
+            [
+                [
+                    [x.key() for x in batch],
+                    live.reasoning.example_masses(batch, recipe.objective),
+                    recipe.trace_mass if any(x.sampled_ids for x in batch) else None,
+                ]
+                for batch in steps
+            ],
+        ]
+    )
+
+
+def skill_deltas(incumbent, candidate):
+    """Penalize regressions per primary skill on the paired development panel."""
+
+    def means(rows):
+        by_skill = defaultdict(list)
+        for row in rows:
+            by_skill[PRIMARY[row["family"]]].append(row["primary"])
+        return {skill: mean(values) for skill, values in by_skill.items()}
+
+    a, b = means(incumbent), means(candidate)
+    if set(a) != set(SKILLS) or set(b) != set(SKILLS):
+        raise ValueError("incomplete skill coverage")
+    return {skill: b[skill] - a[skill] for skill in SKILLS}
+
+
+def regression_cost(deltas):
+    return mean(max(0.0, -v) for v in deltas.values())
 
 
 def confirm(baseline, challenger):
@@ -312,17 +370,20 @@ def _run(request, cfg, opts, budget, folder, result):
     ready = list(_ready(train))
     weak = live.latest_weak()
     budget.phase("proposal")
-    arms = propose(fleet, request, incumbent, train, ready, weak, budget)
+    arms = propose(fleet, request, incumbent, train, ready, weak, budget, result)
     sets = training_sets(request, cfg, opts, train, ready, weak, arms)
     seeds = opts["train_seeds"]
     result.update(
         arms={k: asdict(v) for k, v in arms.items()},
         train_seeds=seeds,
         eval_seeds=opts["eval_seeds"],
+        paired_eval_seeds={
+            str(seed): opts["eval_seeds"][i] for i, seed in enumerate(seeds)
+        },
         steps=opts["steps"],
         trials=[],
     )
-    # A changed policy must actually change the data or learning rate for both seeds.
+    # A changed policy must actually affect both training seeds.
     for name in list(arms):
         if name != "incumbent" and any(
             trial_fingerprint(sets[name, seed], arms[name])
@@ -366,6 +427,7 @@ def _run(request, cfg, opts, budget, folder, result):
                     parent=key,
                     metadata={
                         "loss_profile": live.reasoning.PROFILE,
+                        "recipe": asdict(recipe),
                         "trial": request["generation"],
                         "arm": name,
                         "train_seed": seed,
@@ -376,8 +438,9 @@ def _run(request, cfg, opts, budget, folder, result):
             export_adapter(folder, key, cfg)
             checkpoints[name, seed] = key
             budget.phase("screening", arm=name, seed=seed)
-            rows = score(fleet, key, dev_a, opts, budget)
-            scores[name].extend(row["score"] for row in rows)
+            paired_opts = dict(opts, eval_seeds=[opts["eval_seeds"][i]])
+            rows = score(fleet, key, dev_a, paired_opts, budget)
+            scores[name].extend(rows)
             costs[name] += sum(row["tokens"] for row in rows)
             result["trials"].append(
                 {
@@ -389,17 +452,29 @@ def _run(request, cfg, opts, budget, folder, result):
                     "cells": len(rows),
                 }
             )
+    ranking = {}
+    for name in arms:
+        changes = skill_deltas(scores["incumbent"], scores[name])
+        ranking[name] = mean(row["score"] for row in scores[name]) - regression_cost(
+            changes
+        )
+    result["screening_utility"] = ranking
     challenger = max(
-        (name for name in arms if name != "incumbent"),
-        key=lambda name: (mean(scores[name]), -costs[name]),
+        (n for n in arms if n != "incumbent"), key=lambda n: (ranking[n], -costs[n])
     )
     result["screened"] = challenger
     on_b = defaultdict(dict)
-    for seed in seeds:
+    for i, seed in enumerate(seeds):
         for name in ("incumbent", challenger):
             budget.phase("confirmation", arm=name, seed=seed)
             key = checkpoints[name, seed]
-            rows = score(fleet, key, dev_b, opts, budget)
+            rows = score(
+                fleet,
+                key,
+                dev_b,
+                dict(opts, eval_seeds=[opts["eval_seeds"][i]]),
+                budget,
+            )
             on_b[name][seed] = rows
             result["trials"].append(
                 {
@@ -412,6 +487,15 @@ def _run(request, cfg, opts, budget, folder, result):
                 }
             )
     comparison, accept = confirm(on_b["incumbent"], on_b[challenger])
+    changes = skill_deltas(
+        [r for rows in on_b["incumbent"].values() for r in rows],
+        [r for rows in on_b[challenger].values() for r in rows],
+    )
+    comparison.update(
+        skill_deltas=changes,
+        retained_gain=comparison["delta"] - regression_cost(changes),
+    )
+    accept = accept and comparison["retained_gain"] > 0
     budget.check()
     result.update(
         comparison=comparison,

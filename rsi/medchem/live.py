@@ -57,10 +57,34 @@ def settings():
 class Recipe(Strategy):
     self_slots: int = 4
     repair_slots: int = 2
+    thought_slots: int = 4
+    trace_mass: float = reasoning.TRACE
+    objective: str = "example"
+    targets: str = "all"
 
     @classmethod
     def choices(cls):
-        return {**super().choices(), "self_slots": [0, 2, 4], "repair_slots": [0, 1, 2]}
+        return {
+            **super().choices(),
+            "self_slots": [0, 2, 4, 6],
+            "repair_slots": [0, 1, 2, 3],
+            "thought_slots": [2, 4, 6],
+            "trace_mass": [0.25, 0.40, 0.60],
+            "objective": ["example", "skill", "family"],
+            "targets": ["all", "attention", "qv"],
+        }
+
+    @classmethod
+    def parse(cls, text):
+        raw = json.loads(text)
+        # Only a complete legacy record is migrated. A malformed proposal
+        # cannot silently acquire defaults for omitted fields.
+        if isinstance(raw, dict) and set(raw) == set(Strategy.choices()) | {
+            "self_slots",
+            "repair_slots",
+        }:
+            text = dumps({**asdict(cls()), **raw})
+        return super().parse(text)
 
 
 def optional(path, default=None):
@@ -98,7 +122,8 @@ def recipe_for(state):
             if decision and seen < decision["generation"] <= state["completed"]:
                 seen = decision["generation"]
                 if (
-                    decision["parent_recipe"] == digest(asdict(current))
+                    decision["parent_recipe"]
+                    in {digest(state["recipe"]), digest(asdict(current))}
                     and decision["status"] == "adopted"
                 ):
                     candidate = Recipe.parse(dumps(decision["winner"]))
@@ -115,7 +140,18 @@ def recipe_for(state):
 
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
-ONLINE_FIELDS = ("lr", "schedule", "self_slots", "repair_slots", "focus", "select")
+ONLINE_FIELDS = (
+    "lr",
+    "schedule",
+    "self_slots",
+    "repair_slots",
+    "focus",
+    "select",
+    "thought_slots",
+    "trace_mass",
+    "objective",
+    "targets",
+)
 
 
 def dump_example(ex):
@@ -302,6 +338,19 @@ class MedChemProvider:
         # optimizer step. All newly reserved batches carry the new objective.
         profile = b.get("loss_profile")
         lr = b["recipe"]["lr"]
+        info = b.get("cursor", {}).get("last", {})
+        mix = {
+            k: info[k]
+            for k in (
+                "reference_slots",
+                "transfer_topics",
+                "historical_reviews",
+                "historical_blind",
+                "blind_examples",
+                "blind_references",
+            )
+            if k in info
+        }
         return self.session.train_step(
             examples,
             reasoning.learning_rate(lr) if profile else lr,
@@ -313,6 +362,7 @@ class MedChemProvider:
                 "generation": b["generation"],
                 "recipe": b["recipe"],
                 "identity": b["identity"],
+                **({"mix": mix} if mix else {}),
             },
         )
 

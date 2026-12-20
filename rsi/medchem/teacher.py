@@ -9,6 +9,7 @@ from dataclasses import asdict
 
 from rsi.store.schemas import derive_seed
 
+from . import blind
 from . import stream as st
 from . import syllabus as sy
 from .common import dumps
@@ -74,6 +75,11 @@ def assignments(records, cfg, state, strategy, weak, block):
                 "explore": rng.randrange(3),
             }[mode]
         yield {
+            **(
+                {"blind_policy": blind.POLICY}
+                if slot.family in {"ranking", "prediction"}
+                else {}
+            ),
             "source": case["group"],
             "gen": generation,
             "slot": asdict(slot),
@@ -86,8 +92,16 @@ def assignments(records, cfg, state, strategy, weak, block):
         }
 
 
+def _check_source(job, case):
+    if job["source"] != case["group"] or any(
+        case.get(k, "train") != "train" for k in ("split", "role")
+    ):
+        raise ValueError("expected a matching training source")
+
+
 def prepare(job, case, ask):
     """The model chooses bounded parameters. The domain renders and scores."""
+    _check_source(job, case)
     job = dict(job)
     slot = sy.Slot(**job["slot"])
     if not job["planned"]:
@@ -96,6 +110,8 @@ def prepare(job, case, ask):
         case, slot, job["seed"], job["gen"], "M0", level=job["level"], variant=0
     )
     query = planner_prompt(draft, slot, job["score"], job["level"])
+    if "blind_policy" in job:
+        query = blind.view(query)
     key, reply = ask("curriculum", slot.skill, (query, job["seed"], ""))
     try:
         if not st._complete(reply):
@@ -109,6 +125,7 @@ def prepare(job, case, ask):
 
 
 def build(job, case, key):
+    _check_source(job, case)
     slot = sy.Slot(**job["slot"])
     args = (case, slot, job["seed"], job["gen"], key)
     options = {}
@@ -149,6 +166,24 @@ def inspect_turn(task, answer, thought, seed, ask):
     return {"key": key, "supported": None}
 
 
+def _recipe(job):
+    return {
+        k: job[k]
+        for k in (
+            "slot",
+            "seed",
+            "level",
+            "score",
+            "mode",
+            "plan",
+            "planner",
+            "student",
+            "role",
+        )
+        if k in job
+    }
+
+
 def publish_answer(
     job,
     case,
@@ -174,28 +209,15 @@ def publish_answer(
     clean = st._verified(
         task, dumps(task.verifier_spec["expected"]) if hidden else answer
     )
-    recipe = {
-        k: job[k]
-        for k in (
-            "slot",
-            "seed",
-            "level",
-            "score",
-            "mode",
-            "plan",
-            "planner",
-            "student",
-            "role",
-        )
-        if k in job
-    }
+    recipe = _recipe(job)
     if review:
         recipe["review"] = review
     origin = "revision" if revision else "self"
     solution = recipe
     if not hidden and not revision and effort == "low" and st._has_reasoning(reply):
+        source = "historical" if recipe.get("role") == "historical" else "draw"
         solution = st._with_turn(
-            recipe, task, reply, derive_seed(job["seed"], "draw", attempt - 1)
+            recipe, task, reply, derive_seed(job["seed"], source, attempt - 1)
         )
     publish(
         st._record(task, solution, origin, clean.answer, first, attempt, tokens, effort)
@@ -213,12 +235,19 @@ def student(job, case, cfg, ask, publish, enqueue):
     task = build(job, case, "M0")
     spec = task.verifier_spec
     slot = sy.Slot(**job["slot"])
+    paired = st._hidden(task) and job.get("blind_policy") == blind.POLICY
+    query = blind.view(task) if paired else task
     key, reply = ask(
-        "student", slot.skill, (task, derive_seed(job["seed"], "draw", 0), "")
+        "student", slot.skill, (query, derive_seed(job["seed"], "draw", 0), "")
     )
     answer = reply["answer"] if st._complete(reply) else ""
-    first = st._SCORER.score(spec, answer)
     job = dict(job, student=key, role="student")
+    # Precommit regardless of correctness. Queue pressure may skip the second
+    # draw; in that case the old one-shot, final-only path still works.
+    queued = paired and enqueue(
+        "rescue", dict(job, blind_first=answer, blind_tokens=reply["tokens"])
+    )
+    first = st._SCORER.score(spec, answer)
     stats = {
         "tasks": 1,
         "first_correct": int(first.passed),
@@ -226,6 +255,11 @@ def student(job, case, cfg, ask, publish, enqueue):
         "topic": spec["topic"],
         "credit": first.component_scores[spec["skills"][0]],
     }
+    if paired:
+        stats.update(blind_requested=int(queued), blind_skipped=int(not queued))
+        if queued:
+            stats["unresolved"] = int(not first.passed)
+            return stats
     if first.passed:
         # Review a deterministic sample. Keep the student discovery even if
         # the critic disagrees. A reviewer may only affect ranking.
@@ -337,6 +371,8 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
 def assist(kind, job, case, cfg, ask, publish, strategy):
     task = build(job, case, job["student"])
     if st._hidden(task):
+        if kind == "rescue" and "blind_first" in job:
+            return blind.finish(task, job, cfg, ask, publish, _recipe(job))
         raise ValueError("no teacher retries on hidden labels")
     if kind == "review":
         reply = job["reply"]
@@ -383,3 +419,33 @@ def assist(kind, job, case, cfg, ask, publish, strategy):
         strategy.teacher + 1,
     )
     return {"teacher_attempted": 1, **result}
+
+
+def historical(job, case, cfg, ask, publish):
+    """Re-solve a fresh, observable train task with a retained skill specialist."""
+    if any(k in job for k in ("student", "failed", "reply", "blind_first")):
+        raise ValueError("expected a fresh training question")
+    task = build(job, case, "M0")
+    if st._hidden(task):
+        return {"historical_skipped": 1}
+    slot = sy.Slot(**job["slot"])
+    key, reply = ask(
+        "historical",
+        slot.skill,
+        (blind.view(task), derive_seed(job["seed"], "historical", 0), ""),
+    )
+    answer = reply["answer"] if st._complete(reply) else ""
+    verdict = st._SCORER.score(task.verifier_spec, answer)
+    if verdict.passed:
+        publish_answer(
+            dict(job, role="historical"),
+            case,
+            key,
+            reply,
+            verdict,
+            1,
+            reply["tokens"],
+            cfg["effort"],
+            publish,
+        )
+    return {"historical_attempted": 1, "historical_passed": int(verdict.passed)}

@@ -243,12 +243,17 @@ class TrainerSession(train.Trainer):
         self.key = key
         return self
 
-    def _backward(self, examples, mode, *, profile=None, shrink=None):
+    def _backward(self, examples, mode, *, profile=None, recipe=None, shrink=None):
         import torch
 
         count = windowed = 0
         mean_loss = 0.0
         stats = Counter()
+        recipe = recipe or {}
+        objective = recipe.get("objective", "example")
+        masses = reasoning.example_masses(examples, objective)
+        trace_mass = recipe.get("trace_mass", reasoning.TRACE)
+        trace_weight = 0.0
         for i, raw in enumerate(examples):
             try:
                 ex = _target(raw, keep_turn=bool(profile))
@@ -275,7 +280,9 @@ class TrainerSession(train.Trainer):
                 # Normalize over the full target once, even across many windows.
                 n = len(a["labels"])
                 if profile:
-                    weights = reasoning.partition(n, thinking)
+                    weights = reasoning.partition(n, thinking, trace_mass)
+                    if thinking:
+                        trace_weight += trace_mass * masses[i]
                     prior = reasoning.opening_policy(self.model, self.proc, a, thinking)
                     stats["branch_examples"] += 1
                     stats["thinking_examples"] += int(thinking > 0)
@@ -293,7 +300,11 @@ class TrainerSession(train.Trainer):
                         value, tokens = reasoning.window_loss(
                             self.model, student, weights, prior, seen
                         )
-                        scaled = value / len(examples)
+                        scaled = (
+                            value / len(examples)
+                            if objective == "example"
+                            else value * masses[i]
+                        )
                     else:
                         value, tokens, _ = train.loss(
                             self.model, student, teacher, top_k=self.cfg["top_k"]
@@ -310,7 +321,7 @@ class TrainerSession(train.Trainer):
                 count += n
             except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
                 raise InvalidExample(i, str(exc) or type(exc).__name__) from exc
-        return mean_loss, count, windowed, dict(stats)
+        return mean_loss, count, windowed, dict(stats, trace_weight=trace_weight)
 
     def train_step(self, examples, lr, *, key, parent, metadata):
         import torch
@@ -325,6 +336,7 @@ class TrainerSession(train.Trainer):
             raise ValueError("one supervision mode per update")
         mode = modes.pop()
         profile = metadata.get("loss_profile")
+        recipe = metadata.get("recipe", {}) if profile else {}
         if profile is not None and (profile != reasoning.PROFILE or mode != "sft"):
             raise ValueError("unsupported training objective")
         ids = [ex.key() for ex in examples]
@@ -365,7 +377,7 @@ class TrainerSession(train.Trainer):
             retry = None
             try:
                 loss, tokens, windowed, stats = self._backward(
-                    examples, mode, profile=profile
+                    examples, mode, profile=profile, recipe=recipe
                 )
             except InvalidExample as exc:
                 if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
@@ -379,7 +391,15 @@ class TrainerSession(train.Trainer):
                     torch.cuda.empty_cache()
                 _restore_rng(before_rng)
                 loss, tokens, windowed, stats = self._backward(
-                    examples, mode, profile=profile, shrink=retry
+                    examples, mode, profile=profile, recipe=recipe, shrink=retry
+                )
+            targets = recipe.get("targets", "all")
+            if profile:
+                stats.update(
+                    targets=targets,
+                    active_tensors=reasoning.mask_gradients(self.params, targets),
+                    objective=recipe.get("objective", "example"),
+                    mix=metadata.get("mix", {}),
                 )
             norm = float(
                 torch.nn.utils.clip_grad_norm_(
@@ -467,7 +487,7 @@ class TrainerSession(train.Trainer):
                 "dropped": 0,
                 "loss": "sft" if mode == "sft" else "opsd",
                 "supervision": mode,
-                "normalization": "per_example",
+                "normalization": "per_" + recipe.get("objective", "example"),
                 "trained_topics": dict(
                     Counter(
                         ex.task.verifier_spec.get("topic", "unknown")

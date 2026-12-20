@@ -1,0 +1,228 @@
+"""Supplemental, report-only forecast evaluation on the private GPU fleet.
+
+Keep the existing assessment protocol and sealed cohorts untouched. The host
+starts one evaluator, with priority for regular jobs between forecast batches.
+No trainer, generator or model selector mounts these reports.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import signal
+import time
+import traceback
+from collections import Counter
+from contextlib import closing, nullcontext
+from pathlib import Path
+
+from rsi.store.schemas import derive_seed
+
+from .assessment import Assessment, _stats, _validate
+from .common import config, digest, read, sha, write
+from .data import keys
+from .evaluation import breakdown, forecast_comparison
+from .inference import Fleet, wait_for_servers
+from .tasks import MedChemFamily, unique
+
+SUITE = "forecast-v1"
+TOPICS = {
+    "ordering": ("ranking", 0),
+    "subset": ("ranking", 1),
+    "classification": ("prediction", 1),
+    "estimation": ("prediction", 0),
+}
+BATCH = 32
+
+
+def frozen_tasks(private):
+    """Reconstruct the exact frozen prompts and reject any partial cohort."""
+    directory = private / SUITE
+    manifest = read(directory / "manifest.json")
+    path = directory / "cases.jsonl"
+    if (
+        directory.is_symlink()
+        or path.is_symlink()
+        or manifest["suite"] != SUITE
+        or manifest["parent"] != digest(read(private / "manifest.json"))
+        or not manifest["complete"]
+        or manifest["counts"] != dict.fromkeys(TOPICS, manifest["per_topic"])
+        or manifest["per_topic"] < 1
+        or sha(path) != manifest["cases_sha256"]
+    ):
+        raise ValueError("invalid forecast manifest")
+    seen, tasks = set(), []
+    for line in path.read_text().splitlines():
+        row = json.loads(line, object_pairs_hook=unique)
+        case = row["case"]
+        skill, variant = TOPICS[row["topic"]]
+        markers = keys(case)
+        if seen & markers:
+            raise ValueError("forecast source collision")
+        seen.update(markers)
+        seed = derive_seed(SUITE, manifest["seed"], case["group"])
+        task = MedChemFamily().make(
+            case, skill, seed, role=SUITE, difficulty=1, variant=variant
+        )
+        if row["seed"] != seed or row["task_id"] != task.task_id:
+            raise ValueError("changed forecast task")
+        tasks.append(task)
+    if Counter(t.verifier_spec["topic"] for t in tasks) != manifest["counts"]:
+        raise ValueError("forecast task count mismatch")
+    return manifest, tasks
+
+
+class ForecastAssessment(Assessment):
+    """Reuse durable assessment cells in a disjoint model/suite namespace."""
+
+    def _forecast(self):
+        if SUITE not in self.cohorts:
+            manifest, tasks = frozen_tasks(self.private)
+            seed = derive_seed(self.cfg["seed"], SUITE, 0)
+            suite = digest([self.identity, manifest, self.cfg["effort"], seed, BATCH])
+            claim = self.work / (SUITE + ".json")
+            if claim.exists():
+                if read(claim)["suite_id"] != suite:
+                    raise ValueError("forecast protocol already locked")
+            else:
+                write(claim, {"suite_id": suite})
+            self.cohorts[SUITE] = tasks, seed, suite
+        return self.cohorts[SUITE]
+
+    def _sample(self, job, directory, progress):
+        tasks, seed, suite = self._forecast()
+        key = job["key"]
+        model = self._identity(key, suite)
+        baseline = self._identity("M0", suite)
+        rows, base = [], []
+        for offset in range(0, len(tasks), BATCH):
+            batch = tasks[offset : offset + BATCH]
+            cache_id = digest([model, offset])
+            cached = self._rows(cache_id)
+            if {(r["t"], r["seed"]) for r in cached} != {
+                (t.task_id, seed) for t in batch
+            }:
+
+                def report(n, _, offset=offset):
+                    write(
+                        progress,
+                        dict(
+                            job,
+                            status="measuring",
+                            completed=offset + n,
+                            total=len(tasks),
+                            updated_at=time.time(),
+                        ),
+                    )
+
+                cached = self._measure(key, cache_id, batch, [seed], report)
+                # Check for gate, steer and single-use jobs before the next
+                # batch. Never cancel in-flight answers to switch adapters.
+                if offset + len(batch) < len(tasks):
+                    return
+            rows.extend(cached)
+            if key != "M0":
+                base.extend(self._rows(digest([baseline, offset])))
+
+        result = dict(
+            job,
+            suite_id=suite,
+            stats=_stats(rows),
+            topics=breakdown(rows, "topic"),
+            finished_at=time.time(),
+            descriptive_only=True,
+        )
+        if key != "M0":
+            result["vs_m0"] = forecast_comparison(
+                {"candidate": rows, "M0": base},
+                "candidate",
+                "M0",
+                self.cfg["min_clusters"],
+            )
+        write(directory / f"{job['generation']:09d}.json", result)
+        progress.unlink(missing_ok=True)
+
+    def poll(self):
+        if super().poll():
+            return True
+        if time.monotonic() < getattr(self, "_next_check", 0):
+            return False
+        self._next_check = time.monotonic() + 10
+        directory = self.reports.parent / SUITE
+        progress = directory / "status.json"
+        job = {"role": SUITE}
+        try:
+            if not (self.private / SUITE).is_dir():
+                if not progress.exists():
+                    write(progress, dict(job, status="unavailable"))
+                return False
+            # Backfill M0, then use the latest completed gate only. Older
+            # snapshots may already have been safely reclaimed.
+            if not (directory / "000000000.json").exists():
+                gate = self.reports / "gate-000000000.json"
+                if not gate.is_file():
+                    return False
+            else:
+                gate = max(
+                    self.reports.glob("gate-*.json"),
+                    key=lambda path: int(path.stem.split("-")[1]),
+                    default=None,
+                )
+                if gate is None:
+                    return False
+            original = _validate(self.requests / gate.name)
+            job.update(generation=original["generation"], key=original["key"])
+            target = directory / f"{job['generation']:09d}.json"
+            if target.exists():
+                return False
+            key = job["key"]
+            lock = self.fleet.root / key / ".export.lock"
+            with lock.open("rb") if key != "M0" else nullcontext() as lease:
+                if lease:
+                    # Coordinate with the existing oldest-first cleaner.
+                    fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                scored = read(gate)
+                if any(scored[k] != v for k, v in original.items()) or scored[
+                    "model_id"
+                ] != self._identity(key, scored["suite_id"]):
+                    raise ValueError("forecast model does not match gate")
+                self._sample(job, directory, progress)
+            self._next_check = 0
+        except Exception:  # noqa: BLE001 - never disrupt the main assessment queue
+            write(
+                self.work / "errors" / (SUITE + ".json"),
+                {"traceback": traceback.format_exc()},
+            )
+            self._next_check = time.monotonic() + 60
+            write(progress, dict(job, status="retry", updated_at=time.time()))
+        return True
+
+
+def serve():
+    cfg, state = config(), Path("/evalstate")
+    fleet = Fleet(cfg, "/ckpt", state / "cache", evaluation=True)
+
+    def stop(*_):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    with (state / "assessment.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        wait_for_servers(fleet)
+        with closing(
+            ForecastAssessment(
+                fleet,
+                cfg,
+                requests="/requests",
+                reports="/reports",
+                private="/private",
+                state=state,
+            )
+        ) as service:
+            while True:
+                if not service.poll():
+                    time.sleep(1)
+
+
+if __name__ == "__main__":
+    serve()

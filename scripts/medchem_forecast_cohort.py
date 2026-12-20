@@ -23,19 +23,12 @@ from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
 
 from rsi.medchem.common import config, digest, dumps, read, sha, write
 from rsi.medchem.data import ATTRIBUTION, PUBLIC, cases, keys, load
+from rsi.medchem.forecast import SUITE, TOPICS
 from rsi.medchem.tasks import MedChemFamily, component, unique
 from rsi.store.schemas import derive_seed
 
-SUITE = "forecast-v1"
-TOPICS = {
-    "ordering": ("ranking", 0),
-    "subset": ("ranking", 1),
-    "classification": ("prediction", 1),
-    "estimation": ("prediction", 0),
-}
 
-
-def normalized(case):
+def normalized(case, *, minimum=4):
     # Recompute molecular identities and scaffolds from structures, not cached
     # candidate fields. Ignore extra fields, including untrusted task definitions.
     group = case["group"]
@@ -50,7 +43,7 @@ def normalized(case):
         for x in case["compounds"]
     ]
     with rdBase.BlockLogs():
-        records = list(cases(rows))
+        records = list(cases(rows, minimum=minimum))
     if len(records) != 1 or len(records[0]["compounds"]) != len(rows):
         raise ValueError("invalid candidate assay")
     return {**records[0], "group": group}
@@ -114,7 +107,19 @@ def baselines(task, unit):
     return {"median": score(median(shown.values())), "nearest": score(shown[nearest])}
 
 
-def build(assets, candidates, *, seed=4261, per_topic=32):
+def occupied_keys(assets):
+    cfg = config()
+    return {
+        marker
+        for role in ("train", *cfg["sizes"])
+        for case in load(
+            assets / ("public" if role in PUBLIC else "private"), role, cfg
+        )
+        for marker in keys(case)
+    }
+
+
+def build(assets, candidates, *, seed=4261, per_topic=32, minimum=4):
     assets = Path(assets).resolve()
     protected = assets / "private"
     target = protected / SUITE
@@ -124,14 +129,10 @@ def build(assets, candidates, *, seed=4261, per_topic=32):
     manifest = read(public / "manifest.json")
     if read(protected / "manifest.json") != manifest:
         raise ValueError("split manifest mismatch")
-    cfg = config()
-    occupied = set()
-    for role in ("train", *cfg["sizes"]):
-        for existing in load(public if role in PUBLIC else protected, role, cfg):
-            occupied.update(keys(existing))
+    occupied = occupied_keys(assets)
     with Path(candidates).open() as f:
         rows = [
-            normalized(json.loads(line, object_pairs_hook=unique))
+            normalized(json.loads(line, object_pairs_hook=unique), minimum=minimum)
             for line in f
             if line.strip()
         ]
@@ -162,6 +163,7 @@ def build(assets, candidates, *, seed=4261, per_topic=32):
             "suite": SUITE,
             "seed": seed,
             "per_topic": per_topic,
+            "minimum_panel": minimum,
             "counts": dict(counts),
             "complete": all(n == per_topic for n in counts.values()),
         }

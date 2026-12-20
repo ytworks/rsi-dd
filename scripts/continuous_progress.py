@@ -32,6 +32,31 @@ def _score(root, g, key):
     return {"status": "pending"}
 
 
+def _forecasts(root, gates):
+    """Supplemental forecasts do not contribute to best model or gate lag."""
+    directory = root / "reports" / "forecast-v1"
+    if not directory.is_dir():
+        return {}
+    reports = []
+    status = _read(directory / "status.json")
+    for path in sorted(directory.glob("[0-9]*.json")):
+        report = _read(path)
+        g = report.get("generation")
+        if (
+            type(g) is not int
+            or not 0 <= g < len(gates)
+            or path.name != f"{g:09d}.json"
+            or report.get("role") != "forecast-v1"
+            or report.get("key") != gates[g]["training"].get("key")
+            or not report.get("suite_id")
+            or (g and (not reports or report["suite_id"] != reports[0]["suite_id"]))
+        ):
+            status = {"status": "mismatch"}
+            continue
+        reports.append(report)
+    return {"reports": reports, "progress": status}
+
+
 def _replicas(root):
     replicas = []
     for path in sorted((root / "incoming").glob("[0-4]")):
@@ -70,6 +95,7 @@ def _routing(root, current, replicas):
         inflight.get("key"),
         registry.get("queued"),
         *registry.get("specialists", {}).values(),
+        *(x["key"] for x in registry.get("review_bank", {}).values()),
         registry.get("teaching"),
         registry.get("curriculum"),
     }
@@ -121,7 +147,7 @@ def _routing(root, current, replicas):
     outstanding = (
         {
             kind: sum(1 for _ in (work / kind).glob("*.json"))
-            for kind in ("question", "rescue", "review")
+            for kind in ("question", "rescue", "review", "historical")
         }
         if work.is_dir()
         else None
@@ -185,6 +211,20 @@ def _generation_reasoning(state, current):
             first = first or step
             totals["updates"] += 1
             totals.update({k: metrics[k] for k in fields})
+            mix = metrics.get("mix")
+            if mix:
+                if not totals["mix_updates"]:
+                    totals["mix_start"] = step
+                totals["mix_updates"] += 1
+                totals["transfer"] += len(mix["transfer_topics"])
+                totals["trace_weight"] += metrics["trace_weight"]
+                for field in (
+                    "historical_reviews",
+                    "historical_blind",
+                    "blind_examples",
+                    "blind_references",
+                ):
+                    totals[field] += mix.get(field, 0)
         if first is None:
             return None
         return {
@@ -398,6 +438,7 @@ def snapshot(root, now=None):
         "rollout_counts": dict(totals),
         "queued": sum(r["queued"] for r in replicas),
         "gates": gates,
+        "forecast": _forecasts(root, gates),
         "eval_lag": completed - contiguous,
         "best": best,
         "finals": finals,
@@ -514,6 +555,55 @@ def _inference_stats(stats, *, show_truncated):
     return line
 
 
+def _forecast_lines(forecast, brief):
+    if not forecast:
+        return []
+    lines = ["追加の未知値予測（既存の576回答と別集計、各出典1回答）"]
+    reports = forecast["reports"]
+    for r in reports:
+        if brief and r["generation"] and r is not reports[-1]:
+            continue
+        stats = r["stats"]
+        n = stats["responses"]
+        delta = r.get("vs_m0")
+        comparison = ""
+        if delta and "delta" in delta:
+            comparison = (
+                f"  M0差 {_difference(delta)} 点"
+                f"（95%区間 {100 * delta['lower']:+.2f}〜{100 * delta['upper']:+.2f} 点）"
+            )
+        lines.append(
+            f"  {_name(r['generation'])}  {stats['clusters']} 出典  予測点 {_credit(stats['blind_credit'])}  "
+            f"完全正解 {round(n * stats['exact'])}/{n}{comparison}"
+        )
+        if not brief:
+            lines.append("    " + _inference_stats(stats, show_truncated=True))
+            lines.append(
+                "    "
+                + "  ".join(
+                    f"{label} {_credit(r['topics'][topic]['primary_credit'])}"
+                    for topic, label in (
+                        ("ordering", "順位"),
+                        ("subset", "集合選択"),
+                        ("classification", "二値分類"),
+                        ("estimation", "数値推定"),
+                    )
+                )
+            )
+    p = forecast["progress"]
+    if p:
+        label = {
+            "measuring": "採点中",
+            "retry": "再試行待ち",
+            "unavailable": "追加出典の準備待ち",
+            "mismatch": "重みまたは評価条件の不一致",
+        }.get(p.get("status"), "未確認")
+        name = _name(p["generation"]) if "generation" in p else ""
+        count = f" {p['completed']}/{p['total']} 回答" if "completed" in p else ""
+        lines.append(f"  {name} {label}{count}")
+    return lines
+
+
 def _latest_update(metrics):
     parts = []
     if metrics.get("loss_profile") is not None:
@@ -531,6 +621,10 @@ def _latest_update(metrics):
             parts.append(f"{name} {metrics[key]:,} トークン")
     if metrics.get("lr") is not None:
         parts.append(f"学習率 {metrics['lr']:g}")
+    if "trace_weight" in metrics:
+        parts.append(
+            f"思考への損失配分 {metrics['trace_weight']:.2%}  目的関数 {metrics['objective']}  LoRA {metrics['targets']}"
+        )
     return "  ".join(parts)
 
 
@@ -601,6 +695,25 @@ def _champion_lines(routing):
             for skill, label in SKILLS.items()
         ),
     ]
+    if registry.get("review_bank"):
+        names = {
+            **SKILLS,
+            "analogue": "構造照合",
+            "evidence": "証拠",
+            "tradeoff": "複数条件",
+            "physchem": "物性計算",
+        }
+        lines.append(
+            "  復習元（直近診断で低下）  "
+            + (
+                "  ".join(
+                    f"{names.get(f, f)} {model(row['key'])}"
+                    for f, row in registry["review_bank"].items()
+                    if row.get("gap", 0) > 0
+                )
+                or "該当なし"
+            )
+        )
     running = routing.get("inflight")
     if running:
         phase = {"probe": "候補診断", "full": "本比較", "retest": "再比較"}.get(
@@ -654,7 +767,9 @@ def _admission(replica):
 
     oldest = describe("oldest") if data["requests"] else "なし"
     mixed = ""
-    if role == "教師選抜" and "student_step" in data:
+    if replica["batch"].get("selecting") and role == "初回解答":
+        role = "教師選抜兼初回解答"
+    if "教師選抜" in role and "student_step" in data:
         mixed = "  初回解答も実行中 " + describe("student")
     return (
         f"    {role}  最終受付 {describe('last')}  実行中の最古 {oldest}"
@@ -807,6 +922,14 @@ def render(s, brief=False):
                 f"他の自己解答 {totals['other_thinking_examples']:,} 例）  思考部分の除外 {totals['discarded_turns']:,} 例  "
                 f"思考 {totals['thinking_tokens']:,} トークン  回答 {totals['answer_tokens']:,} トークン"
             )
+            if totals.get("mix_updates"):
+                lines.append(
+                    f"  新方式の実投入  通算{totals['mix_start']}から {totals['mix_updates']} 更新  "
+                    f"応用 {totals['transfer']}  独立予測の正解 {totals['blind_examples']}  "
+                    f"予測失敗後の実測値 {totals['blind_references']}  過去教師の復習 {totals['historical_reviews']}  "
+                    f"うち独立予測と重複 {totals['historical_blind']}  "
+                    f"平均思考損失配分 {totals['trace_weight'] / totals['mix_updates']:.2%}"
+                )
     if not brief:
         lines.append("学習教材の累計  " + _counts(s["totals"]))
         if s["within"]:
@@ -825,7 +948,7 @@ def render(s, brief=False):
     if outstanding:
         lines.append(
             f"処理中・待機中（検証済み教材とは別）  初回解答 {outstanding['question']} 件  "
-            f"再解答 {outstanding['rescue']} 件  推論確認 {outstanding['review']} 件"
+            f"再解答 {outstanding['rescue']} 件  推論確認 {outstanding['review']} 件  復習 {outstanding['historical']} 件"
         )
     if not brief:
         c = s["rollout_counts"]
@@ -840,6 +963,13 @@ def render(s, brief=False):
             ):
                 lines.append(
                     f"教師による別解 {c.get('teacher_attempted', 0)} 問  正解 {c.get('teacher_recovered', 0)}  未解決 {c.get('teacher_unresolved', 0)}  推論の講評 {c.get('reviewed', 0)} 件  講評失敗 {c.get('review_failed', 0)} 件"
+                )
+            if c.get("blind_requested") or c.get("historical_requested"):
+                lines.append(
+                    f"独立予測の教師  {c.get('blind_attempted', 0)} 問  正解 {c.get('blind_passed', 0)}  "
+                    f"うち生徒が外した問題 {c.get('blind_recovered', 0)}  別解依頼見送り {c.get('blind_skipped', 0)}  "
+                    f"過去教師の独立予測 {c.get('blind_historical', 0)}  "
+                    f"過去教師の他形式の正解 {c.get('historical_passed', 0)}/{c.get('historical_attempted', 0)}"
                 )
         for r in s["replicas"]:
             b = r["batch"]
@@ -928,6 +1058,7 @@ def render(s, brief=False):
         lines.append(
             f"最高平均点  {_name(s['best']['generation'])}  {_credit(s['best']['credit'])} 点  独立最終判定は別集計"
         )
+    lines.extend(_forecast_lines(s.get("forecast"), brief))
     for final in s["finals"]:
         lines.append(
             f"最終判定  {final['role']}  G{final['generation']}  {final['conclusion']}"
