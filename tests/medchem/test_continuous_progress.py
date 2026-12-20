@@ -3,9 +3,11 @@
 import json
 import runpy
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -400,3 +402,123 @@ def test_training_details_use_only_latest_committed_metrics(tmp_path):
     save(tmp_path, "state/current.json", **current, metrics={"lr": 0.0001})
     partial = cli(tmp_path)
     assert "学習率 0.0001" in partial and "思考学習" not in partial
+
+
+def _ledger(tmp_path):
+    save(
+        tmp_path, "state/current.json", completed=4, step=147, within=3, latest="key147"
+    )
+    ledger = tmp_path / "state/ledger.db"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute(
+            "CREATE TABLE steps(step INTEGER PRIMARY KEY, key TEXT, generation INTEGER, body TEXT)"
+        )
+        for step in range(144, 149):
+            metrics = {"step": step, "lr": 0.0001}
+            if step != 145:
+                metrics.update(
+                    loss_profile="test",
+                    thinking_examples=2,
+                    base_thinking_examples=int(step == 146),
+                    thinking_tokens=1000,
+                    answer_tokens=450,
+                    discarded_turns=int(step == 147),
+                    branch_examples=16,
+                )
+            key = f"key{step}"
+            record = {
+                "metrics": metrics,
+                "key": key,
+                "step": step,
+                "private": "DO-NOT-PRINT",
+            }
+            db.execute(
+                "INSERT INTO steps VALUES(?, ?, ?, ?)",
+                (step, key, 4 if step == 144 else 5, json.dumps(record)),
+            )
+        db.commit()
+    return ledger
+
+
+@pytest.mark.parametrize("at_boundary", [False, True])
+def test_generation_training_totals_are_bounded_by_announced_step(
+    tmp_path, at_boundary
+):
+    ledger = _ledger(tmp_path)
+    if at_boundary:
+        save(
+            tmp_path,
+            "state/current.json",
+            completed=5,
+            step=147,
+            within=0,
+            latest="key147",
+        )
+        save(tmp_path, "state/generations/000000004.json", step=144, key="key144")
+    before = ledger.read_bytes()
+    raw = cli(tmp_path, "--json")
+    assert "DO-NOT-PRINT" not in raw
+    result = json.loads(raw)["generation_reasoning"]
+    assert result == {
+        "generation": 5,
+        "first_step": 146,
+        "last_step": 147,
+        "updates": 2,
+        "thinking_examples": 4,
+        "base_thinking_examples": 1,
+        "other_thinking_examples": 3,
+        "branch_examples": 32,
+        "thinking_tokens": 2000,
+        "answer_tokens": 900,
+        "discarded_turns": 1,
+    }
+    for text in (cli(tmp_path), cli(tmp_path, "--brief")):
+        for part in (
+            "G5 の推論学習累計",
+            "通算 146 更新目",
+            "適用 2 更新",
+            "推論開始分布の学習 32 例",
+            "思考学習 4 例",
+            "初期 M0 1 例",
+            "他の自己解答 3 例",
+            "思考部分の除外 1 例",
+            "思考 2,000 トークン",
+            "回答 900 トークン",
+        ):
+            assert part in text
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "issue", ["missing", "locked", "wrong_key", "corrupt", "legacy", "gap"]
+)
+def test_unavailable_or_inconsistent_ledger_never_contributes_partial_totals(
+    tmp_path, issue
+):
+    if issue == "missing":
+        save(
+            tmp_path,
+            "state/current.json",
+            completed=4,
+            step=147,
+            within=3,
+            latest="key147",
+        )
+        assert "推論学習累計" not in cli(tmp_path)
+        assert not (tmp_path / "state/ledger.db").exists()
+        return
+    with closing(sqlite3.connect(_ledger(tmp_path))) as db:
+        if issue == "locked":
+            db.execute("BEGIN EXCLUSIVE")
+        else:
+            db.execute(
+                {
+                    "wrong_key": "UPDATE steps SET key='stale' WHERE step=147",
+                    "corrupt": "UPDATE steps SET body='bad' WHERE step=146",
+                    "legacy": """UPDATE steps SET body='{"metrics":{"loss":1}}'""",
+                    "gap": "DELETE FROM steps WHERE step=146",
+                }[issue]
+            )
+            db.commit()
+        text = cli(tmp_path, "--brief")
+        assert "累積 147 更新" in text and "推論学習累計" not in text

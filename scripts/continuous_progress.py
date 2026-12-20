@@ -3,8 +3,10 @@
 import argparse
 import json
 import shutil
+import sqlite3
 import time
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -48,6 +50,80 @@ def _replicas(root):
             }
         )
     return replicas
+
+
+def _generation_reasoning(state, current):
+    """Sum actual training targets through the last announced checkpoint only."""
+    ledger = state / "ledger.db"
+    fields = (
+        "thinking_examples",
+        "base_thinking_examples",
+        "thinking_tokens",
+        "answer_tokens",
+        "discarded_turns",
+        "branch_examples",
+    )
+    try:
+        end = current.get("step", 0)
+        if not end or not ledger.is_file():
+            return None
+        within = current.get("within", 0)
+        generation = current["completed"] + int(within > 0)
+        # At a boundary the next generation has no examples yet. Show the
+        # completed generation and use its predecessor for the indexed lower bound.
+        start = end - within if within else 0
+        if not within and generation > 1:
+            start = _read(state / "generations" / f"{generation - 1:09d}.json")["step"]
+        uri = ledger.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+            rows = db.execute(
+                "SELECT step, key, body FROM steps "
+                "WHERE generation = ? AND step > ? AND step <= ? ORDER BY step",
+                (generation, start, end),
+            ).fetchall()
+        if not rows or len(rows) != end - start or rows[-1][1] != current["latest"]:
+            return None
+        totals = Counter()
+        first = None
+        for step, key, body in rows:
+            record = json.loads(body)
+            metrics = record["metrics"]
+            if (
+                record.get("key", key) != key
+                or record.get("step", step) != step
+                or metrics.get("step", step) != step
+            ):
+                return None
+            if not metrics.get("loss_profile"):
+                continue
+            if any(type(metrics[k]) is not int or metrics[k] < 0 for k in fields):
+                return None
+            if metrics["base_thinking_examples"] > metrics["thinking_examples"]:
+                return None
+            first = first or step
+            totals["updates"] += 1
+            totals.update({k: metrics[k] for k in fields})
+        if first is None:
+            return None
+        return {
+            "generation": generation,
+            "first_step": first,
+            "last_step": end,
+            "other_thinking_examples": totals["thinking_examples"]
+            - totals["base_thinking_examples"],
+            **totals,
+        }
+    except (
+        sqlite3.Error,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+    ):
+        # The read-only report must remain usable while the writer is busy.
+        return None
 
 
 def _storage(root, retention, requested, now):
@@ -203,6 +279,7 @@ def snapshot(root, now=None):
         "totals": current.get("totals", {}),
         "train_gpu_seconds": current.get("gpu_seconds", 0),
         "metrics": current.get("metrics", {}),
+        "generation_reasoning": _generation_reasoning(state, current),
         "recipe": current.get("recipe", {}),
         "last_trial": current.get("last_trial", 0),
         "served": served,
@@ -483,6 +560,17 @@ def render(s, brief=False):
         update = _latest_update(s["metrics"])
         if update:
             lines.append(f"直近の確定更新  {update}")
+        totals = s.get("generation_reasoning")
+        if totals:
+            lines.append(
+                f"G{totals['generation']} の推論学習累計  世代内の適用開始は通算 {totals['first_step']} 更新目  "
+                f"適用 {totals['updates']} 更新  推論開始分布の学習 {totals['branch_examples']:,} 例"
+            )
+            lines.append(
+                f"  思考学習 {totals['thinking_examples']:,} 例（初期 M0 {totals['base_thinking_examples']:,} 例・"
+                f"他の自己解答 {totals['other_thinking_examples']:,} 例）  思考部分の除外 {totals['discarded_turns']:,} 例  "
+                f"思考 {totals['thinking_tokens']:,} トークン  回答 {totals['answer_tokens']:,} トークン"
+            )
     if not brief:
         lines.append("学習教材の累計  " + _counts(s["totals"]))
         if s["within"]:

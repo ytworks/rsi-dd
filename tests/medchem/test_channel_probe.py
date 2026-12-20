@@ -155,3 +155,25 @@ def test_only_own_adapter_is_unloaded_even_on_failure(
         with pytest.raises(ValueError), probe.adapter(client, generation):
             pytest.fail("unverified adapter entered the replica")
         assert changes == [name, name]
+
+
+def test_decision_probability_only_when_reported_on_model_prefix():
+    row = {
+        "token_ids": [200001, 200004],
+        "logprobs": {
+            "content": [
+                {},
+                {
+                    "top_logprobs": [
+                        {"token": "<|content_thinking|>", "logprob": -0.69314718}
+                    ]
+                },
+            ]
+        },
+    }
+    assert probe.decision_probability(row) == pytest.approx(0.5)
+    row["token_ids"][0] = 9
+    assert probe.decision_probability(row) is None
+    row["token_ids"][0] = 200001
+    row["logprobs"]["content"][1]["top_logprobs"].clear()
+    assert probe.decision_probability(row) is None
