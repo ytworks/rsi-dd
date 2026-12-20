@@ -1,0 +1,14 @@
+# Independent of the finite diagnostic profile and dataset identity.
+generations: null
+batch_size: 16
+initial_examples: 128
+max_examples: 2048
+queue_per_replica: 64
+meta:
+  interval: 3
+  min_gpu_hours: 2
+  fraction: 0.10
+  max_gpu_hours_per_seed: 2
+  train_seeds: [417, 733]
+  eval_seeds: [53, 97]
+  steps: 2

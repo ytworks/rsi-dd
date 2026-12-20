@@ -167,8 +167,14 @@ class Fleet:
         self.active, self._active_key = name, key
         return name
 
-    def ask(self, key, queries, check, *, fresh=False):
-        """Order preserving. Save each successful request before dispatching more."""
+    def ask(self, key, queries, check, *, fresh=False, on_reply=None, follow_up=None):
+        """Publish completed replies immediately, retaining input order on return.
+
+        A rollout may replace a completed query with its revision in the same
+        concurrency slot. Evaluation only admits the original single turns.
+        """
+        if follow_up is not None and self.evaluation:
+            raise ValueError("evaluation cannot request follow-up turns")
         if not queries:
             return []
         deadline = check()
@@ -256,7 +262,20 @@ class Fleet:
                         write(path, obj)
                     return obj
 
-                return await _ordered(queries, limit, one, deadline)
+                async def chain(item):
+                    index, query = item
+                    while True:
+                        reply = await one(query)
+                        if on_reply is not None:
+                            on_reply(index, query, reply)
+                        if follow_up is None:
+                            return reply
+                        query = follow_up(index, query, reply)
+                        if query is None:
+                            return reply
+                        _remaining(deadline)
+
+                return await _ordered(list(enumerate(queries)), limit, chain, deadline)
 
         try:
             results = asyncio.run(run())

@@ -96,6 +96,41 @@ def proposal_task(task, text):
     )
 
 
+def planner_prompt(draft, slot, score, difficulty):
+    return proposal_task(
+        draft,
+        "Design a new retrospective "
+        + draft.verifier_spec["family"]
+        + " question for these drawings. "
+        "Choose the more informative target by zero-based image index, difficulty 0/1/2 and "
+        f"variant 0 or 1 ({_CHOICES[slot.family]}). "
+        'Return only JSON with integer values for "target", "difficulty" and "variant". '
+        f"Suggested practice: {slot.topic}. Current score {score:.2f}, requested difficulty {difficulty}.",
+    )
+
+
+def decode_plan(draft, reply):
+    if reply.get("truncated"):
+        raise ValueError
+    plan = json.loads(reply["answer"])
+    if not isinstance(plan, dict) or set(plan) != {
+        "target",
+        "difficulty",
+        "variant",
+    }:
+        raise ValueError
+    idx, level, var = (plan[k] for k in ("target", "difficulty", "variant"))
+    if (
+        any(type(i) is not int for i in (idx, level, var))
+        or not 0 <= idx < len(draft.image_refs)
+        or level not in (0, 1, 2)
+        or var not in (0, 1)
+    ):
+        raise ValueError
+    target = draft.verifier_spec["draw"][idx]
+    return plan, target, level, var
+
+
 def generation_tokens(collection):
     """Logical token cost including cache hits on shared trial inputs."""
     return (
@@ -173,16 +208,7 @@ class MedChemCurriculum:
                 difficulty=strategy.difficulty,
                 extended=extended,
             )
-            task = proposal_task(
-                draft,
-                "Design a new retrospective "
-                + draft.verifier_spec["family"]
-                + " question for these drawings. "
-                "Choose the more informative target by zero-based image index, difficulty 0/1/2 and "
-                f"variant 0 or 1 ({_CHOICES[slot.family]}). "
-                'Return only JSON with integer values for "target", "difficulty" and "variant". '
-                f"Suggested practice: {slot.topic}. Current score {weak[skill]:.2f}, requested difficulty {strategy.difficulty}.",
-            )
+            task = planner_prompt(draft, slot, weak[skill], strategy.difficulty)
             queries.append((task, sub, ""))
             planned.append((i, case, slot, sub, draft))
         proposals = self.fleet.ask(key, queries, check)
@@ -198,24 +224,7 @@ class MedChemCurriculum:
             planned, proposals, queries, strict=True
         ):
             try:
-                if reply.get("truncated"):
-                    raise ValueError
-                plan = json.loads(reply["answer"])
-                if not isinstance(plan, dict) or set(plan) != {
-                    "target",
-                    "difficulty",
-                    "variant",
-                }:
-                    raise ValueError
-                idx, level, var = (plan[k] for k in ("target", "difficulty", "variant"))
-                if (
-                    any(type(i) is not int for i in (idx, level, var))
-                    or not 0 <= idx < len(draft.image_refs)
-                    or level not in (0, 1, 2)
-                    or var not in (0, 1)
-                ):
-                    raise ValueError
-                target = draft.verifier_spec["draw"][idx]
+                plan, target, level, var = decode_plan(draft, reply)
             except (KeyError, ValueError, TypeError, RecursionError):
                 target, level, var = None, 1 + slot.form // 2, slot.form % 2
             tasks[i] = self.family.make(

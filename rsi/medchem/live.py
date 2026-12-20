@@ -1,0 +1,640 @@
+"""Local service entry points. Only the training service owns the step ledger."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import time
+import traceback
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from threading import Event, Thread
+
+import yaml
+
+from rsi.continuous.controller import RunController, steps_for
+from rsi.continuous.ledger import Ledger
+from rsi.store.schemas import Task
+
+from .common import (
+    MODEL_REV,
+    ROOT,
+    SKILLS,
+    TRAIN_REV,
+    config,
+    digest,
+    dumps,
+    read,
+    version,
+    write,
+)
+from .curriculum import Strategy
+from .data import load
+from .inference import Fleet, wait_for_servers
+from .session import InvalidExample, TrainerSession, export_adapter, verify_checkpoint
+from .train import Example
+
+STATE = Path("/state")
+CKPT = Path("/ckpt")
+INPUT = Path("/public")
+QUEUE = Path("/incoming")
+SERVE = Path("/serve")
+META = Path("/meta")
+STEER = Path("/steer")
+REQUESTS = Path("/requests/continuous")
+
+
+def settings():
+    cfg = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())
+    if cfg["batch_size"] != 16 or not 0 < cfg["meta"]["fraction"] <= 0.1:
+        raise ValueError("invalid training profile")
+    return cfg
+
+
+@dataclass(frozen=True)
+class Recipe(Strategy):
+    self_slots: int = 4
+    repair_slots: int = 2
+
+    @classmethod
+    def choices(cls):
+        return {**super().choices(), "self_slots": [0, 2, 4], "repair_slots": [0, 1, 2]}
+
+
+def optional(path, default=None):
+    try:
+        return read(path)
+    except FileNotFoundError:
+        return default
+
+
+def latest_weak():
+    # No gate or final mount on this service.
+    weak = dict.fromkeys(SKILLS, 0.5)
+    try:
+        last = max(STEER.glob("steer-*.json"), default=None)
+        if last:
+            stats = read(last)["stats"]
+            weak.update(stats["components"])
+            weak["families"] = {
+                k: v["primary_credit"]
+                for k, v in stats["families"].items()
+                if v["primary_credit"] is not None
+            }
+            weak["support"] = {k: v["sources"] for k, v in stats["families"].items()}
+    except (KeyError, OSError, ValueError, TypeError):
+        traceback.print_exc()
+    return weak
+
+
+def recipe_for(state):
+    current = Recipe.parse(dumps(state["recipe"]))
+    seen = state["last_trial"]
+    if state["within"] == 0 and not state.get("fixed"):
+        try:
+            decision = optional(META / "decision.json")
+            if decision and seen < decision["generation"] <= state["completed"]:
+                seen = decision["generation"]
+                if (
+                    decision["parent_recipe"] == digest(asdict(current))
+                    and decision["status"] == "adopted"
+                ):
+                    candidate = Recipe.parse(dumps(decision["winner"]))
+                    diff = {
+                        k
+                        for k, v in asdict(candidate).items()
+                        if getattr(current, k) != v
+                    }
+                    if len(diff) == 1 and diff <= set(ONLINE_FIELDS):
+                        current = candidate
+        except (KeyError, TypeError, ValueError, OSError):
+            traceback.print_exc()
+    return current, seen
+
+
+# These parameters actually affect streaming SFT. OPSD stays a separate trial.
+ONLINE_FIELDS = ("lr", "schedule", "self_slots", "repair_slots", "focus", "select")
+
+
+def dump_example(ex):
+    return {
+        "task": ex.task.model_dump(mode="json"),
+        "answer": ex.answer,
+        "reasoning": ex.reasoning,
+        "sampled_ids": ex.sampled_ids,
+        "feedback": ex.feedback,
+        "privileged": ex.privileged,
+    }
+
+
+def load_example(raw):
+    return Example(**{**raw, "task": Task.model_validate(raw["task"])})
+
+
+def identity(cfg):
+    data = read(INPUT / "manifest.json")
+    return digest(
+        [
+            "continuous-v1",
+            MODEL_REV,
+            TRAIN_REV,
+            data,
+            cfg["seed"],
+            cfg["rank"],
+            cfg["max_seq_len"],
+            settings(),
+        ]
+    )
+
+
+def status(stage, **data):
+    obj = dict(stage=stage, time=time.time(), **data)
+    write(STATE / "status.json", obj)
+    print(dumps(obj), flush=True)
+
+
+def pulse(done):
+    while not done.is_set():
+        write(STATE / "heartbeat.json", {"time": time.time()})
+        done.wait(15)
+
+
+def ingest(ledger):
+    # The queue holds only train cases. Use order of arrival across GPUs.
+    files = []
+    for p in QUEUE.glob("*/ready/*.json"):
+        try:
+            files.append((p.stat().st_mtime_ns, p))
+        except FileNotFoundError:
+            pass
+    for _, p in sorted(files):
+        if ledger.used(p.stem):
+            p.unlink(missing_ok=True)
+            continue
+        try:
+            item = read(p)
+            if item["id"] != p.stem:
+                raise ValueError("queue identity mismatch")
+            yield item
+        except (KeyError, ValueError, OSError, TypeError):
+            traceback.print_exc()
+            p.rename(p.with_suffix(".invalid"))
+
+
+def observations():
+    result = []
+    for p in QUEUE.glob("*/last.json"):
+        row = optional(p)
+        if row and "by_topic" in row:
+            result.append(row)
+    return sorted(result, key=lambda row: row["time"])
+
+
+class MedChemProvider:
+    def __init__(self, ledger, session, stream, code):
+        self.ledger, self.session, self.stream, self.code = (
+            ledger,
+            session,
+            stream,
+            code,
+        )
+
+    def reserve(self, state, excluded):
+        recipe, trial = recipe_for(state)
+        gen, step = state["completed"] + 1, state["step"] + 1
+        weak = latest_weak()
+        history = state["history"]
+        for obs in observations():
+            if not any(h.get("block") == obs["block"] for h in history):
+                history = [
+                    *history,
+                    {
+                        "block": obs["block"],
+                        "weak": weak,
+                        "collection": {
+                            "by_topic": obs["by_topic"],
+                            "trained_topics": {},
+                        },
+                    },
+                ][-12:]
+        ready = list(ingest(self.ledger)) if state["step"] else []
+        examples, cursor, used = self.stream.reserve_batch(
+            gen,
+            state["within"],
+            state["cursor"],
+            ready,
+            recipe,
+            weak=weak,
+            history=history,
+            exclude=excluded,
+        )
+        if len(examples) != 16:
+            raise ValueError("incomplete train batch")
+        info = cursor["last"]
+        for rid in info.get("retired_ids", []):
+            if isinstance(rid, str) and rid.isalnum():
+                for p in QUEUE.glob("*/ready/" + rid + ".json"):
+                    p.unlink(missing_ok=True)
+        for rid in info.get("rejected_ids", []):
+            if isinstance(rid, str) and rid.isalnum():
+                for p in QUEUE.glob("*/ready/" + rid + ".json"):
+                    p.rename(p.with_suffix(".invalid"))
+        # Attach exposures to the last observation without counting a reference
+        # label as a successful unaided attempt.
+        if not history or not state["within"]:
+            history = [
+                *history,
+                {"weak": weak, "collection": {"by_topic": {}, "trained_topics": {}}},
+            ][-12:]
+        topics = history[-1]["collection"]["trained_topics"]
+        for topic, count in info["trained_topics"].items():
+            topics[topic] = topics.get(topic, 0) + count
+        ids = [x.key() for x in examples]
+        b = {
+            "parent": state["latest"],
+            "step": step,
+            "generation": gen,
+            "recipe": asdict(recipe),
+            "last_trial": trial,
+            "used": used,
+            "ordered_ids": ids,
+            "code": self.code,
+            "identity": state["identity"],
+            "cursor": cursor,
+            "history": history,
+            "counts": info["origins"],
+        }
+        b["key"] = digest(b)
+        b["examples"] = [dump_example(x) for x in examples]
+        return json.loads(dumps(b))
+
+    def recover(self, b):
+        if not (CKPT / b["key"]).exists():
+            return None
+        record = verify_checkpoint(CKPT, b["key"], self.session.cfg)
+        if (
+            record["parent"] != b["parent"]
+            or record["ordered_ids"] != b["ordered_ids"]
+            or record["metadata"]["batch"] != b["key"]
+        ):
+            raise ValueError("published batch mismatch")
+        self.session.start(b["key"])
+        return record["metrics"]
+
+    def update(self, b):
+        if self.session.key != b["parent"]:
+            self.session.start(b["parent"])
+        examples = [load_example(raw) for raw in b["examples"]]
+        if [ex.key() for ex in examples] != b["ordered_ids"] or digest(
+            {k: v for k, v in b.items() if k not in ("key", "examples")}
+        ) != b["key"]:
+            raise ValueError("reservation checksum mismatch")
+        return self.session.train_step(
+            examples,
+            b["recipe"]["lr"],
+            key=b["key"],
+            parent=b["parent"],
+            metadata={
+                "batch": b["key"],
+                "generation": b["generation"],
+                "recipe": b["recipe"],
+                "identity": b["identity"],
+            },
+        )
+
+
+def publish_step(row):
+    key = row["key"]
+    out = {
+        k: row[k]
+        for k in (
+            "generation",
+            "step",
+            "key",
+            "parent",
+            "recipe",
+            "ended",
+            "updated",
+            "gpu_seconds",
+            "counts",
+            "metrics",
+        )
+    }
+    write(STATE / "jobs" / f"{row['step']:012}.json", out)
+    if row["ended"]:
+        write(STATE / "generations" / f"{row['generation']:09}.json", out)
+    # Job file is the durable notification, never the authority for resuming.
+    write(STATE / "published.json", {"step": row["step"], "key": key})
+
+
+def restore(provider, state):
+    """Recreate a damaged tip only from an identical, logged update."""
+    key = state["latest"]
+    session = provider.session
+    if key == "M0":
+        return session.start(key)
+    try:
+        verify_checkpoint(CKPT, key, session.cfg)
+    except (ValueError, KeyError, OSError):
+        batch = provider.ledger.last_batch()
+        expected = state["metrics"].get("peft")
+        if (
+            not batch
+            or batch["key"] != key
+            or not expected
+            or provider.code != batch["code"]
+        ):
+            raise
+        parent = batch["parent"]
+        if parent != "M0":
+            verify_checkpoint(CKPT, parent, session.cfg)
+        session.start(parent)
+        broken = CKPT / key
+        if broken.exists():
+            broken.rename(CKPT / f".damaged-{key}-{time.time_ns()}")
+        result = provider.update(batch)
+        if result["peft"] != expected:
+            broken.rename(CKPT / f".mismatch-{key}-{time.time_ns()}")
+            raise ValueError("replayed update differs from the recorded weights")
+        with provider.ledger.db:
+            provider.ledger.event("repaired", {"step": batch["step"], "key": key})
+        publish_step(next(provider.ledger.since(batch["step"] - 1)))
+        return session
+    return session.start(key)
+
+
+def retire_optimizer(ledger, step):
+    # Only disposable intermediate optimizer states. Keep all weights, all
+    # generation boundaries and the last two complete recoverable updates.
+    row = ledger.db.execute(
+        "SELECT key FROM steps WHERE step=? AND ended=0", (step - 2,)
+    ).fetchone()
+    if row:
+        key = row[0]
+        if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+            folder = CKPT / key
+            if not folder.is_symlink():
+                (folder / "optimizer.pt").unlink(missing_ok=True)
+
+
+def mainline():
+    from .prepare import stage_cache
+    from .stream import TrainStream
+
+    lock = (STATE / "trainer.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    done = Event()
+    Thread(target=pulse, args=(done,), daemon=True).start()
+    cfg = config()
+    opts = settings()
+    spec = read(STATE / "command.json")
+    write(STATE / "policy.json", opts)
+    ledger = Ledger(STATE / "ledger.db", identity(cfg), asdict(Recipe(lr=cfg["lr"])))
+    s = ledger.begin(spec["epoch"], spec["count"], resume=spec["resume"])
+    code = version()
+    if spec.get("fixed"):
+        s["fixed"] = True
+        with ledger.db:
+            ledger._set(s)
+    for row in ledger.since(optional(STATE / "published.json", {}).get("step", 0)):
+        publish_step(row)
+
+    def stopped():
+        return (STATE / "stop").exists()
+
+    def announce(s):
+        write(
+            STATE / "current.json",
+            dict(
+                s,
+                history=s["history"][-6:],
+                cursor=None,
+                limit=steps_for(s["completed"] + 1, opts),
+                code=code,
+            ),
+        )
+
+    announce(s)
+    if stopped() or s["completed"] == s["target"]:
+        status("stopped", step=s["step"])
+        return
+    status("loading", step=s["step"], generation=s["completed"] + 1)
+    stage_cache(Path("/hf"), Path("/tmp/worker-hf"))
+    stream = TrainStream(cfg, load(INPUT, "train", cfg))
+    session = TrainerSession(CKPT, cfg, cfg["seed"])
+    provider = MedChemProvider(ledger, session, stream, code)
+    controller = RunController(ledger, provider, opts)
+    excluded = set()
+    # Prepare labels and load the model concurrently, without any vLLM call.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(1) as executor:
+        future = None
+        if not s["step"] and not ledger.pending() and not stopped():
+            future = executor.submit(provider.reserve, s, excluded)
+        restore(provider, s)
+        if future and not stopped():
+            ledger.reserve(future.result())
+    while not stopped() and s["completed"] != s["target"]:
+        status(
+            "training",
+            generation=s["completed"] + 1,
+            step=s["step"] + 1,
+            within=s["within"] + 1,
+            limit=steps_for(s["completed"] + 1, opts),
+            parent=s["latest"],
+        )
+        try:
+            row = controller.tick(stopped, excluded)
+        except InvalidExample as exc:
+            b = ledger.pending()
+            if b is None or (CKPT / b["key"]).exists():
+                raise
+            bad = b["ordered_ids"][exc.index]
+            if bad in excluded:
+                raise
+            excluded.add(bad)
+            ledger.abandon({"error": str(exc), "example": bad})
+            status("replacing", reason=str(exc), item=bad)
+            continue
+        if not row:
+            break
+        excluded.clear()
+        s = ledger.state()
+        publish_step(row)
+        announce(s)
+        try:
+            retire_optimizer(ledger, s["step"])
+        except OSError:
+            traceback.print_exc()
+        status(
+            "committed",
+            generation=row["generation"],
+            step=s["step"],
+            end=row["ended"],
+            metrics=row["metrics"],
+        )
+    done.set()
+    status("stopped", step=s["step"], completed=s["completed"], manual=stopped())
+
+
+def post_request(role, gen, key, **extra):
+    write(
+        REQUESTS / f"{role}-{gen:09}.json",
+        dict(role=role, generation=gen, key=key, **extra),
+    )
+
+
+def dispatch():
+    cfg = config()
+    post_request("steer", 0, "M0")
+    post_request("gate", 0, "M0")
+    # Failed exports cannot keep newer jobs from being served.
+    retry = {}
+    while True:
+        for p in sorted((STATE / "jobs").glob("*.json")):
+            item = read(p)
+            key = item["key"]
+            if time.time() < retry.get(key, 0):
+                continue
+            try:
+                export_adapter(CKPT, key, cfg)
+                g = item["generation"]
+                if item["ended"]:
+                    post_request("steer", g, key)
+                    post_request("gate", g, key)
+                if item["step"] >= optional(SERVE / "latest.json", {"step": 0})["step"]:
+                    write(SERVE / "latest.json", item)
+                p.unlink()
+                retry.pop(key, None)
+            except Exception as exc:  # noqa: BLE001 - isolate failures at the job boundary
+                traceback.print_exc()
+                retry[key] = time.time() + 15
+                write(
+                    SERVE / "error.json",
+                    {"key": key, "reason": str(exc), "time": time.time()},
+                )
+        time.sleep(1)
+
+
+def generate(replica):
+    from .stream import rollout
+
+    cfg = config()
+    records = load(INPUT, "train", cfg)
+    directory = QUEUE / str(replica)
+    ready = directory / "ready"
+    ready.mkdir(exist_ok=True, parents=True)
+    fleet = Fleet(cfg, CKPT, Path("/tmp/rollout"))
+    fleet.urls = [f"http://vllm{replica}:8000/v1"]
+    fleet.limit = cfg["concurrency"]
+    wait_for_servers(fleet)
+    tracking = optional(
+        directory / "counter.json",
+        {"sequence": 0, "gpu_seconds": 0, "tokens": 0, "calls": 0},
+    )
+    nmax = settings()["queue_per_replica"]
+    while True:
+        if len(list(ready.glob("*.json"))) >= nmax:
+            time.sleep(3)
+            continue
+        state = optional(STATE / "current.json", {})
+        model = optional(SERVE / "latest.json", {})
+        key = model.get("key", "M0")
+        g = state.get("completed", 0) + 1
+        seq = 5 * tracking["sequence"] + replica
+        start = time.monotonic()
+
+        def progress(stats, seq=seq, key=key, g=g):
+            write(
+                directory / "progress.json",
+                dict(stats, block=seq, key=key, generation=g, time=time.time()),
+            )
+
+        def publish(item):
+            write(ready / (item["id"] + ".json"), item)
+
+        progress({"tasks": 16, "completed": 0})
+        try:
+            result = rollout(
+                cfg,
+                records,
+                fleet,
+                key,
+                g,
+                seq,
+                Recipe(**state.get("recipe", {})),
+                publish,
+                lambda: None,
+                weak=latest_weak(),
+                history=state.get("history", []),
+                on_progress=progress,
+            )
+            write(
+                directory / "last.json",
+                dict(result, block=seq, key=key, generation=g, time=time.time()),
+            )
+            tracking["sequence"] += 1
+            for k in ("tokens", "calls"):
+                tracking[k] += result.get(k, 0) + result.get("planning", {}).get(k, 0)
+            counts = tracking.setdefault("counts", {})
+            for k in (
+                "tasks",
+                "first_correct",
+                "retries",
+                "revisions",
+                "verified_count",
+                "published",
+                "recovered",
+                "unresolved",
+                "first_truncated",
+                "corrected",
+            ):
+                counts[k] = counts.get(k, 0) + result.get(k, 0)
+            tracking.pop("failure", None)
+        except Exception as exc:  # noqa: BLE001 - isolate failures at the job boundary
+            traceback.print_exc()
+            tracking["failure"] = str(exc)[:300]
+            tracking["sequence"] += 1
+            time.sleep(5)
+        tracking["gpu_seconds"] += time.monotonic() - start
+        write(directory / "counter.json", tracking)
+
+
+def entry():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "role", choices=["train", "generate", "dispatch", "shadow", "fork"]
+    )
+    parser.add_argument("--replica", type=int, choices=range(5))
+    parser.add_argument("--gen", type=int)
+    a = parser.parse_args()
+    if a.role == "train":
+        try:
+            mainline()
+        except Exception as exc:
+            status("recovering", error=type(exc).__name__, message=str(exc)[:500])
+            raise
+    elif a.role == "generate":
+        generate(a.replica)
+    elif a.role == "dispatch":
+        dispatch()
+    elif a.role == "shadow":
+        from .shadow import compare
+
+        compare()
+    elif a.role == "fork":
+        cfg = config()
+        ident = identity(cfg)
+        initial = asdict(Recipe(lr=cfg["lr"]))
+        source = Ledger(Path("/source/ledger.db"), ident, initial)
+        target = Ledger(STATE / "ledger.db", ident, initial)
+        target.branch(source, a.gen)
+        for row in target.since(0):
+            if row["ended"]:
+                publish_step(row)
+
+
+if __name__ == "__main__":
+    entry()

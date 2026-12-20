@@ -236,7 +236,7 @@ def test_fleet_uses_local_images_raw_sample_tokens_and_hard_cutoff(
 
 
 @pytest.mark.skipif(not shutil.which("sha256sum"), reason="Linux launcher")
-def test_launcher_runs_once_offline_and_propagates_failure(tmp_path):
+def test_finite_launcher_runs_once_offline_and_propagates_failure(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "commands"
@@ -300,7 +300,7 @@ esac
             text=True,
         )
 
-    result = launch("main")
+    result = launch("legacy-main")
     assert result.returncode == 0, result.stderr
     first = log.read_text()
     assert "build prepare worker" in first and "pull vllm0" in first
@@ -310,7 +310,7 @@ esac
     assert "--require-final" in first and "down --timeout" in first
     log.write_text("")
     env["UP_CODE"] = "12"
-    assert launch("main").returncode == 12
+    assert launch("legacy-main").returncode == 12
     second = log.read_text()
     assert "down --timeout" in second
     assert (
@@ -324,14 +324,14 @@ esac
     (data / "vllm-present").write_text("")
     env.update(PULL="missing", UP_CODE="0")
     log.write_text("")
-    assert launch("main").returncode != 0
+    assert launch("legacy-main").returncode != 0
     failed = log.read_text()
     assert "pull vllm0" in failed and "admin preflight" not in failed
     assert " build " not in failed and " up " not in failed
 
     log.write_text("")
     env["PULL"] = "ok"
-    assert launch("main").returncode == 0
+    assert launch("legacy-main").returncode == 0
     restored = log.read_text()
     assert restored.index("pull vllm0") < restored.index("admin preflight")
     assert " build " not in restored and "-T prepare" not in restored
@@ -350,6 +350,6 @@ esac
 
     log.write_text("")
     env["IMAGE"] = "vllm/vllm-openai:latest"
-    assert launch("main").returncode != 0
+    assert launch("legacy-main").returncode != 0
     invalid = log.read_text()
     assert " pull " not in invalid and "admin preflight" not in invalid

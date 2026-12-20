@@ -1,0 +1,211 @@
+"""Single training writer. No service outside the trainer can change its parent."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from pathlib import Path
+
+from .controller import end_generation
+
+
+def encode(value):
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+class Ledger:
+    def __init__(self, path: Path, identity: str, initial: dict):
+        self.db = db = sqlite3.connect(path, timeout=20)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS run(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS steps(step INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE,
+                parent TEXT NOT NULL, generation INTEGER, ended INTEGER, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS consumed(id TEXT PRIMARY KEY, step INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS replay(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events(t REAL, kind TEXT, body TEXT);
+            CREATE INDEX IF NOT EXISTS boundaries ON steps(ended,step);
+        """)
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO run VALUES(1,?)",
+                (
+                    encode(
+                        {
+                            "identity": identity,
+                            "latest": "M0",
+                            "step": 0,
+                            "completed": 0,
+                            "within": 0,
+                            "target": None,
+                            "epoch": None,
+                            "recipe": initial,
+                            "cursor": {},
+                            "gpu_seconds": 0.0,
+                            "created": time.time(),
+                            "counts": {},
+                            "totals": {},
+                            "history": [],
+                            "last_trial": 0,
+                        }
+                    ),
+                ),
+            )
+        if self.state()["identity"] != identity:
+            raise ValueError(
+                "base, data or training schema mismatch, choose a separate run"
+            )
+
+    def state(self):
+        return json.loads(self.db.execute("SELECT body FROM run").fetchone()[0])
+
+    def _set(self, s):
+        self.db.execute("UPDATE run SET body=?", (encode(s),))
+
+    def event(self, kind, data):
+        self.db.execute(
+            "INSERT INTO events VALUES(?,?,?)", (time.time(), kind, encode(data))
+        )
+
+    def begin(self, epoch, count, *, resume=False):
+        s = self.state()
+        if s["epoch"] != epoch:
+            if not resume:
+                s["target"] = end_generation(s["completed"], count)
+            elif not s["epoch"]:
+                raise ValueError("no prior run")
+            s["epoch"] = epoch
+            with self.db:
+                self._set(s)
+                self.event(
+                    "resume" if resume else "start",
+                    {"epoch": epoch, "target": s["target"]},
+                )
+        return s
+
+    def pending(self):
+        record = self.db.execute("SELECT body FROM pending").fetchone()
+        return json.loads(record[0]) if record else None
+
+    def reserve(self, b):
+        s = self.state()
+        if (
+            b["parent"] != s["latest"]
+            or b["step"] != s["step"] + 1
+            or b["generation"] != s["completed"] + 1
+        ):
+            raise ValueError("stale batch")
+        with self.db:
+            self.db.execute("INSERT INTO pending VALUES(1,?)", (encode(b),))
+
+    def abandon(self, reason):
+        with self.db:
+            b = self.pending()
+            self.event("quarantine", {"key": b["key"], "reason": reason})
+            self.db.execute("DELETE FROM pending")
+
+    def used(self, item):
+        return bool(
+            self.db.execute("SELECT 1 FROM consumed WHERE id=?", (item,)).fetchone()
+        )
+
+    def commit(self, b, result, limit):
+        if (
+            not math.isfinite(result["loss"])
+            or result["step"] != b["step"]
+            or b["key"] == b["parent"]
+        ):
+            raise ValueError("invalid training result")
+        with self.db:
+            s = self.state()
+            if (
+                self.pending() != b
+                or b["parent"] != s["latest"]
+                or s["step"] + 1 != b["step"]
+            ):
+                raise ValueError("mismatched checkpoint commit")
+            g = b["generation"]
+            ended = s["within"] + 1 == limit
+            s.update(
+                step=b["step"],
+                latest=b["key"],
+                cursor=b["cursor"],
+                recipe=b["recipe"],
+                last_trial=b.get("last_trial", s["last_trial"]),
+                within=0 if ended else s["within"] + 1,
+                completed=g if ended else g - 1,
+                gpu_seconds=s["gpu_seconds"] + float(result.get("train_s", 0)),
+                metrics=result,
+                updated=time.time(),
+            )
+            for k, n in b.get("counts", {}).items():
+                for group in ("totals", "counts"):
+                    s[group][k] = s[group].get(k, 0) + n
+            s["history"] = b.get("history", s["history"])
+            row = {
+                k: v for k, v in b.items() if k not in ("examples", "cursor", "history")
+            }
+            row.update(
+                metrics=result,
+                ended=ended,
+                updated=s["updated"],
+                counts=s["counts"],
+                gpu_seconds=s["gpu_seconds"],
+            )
+            if ended:
+                row["state"] = dict(s, counts={})
+                s["counts"] = {}
+            self.db.execute(
+                "INSERT INTO steps VALUES(?,?,?,?,?,?)",
+                (b["step"], b["key"], b["parent"], g, int(ended), encode(row)),
+            )
+            self.db.executemany(
+                "INSERT INTO consumed VALUES(?,?)",
+                ((item, b["step"]) for item in b["used"]),
+            )
+            self._set(s)
+            # For repairing a torn latest snapshot, keep one exact replay batch.
+            self.db.execute("INSERT OR REPLACE INTO replay VALUES(1,?)", (encode(b),))
+            self.db.execute("DELETE FROM pending")
+        return row
+
+    def last_batch(self):
+        batch = self.db.execute("SELECT body FROM replay").fetchone()
+        return json.loads(batch[0]) if batch else None
+
+    def since(self, step):
+        for (row,) in self.db.execute(
+            "SELECT body FROM steps WHERE step>? ORDER BY step", (step,)
+        ):
+            yield json.loads(row)
+
+    def branch(self, source, generation):
+        """Seed an empty database from one durable boundary. Source stays immutable."""
+        if self.state()["epoch"] or self.pending():
+            raise ValueError("branch is not empty")
+        if generation == 0:
+            return
+        record = source.db.execute(
+            "SELECT body FROM steps WHERE ended=1 AND generation=?", (generation,)
+        ).fetchone()
+        if not record:
+            raise ValueError("missing generation")
+        s = json.loads(record[0])["state"]
+        if s["identity"] != self.state()["identity"]:
+            raise ValueError("source identity mismatch")
+        s.update(epoch=None, target=None)
+        with self.db:
+            self._set(s)
+            self.db.executemany(
+                "INSERT INTO steps VALUES(?,?,?,?,?,?)",
+                source.db.execute("SELECT * FROM steps WHERE step<=?", (s["step"],)),
+            )
+            self.db.executemany(
+                "INSERT INTO consumed VALUES(?,?)",
+                source.db.execute("SELECT * FROM consumed WHERE step<=?", (s["step"],)),
+            )
+            self.event("fork", {"generation": generation, "parent": s["latest"]})

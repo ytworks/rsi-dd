@@ -1,0 +1,523 @@
+"""Linux supervisor for the dedicated 8-GPU MedChem project. No training dependencies."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+
+def read(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def write(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        json.dump(body, f, sort_keys=True, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def setup(root):
+    for name in (
+        "state/jobs",
+        "state/generations",
+        "ckpt",
+        "incoming",
+        "admitted",
+        "requests/continuous",
+        "reports/steer",
+        "reports/continuous",
+        "evalstate",
+        "serve",
+        "meta",
+        "trials",
+    ):
+        (root / name).mkdir(parents=True, exist_ok=True)
+
+
+def fingerprint():
+    paths = [Path("docker/Dockerfile.medchem")]
+    for pattern in (
+        "rsi/**/*.py",
+        "configs/**/*.yaml",
+        "docker/medchem*",
+        "docker/continuous.yaml",
+    ):
+        paths.extend(sorted(Path().glob(pattern)))
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(str(p).encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def docker(*args, capture=False, check=True):
+    return subprocess.run(
+        ["docker", *args],
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+    )
+
+
+def compose(*args, **kw):
+    return docker("compose", "-f", "docker/continuous.yaml", *args, **kw)
+
+
+def build(assets):
+    """Controller updates rebuild code images only. Data and models are immutable."""
+    legacy = ["compose", "-f", "docker/medchem.yaml", "--profile", "prepare"]
+    marker = read(assets / "continuous-build.json")
+    source = fingerprint()
+
+    def images():
+        return docker(
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "rsi-medchem-cpu:local",
+            "rsi-medchem-train:local",
+            capture=True,
+            check=False,
+        ).stdout
+
+    if marker.get("source") != source or marker.get("images") != images():
+        docker(*legacy, "build", "prepare", "worker")
+        write(assets / "continuous-build.json", {"source": source, "images": images()})
+    vllm = compose("config", "--images", "vllm0", capture=True).stdout.strip()
+    if not re.fullmatch("vllm/vllm-openai@sha256:[0-9a-f]{64}", vllm):
+        raise ValueError("missing vLLM image digest")
+    if docker("image", "inspect", vllm, capture=True, check=False).returncode:
+        compose("pull", "vllm0")
+    if not (assets / "ready.json").exists():
+        # Use the input directory, never the per-run checkpoint directory.
+        subprocess.run(
+            [
+                "docker",
+                *legacy,
+                "run",
+                "--rm",
+                "--no-deps",
+                "--pull",
+                "never",
+                "-T",
+                "prepare",
+            ],
+            env={**os.environ, "MC_ROOT": str(assets)},
+            check=True,
+        )
+    manifest = read(assets / "public/manifest.json")
+    checksum = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if read(assets / "ready.json").get("data") != checksum or not manifest:
+        raise ValueError("unverified data split")
+    if (
+        hashlib.sha256((assets / "public/train.jsonl").read_bytes()).hexdigest()
+        != manifest["files"]["train"]
+    ):
+        raise ValueError("training partition changed")
+
+
+def up(*names, check=False):
+    return compose(
+        "up", "-d", "--no-build", "--pull", "never", "--no-deps", *names, check=check
+    )
+
+
+def running():
+    return set(
+        compose("ps", "--status", "running", "--services", capture=True).stdout.split()
+    )
+
+
+def available():
+    rows = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,memory.free",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    )
+    return {int(i): int(m) for i, m in (line.split(",") for line in rows.splitlines())}
+
+
+def required(root, services, shadow):
+    free = available()
+    needed = []
+    # An unavailable helper can never stop GPU 7. A busy GPU is left alone.
+    if "train" not in services and free.get(7, 0) > 76000:
+        needed.append("train")
+    if "dispatcher" not in services:
+        needed.append("dispatcher")
+    for i in range(7):
+        if i == 4 and shadow:
+            continue
+        name = f"vllm{i}"
+        if name not in services and free.get(i, 0) > 90000:
+            needed.append(name)
+        if (
+            i < 5
+            and not (shadow and i >= 3)
+            and (name in services or name in needed)
+            and f"generate{i}" not in services
+        ):
+            needed.append(f"generate{i}")
+    if "assessment" not in services:
+        needed.append("assessment")
+    if needed:
+        print("Starting", needed, flush=True)
+        if "train" in needed:
+            up("train")
+            needed.remove("train")
+        if needed:
+            up(*needed)
+
+
+def trial_request(root):
+    current = read(root / "state/current.json")
+    policy = read(root / "state/policy.json").get("meta")
+    if not policy or current.get("fixed") or not current.get("completed"):
+        return None
+    done = read(root / "meta/decision.json")
+    last = done.get("generation", 0)
+    if current["completed"] < last + policy["interval"] and last:
+        return None
+    generation = current["completed"]
+    parent = read(root / "state/generations" / f"{generation:09}.json")
+    if (
+        not parent
+        or parent["recipe"] != current["recipe"]
+        or not (root / "ckpt" / parent["key"] / "binding.json").is_file()
+    ):
+        return None
+    spent = read(root / "meta/cost.json").get("spent", 0)
+    regular = current["gpu_seconds"] + sum(
+        read(p).get("gpu_seconds", 0)
+        for p in (root / "incoming").glob("*/counter.json")
+    )
+    fraction = policy["fraction"]
+    budget = regular * fraction / (1 - fraction) - spent
+    if budget < policy["min_gpu_hours"] * 3600:
+        return None
+    return {
+        "generation": generation,
+        "key": parent["key"],
+        "recipe": current["recipe"],
+        "history": current["history"],
+        "budget": budget,
+    }
+
+
+def finish_trial(directory, active):
+    job = read(directory / "request.json")
+    decision = read(directory / "decision.json")
+    elapsed = max(0, time.time() - active["start"])
+    if decision.get("generation") != job["generation"]:
+        decision = {
+            "status": "incomplete",
+            "generation": job["generation"],
+            "reason": "shadow service ended before completion",
+            "gpu_seconds": 2 * elapsed,
+        }
+        write(directory / "decision.json", decision)
+    write(
+        directory / "cost.json",
+        {"spent": active["prior"] + max(2 * elapsed, decision["gpu_seconds"])},
+    )
+    (directory / "active.json").unlink()
+
+
+def shadow_step(root, services):
+    directory = root / "meta"
+    active = read(directory / "active.json")
+    if active:
+        if "shadow" in services:
+            return True
+        finish_trial(directory, active)
+        up("vllm4", "generate3", "generate4")
+        return False
+    if not {"vllm3", "vllm4", "generate3", "generate4"} <= services:
+        return False
+    job = trial_request(root)
+    if not job:
+        return False
+    write(directory / "request.json", job)
+    write(
+        directory / "active.json",
+        {"start": time.time(), "prior": read(directory / "cost.json").get("spent", 0)},
+    )
+    compose("stop", "-t", "12", "generate3", "generate4", "vllm4")
+    if available().get(4, 0) > 76000:
+        up("shadow")
+    return True
+
+
+def serve(root, epoch):
+    # The file descriptor holding the GPU lease is inherited only by this supervisor.
+    while True:
+        try:
+            command = read(root / "state/command.json")
+            if command.get("epoch") != epoch:
+                return
+            status = read(root / "state/status.json")
+            current = read(root / "state/current.json")
+            stop = (root / "state/stop").exists()
+            services = running()
+            write(
+                root / "supervisor.json",
+                {
+                    "pid": os.getpid(),
+                    "time": time.time(),
+                    "services": sorted(services),
+                    "epoch": epoch,
+                },
+            )
+            if (
+                current.get("epoch") == epoch
+                and status.get("stage") == "stopped"
+                and status.get("time", 0) >= command["requested"]
+            ):
+                break
+            if stop and "train" not in services:
+                break
+            if not stop:
+                try:
+                    shadow = shadow_step(root, services)
+                except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+                    traceback.print_exc()
+                    shadow = "shadow" in services
+                required(root, services, shadow)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            traceback.print_exc()
+        time.sleep(10)
+    # Do not wait for a score. Unfinished requests stay on disk.
+    compose("down", "--timeout", "30")
+    if (root / "meta/active.json").exists():
+        finish_trial(root / "meta", read(root / "meta/active.json"))
+    write(
+        root / "supervisor.json", {"time": time.time(), "stopped": True, "epoch": epoch}
+    )
+
+
+def lease(assets):
+    lock = (assets / "run.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise SystemExit(
+            "A supervisor already owns this GPU pool. Use make medchem-progress."
+        ) from exc
+    return lock
+
+
+def submit_final(root, gen, fixed=None):
+    if not gen or gen < 1:
+        raise ValueError("GEN required")
+    row = read(root / "state/generations" / f"{gen:09}.json")
+    if not row:
+        raise ValueError("generation not committed")
+    role = "sealed" if not fixed else "l2_holdout"
+    data = {"role": role, "generation": gen, "key": row["key"]}
+    if fixed:
+        data["fixed"] = fixed
+    path = root / "requests/continuous" / f"{role}-{gen:09}.json"
+    for p in path.parent.glob(role + "-*.json"):
+        if read(p) != data:
+            raise ValueError("another final comparison was already requested")
+    write(path, data)
+
+
+def drain(root):
+    """Evaluate immutable requests without starting a single training process."""
+    if not (root / "state/current.json").exists():
+        raise ValueError("no trained lineage")
+    up("dispatcher", "vllm5", "vllm6", "assessment", check=True)
+    try:
+        while True:
+            pending = list((root / "state/jobs").glob("*.json"))
+            for path in (root / "requests/continuous").glob("*.json"):
+                if not (root / "reports/continuous" / path.name).exists():
+                    pending.append(path)
+            if (
+                not pending
+                and (root / "reports/continuous/gate-000000000.json").exists()
+            ):
+                return
+            time.sleep(5)
+    finally:
+        compose("down", "--timeout", "30")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "action",
+        choices=[
+            "start",
+            "resume",
+            "stop",
+            "supervise",
+            "progress",
+            "report",
+            "final",
+            "fork",
+            "build",
+            "control",
+            "assess",
+            "l2",
+        ],
+    )
+    ap.add_argument("--count", type=int)
+    ap.add_argument("--gen", type=int)
+    ap.add_argument("--epoch")
+    ap.add_argument("--root", type=Path, required=True)
+    ap.add_argument("--name", default="main")
+    a = ap.parse_args()
+    assets = a.root.resolve()
+    if not re.fullmatch("[a-z][a-z0-9_-]{0,60}", a.name) or assets == Path("/"):
+        ap.error("invalid root or name")
+    name = "control" if a.action == "control" else a.name
+    root = assets / "continuous" / name
+    os.environ.update(
+        MC_INPUT=str(assets),
+        MC_ROOT=str(root),
+        MC_UID=str(os.getuid()),
+        MC_GID=str(os.getgid()),
+        COMPOSE_PROJECT_NAME="medchem-live-" + name,
+    )
+    if a.action in ("progress", "report"):
+        argv = [sys.executable, "scripts/continuous_progress.py", "--root", str(root)]
+        if a.action == "report":
+            argv.append("--json")
+        os.execv(sys.executable, argv)
+    if a.action == "supervise":
+        serve(root, a.epoch)
+        return
+    if a.action == "stop":
+        write(root / "state/stop", {"requested": time.time()})
+        print("Stop requested. The trainer will finish its current update.")
+        return
+    if a.action in ("final", "l2"):
+        if name != "main":
+            ap.error("the protected final cohort is only available on the main lineage")
+        fixed = None
+        if a.action == "l2":
+            if not a.gen or a.gen < 1:
+                ap.error("GEN required")
+            source = assets / "continuous/control"
+            row = read(source / "state/generations" / f"{a.gen:09}.json")
+            if not row:
+                ap.error("matching fixed-strategy checkpoint not available")
+            fixed = row["key"]
+            target = root / "ckpt" / fixed
+            if not target.exists():
+                with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                    shutil.copytree(source / "ckpt" / fixed, Path(staging) / fixed)
+                    os.rename(Path(staging) / fixed, target)
+        submit_final(root, a.gen, fixed)
+        return
+    assets.mkdir(parents=True, exist_ok=True)
+    lock = lease(assets)
+    if a.count is not None and a.count < 1:
+        ap.error("GENS must be positive")
+    if a.action == "resume" and not (root / "state/ledger.db").exists():
+        ap.error("no prior training state")
+    if a.action == "control" and not a.count:
+        ap.error("finite control needs GENS=N")
+    if a.action == "fork":
+        if name == "main":
+            name = "fork-" + uuid.uuid4().hex[:12]
+            root = assets / "continuous" / name
+            os.environ.update(
+                MC_ROOT=str(root), COMPOSE_PROJECT_NAME="medchem-live-" + name
+            )
+        if a.gen is None or a.gen < 0 or root.exists():
+            ap.error("choose an unused RUN_NAME and a committed GEN")
+        source = assets / "continuous/main"
+        os.environ["MC_SOURCE"] = str(source)
+        setup(root)
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "fork",
+            "python",
+            "-m",
+            "rsi.medchem.live",
+            "fork",
+            "--gen",
+            str(a.gen),
+        )
+        for p in sorted((source / "state/generations").glob("*.json")):
+            if int(p.stem) > a.gen:
+                break
+            key = read(p)["key"]
+            shutil.copytree(source / "ckpt" / key, root / "ckpt" / key)
+        print(f"Branch created. Start with make medchem-8gpu RUN_NAME={name}")
+        return
+    setup(root)
+    build(assets)
+    if a.action == "assess":
+        drain(root)
+        return
+    if a.action == "build":
+        return
+    if "train" in running():
+        ap.error("trainer already running")
+    (root / "state/stop").unlink(missing_ok=True)
+    epoch = uuid.uuid4().hex
+    write(
+        root / "state/command.json",
+        {
+            "epoch": epoch,
+            "count": a.count,
+            "resume": a.action == "resume",
+            "fixed": name == "control",
+            "requested": time.time(),
+        },
+    )
+    with (root / "supervisor.log").open("ab") as log:
+        service = subprocess.Popen(
+            [
+                sys.executable,
+                __file__,
+                "supervise",
+                "--epoch",
+                epoch,
+                "--root",
+                str(assets),
+                "--name",
+                name,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            pass_fds=(lock.fileno(),),
+        )
+    print(f"Supervisor PID {service.pid}. Run data {root}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

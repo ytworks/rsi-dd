@@ -91,4 +91,22 @@ medchem-control:
 .PHONY: medchem-rollback
 medchem-rollback:
 	@test "$(origin GEN)" != file || { echo "make medchem-rollback GEN=N" >&2; exit 64; }
-	scripts/medchem.sh rollback "$(GEN)"
+	scripts/medchem.sh fork "$(GEN)"
+
+.PHONY: medchem-stop medchem-resume medchem-final medchem-build medchem-assess
+medchem-stop:
+	scripts/medchem.sh stop
+medchem-resume:
+	scripts/medchem.sh resume
+medchem-final:
+	@test "$(origin GEN)" != file || { echo "make medchem-final GEN=N" >&2; exit 64; }
+	scripts/medchem.sh final "$(GEN)"
+medchem-build:
+	scripts/medchem.sh build
+medchem-assess:
+	scripts/medchem.sh assess
+
+.PHONY: medchem-l2
+medchem-l2:
+	@test "$(origin GEN)" != file || { echo "make medchem-l2 GEN=N" >&2; exit 64; }
+	scripts/medchem.sh l2 "$(GEN)"

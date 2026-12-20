@@ -1,0 +1,131 @@
+# Only the host supervisor changes GPU roles. No Docker socket in a container.
+name: medchem-continuous
+networks:
+  rollout: {internal: true}
+  assessment: {internal: true}
+
+x-runtime: &runtime
+  image: rsi-medchem-cpu:local
+  init: true
+  user: "${MC_UID}:${MC_GID}"
+  restart: on-failure
+  environment:
+    USER: rsi
+    HF_HOME: /hf
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    HF_DATASETS_OFFLINE: "1"
+    HF_HUB_DISABLE_TELEMETRY: "1"
+    TOKENIZERS_PARALLELISM: "false"
+    WANDB_MODE: disabled
+    UNSLOTH_DISABLE_STATISTICS: "1"
+    UNSLOTH_DISABLE_CPU_FALLBACK: "1"
+    UNSLOTH_COMPILE_LOCATION: /tmp/unsloth-compiled
+    OMP_NUM_THREADS: "4"
+
+x-generate: &generate
+  <<: *runtime
+  networks: [rollout]
+  volumes:
+    - ${MC_ROOT}/state:/state:ro
+    - ${MC_ROOT}/serve:/serve:ro
+    - ${MC_ROOT}/reports/steer:/steer:ro
+    - ${MC_ROOT}/ckpt:/ckpt:ro
+    - ${MC_ROOT}/incoming:/incoming
+    - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+    - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
+
+services:
+  train:
+    <<: *runtime
+    image: rsi-medchem-train:local
+    network_mode: none
+    shm_size: 8gb
+    volumes:
+      - ${MC_INPUT}/hf:/hf:ro
+      - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+      - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
+      - ${MC_ROOT}/ckpt:/ckpt
+      - ${MC_ROOT}/state:/state
+      - ${MC_ROOT}/incoming:/incoming
+      - ${MC_ROOT}/meta:/meta:ro
+      - ${MC_ROOT}/reports/steer:/steer:ro
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["7"], capabilities: [gpu]}]}}}
+    command: ["python", "-m", "rsi.medchem.live", "train"]
+  dispatcher:
+    <<: *runtime
+    network_mode: none
+    volumes:
+      - ${MC_ROOT}/state/jobs:/state/jobs
+      - ${MC_ROOT}/ckpt:/ckpt
+      - ${MC_ROOT}/serve:/serve
+      - ${MC_ROOT}/requests:/requests
+    command: ["python", "-m", "rsi.medchem.live", "dispatch"]
+  assessment:
+    extends: {file: medchem.yaml, service: evaluator}
+    restart: on-failure
+    command: ["python", "-m", "rsi.medchem.assessment"]
+  shadow:
+    <<: *runtime
+    image: rsi-medchem-train:local
+    restart: "no"
+    shm_size: 8gb
+    networks: [rollout]
+    volumes:
+      - ${MC_INPUT}/hf:/hf:ro
+      - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+      - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
+      - ${MC_INPUT}/public/meta_dev.jsonl:/public/meta_dev.jsonl:ro
+      - ${MC_ROOT}/ckpt:/ckpt:ro
+      - ${MC_ROOT}/state:/state:ro
+      - ${MC_ROOT}/incoming:/incoming:ro
+      - ${MC_ROOT}/trials:/trials
+      - ${MC_ROOT}/meta:/meta
+      - ${MC_ROOT}/reports/steer:/steer:ro
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, device_ids: ["4"], capabilities: [gpu]}]}}}
+    command: ["python", "-m", "rsi.medchem.live", "shadow"]
+  fork:
+    <<: *runtime
+    restart: "no"
+    network_mode: none
+    volumes:
+      - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+      - ${MC_SOURCE:-${MC_ROOT}}/state:/source
+      - ${MC_ROOT}/state:/state
+  vllm0:
+    extends: {file: medchem.yaml, service: vllm0}
+    restart: on-failure
+  vllm1:
+    extends: {file: medchem.yaml, service: vllm1}
+    restart: on-failure
+  vllm2:
+    extends: {file: medchem.yaml, service: vllm2}
+    restart: on-failure
+  vllm3:
+    extends: {file: medchem.yaml, service: vllm3}
+    restart: on-failure
+    volumes: ["${MC_ROOT}/trials:/trials:ro"]
+  vllm4:
+    extends: {file: medchem.yaml, service: vllm4}
+    restart: on-failure
+  vllm5:
+    extends: {file: medchem.yaml, service: vllm5}
+    restart: on-failure
+  vllm6:
+    extends: {file: medchem.yaml, service: vllm6}
+    restart: on-failure
+  generate0:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "0"]
+  generate1:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "1"]
+  generate2:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "2"]
+  generate3:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "3"]
+  generate4:
+    <<: *generate
+    command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "4"]

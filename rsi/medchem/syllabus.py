@@ -166,18 +166,21 @@ def phase(gen):
     return "foundation" if gen <= 2 else "integration" if gen <= 4 else "transfer"
 
 
-def schedule(n, gen, strategy, estimates, seed, *, panels):
+def schedule(
+    n, gen, strategy, estimates, seed, *, panels, block_offset=0, prior_counts=None
+):
     """Plan eight anchors, four guided questions and four model choices per 16."""
     adaptive = strategy.schedule == "adaptive"
     rng = random.Random(seed)
-    counts, slots = Counter(), []
-    directed = set()
+    counts, slots = Counter(prior_counts or {}), []
+    directed = set(counts)
     stage = phase(gen)
     for i in range(n):
         block, pos = divmod(i, 16)
         # Interleave the incomplete final block, so e.g. 31 tasks do not
         # turn into 19 planner requests. Calibration is all anchors.
         tail = gen > 0 and block == n // 16
+        block += block_offset
         if tail:
             pos = pos // 2 + 8 * (pos % 2)
         # Four consecutive blocks span every (level, variant) for each family.
@@ -279,7 +282,7 @@ def window(records, count, offset, seed, gen):
     return cases
 
 
-def assign(cases, slots, gen=1):
+def assign(cases, slots, gen=1, *, appearances=None):
     """Allocate measured panels without reading their measurement values."""
     cases = list(cases)
     targets = [i for i, s in enumerate(slots) if s.family == "tradeoff"]
@@ -289,12 +292,16 @@ def assign(cases, slots, gen=1):
             slots[i].purpose != "anchor",
         )
     )
-    # One turn in G3..G6 is free of forced tradeoff routing for each
-    # panel source. Otherwise a small panel pool can never practise other skills.
+    # Continuous streams reserve one turn in four *appearances* for each
+    # panel. Retain the original G3..G6 schedule for historical experiments.
     reserved = {
         i
         for i, c in enumerate(cases)
-        if c.get("panel") and gen == 3 + derive_seed(0, "panel", c["group"]) % 4
+        if c.get("panel")
+        and (
+            (gen - 3 if appearances is None else appearances.get(c["group"], 0) % 4)
+            == derive_seed(0, "panel", c["group"]) % 4
+        )
     }
     non_targets = set(range(len(cases))) - set(targets)
     swaps = [i for i in sorted(non_targets) if not cases[i].get("panel")]

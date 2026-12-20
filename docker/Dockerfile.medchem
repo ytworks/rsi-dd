@@ -10,7 +10,7 @@ COPY docker/medchem-cpu.lock /tmp/packages
 RUN pip install --no-deps --no-cache-dir -r /tmp/packages
 COPY rsi rsi
 COPY configs configs
-COPY docker/medchem* docker/Dockerfile.medchem docker/
+COPY docker/medchem* docker/continuous.yaml docker/Dockerfile.medchem docker/
 RUN python -c "from rsi.medchem import tasks, evaluation, prepare"
 
 FROM base AS train
@@ -22,6 +22,6 @@ COPY docker/medchem-train.lock /tmp/packages
 RUN pip install --no-deps --no-cache-dir -r /tmp/packages
 COPY rsi rsi
 COPY configs configs
-COPY docker/medchem* docker/Dockerfile.medchem docker/
+COPY docker/medchem* docker/continuous.yaml docker/Dockerfile.medchem docker/
 RUN python -c "from rsi.medchem import train; import torch, torchvision; from transformers import AutoProcessor"
 WORKDIR /tmp

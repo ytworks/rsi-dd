@@ -1,0 +1,456 @@
+"""A long-lived MedChem optimizer. Training snapshots do not depend on serving.
+
+One train_step consumes one ordered batch, irrespective of the number of
+windows. The caller owns the batch cursor and the single-writer lease. It
+commits that cursor only after this module has published the whole snapshot.
+The export and verification functions can run in the CPU-only image.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import tempfile
+import time
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+from rsi.train import _runtime as rt
+
+from . import train
+from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
+from .inference import validate_key
+from .tasks import MedChemScorer, unique
+
+
+class InvalidExample(ValueError):
+    """Zero-based index of a rejected example. No update was committed."""
+
+    def __init__(self, index, reason):
+        self.index = index
+        super().__init__(f"example {index}: {reason}")
+
+
+def _training_config(cfg):
+    # A changed request for the duration of a run must not reset AdamW.
+    return digest(
+        {
+            k: cfg.get(k)
+            for k in (
+                "rank",
+                "max_seq_len",
+                "grad_accum",
+                "top_k",
+                "effort",
+                "plan_effort",
+                "max_grad_norm",
+                "seed",
+                "weight_decay",
+            )
+        }
+    )
+
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish(staging, target):
+    for folder, _, files in os.walk(staging, topdown=False):
+        for file in files:
+            _sync(Path(folder) / file)
+        _sync(folder)
+    os.rename(staging, target)
+    _sync(target.parent)
+
+
+def verify_checkpoint(root, key, cfg, *, optimizer=True):
+    """Verify local training files without deserializing tensors or reading vLLM."""
+    validate_key(key)
+    folder = Path(root) / key
+    record = read(folder / "train_binding.json")
+    fingerprint = record.pop("manifest_hash", None)
+    if (
+        fingerprint != digest(record)
+        or record["format"] != 1
+        or record["key"] != key
+        or record["train_revision"] != TRAIN_REV
+        or record["model_revision"] != MODEL_REV
+        or record["training_config"] != _training_config(cfg)
+        or record["peft_config"] != sha(folder / "adapter/adapter_config.json")
+        or record["peft"] != rt.tensors_sha256(folder / "adapter")
+        or (optimizer and record["optimizer"] != sha(folder / "optimizer.pt"))
+    ):
+        raise ValueError(f"invalid training checkpoint {key}")
+    record["manifest_hash"] = fingerprint
+    return record
+
+
+def export_adapter(root, key, cfg):
+    """Create or repair the derived serving files. Never mutate a training file."""
+    record = verify_checkpoint(root, key, cfg, optimizer=False)
+    folder = Path(root) / key
+    dst = folder / "vllm"
+    spec = train.AdapterSpec(rank=cfg["rank"])
+    with (folder / ".export.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            served = read(folder / "serve_binding.json")
+            if (
+                served["manifest_hash"] == record["manifest_hash"]
+                and served["served_config"] == sha(dst / "adapter_config.json")
+                and served["served"]
+                == train.check_file(dst / "adapter_model.safetensors", spec).sha256
+            ):
+                if (
+                    not (folder / "binding.json").exists()
+                    or read(folder / "binding.json") != served
+                ):
+                    write(folder / "binding.json", served)
+                return served
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".serve-") as tmp:
+            staging = Path(tmp) / "converted"
+            train.convert(folder / "adapter", staging)
+            checked = train.check_file(staging / "adapter_model.safetensors", spec)
+            served = {
+                **record,
+                "served_config": sha(staging / "adapter_config.json"),
+                "served": checked.sha256,
+            }
+            if dst.exists():
+                os.rename(dst, Path(tmp) / "old")
+            _publish(staging, dst)
+            write(folder / "serve_binding.json", served)
+            write(folder / "binding.json", served)  # original Fleet contract
+            _sync(folder)
+    return served
+
+
+def _rng_state():
+    # Keep the archive loadable with weights_only=True (no numpy pickle types).
+    rng = rt._rng_state()
+    if "numpy" in rng:
+        name, keys, *args = rng["numpy"]
+        rng["numpy"] = (name, keys.tolist(), *args)
+    return rng
+
+
+def _restore_rng(rng):
+    if "numpy" in rng:
+        import numpy as np
+
+        name, keys, *args = rng["numpy"]
+        rng["numpy"] = (name, np.asarray(keys, dtype="uint32"), *args)
+    rt._set_rng_state(rng)
+
+
+def _target(ex):
+    """Only a verified final answer receives SFT loss. OPSD uses the rollout IDs."""
+    if ex.task.domain != "medchem":
+        raise ValueError("unexpected training domain")
+    if ex.supervision != "sft":
+        if ex.task.kind != "medchem" or not ex.sampled_ids:
+            raise ValueError("OPSD requires a complete sampled turn")
+        if (
+            ex.privileged is not None
+            and not MedChemScorer().score(ex.task.verifier_spec, ex.privileged).passed
+        ):
+            raise ValueError("invalid privileged solution")
+        return ex
+    if ex.task.kind == "medchem_plan":
+        plan = json.loads(ex.answer, object_pairs_hook=unique)
+        if (
+            not isinstance(plan, dict)
+            or set(plan) != {"target", "variant", "difficulty"}
+            or any(type(v) is not int for v in plan.values())
+            or not 0 <= plan["target"] < len(ex.task.image_refs)
+            or plan["variant"] not in (0, 1)
+            or plan["difficulty"] not in (0, 1, 2)
+        ):
+            raise ValueError("invalid curriculum proposal")
+    elif (
+        ex.task.kind not in {"medchem", "medchem_revision"}
+        or not MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
+    ):
+        raise ValueError("unverified answer")
+    return replace(ex, reasoning=None, sampled_ids=None)
+
+
+class TrainerSession(train.Trainer):
+    """One model, optimizer and RNG stream across all generations."""
+
+    def __init__(self, root, cfg, seed, *, hf=Path("/hf"), lineage="main"):
+        super().__init__(Path(root), cfg, Path(hf), lineage=lineage)
+        self.seed = seed
+        self.key = self.model = self.optimizer = None
+        self.step = 0
+        self.code = version()
+        self.binding = None
+
+    def adapter(self, name):
+        if name == "M0":
+            return None
+        if self.binding is None or self.binding["key"] != name:
+            raise ValueError("training parent has not been verified")
+        return self.root / name / "adapter"
+
+    def start(self, key="M0"):
+        validate_key(key)
+        self.root.mkdir(parents=True, exist_ok=True)
+        binding = None if key == "M0" else verify_checkpoint(self.root, key, self.cfg)
+        self.key = self.model = self.optimizer = None
+        self.params = {}
+        self.binding = binding
+        # _load imports Unsloth before torch/transformers and reuses the base.
+        self.model, self.info = self._load(key, self.seed)
+        import torch
+
+        self.params = {
+            n: p for n, p in self.model.named_parameters() if p.requires_grad
+        }
+        self.layout = [
+            (n, tuple(p.shape), str(p.dtype)) for n, p in self.params.items()
+        ]
+        self.optimizer = torch.optim.AdamW(
+            list(self.params.values()),
+            lr=self.cfg.get("lr", 1e-4),
+            weight_decay=self.cfg.get("weight_decay", 0.0),
+        )
+        self.step = 0
+        if binding is not None:
+            state = torch.load(
+                self.root / key / "optimizer.pt", map_location="cpu", weights_only=True
+            )
+            if (
+                state["layout"] != self.layout
+                or state["step"] != binding["step"]
+                or state["request"] != binding["request"]
+                or state["peft"] != binding["peft"]
+            ):
+                raise ValueError("optimizer does not belong to this adapter and batch")
+            self.optimizer.load_state_dict(state["optimizer"])
+            self.step = state["step"]
+            _restore_rng(state["rng"])
+        self.key = key
+        return self
+
+    def _backward(self, examples, mode, *, shrink=None):
+        import torch
+
+        count = windowed = 0
+        mean_loss = 0.0
+        for i, raw in enumerate(examples):
+            try:
+                ex = _target(raw)
+                a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
+                b = (
+                    train.encode(self.proc, ex, self.cfg, True, allow_windows=True)
+                    if mode != "sft"
+                    else None
+                )
+                limit = self.cfg["max_seq_len"]
+                if i == shrink:
+                    # Retain both prompts even when the teacher needs more space.
+                    prompt = max(
+                        item["ids"].shape[1] - len(item["labels"])
+                        for item in (a, b)
+                        if item is not None
+                    )
+                    limit = max(limit // 2, prompt + 1)
+                windowed += any(
+                    item is not None and item["ids"].shape[1] > limit for item in (a, b)
+                )
+                # Normalize over the full target once, even across many windows.
+                n = len(a["labels"])
+                seen = 0
+                for student, teacher in train.training_windows(a, b, limit):
+                    value, tokens, _ = train.loss(
+                        self.model, student, teacher, top_k=self.cfg["top_k"]
+                    )
+                    scaled = value / (n * len(examples))
+                    if not torch.isfinite(scaled):
+                        raise FloatingPointError("non-finite training loss")
+                    scaled.backward()
+                    mean_loss += scaled.detach().item()
+                    seen += tokens
+                    del value, scaled
+                if seen != n:
+                    raise RuntimeError("incomplete supervision")
+                count += n
+            except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
+                raise InvalidExample(i, str(exc) or type(exc).__name__) from exc
+        return mean_loss, count, windowed
+
+    def train_step(self, examples, lr, *, key, parent, metadata):
+        import torch
+
+        validate_key(key)
+        if key == "M0" or key == parent or not examples or not (0 < lr < math.inf):
+            raise ValueError("invalid update")
+        if self.key not in (parent, key) or self.key is None:
+            raise ValueError("call start with the expected training parent")
+        modes = {ex.supervision for ex in examples}
+        if len(modes) != 1:
+            raise ValueError("one supervision mode per update")
+        mode = modes.pop()
+        ids = [ex.key() for ex in examples]
+        request = digest([self.lineage, key, parent, self.seed, lr, ids, metadata])
+        target = self.root / key
+        if target.exists():
+            record = verify_checkpoint(self.root, key, self.cfg)
+            if record["request"] != request:
+                raise ValueError("checkpoint key reused for a different update")
+            if self.key != key:
+                self.start(key)
+            return record["metrics"]
+        if self.key != parent:
+            raise ValueError("stale parent")
+        if mode != "sft" and parent == "M0":
+            raise ValueError("OPSD requires a frozen SFT parent")
+        model, opt = self.model, self.optimizer
+        cuda = next(iter(self.params.values())).is_cuda
+        t0 = time.monotonic()
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
+        self.key = None  # a failed step must restore the parent before retrying
+        if rt.TEACHER_ADAPTER in getattr(model, "peft_config", {}):
+            model.delete_adapter(rt.TEACHER_ADAPTER)
+            model.set_adapter(rt.STUDENT_ADAPTER)
+        if mode != "sft":
+            rt.add_frozen_teacher(model, self.adapter(parent))
+        model.train()
+        if {n: id(p) for n, p in model.named_parameters() if p.requires_grad} != {
+            n: id(p) for n, p in self.params.items()
+        }:
+            raise RuntimeError("trainable parameter set changed")
+        opt.zero_grad(set_to_none=True)
+        for group in opt.param_groups:
+            group["lr"] = lr
+        try:
+            before_rng = _rng_state()
+            retry = None
+            try:
+                loss, tokens, windowed = self._backward(examples, mode)
+            except InvalidExample as exc:
+                if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
+                    raise
+                retry = exc.index
+            if retry is not None:
+                # Leave the exception scope to drop the failed graph, then
+                # replay the entire accumulation with no duplicated gradient.
+                opt.zero_grad(set_to_none=True)
+                if cuda:
+                    torch.cuda.empty_cache()
+                _restore_rng(before_rng)
+                loss, tokens, windowed = self._backward(examples, mode, shrink=retry)
+            norm = float(
+                torch.nn.utils.clip_grad_norm_(
+                    self.params.values(),
+                    self.cfg.get("max_grad_norm", 1.0),
+                    error_if_nonfinite=True,
+                )
+            )
+            if not norm or not math.isfinite(norm):
+                raise FloatingPointError("zero or invalid gradient")
+            before = [p.detach().clone() for p in self.params.values()]
+            opt.step()
+            with torch.no_grad():
+                changed = torch.stack(
+                    [
+                        (p != ref).any()
+                        for p, ref in zip(self.params.values(), before, strict=True)
+                    ]
+                ).any()
+                finite = torch.stack(
+                    [p.isfinite().all() for p in self.params.values()]
+                ).all()
+                if not changed or not finite:
+                    raise FloatingPointError("unchanged or non-finite training weights")
+            del before
+        finally:
+            opt.zero_grad(set_to_none=True)
+        metrics = {
+            "step": self.step + 1,
+            "steps": 1,
+            "examples": len(examples),
+            "tokens": tokens,
+            "loss": loss,
+            "grad_norm": norm,
+            "oom_retry_index": retry,
+            "lr": lr,
+            "train_s": round(time.monotonic() - t0, 4),
+            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)
+            if cuda
+            else 0,
+            "peak_vram_reserved_gb": round(torch.cuda.max_memory_reserved() / 2**30, 3)
+            if cuda
+            else 0,
+        }
+        with tempfile.TemporaryDirectory(dir=self.root, prefix=".step-") as tmp:
+            staging = Path(tmp)
+            saved = rt.save_adapter(model, staging)
+            metrics["peft"] = saved["adapter_sha256"]
+            if self.binding and self.binding["peft"] == metrics["peft"]:
+                raise FloatingPointError("unchanged adapter on disk")
+            torch.save(
+                {
+                    "step": metrics["step"],
+                    "layout": self.layout,
+                    "request": request,
+                    "optimizer": rt._to_cpu(opt.state_dict()),
+                    "rng": _rng_state(),
+                    "peft": metrics["peft"],
+                },
+                staging / "optimizer.pt",
+            )
+            record = {
+                "format": 1,
+                "key": key,
+                "parent": parent,
+                "code": self.code,
+                "lineage": self.lineage,
+                "step": metrics["step"],
+                "seed": self.seed,
+                "train_revision": TRAIN_REV,
+                "model_revision": MODEL_REV,
+                "peft_config": sha(staging / "adapter/adapter_config.json"),
+                "peft": metrics["peft"],
+                "optimizer": sha(staging / "optimizer.pt"),
+                "config": digest(self.cfg),
+                "training_config": _training_config(self.cfg),
+                "request": request,
+                "ordered_ids": ids,
+                "metadata": metadata,
+                "examples": len(examples),
+                "windowed_examples": windowed,
+                "runtime": self.info,
+                "metrics": metrics,
+                "dropped": 0,
+                "loss": "sft" if mode == "sft" else "opsd",
+                "supervision": mode,
+                "normalization": "per_example",
+                "trained_topics": dict(
+                    Counter(
+                        ex.task.verifier_spec.get("topic", "unknown")
+                        for ex in examples
+                        if ex.task.kind == "medchem"
+                    )
+                ),
+                "training_kinds": dict(Counter(ex.task.kind for ex in examples)),
+            }
+            record["manifest_hash"] = digest(record)
+            write(staging / "train_binding.json", record)
+            _publish(staging, target)
+        self.step = metrics["step"]
+        self.binding = record
+        self.key = key
+        return metrics

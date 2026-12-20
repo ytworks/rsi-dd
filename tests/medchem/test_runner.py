@@ -108,11 +108,11 @@ def factory(tmp_path, monkeypatch):
         calls.append((role, gen))
         return evaluate(replica, records(4, role), role, models, cfg, check)
 
-    def create(run="main", data="fixture"):
+    def create(run="main", data="fixture", *, train_count=48):
         return runner.Lineage(
             cfg,
             tmp_path / run,
-            records(48, "train"),
+            records(train_count, "train"),
             records(4, "dev"),
             records(4, "meta"),
             trainer,
@@ -135,6 +135,7 @@ def test_hardware_verification_only_calibrates_and_steers(factory, tmp_path):
     assert report["candidate"] != "M0"
     assert report["steer"]["adapter"]["responses"] == 4
     assert report["steer"]["M0"]["exact"] == 1
+    assert run.fleet.fresh == 2
     assert run.state["current"] == "M0" and not run.state["generations"]
     assert not (tmp_path / "main").exists()
     assert set(run.budget.book["spent"]) == {"setup"}
@@ -142,6 +143,60 @@ def test_hardware_verification_only_calibrates_and_steers(factory, tmp_path):
         run.verify_hardware()
     with pytest.raises(ValueError, match="fresh"):
         create().verify_hardware()
+
+
+@pytest.mark.parametrize("lineage", ["main", "control"])
+def test_first_build_precedes_all_evaluation(factory, lineage, monkeypatch):
+    create, calls = factory
+    run = create(lineage)
+
+    def unexpected_calibration():
+        pytest.fail("hardware verification must be explicitly requested")
+
+    def unexpected_generation(*args, **kwargs):
+        pytest.fail("first update must use train references without inference")
+
+    train = run.trainer.train
+
+    def check_references(examples, *args, **kwargs):
+        assert not {"setup", "gate", "meta"} & run.budget.book["spent"].keys()
+        for ex in examples:
+            assert ex.task.group_id.startswith("train-")
+            assert ex.answer == dumps(ex.task.verifier_spec["expected"])
+            assert ex.supervision == "sft" and ex.reasoning is None
+        return train(examples, *args, **kwargs)
+
+    def interrupt(gen):
+        assert gen == 1
+        raise InterruptedError
+
+    monkeypatch.setattr(run, "calibrate", unexpected_calibration)
+    monkeypatch.setattr(run.fleet, "ask", unexpected_generation)
+    monkeypatch.setattr(run.trainer, "train", check_references)
+    sizes = [16] * 6 if lineage == "control" else None
+    with pytest.raises(InterruptedError):
+        run.run_all(after_build=interrupt, control_sizes=sizes)
+
+    state = read(run.file)
+    job = state["pending"]
+    assert "calibration" not in state and run.fleet.fresh == 0
+    assert not calls
+    assert job["gen"] == 1 and job["parent"] == "M0"
+    assert job["weak"] == dict.fromkeys(SKILLS, 0.5)
+    assert job["collection"]["reference_labels"] == job["n"] == 16
+    assert run.trainer.saved == {job["built"]: "M0"}
+    assert "train" in run.budget.book["spent"]
+
+
+@pytest.mark.parametrize(
+    ("available", "limit", "expected"), [(48, 16, 16), (48, 2048, 48), (256, 2048, 128)]
+)
+def test_initial_size_respects_available_records_and_capacity(
+    factory, available, limit, expected
+):
+    run = factory[0](train_count=available)
+    run.cfg["train_limit"] = limit
+    assert run.scale(1) == expected
 
 
 def test_hardware_verification_requires_valid_adapter_evaluation(factory):
@@ -238,12 +293,12 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     persisted = read(first.file)
     assert len(persisted["generations"]) == 2
     assert persisted["pending"]["built"] == persisted["current"]
-    assert first.fleet.fresh == 2
+    assert first.fleet.fresh == 0
     with pytest.raises(ValueError, match="drift"):
         create(data="changed")
     second = create()
     state = second.run_all()
-    assert second.fleet.fresh == 2
+    assert second.fleet.fresh == 0
     assert state["best"] == "M0"
     assert state["current"] != state["best"]
     assert state["final"]["role"] == "sealed"
@@ -270,10 +325,11 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
         assert len(row["curriculum_signals"]) == 20
         assert len({dumps(x["strategy"]) for x in arms.values()}) == len(arms)
 
-    assert len(calls) == 13
-    assert [g for role, g in calls if role == "steer"] == list(range(1, 7))
+    assert len(calls) == 12
+    assert calls[0] == ("gate", 1)
+    assert [g for role, g in calls if role == "steer"] == list(range(2, 7))
     assert create().run_all() == state
-    assert len(calls) == 13
+    assert len(calls) == 12
     assert calls[-1] == ("sealed", 6)
     fixed = create("control").run_all(evolved=state["current"])
     assert fixed["final"]["role"] == "l2_holdout"
@@ -289,18 +345,14 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     assert "meta" not in saved["control"]["gpu_hours"]
 
 
-def test_fail_closed_noop_bad_output_and_short_budget(factory, monkeypatch):
+def test_verify_rejects_bad_output_and_fit_rejects_noop(factory, monkeypatch):
     create, _ = factory
-    run = create()
+    run = create("verify")
     run.fleet.reject = True
     with pytest.raises(ValueError, match="no valid"):
         run.calibrate()
     run.fleet.reject = False
     run.calibrate()
-    run.budget.final_reserve = 1
-    run.state["calibration"]["generate_s"] = 1e9
-    with pytest.raises(runner.Exhausted):
-        run.scale(1)
     monkeypatch.setattr(run.trainer, "train", lambda examples, start, *args: start)
     with pytest.raises(ValueError, match="no-op"):
         run.fit(1, "M0", [], Strategy(), 0)
@@ -615,5 +667,12 @@ def test_rollback_only_after_material_regression_and_keep_terminal_candidate(fac
     assert g2["meta"]["status"] == "regression"
     assert g2["strategy"] != g1["strategy"] == g3["strategy"]
     assert g2["reverted_to"] == g1["built"] == g3["parent"] == result["best"]
-    assert sum(x["seen"] for x in g3["curriculum_signals"].values()) == 16
+    # G1 provided reference labels, not observations of the model's ability.
+    # G2's attempts must not count after the rollback to G1.
+    assert all(x["seen"] == 0 for x in g3["curriculum_signals"].values())
+    assert {
+        topic
+        for topic, signal in g3["curriculum_signals"].items()
+        if signal["last_trained"] == 1
+    } == set(g1["collection"]["trained_topics"])
     assert result["final"]["models"]["G6"] == g6["built"] != result["best"]

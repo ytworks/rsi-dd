@@ -5,22 +5,22 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
-from statistics import median
 
 import httpx
 
 from rsi.serve.client import ServerUnavailable
 from rsi.store.schemas import derive_seed
 
-from .common import SKILLS, VERSION, config, digest, read, version, write
+from .common import SKILLS, VERSION, config, digest, dumps, read, version, write
 from .curriculum import MedChemCurriculum, Strategy, generation_tokens
 from .data import load
 from .evaluation import RemoteEvaluation, measure, paired, summary, task_set
 from .inference import Fleet, wait_for_servers
-from .syllabus import ancestry
-from .train import Trainer
+from .syllabus import ancestry, phase, signals, window
+from .train import Example, Trainer
 
 
 class Exhausted(RuntimeError):
@@ -327,43 +327,33 @@ class Lineage:
         write(self.root / "verified.json", result)
 
     def scale(self, gen):
-        cfg, cal = self.cfg, self.state["calibration"]
-        left = cfg["generations"] - gen + 1
-        # Include both stages in wall-time accounting. Never trade away report-only evaluation.
-        gate_s = cal["eval_s"] * (
-            cfg["sizes"]["steer"] + 3 * cfg["sizes"]["gate"] * cfg["gate_seeds"]
+        return min(
+            self.cfg["train_limit"], len(self.curr.records), 128 << min(gen - 1, 4)
         )
-        available = (
-            self.budget.deadline - time.time() - self.budget.final_reserve
-        ) / left - 1.25 * gate_s
-        mult = 2 if self.state["strategy"]["opsd"] else 1
-        # G0 is a small, latency-dominated probe. Learn throughput from complete
-        # generations, including retries; limit growth to 2x per generation.
-        history = self.state["generations"][-3:]
-        generate_s = cal["generate_s"]
-        fit_s = cal["fit_s"]
-        limit = cfg["train_limit"]
-        if history:
-            generate_s = median(
-                row["stage_gpu_s"]["generation"] / 5 / row["n"] for row in history
-            )
-            fit_s = median(
-                row["stage_gpu_s"]["train"]
-                / row["n"]
-                / (2 if row["strategy"]["opsd"] else 1)
-                for row in history
-            )
-            limit = min(limit, 2 * history[-1]["n"])
-        size = min(
-            limit,
-            len(self.curr.records),
-            int(self.budget.remaining("generation") / left / 5 / max(0.01, generate_s)),
-            int(self.budget.remaining("train") / left / max(0.01, fit_s * mult)),
-            int(available * 0.65 / max(0.01, generate_s + fit_s * mult)),
-        )
-        if size < 16:
-            raise Exhausted("cannot fit even one batch per remaining generation")
-        return size
+
+    def references(self, job):
+        """Direct labels for the first build of the finite comparison driver."""
+        records = window(self.curr.records, job["n"], 0, self.cfg["seed"], 1)
+        tasks = task_set(records, "train", self.cfg["seed"])
+        examples = [Example(t, dumps(t.verifier_spec["expected"])) for t in tasks]
+        if not all(
+            self.curr.scorer.score(x.task.verifier_spec, x.answer).passed
+            for x in examples
+        ):
+            raise ValueError("invalid train target")
+        job["curriculum_signals"] = signals(job["weak"], [])
+        self.curr.selection = {
+            "selected_topics": dict(Counter(t.verifier_spec["topic"] for t in tasks))
+        }
+        job["collection"] = {
+            "stage": phase(1),
+            "by_topic": {},
+            "tasks": len(tasks),
+            "reference_labels": len(tasks),
+            "requests": 0,
+            "tokens": 0,
+        }
+        return examples
 
     def steering(self, key, gen):
         cached = self.state.get("steering")
@@ -484,24 +474,7 @@ class Lineage:
     def run_all(self, *, evolved=None, after_build=None, control_sizes=None):
         if self.state.get("final"):
             return self.state
-        self.calibrate()
         b = self.budget
-        final_items = self.cfg["sizes"][
-            "sealed" if self.run == "main" else "l2_holdout"
-        ]
-        final_s = (
-            1.25
-            * self.state["calibration"]["eval_s"]
-            * 3
-            * final_items
-            * self.cfg["final_seeds"]
-        )
-        b.final_reserve = max(b.cfg["allocation"]["final"] * 3600 / 8, final_s)
-        if (
-            final_s > b.remaining("final") / 2
-            and len(self.state["generations"]) < self.cfg["generations"]
-        ):
-            raise Exhausted("projected final evaluation exceeds its allocation")
         for g in range(len(self.state["generations"]) + 1, self.cfg["generations"] + 1):
             job = self.state.get("pending")
             if not job:
@@ -533,29 +506,34 @@ class Lineage:
             st = Strategy(**job["strategy"])
             seed = derive_seed(self.cfg["seed"], g)
             if "weak" not in job:
-                job["weak"] = self.steering(start, g)
+                job["weak"] = (
+                    self.steering(start, g) if g > 1 else dict.fromkeys(SKILLS, 0.5)
+                )
                 self.save()
             if "built" not in job:
-                with b.charge("generation", 5, g):
-                    b.note(f"カリキュラムの作成・出題 {job['n']} 問")
-                    tasks = self.curr.propose(
-                        start,
-                        g,
-                        st,
-                        job["weak"],
-                        job["n"],
-                        b.check,
-                        offset=job["offset"],
-                        history=ancestry(self.state["generations"], start),
-                    )
-                    job["curriculum_signals"] = self.curr.estimates
-                    pool, job["collection"] = self.curr.collect(
-                        start, tasks, st, b.check
-                    )
-                    b.note("検証済み学習例の選別")
-                    examples = self.curr.select(
-                        pool, st, max(16, int(0.8 * len(tasks)))
-                    )
+                if g == 1:
+                    examples = self.references(job)
+                else:
+                    with b.charge("generation", 5, g):
+                        b.note(f"カリキュラムの作成・出題 {job['n']} 問")
+                        tasks = self.curr.propose(
+                            start,
+                            g,
+                            st,
+                            job["weak"],
+                            job["n"],
+                            b.check,
+                            offset=job["offset"],
+                            history=ancestry(self.state["generations"], start),
+                        )
+                        job["curriculum_signals"] = self.curr.estimates
+                        pool, job["collection"] = self.curr.collect(
+                            start, tasks, st, b.check
+                        )
+                        b.note("検証済み学習例の選別")
+                        examples = self.curr.select(
+                            pool, st, max(16, int(0.8 * len(tasks)))
+                        )
                 new = self.fit(
                     g, start, examples, st, seed, collection=job["collection"]
                 )

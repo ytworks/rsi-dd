@@ -9,7 +9,18 @@ export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
 [[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
 dc=(docker compose -f docker/medchem.yaml)
 case "${1:-}" in
-    progress)
+    main|resume|stop|progress|report|control|final|fork|build|assess|l2)
+        command="$1"
+        [[ "$command" != main ]] || command=start
+        extra=()
+        if [[ "$command" == start || "$command" == control ]]; then
+            [[ -z "${GENS:-}" ]] || extra+=(--count "$GENS")
+        fi
+        if [[ "$command" == fork || "$command" == final || "$command" == l2 ]]; then
+            extra+=(--gen "${2:?provide GEN}")
+        fi
+        exec python3 scripts/continuous_host.py "$command" --root "$MC_ROOT" --name "${RUN_NAME:-main}" "${extra[@]}" ;;
+    legacy-progress)
         exec python3 scripts/medchem_progress.py --root "$MC_ROOT" ;;
     check)
         "${dc[@]}" --profile prepare config -q
@@ -33,11 +44,12 @@ case "${1:-}" in
         "$py" -m rsi.medchem check
         exec "$py" -m pytest -q tests/medchem
         ;;
-    report)
+    legacy-report)
         exec "${dc[@]}" run --rm --no-deps --pull never -T admin report ;;
-    control|verify) export MC_RUN="$1" ;;
-    main|prepare|rollback) ;;
-    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|control|report|progress|rollback'; exit 64 ;;
+    legacy-control) export MC_RUN=control ;;
+    verify) export MC_RUN=verify ;;
+    legacy-main|prepare|rollback) ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|resume|stop|control|report|progress|fork|final|assess|build'; exit 64 ;;
 esac
 [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
 mkdir -p "$MC_ROOT"

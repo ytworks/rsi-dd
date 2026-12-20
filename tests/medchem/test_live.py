@@ -1,0 +1,315 @@
+"""Run the persistent MedChem control path, replacing only GPU operations."""
+
+from dataclasses import asdict
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("rdkit")
+pytest.importorskip("PIL")
+
+from rsi.continuous.controller import RunController, steps_for
+from rsi.continuous.ledger import Ledger
+from rsi.medchem import live
+from rsi.medchem.common import config, digest, dumps, read, write
+from rsi.medchem.stream import TrainStream, rollout
+from rsi.medchem.tasks import MedChemScorer
+
+
+class FakeTrainer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.key = "M0"
+        self.updates = []
+
+    def start(self, key):
+        self.key = key
+
+    def train_step(self, examples, lr, *, key, parent, metadata):
+        assert parent == self.key
+        assert key == metadata["batch"]
+        assert len(examples) == len({e.task.group_id for e in examples}) == 16
+        for ex in examples:
+            assert ex.task.domain == "medchem" and ex.task.group_id.startswith("train-")
+            assert ex.task.image_refs and ex.reasoning is None
+            assert MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
+        prev = (
+            0
+            if parent == "M0"
+            else read(live.CKPT / parent / "snapshot.json")["metrics"]["step"]
+        )
+        metrics = {"loss": 1.0, "step": prev + 1, "tokens": 123, "train_s": 1.5}
+        record = {
+            "key": key,
+            "parent": parent,
+            "ordered_ids": [x.key() for x in examples],
+            "metadata": metadata,
+            "metrics": metrics,
+        }
+        path = live.CKPT / key / "snapshot.json"
+        assert not path.exists(), "duplicate optimizer update"
+        write(path, record)
+        self.key = key
+        self.updates.append(key)
+        return metrics
+
+
+class Solved:
+    def ask(self, key, queries, check):
+        check()
+        return [
+            {"answer": dumps(task.verifier_spec["expected"]), "tokens": 1}
+            for task, _, _ in queries
+        ]
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    for name in (
+        "CKPT",
+        "QUEUE",
+        "STATE",
+        "INPUT",
+        "STEER",
+        "META",
+        "SERVE",
+        "REQUESTS",
+    ):
+        root = tmp_path / name
+        root.mkdir()
+        monkeypatch.setattr(live, name, root)
+    monkeypatch.setattr(
+        live,
+        "verify_checkpoint",
+        lambda path, key, cfg: read(path / key / "snapshot.json"),
+    )
+    cfg = config()
+    sources = [
+        {
+            "group": f"train-{i}",
+            "endpoint": "LogD",
+            "unit": "log10",
+            "compounds": [
+                {"smiles": "C" * n + "c1ccccc1", "value": n} for n in range(1, 6)
+            ],
+        }
+        for i in range(64)
+    ]
+    write(live.INPUT / "manifest.json", {"data": digest(sources)})
+    trainer = FakeTrainer(cfg)
+
+    def connect(*, epoch="run", count=None, resume=False, real_size=False):
+        ledger = Ledger(
+            live.STATE / "run.db", live.identity(cfg), asdict(live.Recipe())
+        )
+        ledger.begin(epoch, count, resume=resume)
+        provider = live.MedChemProvider(
+            ledger, trainer, TrainStream(cfg, sources), "test-code"
+        )
+        opts = live.settings()
+        if not real_size:
+            opts.update(initial_examples=32, max_examples=32)
+        return RunController(ledger, provider, opts)
+
+    def generate():
+        def publish(item):
+            write(live.QUEUE / "1/ready" / (item["id"] + ".json"), item)
+
+        stats = rollout(
+            cfg, sources, Solved(), "M0", 1, 0, live.Recipe(), publish, lambda: None
+        )
+        write(live.QUEUE / "1/last.json", dict(stats, time=1, block=0))
+
+    return SimpleNamespace(
+        connect=connect, trainer=trainer, generate=generate, sources=sources
+    )
+
+
+def active():
+    return False
+
+
+def test_first_commit_before_any_assessment_followed_by_real_rollout_ingest(run):
+    ctrl = run.connect(real_size=True)
+    assert [steps_for(g, ctrl.cfg) for g in range(1, 8)] == [
+        8,
+        16,
+        32,
+        64,
+        128,
+        128,
+        128,
+    ]
+    one = ctrl.tick(active)
+    assert one["step"] == 1 and one["parent"] == "M0"
+    assert one["counts"] == {"reference": 16} and not one["ended"]
+    assert not list(live.REQUESTS.iterdir())
+    run.generate()
+    two = ctrl.tick(active)
+    assert len(two["used"]) == 4
+    assert two["counts"] == {"reference": 28, "self": 4}
+    assert all(ctrl.ledger.used(rid) for rid in two["used"])
+    for _ in range(6):
+        end = ctrl.tick(active)
+    assert end["ended"] and end["step"] == 8 and end["generation"] == 1
+    assert sum(end["counts"].values()) == 128
+    live.publish_step(end)
+    report = read(live.STATE / "generations/000000001.json")
+    assert report["metrics"] == end["metrics"]
+    assert report["counts"] == end["counts"]
+    assert "examples" not in report
+    assert ctrl.tick(active)["parent"] == end["key"]
+
+
+def test_nine_generations_without_assessment_or_rollback(run):
+    ctrl = run.connect()
+    parent = "M0"
+    for step in range(1, 19):
+        row = ctrl.tick(active)
+        assert row["step"] == step and row["parent"] == parent
+        assert row["generation"] == (step + 1) // 2
+        assert row["ended"] is (step % 2 == 0)
+        assert len(row["ordered_ids"]) == 16
+        parent = row["key"]
+        live.publish_step(row)
+    state = ctrl.ledger.state()
+    assert state["target"] is None and state["completed"] == 9
+    assert state["gpu_seconds"] == 27.0 and state["totals"] == {"reference": 288}
+    assert len(list((live.STATE / "generations").glob("*.json"))) == 9
+    assert not list(live.REQUESTS.iterdir())
+    assert ctrl.tick(active)["generation"] == 10
+
+
+def test_explicit_target_survives_stop_reopen_and_new_interval(run):
+    ctrl = run.connect(count=2)
+    assert ctrl.tick(active)["step"] == 1
+    assert ctrl.tick(lambda: True) is None
+    assert ctrl.ledger.pending() is None
+    ctrl.ledger.db.close()
+    ctrl = run.connect(epoch="resume", resume=True)
+    assert ctrl.ledger.state()["target"] == 2
+    for step in range(2, 5):
+        assert ctrl.tick(active)["step"] == step
+    assert ctrl.tick(active) is None
+    ctrl.ledger.db.close()
+    continued = run.connect(epoch="new", count=1)
+    assert continued.ledger.state()["target"] == 3
+    assert continued.tick(active)["step"] == 5
+    assert continued.tick(active)["step"] == 6
+    assert continued.tick(active) is None
+
+
+@pytest.mark.parametrize("snapshot_written", [False, True])
+def test_restart_between_reservation_snapshot_and_sql_commit(run, snapshot_written):
+    ctrl = run.connect()
+    ctrl.tick(active)
+    run.generate()
+    batch = ctrl.provider.reserve(ctrl.ledger.state(), set())
+    ctrl.ledger.reserve(batch)
+    assert batch["used"]
+    if snapshot_written:
+        ctrl.provider.update(batch)
+    ctrl.ledger.db.close()
+    run.trainer.key = "M0"
+    reopened = run.connect(epoch="resume", resume=True)
+    row = reopened.tick(active)
+    assert row["key"] == batch["key"] == run.trainer.key
+    assert reopened.ledger.pending() is None
+    assert len(run.trainer.updates) == 2
+    assert all(reopened.ledger.used(rid) for rid in row["used"])
+    assert reopened.tick(active)["parent"] == row["key"]
+
+
+def test_same_size_changes_do_not_pass_the_reservation_check(run):
+    ctrl = run.connect()
+    state = ctrl.ledger.state()
+    batch = ctrl.provider.reserve(state, set())
+    before = batch["examples"][0]["answer"]
+    batch["examples"][0]["answer"] = before[:-1] + "!"
+    with pytest.raises(ValueError, match="checksum"):
+        ctrl.provider.update(batch)
+    assert not run.trainer.updates
+    next_batch = ctrl.provider.reserve(state, {batch["ordered_ids"][0]})
+    assert len(next_batch["ordered_ids"]) == len(batch["ordered_ids"])
+    assert next_batch["key"] != batch["key"]
+    assert batch["ordered_ids"][0] not in next_batch["ordered_ids"]
+
+
+def test_recipe_can_only_change_one_permitted_field_at_next_generation(run):
+    ctrl = run.connect()
+    first = ctrl.tick(active)
+    decision = {
+        "winner": dict(first["recipe"], self_slots=0),
+        "parent_recipe": digest(first["recipe"]),
+        "generation": 1,
+        "status": "adopted",
+    }
+    write(live.META / "decision.json", decision)
+    second = ctrl.tick(active)
+    assert second["recipe"] == first["recipe"]
+    run.generate()
+    third = ctrl.tick(active)
+    assert third["recipe"]["self_slots"] == 0
+    assert third["counts"] == {"reference": 16}
+    assert len(ctrl.ledger.state()["cursor"]["last"]["retired_ids"]) == 16
+    assert third["parent"] == second["key"]
+    ctrl.tick(active)
+    for winner in (
+        dict(third["recipe"], lr=3e-5, self_slots=2),
+        dict(third["recipe"], opsd=True),
+        dict(third["recipe"], allowed_to_stop=True),
+    ):
+        write(
+            live.META / "decision.json",
+            dict(
+                decision,
+                winner=winner,
+                generation=2,
+                parent_recipe=digest(third["recipe"]),
+            ),
+        )
+        assert asdict(live.recipe_for(ctrl.ledger.state())[0]) == third["recipe"]
+
+
+def test_mainline_persists_inflight_update_then_resumes_remaining_work(
+    run, monkeypatch
+):
+    from rsi.medchem import prepare
+
+    monkeypatch.setattr(prepare, "stage_cache", lambda *args: None)
+    monkeypatch.setattr(live, "TrainerSession", lambda *args: run.trainer)
+
+    def train_data(path, split, cfg):
+        assert split == "train"
+        return run.sources
+
+    def never_wait(*args, **kwargs):
+        pytest.fail("direct training must not require any inference service")
+
+    monkeypatch.setattr(live, "load", train_data)
+    monkeypatch.setattr(live, "wait_for_servers", never_wait)
+    update = run.trainer.train_step
+
+    def request_stop_during_update(*args, **kwargs):
+        if len(run.trainer.updates) == 2:
+            (live.STATE / "stop").touch()
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(run.trainer, "train_step", request_stop_during_update)
+    command = live.STATE / "command.json"
+    write(command, {"epoch": "start", "count": 1, "resume": False})
+    live.mainline()
+    assert read(live.STATE / "status.json")["stage"] == "stopped"
+    state = read(live.STATE / "current.json")
+    assert state["step"] == state["within"] == 3
+    assert not state["completed"]
+    assert len(list((live.STATE / "jobs").glob("*.json"))) == 3
+    assert not list((live.STATE / "generations").glob("*.json"))
+    write(command, {"epoch": "resume", "count": None, "resume": True})
+    (live.STATE / "stop").unlink()
+    live.mainline()
+    final = read(live.STATE / "current.json")
+    assert final["step"] == len(run.trainer.updates) == 8
+    assert final["completed"] == final["target"] == 1
+    assert final["totals"] == {"reference": 128}
+    assert len(list((live.STATE / "generations").glob("*.json"))) == 1

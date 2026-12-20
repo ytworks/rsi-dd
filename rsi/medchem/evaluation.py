@@ -62,33 +62,34 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
     check()
     got = fleet.ask(key, queries, check, fresh=fresh)
     check()
-    scorer = MedChemScorer()
-    rows = []
-    for (task, seed), reply in zip(labels, got, strict=True):
-        v = scorer.score(
-            task.verifier_spec, "" if reply["truncated"] else reply["answer"]
-        )
-        rows.append(
-            dict(
-                t=task.task_id,
-                group=task.group_id,
-                seed=seed,
-                score=v.credit,
-                family=task.verifier_spec["family"],
-                topic=task.verifier_spec["topic"],
-                proximity=task.verifier_spec["max_public_similarity"],
-                primary=v.component_scores[task.verifier_spec["skills"][0]],
-                components=v.component_scores,
-                passed=v.passed,
-                invalid="parse_error" in v.flags,
-                reasoning_tokens=reply.get("reasoning_tokens"),
-                **{
-                    k: reply[k]
-                    for k in ("tokens", "seconds", "calls", "truncated", "gpu_seconds")
-                },
-            )
-        )
-    return rows
+    return [
+        score_reply(task, seed, reply)
+        for (task, seed), reply in zip(labels, got, strict=True)
+    ]
+
+
+def score_reply(task, seed, reply):
+    """Shared v3 scoring for legacy batches and durable, one-cell-at-a-time evaluation."""
+    spec = task.verifier_spec
+    v = MedChemScorer().score(spec, "" if reply["truncated"] else reply["answer"])
+    return dict(
+        t=task.task_id,
+        group=task.group_id,
+        seed=seed,
+        score=v.credit,
+        family=spec["family"],
+        topic=spec["topic"],
+        proximity=spec["max_public_similarity"],
+        primary=v.component_scores[spec["skills"][0]],
+        components=v.component_scores,
+        passed=v.passed,
+        invalid="parse_error" in v.flags,
+        reasoning_tokens=reply.get("reasoning_tokens"),
+        **{
+            k: reply[k]
+            for k in ("tokens", "seconds", "calls", "truncated", "gpu_seconds")
+        },
+    )
 
 
 def breakdown(rows, field, *, minimum=1):

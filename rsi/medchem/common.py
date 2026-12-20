@@ -67,6 +67,8 @@ def sha(path):
 def version():
     files = [
         *sorted(Path(__file__).parent.glob("*.py")),
+        *sorted((ROOT / "rsi/continuous").glob("*.py")),
+        ROOT / "configs/continuous.yaml",
         ROOT / "configs/medchem-profile.yaml",
         ROOT / "configs/medchem.yaml",
         ROOT / "rsi/train/data.py",
