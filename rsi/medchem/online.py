@@ -368,6 +368,8 @@ class Worker:
                 )
                 if drain:
                     if not active and live.optional(ack) != drain:
+                        # The host may stop this worker as soon as it sees the ack.
+                        self.flush(False)
                         write(ack, drain)
                     time.sleep(0.5)
                     continue
