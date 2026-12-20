@@ -27,7 +27,7 @@ x-vllm: &vllm
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
   networks: [rollout]
   volumes:
-    - ${MC_ROOT}/hf:/hf:ro
+    - ${MC_INPUT:-${MC_ROOT}}/hf:/hf:ro
     - ${MC_ROOT}/ckpt:/ckpt:ro
   command:
     - thinkingmachines/Inkling-2-Mini
@@ -44,7 +44,7 @@ x-judge: &judge
   <<: *vllm
   networks: [assessment]
   volumes:
-    - ${MC_ROOT}/hf:/hf:ro
+    - ${MC_INPUT:-${MC_ROOT}}/hf:/hf:ro
     - ${MC_ROOT}/admitted:/admitted:ro
 
 services:
@@ -71,7 +71,7 @@ services:
     image: rsi-medchem-cpu:local
     networks: [assessment]
     volumes:
-      - ${MC_ROOT}/private:/private:ro
+      - ${MC_INPUT:-${MC_ROOT}}/private:/private:ro
       - ${MC_ROOT}/ckpt:/ckpt:ro
       - ${MC_ROOT}/admitted:/admitted
       - ${MC_ROOT}/requests:/requests:ro
@@ -85,9 +85,9 @@ services:
     shm_size: 8gb
     networks: [rollout]
     volumes:
-      - ${MC_ROOT}/hf:/hf:ro
+      - ${MC_INPUT:-${MC_ROOT}}/hf:/hf:ro
       - ${MC_ROOT}/ckpt:/ckpt
-      - ${MC_ROOT}/public:/public:ro
+      - ${MC_INPUT:-${MC_ROOT}}/public:/public:ro
       - ${MC_ROOT}/requests:/requests
       - ${MC_ROOT}/reports:/reports:ro
       - ${MC_ROOT}/runs:/runs

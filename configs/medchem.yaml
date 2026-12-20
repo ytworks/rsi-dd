@@ -27,6 +27,8 @@ min_train: 128
 sampling: adaptive
 trace_token_cap: 512
 plan_effort: low
-plan_max_tokens: 512
+plan_max_tokens: 1536
+# Only the second draw after a truncated first training draw.
+retry_effort: minimal
 meta_tasks: 16
 preprocess_cache_mib: 192

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import shutil
@@ -14,7 +16,7 @@ import httpx
 import pytest
 
 from rsi.medchem import __main__ as cli
-from rsi.medchem.common import BASE, ROOT, config, digest, read, sha, version, write
+from rsi.medchem.common import BASE, ROOT, config, digest, read, version, write
 
 pytest.importorskip("rdkit")
 prepare = import_module("rsi.medchem.prepare")
@@ -22,23 +24,71 @@ inference = import_module("rsi.medchem.inference")
 tasks = import_module("rsi.medchem.tasks")
 
 
-def test_cached_snapshots_and_worker_scratch(monkeypatch, tmp_path):
+@pytest.fixture
+def cached_snapshots(monkeypatch, tmp_path):
     hf = tmp_path / "hf"
-    for repo, rev, kind, ref, _ in prepare.SOURCE_PINS:
+    targets = {
+        "mamba-ssm": (6, "torch214-cu130-x86_64-linux"),
+        "einops": (1, "torch-cuda"),
+        "activation": (2, "torch-stable-abi210-cu130-x86_64-linux"),
+    }
+    builds = {}
+    for repo, rev, kind, ref, pattern in prepare.SOURCE_PINS:
         directory = hf / "hub" / prepare.repo_name(repo, kind)
-        (directory / "refs").mkdir(parents=True)
-        (directory / "refs" / ref).write_text(rev)
         snapshot = directory / "snapshots" / rev
         snapshot.mkdir(parents=True)
-        for file in (
-            "tokenizer.json",
-            "config.json",
-            "chat_template.jinja",
-            "model-00001-of-00001.safetensors",
-            "native.so",
-        ):
-            (snapshot / file).write_bytes(b"mock")
-    monkeypatch.setattr(prepare, "WEIGHT_SHA", sha(snapshot / "native.so"))
+        if kind == "model":
+            for file in (
+                "tokenizer.json",
+                "config.json",
+                "chat_template.jinja",
+                "model-00001-of-00001.safetensors",
+            ):
+                (snapshot / file).write_bytes(b"mock")
+            continue
+        name = repo.removeprefix("kernels-community/")
+        major, target = targets[name]
+        assert ref == f"v{major}" and pattern == f"build/{target}/*"
+        build = builds[name] = snapshot / "build" / target
+        build.mkdir(parents=True)
+        files = {"__init__.py": b"from .ops import run", "ops.py": b"def run(): pass"}
+        if name != "einops":
+            files["native.so"] = b"mock native kernel"
+        for path, body in files.items():
+            (build / path).write_bytes(body)
+        metadata = {
+            "name": name,
+            "version": major,
+            "digest": {
+                "algorithm": "sha256",
+                "files": {
+                    path: base64.b64encode(hashlib.sha256(body).digest()).decode()
+                    for path, body in files.items()
+                },
+            },
+        }
+        if name == "mamba-ssm":
+            metadata["kernel-depends"] = [
+                {"repo-id": "kernels-community/einops", "version": 1}
+            ]
+        write(build / "metadata.json", metadata)
+    assert builds.keys() == targets.keys()
+
+    def snapshot_download(repo, *, revision, repo_type, cache_dir, allow_patterns):
+        assert (repo, revision, repo_type, allow_patterns) in {
+            (r, rev, kind, pattern) for r, rev, kind, _, pattern in prepare.SOURCE_PINS
+        }
+        return cache_dir / prepare.repo_name(repo, repo_type) / "snapshots" / revision
+
+    monkeypatch.setattr(prepare, "WEIGHT_SHA", hashlib.sha256(b"mock").hexdigest())
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    prepare.models(hf)
+    return hf, builds
+
+
+def test_cached_snapshots_and_worker_scratch(monkeypatch, tmp_path, cached_snapshots):
+    hf, builds = cached_snapshots
+    assert not list(builds["einops"].rglob("*.so"))
     initial = prepare.verify_models(hf)
     monkeypatch.setenv("HF_HOME", "/hf")
     monkeypatch.setenv("HF_HUB_CACHE", "/hf/hub")
@@ -46,8 +96,60 @@ def test_cached_snapshots_and_worker_scratch(monkeypatch, tmp_path):
     prepare.stage_cache(hf, local)
     assert os.environ["HF_HUB_CACHE"] == str(local / "hub")
     assert prepare.verify_models(local) == initial
-    (directory / "refs" / ref).write_text("another revision")
+    (hf / "hub/kernels--kernels-community--einops/refs/v1").write_text(
+        "another revision"
+    )
     with pytest.raises(ValueError, match="revision"):
+        prepare.verify_models(hf)
+
+
+@pytest.mark.parametrize(
+    "name,file",
+    [("einops", "ops.py"), ("activation", "native.so"), ("mamba-ssm", "__init__.py")],
+)
+def test_offline_kernel_rejects_missing_or_tampered_code(cached_snapshots, name, file):
+    hf, builds = cached_snapshots
+    code = builds[name] / file
+    code.unlink()
+    with pytest.raises(ValueError, match="kernel file missing or changed"):
+        prepare.verify_models(hf)
+    code.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="kernel file missing or changed"):
+        prepare.models(hf)
+
+
+@pytest.mark.parametrize(
+    "repo,major", [("kernels-community/einops", 2), ("unknown/einops", 1)]
+)
+def test_rejects_unpinned_kernel_dependency(cached_snapshots, repo, major):
+    hf, builds = cached_snapshots
+    path = builds["mamba-ssm"] / "metadata.json"
+    meta = read(path)
+    meta["kernel-depends"] = [{"repo-id": repo, "version": major}]
+    write(path, meta)
+    with pytest.raises(ValueError, match="unpinned kernel dependency"):
+        prepare.verify_models(hf)
+
+
+@pytest.mark.parametrize("bad", ["name", "version", "algorithm", "entrypoint", "path"])
+def test_rejects_bad_kernel_metadata(cached_snapshots, bad):
+    hf, builds = cached_snapshots
+    path = builds["einops"] / "metadata.json"
+    meta = read(path)
+    if bad == "name":
+        meta["name"] = "activation"
+    elif bad == "version":
+        meta["version"] = 2
+    elif bad == "algorithm":
+        meta["digest"]["algorithm"] = "md5"
+    elif bad == "entrypoint":
+        del meta["digest"]["files"]["__init__.py"]
+    else:
+        meta["digest"]["files"]["../other.py"] = ""
+    write(path, meta)
+    with pytest.raises(
+        ValueError, match="incompatible kernel metadata|unexpected kernel path"
+    ):
         prepare.verify_models(hf)
 
 
@@ -57,6 +159,8 @@ def test_preflight_resume_never_resets_budget_or_assets(tmp_path, monkeypatch):
     marker = {"data": "fixture"}
     write(assets / "ready.json", marker)
     monkeypatch.setattr(prepare, "verify_assets", lambda root: marker)
+    assert cli.preflight(runs, "verify", assets) == 3600
+    assert not runs.exists()
     seconds = cli.preflight(runs, "main", assets)
     assert 0 < seconds <= 72 * 3600
     book = runs / "main/cost.json"
@@ -71,6 +175,8 @@ def test_preflight_resume_never_resets_budget_or_assets(tmp_path, monkeypatch):
     assert cli.preflight(runs, "main", assets) == 0
     assert cli.preflight(runs, "control", assets) > 0
     write(assets / "ready.json", {})
+    with pytest.raises(ValueError, match="assets"):
+        cli.preflight(runs, "verify", assets)
     with pytest.raises(ValueError, match="assets"):
         cli.preflight(runs, "main", assets)
 
@@ -160,7 +266,15 @@ case "$*" in
     "image inspect --format "*) printf 'cpu\ntrain\n' ;;
     *" -T prepare") echo prepared > "$MC_ROOT/ready.json" ;;
     *" -T admin preflight"*) echo 90 ;;
-    *" up "*) exit "$UP_CODE" ;;
+    *" up "*)
+        if [[ "$MC_RUN" == verify ]]; then
+            [[ "$MC_ROOT" == "$MC_INPUT"/verify-* && -d "$MC_ROOT/ckpt" ]]
+            if [[ "${MARKER:-0}" == 1 ]]; then
+                mkdir -p "$MC_ROOT/runs/verify"
+                echo '{}' > "$MC_ROOT/runs/verify/verified.json"
+            fi
+        fi
+        exit "$UP_CODE" ;;
     *" build prepare worker"|*" -T admin report "*|*" down --timeout 30") ;;
     *) echo "unexpected docker command $*" >&2; exit 10 ;;
 esac
@@ -221,6 +335,18 @@ esac
     restored = log.read_text()
     assert restored.index("pull vllm0") < restored.index("admin preflight")
     assert " build " not in restored and "-T prepare" not in restored
+
+    log.write_text("")
+    assert launch("verify").returncode != 0  # No completion marker.
+    env["MARKER"] = "1"
+    result = launch("verify")
+    assert result.returncode == 0, result.stderr
+    assert len(list(data.glob("verify-*"))) == 2
+    assert log.read_text().count("admin preflight --run verify") == 2
+    assert "admin report" not in log.read_text()
+    for line in log.read_text().splitlines():
+        if " up " in line or " down " in line:
+            assert "-p rsi-medchem-verify-" in line
 
     log.write_text("")
     env["IMAGE"] = "vllm/vllm-openai:latest"

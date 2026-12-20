@@ -37,6 +37,7 @@ def archive(monkeypatch):
     monkeypatch.setattr(prep, "SQLITE_BYTES", len(database))
     monkeypatch.setattr(prep, "CHECKSUM", hashlib.sha256(data).hexdigest())
     monkeypatch.setattr(prep, "RANGE_BYTES", 31)
+    monkeypatch.setattr(prep, "MIN_PROGRESS_BYTES", 4)
     monkeypatch.setattr(prep.time, "sleep", lambda _: None)
     monkeypatch.setattr(
         prep.urllib.request,
@@ -83,6 +84,74 @@ def test_interrupt_retry_and_atomic_promotion(monkeypatch, tmp_path, archive):
     assert requests[:3] == [11, 11, 19]
     assert dest.read_bytes() == archive and not part.exists()
     assert prep.database(tmp_path).read_bytes() == b"fixture data"
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_repeated_partial_ranges_reach_verified_archive(
+    monkeypatch, tmp_path, archive, reset
+):
+    starts = []
+
+    class Interrupted(Response):
+        def read1(self, size):
+            if reset and self.tell():
+                raise ConnectionResetError
+            return super().read1(size)
+
+    def serve(req, timeout):
+        first, last = bounds(req)
+        starts.append(first)
+        return Interrupted(
+            archive[first : first + 8],
+            f"bytes {first}-{last}/{len(archive)}",
+            length=last - first + 1,
+        )
+
+    monkeypatch.setattr(prep.urllib.request, "urlopen", serve)
+    monkeypatch.setattr(prep.time, "sleep", lambda _: pytest.fail("unexpected backoff"))
+    assert prep.database(tmp_path).read_bytes() == b"fixture data"
+    assert starts == list(range(0, len(archive), 8))
+    assert len(starts) > prep.MAX_RETRIES + 1
+    assert (tmp_path / prep.ARCHIVE).read_bytes() == archive
+
+
+@pytest.mark.parametrize("size,declared", [(0, 31), (1, 31), (1, 1)])
+def test_stalled_or_tiny_ranges_hit_retry_limit(
+    monkeypatch, tmp_path, archive, size, declared
+):
+    starts = []
+
+    def serve(req, timeout):
+        first, _ = bounds(req)
+        starts.append(first)
+        return Response(
+            archive[first : first + size],
+            f"bytes {first}-{first + declared - 1}/{len(archive)}",
+            length=declared,
+        )
+
+    monkeypatch.setattr(prep.urllib.request, "urlopen", serve)
+    with pytest.raises(ConnectionError, match="rerun to resume"):
+        prep.database(tmp_path)
+    assert starts == [i * size for i in range(prep.MAX_RETRIES + 1)]
+    dest = tmp_path / prep.ARCHIVE
+    assert not dest.exists()
+    assert dest.with_suffix(".part").read_bytes() == archive[: size * len(starts)]
+
+
+def test_permanent_http_error_after_partial_range_is_not_retried(
+    monkeypatch, tmp_path, archive
+):
+    def serve(req, timeout):
+        first, last = bounds(req)
+        if first:
+            raise HTTPError(prep.URL, 403, "forbidden", {}, None)
+        return Response(archive[:8], f"bytes 0-{last}/{len(archive)}", length=last + 1)
+
+    monkeypatch.setattr(prep.urllib.request, "urlopen", serve)
+    with pytest.raises(HTTPError, match="403"):
+        prep.database(tmp_path)
+    assert (tmp_path / prep.ARCHIVE).with_suffix(".part").read_bytes() == archive[:8]
 
 
 @pytest.mark.parametrize(

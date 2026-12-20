@@ -30,6 +30,7 @@ def config():
         or cfg["hours"] > 72
         or cfg["generations"] != 6
         or cfg["sampling"] not in {"fixed", "adaptive"}
+        or cfg["retry_effort"] not in {"minimal", "low", "medium"}
         or not 8 <= cfg["meta_tasks"] <= 32
         or cfg["student_samples"] < 2
         or not 0 < cfg["plan_max_tokens"] <= cfg["max_tokens"]

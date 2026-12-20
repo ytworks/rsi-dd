@@ -1,5 +1,6 @@
 """The only networked phase. Validate before use and never mount raw sources in training."""
 
+import base64
 import http.client
 import re
 import shutil
@@ -36,6 +37,7 @@ SQLITE = "chembl_37/chembl_37_sqlite/chembl_37.db"
 ARCHIVE_BYTES = 5_764_252_857
 SQLITE_BYTES = 30_480_314_368
 RANGE_BYTES = 32 << 20
+MIN_PROGRESS_BYTES = 256 << 10
 MAX_RETRIES = 5
 
 
@@ -88,6 +90,7 @@ def _download_archive(archive: Path) -> None:
         offset = 0
     failures = 0
     while offset < ARCHIVE_BYTES:
+        first = offset
         end = min(offset + RANGE_BYTES, ARCHIVE_BYTES) - 1
         req = urllib.request.Request(
             URL,
@@ -96,10 +99,10 @@ def _download_archive(archive: Path) -> None:
         try:
             with urllib.request.urlopen(req, timeout=180) as response:
                 remaining = _range_length(response, offset, end)
-                first = offset
                 with part.open("ab" if offset else "wb") as dst:
                     while remaining:
-                        block = response.read(min(remaining, 4 << 20))
+                        # Save available bytes before the next socket read can fail.
+                        block = response.read1(min(remaining, 512 << 10))
                         if not block:
                             raise ConnectionError(
                                 f"short ChEMBL response at byte {offset}"
@@ -112,8 +115,8 @@ def _download_archive(archive: Path) -> None:
                     ):
                         dst.truncate(first)
                         raise ValueError("overlong ChEMBL response")
-            failures = 0
-            print(f"ChEMBL 37  {offset:,} / {ARCHIVE_BYTES:,} bytes", flush=True)
+            if offset < ARCHIVE_BYTES and offset - first < MIN_PROGRESS_BYTES:
+                raise ConnectionError(f"tiny ChEMBL range at byte {first}")
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -129,13 +132,19 @@ def _download_archive(archive: Path) -> None:
                 504,
             ):
                 raise
-            if failures >= MAX_RETRIES:
-                raise ConnectionError(
-                    f"ChEMBL download interrupted after {offset}/{ARCHIVE_BYTES} bytes, "
-                    "rerun to resume"
-                ) from exc
-            time.sleep(2**failures)
-            failures += 1
+            # An interrupted range can still deliver a usable prefix. Bound
+            # consecutive attempts that stall or return only a trickle.
+            if offset - first < MIN_PROGRESS_BYTES:
+                if failures >= MAX_RETRIES:
+                    raise ConnectionError(
+                        f"ChEMBL download interrupted after {offset}/{ARCHIVE_BYTES} bytes, "
+                        "rerun to resume"
+                    ) from exc
+                time.sleep(2**failures)
+                failures += 1
+                continue
+        failures = 0
+        print(f"ChEMBL 37  {offset:,} / {ARCHIVE_BYTES:,} bytes", flush=True)
     if not _verified_archive(part):
         raise ValueError("ChEMBL archive SHA-256 mismatch after complete download")
     part.replace(archive)
@@ -208,11 +217,52 @@ SOURCE_PINS = (
         "v6",
         "build/torch214-cu130-x86_64-linux/*",
     ),
+    # mamba-ssm v6 resolves this kernel eagerly. The Python distribution
+    # named einops does not satisfy kernels.get_kernel_dep().
+    (
+        "kernels-community/einops",
+        "6e7a7a8cef4c5838c0048ed1e6d68159ffc21f62",
+        "kernel",
+        "v1",
+        "build/torch-cuda/*",
+    ),
+    (
+        "kernels-community/activation",
+        "4f0a0db9ca95992e611290b1c22809ff9e261117",
+        "kernel",
+        "v2",
+        "build/torch-stable-abi210-cu130-x86_64-linux/*",
+    ),
 )
 
 
 def repo_name(repo, kind):
     return kind + "s--" + repo.replace("/", "--")
+
+
+def verify_kernel(directory, repo, ref, pattern):
+    build = directory / Path(pattern).parent
+    meta = read(build / "metadata.json")
+    if (
+        meta["name"] != repo.split("/")[-1]
+        or f"v{meta['version']}" != ref
+        or meta["digest"]["algorithm"] != "sha256"
+        or "__init__.py" not in meta["digest"]["files"]
+    ):
+        raise ValueError("incompatible kernel metadata for " + repo)
+    pinned = {(r, tag) for r, _, kind, tag, _ in SOURCE_PINS if kind == "kernel"}
+    for dep in meta.get("kernel-depends", []):
+        if (dep["repo-id"], f"v{dep['version']}") not in pinned:
+            raise ValueError("unpinned kernel dependency of " + repo)
+    # Pure Python kernels have no .so. Verify the exact files for this build.
+    for rel, expected in meta["digest"]["files"].items():
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise ValueError("unexpected kernel path")
+        if (
+            not (build / rel).is_file()
+            or sha(build / rel) != base64.b64decode(expected, validate=True).hex()
+        ):
+            raise ValueError(f"kernel file missing or changed: {repo}/{rel}")
 
 
 def models(hf):
@@ -234,8 +284,8 @@ def models(hf):
         if kind == "model":
             if sha(path / "model-00001-of-00001.safetensors") != WEIGHT_SHA:
                 raise ValueError("unexpected base weights")
-        elif not any(path.rglob("*.so")):
-            raise ValueError("missing kernel for torch 2.14/CUDA 13.0")
+        else:
+            verify_kernel(path, repo, ref, pattern)
         refs = path.parent.parent / "refs"
         refs.mkdir(exist_ok=True)
         (refs / ref).write_text(rev)
@@ -246,7 +296,7 @@ def models(hf):
 def verify_models(hf):
     """Verify the exact offline resolution, including mutable refs/main."""
     hashes = {}
-    for repo, rev, kind, ref, _ in SOURCE_PINS:
+    for repo, rev, kind, ref, pattern in SOURCE_PINS:
         cache = hf / "hub" / repo_name(repo, kind)
         if (cache / "refs" / ref).read_text().strip() != rev:
             raise ValueError("unexpected cached revision for " + repo)
@@ -257,8 +307,8 @@ def verify_models(hf):
             for name in ("tokenizer.json", "config.json", "chat_template.jinja"):
                 if not (directory / name).is_file():
                     raise ValueError("missing model file " + name)
-        elif not any(directory.rglob("*.so")):
-            raise ValueError("missing offline kernel")
+        else:
+            verify_kernel(directory, repo, ref, pattern)
         hashes[repo] = {
             str(p.relative_to(directory)): sha(p)
             for p in sorted(directory.rglob("*"))

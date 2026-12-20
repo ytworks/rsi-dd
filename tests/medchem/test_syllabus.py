@@ -349,3 +349,46 @@ def test_truncated_predictions_are_not_counted_as_success(monkeypatch):
     assert col["proposal_valid"] == col["first_pass"] == col["verified"] == 0
     assert col["reference_labels"] == len(pool)
     assert not curr.recovered and not curr.revisions
+
+
+@pytest.mark.parametrize("adaptive", [True, False])
+def test_only_a_cut_off_first_answer_changes_the_second_draw(monkeypatch, adaptive):
+    curr = create()
+    curr.cfg["sampling"] = "adaptive" if adaptive else "fixed"
+    tasks = curr.propose("M0", 1, Strategy(), weak(), 16, lambda: None)
+    fail_once = {tasks[0].task_id, tasks[1].task_id}
+    seen = defaultdict(list)
+
+    def reply(key, queries, check):
+        out = []
+        for task, _, extra in queries:
+            key = task.task_id
+            fail = not seen[key] and key in fail_once
+            seen[key].append(task.kind)
+            out.append(
+                {
+                    "answer": "" if fail else dumps(task.verifier_spec["expected"]),
+                    "tokens": 10,
+                    "reasoning": "trace",
+                    "truncated": fail and key == tasks[0].task_id,
+                }
+            )
+        return out
+
+    monkeypatch.setattr(curr.fleet, "ask", reply)
+    pool, stats = curr.collect("M0", tasks, Strategy(), lambda: None)
+    assert stats["first_truncated"] == 1
+    assert stats["truncation_retries"] == {
+        "effort": "minimal",
+        "requests": int(adaptive),
+        "verified": int(adaptive),
+        "tokens": 10 * int(adaptive),
+    }
+    assert seen[tasks[0].task_id][:2] == [
+        "medchem",
+        "medchem_retry" if adaptive else "medchem",
+    ]
+    assert seen[tasks[1].task_id][:2] == ["medchem", "medchem"]
+    assert pool[0][0].task.kind == "medchem"
+    assert pool[0][0].reasoning == (None if adaptive else "trace")
+    assert pool[1][0].reasoning == "trace"

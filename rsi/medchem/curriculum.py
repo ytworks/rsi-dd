@@ -242,6 +242,7 @@ class MedChemCurriculum:
         results = [[] for _ in tasks]
         revisions = {}
         hints = set()
+        retries = set()
 
         # A hidden continuous assay value is not recoverable by equality search.
         # Once a well-formed numerical prediction exists, use the train label.
@@ -261,6 +262,10 @@ class MedChemCurriculum:
             ):
                 return False
             if not revision and len(batch) >= 2:
+                if i in retries:
+                    # An incomplete first response gets one shorter retry,
+                    # then feedback. Don't expand into more blind draws.
+                    return False
                 # Repetition (including repeated truncation) needs feedback, not more copies.
                 return batch[-1][1]["answer"] != batch[-2][1]["answer"]
             return True
@@ -272,6 +277,16 @@ class MedChemCurriculum:
             for i in indexes:
                 task = tasks[i]
                 extra = ""
+                if (
+                    adaptive
+                    and not revision
+                    and start == 1
+                    and results[i][0][1].get("truncated")
+                ):
+                    retries.add(i)
+                    # Change only the inference request. Single-turn SFT and
+                    # OPSD always use the original question and standard effort.
+                    task = task.model_copy(update={"kind": "medchem_retry"})
                 if revision:
                     verdict, reply, _ = max(results[i], key=lambda x: x[0].credit)
                     extra = revision_feedback(reply["answer"], verdict)
@@ -294,6 +309,9 @@ class MedChemCurriculum:
                 verdict = self.scorer.score(
                     tasks[i].verifier_spec, "" if r.get("truncated") else r["answer"]
                 )
+                if requests[pos][0].kind == "medchem_retry":
+                    # Do not copy a trace conditioned on another effort level.
+                    r = dict(r, reasoning=None)
                 results[i].append((verdict, r, revision))
                 if verdict.passed and revision:
                     # The failed answer and flags are prompt-only. Never train a failed turn.
@@ -388,6 +406,13 @@ class MedChemCurriculum:
             },
             "student": mean(x[1] for x in examples),
             "first_pass": mean(batch[0][0].passed for batch in results),
+            "first_truncated": sum(bool(b[0][1].get("truncated")) for b in results),
+            "truncation_retries": {
+                "effort": cfg["retry_effort"],
+                "requests": len(retries),
+                "verified": sum(results[i][1][0].passed for i in retries),
+                "tokens": sum(results[i][1][1]["tokens"] for i in retries),
+            },
             "teacher": mean(max_credit),
             "planning": self.plan_usage,
             "coverage_tasks": len(self.coverage),

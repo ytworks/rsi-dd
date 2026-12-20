@@ -519,12 +519,14 @@ def _validate_cohort(job, manifest, cfg):
     if (
         job["code"] != version()
         or job["data"] != manifest
-        or job["run"] not in ("main", "control")
+        or job["run"] not in ("main", "control", "verify")
     ):
         raise ValueError("evaluation identity mismatch")
     role, models, g = job["role"], job["models"], job["gen"]
     if type(g) is not int or not 0 <= g <= cfg["generations"]:
         raise ValueError("invalid generation")
+    if job["run"] == "verify" and (role != "steer" or g != 0):
+        raise ValueError("hardware verification is restricted to G0 steering")
     allowed = {
         "gate": {"best", "candidate", "M0"},
         "steer": {"current"},

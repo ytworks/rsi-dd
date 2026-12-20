@@ -21,6 +21,28 @@ SEALED = {"M0": "M0", "best": OTHER, "G6": CANDIDATE}
 HOLDOUT = {"M0": "M0", "fixed": OTHER, "evolved": CANDIDATE}
 
 
+def test_hardware_verification_restricted_to_steer_at_generation_zero():
+    job = {
+        "run": "verify",
+        "role": "steer",
+        "gen": 0,
+        "code": ev.version(),
+        "data": "fixture",
+        "models": {"current": CANDIDATE},
+    }
+    ev._validate_cohort(job, "fixture", config())
+    for role, models, gen in (
+        ("steer", job["models"], 1),
+        ("gate", GATE, 0),
+        ("sealed", SEALED, 6),
+        ("l2_holdout", HOLDOUT, 6),
+    ):
+        with pytest.raises(ValueError, match="restricted"):
+            ev._validate_cohort(
+                dict(job, role=role, models=models, gen=gen), "fixture", config()
+            )
+
+
 @pytest.fixture
 def cfg():
     return dict(config(), min_clusters=8, gate_seeds=2, final_seeds=3)

@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/runs/layout.sh
 export MC_ROOT="${RSI_MEDCHEM_ROOT:-$(layout_get RSI_DATA_ROOT /mnt/nvme/rsi-dd)/medchem}"
+export MC_INPUT="$MC_ROOT"
 export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
 [[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
 dc=(docker compose -f docker/medchem.yaml)
@@ -32,9 +33,9 @@ case "${1:-}" in
         ;;
     report)
         exec "${dc[@]}" run --rm --no-deps --pull never -T admin report ;;
-    control) export MC_RUN=control ;;
+    control|verify) export MC_RUN="$1" ;;
     main|prepare|rollback) ;;
-    *) echo 'usage: scripts/medchem.sh check|prepare|main|control|report|rollback'; exit 64 ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|control|report|rollback'; exit 64 ;;
 esac
 [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
 mkdir -p "$MC_ROOT"
@@ -87,9 +88,23 @@ if [[ "$seconds" == 0 ]]; then
     admin report --run "$MC_RUN" --require-final
     exit 0
 fi
+if [[ "$MC_RUN" == verify ]]; then
+    # Keep the input assets read-only. Neither side can see previous checkpoints,
+    # responses, evaluation claims or the experiment's persistent budget.
+    MC_ROOT="$(mktemp -d "$MC_INPUT/verify-XXXXXXXX")"
+    mkdir -p "$MC_ROOT"/{ckpt,requests,reports,admitted,runs,evalstate}
+    # Restrict both up and the EXIT trap to this check's containers.
+    dc+=(-p "rsi-medchem-verify-$$")
+    echo "Hardware verification directory: $MC_ROOT"
+fi
 cleanup() { "${dc[@]}" down --timeout 30; }
 trap cleanup EXIT
 # Abort on loss of any replica or the private evaluator. The worker writes durable checkpoints.
 timeout --signal=TERM --kill-after=120 "${seconds}s" "${dc[@]}" up --pull never --no-build --abort-on-container-exit --exit-code-from worker \
     vllm0 vllm1 vllm2 vllm3 vllm4 vllm5 vllm6 evaluator worker
-admin report --run "$MC_RUN" --require-final
+if [[ "$MC_RUN" == verify ]]; then
+    test -s "$MC_ROOT/runs/verify/verified.json"
+    cat "$MC_ROOT/runs/verify/verified.json"
+else
+    admin report --run "$MC_RUN" --require-final
+fi

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from rsi.medchem.common import BASE, write
+from rsi.medchem.common import BASE, config, write
 from rsi.serve.client import RequestRejected
 from rsi.store.schemas import Task
 
@@ -21,13 +21,7 @@ from rsi.medchem import inference
 
 @pytest.fixture
 def fleet(tmp_path):
-    cfg = {
-        "concurrency": 1,
-        "eval_concurrency": 1,
-        "effort": "medium",
-        "max_tokens": 4096,
-        "rank": 16,
-    }
+    cfg = dict(config(), concurrency=1, eval_concurrency=1)
     return inference.Fleet(cfg, tmp_path, tmp_path / "cache", evaluation=True)
 
 
@@ -158,14 +152,14 @@ def test_planning_uses_separate_effort_and_token_budget_in_cache(monkeypatch, fl
     plan = query(7, "medchem_plan")
     got = fleet.ask("M0", [plan, query(7)], lambda: None)
     assert [r["ids"] for r in got] == [[7], [7]]
-    assert calls == [("low", 512), ("medium", 4096)]
+    assert calls == [("low", 1536), ("medium", 4096)]
     fleet.ask("M0", [plan], lambda: None)
     assert len(calls) == 2
     fleet.cfg["plan_effort"] = "minimal"
     fleet.ask("M0", [plan], lambda: None)
     fleet.cfg["plan_max_tokens"] = 256
     fleet.ask("M0", [plan], lambda: None)
-    assert calls[2:] == [("minimal", 512), ("minimal", 256)]
+    assert calls[2:] == [("minimal", 1536), ("minimal", 256)]
 
 
 def test_deadline_applies_to_replica_switch_before_first_completion(monkeypatch, fleet):
@@ -230,3 +224,20 @@ def test_only_fully_verified_active_adapter_skips_recheck(
     with pytest.raises(ValueError, match="changed"):
         fleet.activate(key, reload=True)
     assert fleet.active is None
+
+
+@pytest.mark.parametrize("evaluation,expected", [(False, "minimal"), (True, "medium")])
+def test_retry_effort_is_confined_to_rollouts(monkeypatch, fleet, evaluation, expected):
+    seen = []
+    fleet.evaluation = evaluation
+
+    async def handler(request):
+        if request.url.path == "/v1/models":
+            return models()
+        body = json.loads(request.content)
+        seen.append((body["reasoning_effort"], body["max_tokens"]))
+        return answer(body["seed"])
+
+    intercept(monkeypatch, handler)
+    fleet.ask("M0", [query(1), query(2, "medchem_retry")], lambda: None)
+    assert seen == [("medium", 4096), (expected, 4096)]

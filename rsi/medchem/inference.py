@@ -172,7 +172,9 @@ class Fleet:
                     task, seed, extra = query
                     if task.kind == "medchem_plan":
                         effort = cfg.get("plan_effort", "low")
-                        tokens = cfg.get("plan_max_tokens", 512)
+                        tokens = cfg["plan_max_tokens"]
+                    elif task.kind == "medchem_retry" and not self.evaluation:
+                        effort, tokens = cfg["retry_effort"], cfg["max_tokens"]
                     else:
                         effort, tokens = cfg["effort"], cfg["max_tokens"]
                     cid = digest(

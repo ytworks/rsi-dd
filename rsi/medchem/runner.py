@@ -233,14 +233,60 @@ class Lineage:
                     "calibration needs completed student responses with token IDs"
                 )
             self.state["calibration"] = {
+                "candidate": candidate,
                 "generate_s": generate_s,
                 "fit_s": fit_s,
                 "eval_s": eval_s,
                 "smoke": metrics,
                 "reload": reproducibility,
+                "before_reload": summary(before),
+                "after_reload": summary(after),
                 "M0": summary(measure(self.fleet, "M0", self.probe, [11], check)),
             }
         self.save()
+
+    def verify_hardware(self):
+        """Exercise both fleets without starting a generation or promoting a model."""
+        if self.run != "verify" or self.state.get("calibration"):
+            raise ValueError("hardware verification requires a fresh verification run")
+        print("G0: calibrating training and reload", flush=True)
+        self.calibrate()
+        cal = self.state["calibration"]
+        result = {
+            "identity": self.identity,
+            "candidate": cal["candidate"],
+            "reload": cal["reload"],
+            "steer": {},
+        }
+        for label, key in (("M0", "M0"), ("adapter", cal["candidate"])):
+            print(f"G0: checking {label} on evaluation replicas", flush=True)
+            with self.budget.charge("setup", 8):
+                start = time.monotonic()
+                stats = self.evaluate("steer", {"current": key}, 0, self.budget.check)[
+                    "stats"
+                ]["current"]
+                if (
+                    stats["responses"] != self.cfg["sizes"]["steer"]
+                    or stats["clusters"] != stats["responses"]
+                    or stats["invalid"] == 1
+                ):
+                    raise ValueError(f"incomplete or invalid evaluation for {label}")
+                result["steer"][label] = {
+                    "wall_s": time.monotonic() - start,
+                    **{
+                        k: stats[k]
+                        for k in (
+                            "responses",
+                            "credit",
+                            "exact",
+                            "invalid",
+                            "truncated",
+                            "tokens",
+                        )
+                    },
+                }
+        result["elapsed_s"] = time.time() - self.budget.book["start"]
+        write(self.root / "verified.json", result)
 
     def scale(self, gen):
         cfg, cal = self.cfg, self.state["calibration"]
@@ -581,7 +627,10 @@ def run(run_name):
             final_start=len(runner.state["generations"]) == cfg["generations"],
         ):
             wait_for_servers(fleet)
-        runner.run_all(evolved=evolved, control_sizes=control_sizes)
+        if run_name == "verify":
+            runner.verify_hardware()
+        else:
+            runner.run_all(evolved=evolved, control_sizes=control_sizes)
     except Exception as exc:
         runner.state["failure"] = {
             "error": type(exc).__name__,

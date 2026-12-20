@@ -74,6 +74,9 @@ def preflight(root, run, assets):
     marker = read(assets / "ready.json")
     if marker != verify_assets(assets):
         raise ValueError("prepared assets changed")
+    if run == "verify":
+        # Outer timeout for a fresh scratch run. Never start the main clock.
+        return 3600
     cfg = config()
     if run == "control":
         main = read(root / "main/state.json")
@@ -135,6 +138,7 @@ def main():
         "action",
         choices=(
             "prepare",
+            "verify",
             "main",
             "control",
             "evaluator",
@@ -145,7 +149,7 @@ def main():
         ),
     )
     parser.add_argument("--root", type=Path, default=Path("/runs"))
-    parser.add_argument("--run", choices=("main", "control"), default="main")
+    parser.add_argument("--run", choices=("main", "control", "verify"), default="main")
     parser.add_argument("--gen", type=int)
     parser.add_argument("--require-final", action="store_true")
     a = parser.parse_args()

@@ -114,6 +114,42 @@ def factory(tmp_path, monkeypatch):
     return create, calls
 
 
+def test_hardware_verification_only_calibrates_and_steers(factory, tmp_path):
+    create, calls = factory
+    run = create("verify")
+    run.verify_hardware()
+    assert calls == [("steer", 0), ("steer", 0)]
+    report = read(run.root / "verified.json")
+    assert report["candidate"] in run.trainer.saved
+    assert report["candidate"] != "M0"
+    assert report["steer"]["adapter"]["responses"] == 4
+    assert report["steer"]["M0"]["exact"] == 1
+    assert run.state["current"] == "M0" and not run.state["generations"]
+    assert not (tmp_path / "main").exists()
+    assert set(run.budget.book["spent"]) == {"setup"}
+    with pytest.raises(ValueError, match="fresh"):
+        run.verify_hardware()
+    with pytest.raises(ValueError, match="fresh"):
+        create().verify_hardware()
+
+
+def test_hardware_verification_requires_valid_adapter_evaluation(factory):
+    create, calls = factory
+    run = create("verify")
+    evaluate = run.evaluate
+
+    def broken(role, models, gen, check):
+        result = evaluate(role, models, gen, check)
+        if models["current"] != "M0":
+            result["stats"]["current"]["invalid"] = 1
+        return result
+
+    run.evaluate = broken
+    with pytest.raises(ValueError, match="invalid evaluation for adapter"):
+        run.verify_hardware()
+    assert len(calls) == 2 and not (run.root / "verified.json").exists()
+
+
 def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path):
     create, calls = factory
     first = create()
