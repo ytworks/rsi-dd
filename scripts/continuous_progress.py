@@ -2,9 +2,7 @@
 
 import argparse
 import json
-import re
 import shutil
-import stat
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -52,81 +50,29 @@ def _replicas(root):
     return replicas
 
 
-def _checkpoint_bytes(directory, key):
-    """Measure one committed step, without opening weights or scanning older steps."""
-    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
-        return None
-    folder = directory / key
-    try:
-        if folder.is_symlink() or not (folder / "optimizer.pt").is_file():
-            return None
-        seen = set()
-        size = optimizer = 0
-        for path in folder.rglob("*"):
-            if any(p.startswith(".") for p in path.relative_to(folder).parts):
-                continue  # temporary serving exports
-            info = path.lstat()
-            inode = (info.st_dev, info.st_ino)
-            if not stat.S_ISREG(info.st_mode) or inode in seen:
-                continue
-            seen.add(inode)
-            allocated = (
-                info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
-            )
-            size += allocated
-            if path == folder / "optimizer.pt":
-                optimizer = allocated
-        return (size, optimizer) if size else None
-    except OSError:
-        return None
-
-
-def _storage(root, command, current, served, gates):
+def _storage(root, retention, requested, now):
     directory = root / "ckpt"
     try:
         free = shutil.disk_usage(directory if directory.exists() else root).free
     except OSError:
         free = None
-    # Use up to three recent complete generation intervals. Never count a
-    # previous invocation's downtime or assume identical steps per generation.
-    requested = command.get("requested", 0)
-    samples = [
-        row["training"]
-        for row in gates[-4:]
-        if row["training"].get("updated", -1) >= requested
-    ]
-    if len(samples) < 2:
-        if current.get("created", -1) >= requested:
-            samples.insert(0, {"step": 0, "updated": current["created"]})
-        if len(samples) < 2 and current.get("updated", -1) >= requested:
-            samples.append(current)
-    steps = elapsed = 0
-    if len(samples) >= 2:
-        steps = samples[-1]["step"] - samples[0]["step"]
-        elapsed = samples[-1]["updated"] - samples[0]["updated"]
-    # The most recent training checkpoint may still be awaiting its vLLM
-    # export. Prefer the latest published step including that extra copy.
-    keys = []
-    if 0 < served.get("step", 0) <= current.get("step", 0):
-        keys.append(served.get("key"))
-    keys.append(current.get("latest"))
-    keys.extend(row["training"].get("key") for row in reversed(gates[-2:]))
-    size = sample_key = None
-    optimizer = 0
-    for key in keys:
-        sample = _checkpoint_bytes(directory, key)
-        if sample:
-            size, optimizer = sample
-            sample_key = key
-            break
+    # Compare the whole directory after reclamation, never the amount written
+    # per update. A restart may leave a long gap with no training.
+    start = max(requested, now - 86400)
+    samples = {
+        item["time"]: item["retained_bytes"]
+        for item in retention.get("history", [])
+        if start <= item.get("time", -1) <= now and item.get("retained_bytes", -1) >= 0
+    }
+    elapsed = max(samples) - min(samples) if samples else 0
+    # The cleaner reports every minute. Do not project current free space
+    # from measurements that have missed three reporting intervals.
+    stale = bool(samples) and now - max(samples) > 180
     rate = days = None
-    if steps > 0 and elapsed > 0 and size:
-        # AdamW is retained at generation boundaries and rolls over at the tip.
-        # Count all exports for a conservative, pre-reclamation estimate.
-        boundaries = sum(bool(s.get("key")) for s in samples[1:])
-        retained = (size - optimizer) * steps + optimizer * boundaries
-        rate = (retained or size * steps) * 86400 / elapsed / 2**30
-        if free is not None:
+    if elapsed >= 3600 and not stale:
+        growth = samples[max(samples)] - samples[min(samples)]
+        rate = growth * 86400 / elapsed / 2**30
+        if rate > 0 and free is not None:
             days = free / 2**30 / rate
     pressure = "unknown"
     if free is not None:
@@ -137,10 +83,9 @@ def _storage(root, command, current, served, gates):
             pressure = "warning"
     return {
         "free_gib": round(free / 2**30, 1) if free is not None else None,
-        "checkpoint_key": sample_key,
-        "bytes_per_checkpoint": size,
-        "sample_steps": steps,
+        "sample_count": len(samples),
         "elapsed_s": elapsed,
+        "stale": stale,
         "gib_per_day": rate,
         "days_remaining": days,
         "pressure": pressure,
@@ -236,7 +181,8 @@ def snapshot(root, now=None):
         totals.update(counter.get("counts", {}))
     active_gen = completed + 1 if current.get("within") or target != completed else None
     served = _read(root / "serve" / "latest.json")
-    storage = _storage(root, command, current, served, gates)
+    retention = _read(root / "retention.json")
+    storage = _storage(root, retention, command.get("requested", 0), now)
     return {
         "time": now,
         "health": health,
@@ -276,6 +222,7 @@ def snapshot(root, now=None):
         },
         "free_gib": storage["free_gib"],
         "storage": storage,
+        "retention": retention,
     }
 
 
@@ -299,7 +246,7 @@ def _percent(rate):
     return f"{rate:.2%}" if rate is not None else "—"
 
 
-def _storage_line(storage):
+def _storage_lines(storage, retention):
     free = storage["free_gib"]
     rate = storage["gib_per_day"]
     days = storage["days_remaining"]
@@ -310,9 +257,37 @@ def _storage_line(storage):
         "critical": "容量逼迫",
     }[storage["pressure"]]
     available = f"{free:,.1f} GiB" if free is not None else "未確認"
-    pace = f"約 {rate:,.1f} GiB/日" if rate is not None else "計測待ち"
+    if storage["stale"]:
+        pace = "未確認（回収後の計測が3分以上更新されていません）"
+    elif rate is None:
+        pace = "計測待ち（1時間以上の記録が必要）"
+    else:
+        pace = f"{rate:+,.2f} GiB/日（直近 {storage['elapsed_s'] / 3600:.1f} 時間）"
     remaining = f"約 {days:,.2f} 日" if days is not None else "未算出"
-    return f"{label}  空き {available}  チェックポイント増加 {pace}  同じペースで残り {remaining}（配信コピー回収前、ログ等を除く）"
+    lines = [
+        f"{label}  空き {available}  回収後の増減 {pace}  残り {remaining}（チェックポイントのみ）"
+    ]
+    if not retention:
+        lines.append("チェックポイント回収  記録なし")
+        return lines
+
+    def gib(key):
+        return f"{retention[key] / 2**30:,.2f} GiB" if key in retention else "未計測"
+
+    boundaries = "・".join(_name(g) for g in retention.get("boundaries", []))
+    if "boundaries" not in retention:
+        boundaries = "未確認"
+    lines.append(
+        f"直近の回収 {retention.get('removed', '—')} 件（{gib('removed_bytes')}）  "
+        f"累計 {retention.get('total_removed', '—')} 件（{gib('total_bytes')}）  "
+        f"残存 {retention.get('remaining', '—')} 件（{gib('retained_bytes')}）"
+    )
+    errors = retention.get("errors", 0)
+    warning = f"  注意・回収エラー {errors} 件" if errors else ""
+    lines.append(
+        f"保護中の世代末  {boundaries or 'なし'}  記録 {_when(retention.get('time'))}{warning}"
+    )
+    return lines
 
 
 def _difference(comparison):
@@ -442,7 +417,7 @@ def render(s, brief=False):
         f"MedChem-Local-v3  {health}  {target}",
         f"本学習  {location}  完了 {s['completed']} 世代  累積 {s['step']} 更新",
         f"直近の工程  {stage}  最終更新 {_when(s['updated'])}  生存通知 {pulse}",
-        _storage_line(s["storage"]),
+        *_storage_lines(s["storage"], s["retention"]),
     ]
     if s["health"] == "running" and s["limit"] and g:
         lines.append(

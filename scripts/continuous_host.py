@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -50,6 +52,16 @@ def setup(root):
         "trials",
     ):
         (root / name).mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def retention(root):
+    """Publish a durable consumer claim before the cleaner may select this snapshot."""
+    if not root.is_dir():
+        raise ValueError(f"lineage not found: {root.name}")
+    with (root / "retention.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def fingerprint():
@@ -258,14 +270,18 @@ def shadow_step(root, services):
         return False
     if not {"vllm3", "vllm4", "generate3", "generate4"} <= services:
         return False
-    job = trial_request(root)
-    if not job:
-        return False
-    write(directory / "request.json", job)
-    write(
-        directory / "active.json",
-        {"start": time.time(), "prior": read(directory / "cost.json").get("spent", 0)},
-    )
+    with retention(root):
+        job = trial_request(root)
+        if not job:
+            return False
+        write(directory / "request.json", job)
+        write(
+            directory / "active.json",
+            {
+                "start": time.time(),
+                "prior": read(directory / "cost.json").get("spent", 0),
+            },
+        )
     compose("stop", "-t", "12", "generate3", "generate4", "vllm4")
     if available().get(4, 0) > 76000:
         up("shadow")
@@ -308,7 +324,7 @@ def serve(root, epoch):
                     traceback.print_exc()
                     shadow = "shadow" in services
                 required(root, services, shadow)
-                if current.get("step", 0) > 128 and (
+                if current.get("step", 0) > 2 and (
                     cleaner is None or cleaner.poll() is not None
                 ):
                     cleaner = subprocess.Popen(
@@ -347,21 +363,121 @@ def lease(assets):
     return lock
 
 
-def submit_final(root, gen, fixed=None):
-    if not gen or gen < 1:
-        raise ValueError("GEN required")
+def generation(root, gen):
     row = read(root / "state/generations" / f"{gen:09}.json")
     if not row:
-        raise ValueError("generation not committed")
-    role = "sealed" if not fixed else "l2_holdout"
-    data = {"role": role, "generation": gen, "key": row["key"]}
-    if fixed:
-        data["fixed"] = fixed
-    path = root / "requests/continuous" / f"{role}-{gen:09}.json"
-    for p in path.parent.glob(role + "-*.json"):
-        if read(p) != data:
-            raise ValueError("another final comparison was already requested")
-    write(path, data)
+        raise ValueError(f"{root.name} G{gen}: generation not committed")
+    if not re.fullmatch(r"[0-9a-f]{64}", row["key"]) or row.get("generation") != gen:
+        raise ValueError(f"{root.name} G{gen}: invalid generation record")
+    return row
+
+
+def saved(root, row, *, training=False):
+    """Check the requested boundary before publishing a branch or final request."""
+    key = row["key"]
+    folder = root / "ckpt" / key
+    which = "training" if training else "serving"
+    message = (
+        f"{root.name} G{row['generation']}: {which} checkpoint not retained or invalid"
+    )
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(message)
+
+    # The host CLI runs by filename without the project installed. These
+    # shared integrity checks use only the standard library.
+    repo = str(Path(__file__).resolve().parents[1])
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from scripts.continuous_cache import sha, validate
+
+    try:
+        if training:
+            validate(folder, row, full=True)
+        else:
+            record = read(folder / "binding.json")
+            if (
+                record["key"] != key
+                or record["step"] != row["step"]
+                or record["peft"] != row["metrics"]["peft"]
+                or sha(folder / "vllm/adapter_config.json") != record["served_config"]
+                or sha(folder / "vllm/adapter_model.safetensors") != record["served"]
+            ):
+                raise ValueError(message)
+    except (OSError, KeyError, ValueError, TypeError, struct.error) as exc:
+        raise ValueError(message) from exc
+    return folder
+
+
+def submit_final(root, gen, control=None):
+    if not gen or gen < 1:
+        raise ValueError("GEN required")
+    with retention(root), ExitStack() as locks:
+        row = generation(root, gen)
+        saved(root, row)
+        role = "sealed" if control is None else "l2_holdout"
+        data = {"role": role, "generation": gen, "key": row["key"]}
+        path = root / "requests/continuous" / f"{role}-{gen:09}.json"
+        if control is not None:
+            locks.enter_context(retention(control))
+            fixed = generation(control, gen)
+            key = fixed["key"]
+            if key == row["key"]:
+                raise ValueError("fixed and evolved checkpoints must be distinct")
+            data["fixed"] = key
+        for p in path.parent.glob(role + "-*.json"):
+            if read(p) != data:
+                raise ValueError("another final comparison was already requested")
+        if control is not None:
+            # A private copy in main remains valid for a retry after control moves on.
+            target = root / "ckpt" / key
+            if not target.exists():
+                source = saved(control, fixed)
+                with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                    shutil.copytree(source, Path(staging) / key)
+                    os.rename(Path(staging) / key, target)
+            saved(root, fixed)
+        write(path, data)
+
+
+def fork(root, source, gen):
+    with retention(source):
+        if gen:
+            origin = generation(source, gen)
+            saved(source, origin, training=True)
+        os.environ["MC_SOURCE"] = str(source)
+        setup(root)
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "fork",
+            "python",
+            "-m",
+            "rsi.medchem.live",
+            "fork",
+            "--gen",
+            str(gen),
+        )
+        # Ledger.branch preserves the full ancestry, and live.fork publishes
+        # an export job for each past boundary. Keep its history even if the
+        # corresponding weights were retired, but never queue a missing model.
+        if gen and generation(root, gen)["key"] != origin["key"]:
+            raise ValueError("branch tip differs from verified source")
+        for job in sorted((root / "state/jobs").glob("*.json")):
+            row = read(job)
+            key = row["key"]
+            if not re.fullmatch(r"[0-9a-f]{64}", key):
+                raise ValueError("invalid branch checkpoint key")
+            folder = source / "ckpt" / key
+            if row["generation"] < gen and (
+                folder.is_symlink()
+                or not (folder / "train_binding.json").is_file()
+                or not (folder / "adapter/adapter_model.safetensors").is_file()
+            ):
+                job.unlink()
+                continue
+            shutil.copytree(folder, root / "ckpt" / key)
 
 
 def drain(root):
@@ -437,21 +553,11 @@ def main():
     if a.action in ("final", "l2"):
         if name != "main":
             ap.error("the protected final cohort is only available on the main lineage")
-        fixed = None
-        if a.action == "l2":
-            if not a.gen or a.gen < 1:
-                ap.error("GEN required")
-            source = assets / "continuous/control"
-            row = read(source / "state/generations" / f"{a.gen:09}.json")
-            if not row:
-                ap.error("matching fixed-strategy checkpoint not available")
-            fixed = row["key"]
-            target = root / "ckpt" / fixed
-            if not target.exists():
-                with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-                    shutil.copytree(source / "ckpt" / fixed, Path(staging) / fixed)
-                    os.rename(Path(staging) / fixed, target)
-        submit_final(root, a.gen, fixed)
+        control = assets / "continuous/control" if a.action == "l2" else None
+        try:
+            submit_final(root, a.gen, control)
+        except ValueError as exc:
+            ap.error(str(exc))
         return
     assets.mkdir(parents=True, exist_ok=True)
     lock = lease(assets)
@@ -470,27 +576,10 @@ def main():
             )
         if a.gen is None or a.gen < 0 or root.exists():
             ap.error("choose an unused RUN_NAME and a committed GEN")
-        source = assets / "continuous/main"
-        os.environ["MC_SOURCE"] = str(source)
-        setup(root)
-        compose(
-            "run",
-            "--rm",
-            "--no-deps",
-            "-T",
-            "fork",
-            "python",
-            "-m",
-            "rsi.medchem.live",
-            "fork",
-            "--gen",
-            str(a.gen),
-        )
-        for p in sorted((source / "state/generations").glob("*.json")):
-            if int(p.stem) > a.gen:
-                break
-            key = read(p)["key"]
-            shutil.copytree(source / "ckpt" / key, root / "ckpt" / key)
+        try:
+            fork(root, assets / "continuous/main", a.gen)
+        except ValueError as exc:
+            ap.error(str(exc))
         print(f"Branch created. Start with make medchem-8gpu RUN_NAME={name}")
         return
     setup(root)

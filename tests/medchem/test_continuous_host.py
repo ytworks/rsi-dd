@@ -1,9 +1,11 @@
 """Exercise the actual host supervisor with simulated Compose/GPU boundaries."""
 
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import struct
 import sys
 from types import SimpleNamespace
 
@@ -215,6 +217,14 @@ def test_shadow_trial_uses_real_cost_and_switches_helpers_only(
     monkeypatch.setattr(host, "up", lambda *names, **kw: actions.append(("up", *names)))
     monkeypatch.setattr(host, "available", lambda: {4: 97000})
     awake = {"train", "vllm3", "vllm4", "generate3", "generate4"}
+    write = host.write
+
+    def claim(path, job):
+        if path.name == "active.json":
+            assert_locked(tmp_path)
+        write(path, job)
+
+    monkeypatch.setattr(host, "write", claim)
     assert host.shadow_step(tmp_path, awake)
     assert host.shadow_step(tmp_path, {"shadow", "train", "vllm3"})
     assert actions[-1] == ("up", "shadow")
@@ -229,12 +239,60 @@ def test_shadow_trial_uses_real_cost_and_switches_helpers_only(
     assert all("train" not in action for action in actions)
 
 
+def assert_locked(root):
+    with (root / "retention.lock").open("a") as lock, pytest.raises(BlockingIOError):
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def snapshot(host, root, gen, *, key=None, retired=False):
+    key = key or str(gen) * 64
+    folder = root / "ckpt" / key
+    peft = hashlib.sha256(b"{}weights").hexdigest()
+    row = {
+        "ended": True,
+        "generation": gen,
+        "step": gen * 10,
+        "parent": "f" * 64,
+        "key": key,
+        "metrics": {"peft": peft},
+    }
+    host.write(root / "state/generations" / f"{gen:09}.json", row)
+    if retired:
+        return row
+    cfg = hashlib.sha256(b"{}").hexdigest()
+    for prefix in ("adapter", "vllm"):
+        (folder / prefix).mkdir(parents=True)
+        (folder / prefix / "adapter_config.json").write_bytes(b"{}")
+    (folder / "adapter/adapter_model.safetensors").write_bytes(
+        struct.pack("<Q", 2) + b"{}weights"
+    )
+    (folder / "vllm/adapter_model.safetensors").write_bytes(b"served")
+    (folder / "optimizer.pt").write_bytes(b"state")
+    training = {
+        "key": key,
+        "step": row["step"],
+        "parent": row["parent"],
+        "peft": peft,
+        "peft_config": cfg,
+        "optimizer": hashlib.sha256(b"state").hexdigest(),
+    }
+    training["manifest_hash"] = digest(training)
+    host.write(folder / "train_binding.json", training)
+    host.write(
+        folder / "binding.json",
+        {
+            **training,
+            "served_config": cfg,
+            "served": hashlib.sha256(b"served").hexdigest(),
+        },
+    )
+    return row
+
+
 def test_final_is_explicit_one_shot_and_generation_independent(host, tmp_path):
     host.setup(tmp_path)
     for gen in (7, 8):
-        host.write(
-            tmp_path / "state/generations" / f"{gen:09}.json", {"key": str(gen) * 64}
-        )
+        snapshot(host, tmp_path, gen)
     with pytest.raises(ValueError, match="not committed"):
         host.submit_final(tmp_path, 9)
     host.submit_final(tmp_path, 7)
@@ -248,3 +306,101 @@ def test_final_is_explicit_one_shot_and_generation_independent(host, tmp_path):
         "generation": 7,
         "key": "7" * 64,
     }
+
+
+def test_retired_or_broken_models_cannot_claim_holdouts_or_create_forks(host, tmp_path):
+    source = tmp_path / "main"
+    branch = tmp_path / "branch"
+    host.setup(source)
+    snapshot(host, source, 1, retired=True)
+    with pytest.raises(ValueError, match="G1: training checkpoint not retained"):
+        host.fork(branch, source, 1)
+    with pytest.raises(ValueError, match="G1: serving checkpoint not retained"):
+        host.submit_final(source, 1)
+    row = snapshot(host, source, 2)
+    folder = source / "ckpt" / row["key"]
+    (folder / "optimizer.pt").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="G2: training checkpoint"):
+        host.fork(branch, source, 2)
+    (folder / "vllm/adapter_model.safetensors").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="G2: serving checkpoint"):
+        host.submit_final(source, 2)
+    assert not branch.exists()
+    assert not list((source / "requests/continuous").glob("*.json"))
+
+
+def test_branch_keeps_history_and_skips_retired_jobs(host, tmp_path, monkeypatch):
+    source = tmp_path / "main"
+    branch = tmp_path / "branch"
+    host.setup(source)
+    snapshots = [snapshot(host, source, g, retired=g == 2) for g in (1, 2, 3)]
+
+    def simulate_live_fork(*args):
+        assert_locked(source)
+        assert args[-2:] == ("--gen", "3")
+        for row in snapshots:
+            host.write(
+                branch / "state/generations" / f"{row['generation']:09}.json", row
+            )
+            host.write(branch / "state/jobs" / f"{row['step']:012}.json", row)
+
+    monkeypatch.setattr(host, "compose", simulate_live_fork)
+    host.fork(branch, source, 3)
+    assert len(list((branch / "state/generations").glob("*.json"))) == 3
+    assert {
+        host.read(p)["generation"] for p in (branch / "state/jobs").glob("*.json")
+    } == {1, 3}
+    assert {p.name for p in (branch / "ckpt").iterdir()} == {"1" * 64, "3" * 64}
+    host.saved(branch, snapshots[-1], training=True)
+    with (source / "retention.lock").open("a") as released:
+        fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_l2_holds_both_snapshots_through_publication(host, tmp_path, monkeypatch):
+    root, control = tmp_path / "main", tmp_path / "control"
+    for path in (root, control):
+        host.setup(path)
+    snapshot(host, root, 3)
+    snapshot(host, control, 3, key="a" * 64, retired=True)
+    with pytest.raises(ValueError, match="control G3: serving checkpoint"):
+        host.submit_final(root, 3, control)
+    assert not list((root / "requests/continuous").glob("*.json"))
+    fixed = snapshot(host, control, 3, key="a" * 64)
+    write = host.write
+
+    def claim(path, data):
+        assert_locked(root)
+        assert_locked(control)
+        write(path, data)
+
+    monkeypatch.setattr(host, "write", claim)
+    host.submit_final(root, 3, control)
+    (control / "ckpt" / fixed["key"]).rename(control / "retired")
+    host.submit_final(root, 3, control)
+    job = host.read(root / "requests/continuous/l2_holdout-000000003.json")
+    assert job["fixed"] == fixed["key"]
+    host.saved(root, fixed)
+
+
+def test_cleaner_starts_as_soon_as_a_third_step_exists(host, tmp_path, monkeypatch):
+    host.setup(tmp_path)
+    state = tmp_path / "state"
+    host.write(state / "command.json", {"epoch": "live", "requested": 0})
+    host.write(state / "current.json", {"epoch": "live", "step": 2})
+    started = []
+
+    def advance(_seconds):
+        step = host.read(state / "current.json")["step"]
+        if step == 2:
+            assert not started
+            host.write(state / "current.json", {"epoch": "live", "step": 3})
+        else:
+            host.write(state / "status.json", {"stage": "stopped", "time": 1})
+
+    monkeypatch.setattr(host, "compose", lambda *args, **kw: None)
+    monkeypatch.setattr(host, "running", lambda: {"train"})
+    monkeypatch.setattr(host, "required", lambda *args: None)
+    monkeypatch.setattr(host.time, "sleep", advance)
+    monkeypatch.setattr(host.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    host.serve(tmp_path, "live")
+    assert len(started) == 1 and "scripts.continuous_cache" in started[0]

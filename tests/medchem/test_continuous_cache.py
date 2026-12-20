@@ -14,94 +14,209 @@ def write(path, body):
     path.write_text(json.dumps(body))
 
 
+def key(n):
+    return f"{n:064x}" if n else "M0"
+
+
+def folder(root, n):
+    return root / "ckpt" / key(n)
+
+
 def checkpoint(root, step, ended=False):
-    key = f"{step:064x}"
-    ckpt = root / "ckpt" / key
+    ckpt = folder(root, step)
     src = ckpt / "adapter"
     src.mkdir(parents=True)
     (ckpt / ".export.lock").touch()
-    (src / cache.WEIGHTS).write_bytes(struct.pack("<Q", 2) + b"{}data")
+    (src / cache.WEIGHTS).write_bytes(struct.pack("<Q", 2) + b"{}data" + bytes([step]))
     (src / "adapter_config.json").write_text("{}")
     copy = ckpt / "vllm" / cache.WEIGHTS
     copy.parent.mkdir()
-    copy.write_bytes(b"converted")
+    copy.write_bytes(b"converted" + bytes([step]))
     training = {
         "step": step,
-        "key": key,
+        "key": key(step),
+        "parent": key(step - 1),
         "peft": cache.tensors_sha256(src),
         "peft_config": hashlib.sha256(b"{}").hexdigest(),
     }
+    if ended or step in (19, 20):
+        (ckpt / "optimizer.pt").write_bytes(b"optimizer")
+        training["optimizer"] = cache.sha(ckpt / "optimizer.pt")
+    training["manifest_hash"] = hashlib.sha256(
+        json.dumps(training, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     write(ckpt / "train_binding.json", training)
     write(ckpt / "serve_binding.json", dict(training, served=cache.sha(copy)))
     row = {
         "step": step,
-        "key": key,
+        "key": key(step),
+        "parent": key(step - 1),
+        "generation": (step + 7) // 8,
         "ended": ended,
+        "identity": "test",
         "metrics": {"peft": training["peft"]},
     }
     with sqlite3.connect(root / "state/ledger.db") as db:
-        db.execute("CREATE TABLE IF NOT EXISTS steps(step,key,ended,body)")
         db.execute(
-            "INSERT INTO steps VALUES(?,?,?,?)", (step, key, ended, json.dumps(row))
+            "INSERT INTO steps VALUES(?,?,?,?,?)",
+            (step, key(step), ended, row["generation"], json.dumps(row)),
         )
     return copy
 
 
 @pytest.fixture
 def run(tmp_path):
-    (tmp_path / "state").mkdir()
-    checkpoint(tmp_path, 135)
-    write(tmp_path / "serve/latest.json", {"step": 135, "key": f"{135:064x}"})
-    return tmp_path
+    root = tmp_path.resolve()
+    state = {"step": 20, "latest": key(20), "completed": 2, "identity": "test"}
+    write(root / "state/current.json", state)
+    write(root / "serve/latest.json", {"step": 20, "key": key(20)})
+    with sqlite3.connect(root / "state/ledger.db") as db:
+        db.executescript(
+            "CREATE TABLE run(id,body);CREATE TABLE pending(id,body);"
+            "CREATE TABLE steps(step,key,ended,generation,body);"
+        )
+        db.execute("INSERT INTO run VALUES(1,?)", (json.dumps(state),))
+    for n in [20, 19, 16, 8, 1]:
+        checkpoint(root, n, n in (8, 16))
+    return root
 
 
-def test_only_recoverable_intermediate_exports_are_retired(run):
-    copy = checkpoint(run, 1)
-    original = copy.parents[1] / "adapter" / cache.WEIGHTS
-    before = cache.sha(original)
-    protected = [
-        checkpoint(run, 2, True),
-        checkpoint(run, 3),
-        checkpoint(run, 4),
-        checkpoint(run, 5),
-        checkpoint(run, 8),
-    ]
-    write(run / "incoming/0/progress.json", {"key": f"{3:064x}"})
-    write(run / "state/jobs/000000000004.json", {})
-    (protected[3].parents[1] / "optimizer.pt").touch()
-    size = copy.stat().st_size
-    assert cache.sweep(run) == (0, size) and copy.exists()
-    assert cache.sweep(run, apply=True) == (0, size)
-    assert not copy.exists() and cache.sha(original) == before
-    assert all(p.exists() for p in protected)
-    assert cache.sweep(run, apply=True) == (0, 0)
+def report(root, role, gen=1, step=8):
+    job = {"role": role, "generation": gen, "key": key(step)}
+    path = root / "reports/continuous" / f"{role}-{gen:09}.json"
+    write(
+        path,
+        {
+            **job,
+            "finished_at": 10,
+            "stats": {"responses": 576 if role == "gate" else 32},
+        },
+    )
+    return path
 
 
-@pytest.mark.parametrize("damage", ["original", "copy", "symlink", "in_use", "late"])
+def test_retire_oldest_first_keep_anchors_readers_and_ledger(run):
+    for n in (6, 3, 5, 4, 2):
+        checkpoint(run, n)
+    (folder(run, 2) / "vllm" / cache.WEIGHTS).unlink()  # original export-only cleaner
+    write(run / "incoming/0/progress.json", {"key": key(3)})
+    write(run / "state/jobs/000000000004.json", {"key": key(4)})
+    with sqlite3.connect(run / "state/ledger.db") as db:
+        db.execute(
+            "INSERT INTO pending VALUES(1,?)",
+            (json.dumps({"parent": key(20), "key": key(5)}),),
+        )
+    for n in (0, 7):
+        write(folder(run, n) / "keep.json", {})  # M0 and uncommitted data
+    preview = cache.sweep(run)
+    assert preview["steps"] == [1, 2, 6] and preview["removed_bytes"] > 0
+    assert folder(run, 1).exists() and not (run / "retention.json").exists()
+    result = cache.sweep(run, apply=True)
+    assert result["steps"] == preview["steps"]
+    assert result["boundaries"] == [1, 2] and result["errors"] == 0
+    for n in (1, 2, 6):
+        assert not folder(run, n).exists()
+    for n in (0, 3, 4, 5, 7, 8, 16, 19, 20):
+        assert folder(run, n).exists()
+    with sqlite3.connect(run / "state/ledger.db") as db:
+        assert db.execute("SELECT count(*) FROM steps").fetchone()[0] == 10
+    again = cache.sweep(run, apply=True)
+    assert again["removed"] == 0 and again["total_bytes"] == result["removed_bytes"]
+    assert len(cache.read(run / "retention.json")["history"]) == 2
+
+
+def test_boundary_needs_both_scores_then_can_release_admitted_and_optimizer(run):
+    src = folder(run, 8) / "vllm" / cache.WEIGHTS
+    admitted = run / "admitted" / cache.sha(src)[:16]
+    admitted.mkdir(parents=True)
+    (admitted / cache.WEIGHTS).write_bytes(src.read_bytes())
+    gate = report(run, "gate")
+    report(run, "gate", 2, 16)
+    report(run, "steer", 2, 16)
+    cache.sweep(run, apply=True)
+    assert (folder(run, 8) / "optimizer.pt").exists()
+    report(run, "steer", step=9)
+    assert not cache.sweep(run, apply=True)["steps"]
+    original = cache.read(gate)
+    write(gate, {**original, "stats": {"responses": 575}})
+    report(run, "steer")
+    assert not cache.sweep(run, apply=True)["steps"]
+    write(gate, original)
+    assert cache.sweep(run, apply=True)["steps"] == [8]
+    assert gate.exists() and not admitted.exists() and not folder(run, 8).exists()
+    assert (folder(run, 16) / "optimizer.pt").exists()
+
+
+def test_shared_admission_survives_retired_generation(run):
+    src = folder(run, 8) / "vllm" / cache.WEIGHTS
+    admitted = run / "admitted" / cache.sha(src)[:16]
+    admitted.mkdir(parents=True)
+    (admitted / cache.WEIGHTS).write_bytes(src.read_bytes())
+    write(folder(run, 16) / "binding.json", {"served": cache.sha(src)})
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+    assert (admitted / cache.WEIGHTS).exists()
+
+
+@pytest.mark.parametrize("owner", ["sealed", "l2_holdout", "meta"])
+def test_reference_lifetime(run, owner):
+    report(run, "gate")
+    report(run, "steer")
+    if owner == "meta":
+        write(run / "meta/request.json", {"generation": 1, "key": key(8)})
+        write(run / "meta/active.json", {"start": 1})
+    else:
+        write(
+            run / f"requests/continuous/{owner}-000000001.json",
+            {"role": owner, "generation": 1, "key": key(8)},
+        )
+    assert cache.sweep(run, apply=True)["steps"] == [1]
+    if owner == "meta":
+        write(run / "meta/decision.json", {"generation": 1})
+        (run / "meta/active.json").unlink()
+    else:
+        report(run, owner)
+    assert cache.sweep(run, apply=True)["steps"] == [8]
+
+
+@pytest.mark.parametrize(
+    "damage", ["original", "copy", "symlink", "in_use", "late", "foreign", "optimizer"]
+)
 def test_inconsistent_or_referenced_export_is_preserved(run, damage):
-    copy = checkpoint(run, 1)
-    folder = copy.parents[1]
-    with (folder / ".export.lock").open("rb") as lock:
+    ckpt = folder(run, 1)
+    copy = ckpt / "vllm" / cache.WEIGHTS
+    with (ckpt / ".export.lock").open("rb") as lock:
         if damage == "original":
-            (folder / "adapter" / cache.WEIGHTS).write_bytes(
+            (ckpt / "adapter" / cache.WEIGHTS).write_bytes(
                 struct.pack("<Q", 2) + b"{}oops"
             )
         if damage == "copy":
             copy.write_bytes(b"altered")
         if damage == "symlink":
-            actual = folder / "elsewhere"
+            actual = run / "elsewhere"
             copy.rename(actual)
             copy.symlink_to(actual)
         if damage == "in_use":
             cache.fcntl.flock(lock, cache.fcntl.LOCK_EX)
         if damage == "late":
-            write(run / "serve/latest.json", {"step": 1, "key": folder.name})
-        assert cache.sweep(run, apply=True) == (0, 0)
+            write(run / "serve/latest.json", {"step": 1, "key": ckpt.name})
+        if damage == "foreign":
+            write(ckpt / "other.json", {})
+        if damage == "optimizer":
+            (ckpt / "optimizer.pt").touch()
+        assert cache.sweep(run, apply=True)["removed"] == 0
         assert copy.exists()
 
 
+def test_no_cleanup_if_tip_invalid(run):
+    (folder(run, 20) / "optimizer.pt").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="integrity"):
+        cache.sweep(run, apply=True)
+    assert folder(run, 1).exists()
+
+
 def test_watcher_exits_on_stop_or_epoch_change(monkeypatch, run):
-    copy = checkpoint(run, 1)
     monkeypatch.setattr(
         sys, "argv", ["cache", "--root", str(run), "--watch-epoch", "one", "--apply"]
     )
@@ -110,4 +225,4 @@ def test_watcher_exits_on_stop_or_epoch_change(monkeypatch, run):
     write(run / "supervisor.json", {"epoch": "one"})
     (run / "state/stop").touch()
     cache.main()
-    assert copy.exists()
+    assert folder(run, 1).exists()

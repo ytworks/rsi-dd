@@ -1,20 +1,38 @@
-"""Reclaim only reproducible, inactive serving copies of intermediate updates."""
+"""Oldest-first retention of committed MedChem snapshots. Dry run unless --apply."""
 
 import argparse
 import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
+import struct
+import tempfile
 import time
 import traceback
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from rsi.train._runtime import tensors_sha256
 
-KEEP = 128
+KEY = re.compile("[0-9a-f]{64}")
 WEIGHTS = "adapter_model.safetensors"
+CONFIG = "adapter_config.json"
+FILES = {
+    ".export.lock",
+    "binding.json",
+    "train_binding.json",
+    "serve_binding.json",
+    "optimizer.pt",
+    "adapter/README.md",
+    f"adapter/{CONFIG}",
+    f"adapter/{WEIGHTS}",
+    f"vllm/{CONFIG}",
+    f"vllm/{WEIGHTS}",
+}
+ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, struct.error)
 
 
 def read(path):
@@ -26,68 +44,254 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def reclaim(root, row, *, apply):
-    """The ledger and the original training adapter must agree before unlinking."""
-    key = row["key"]
-    if row["ended"] or not re.fullmatch("[0-9a-f]{64}", key):
-        return 0
-    folder = root / "ckpt" / key
-    source = folder / "adapter"
-    copy = folder / "vllm" / WEIGHTS
-    lockfile = folder / ".export.lock"
+def inventory(folder, allowed, subdirs=()):
+    """Only take ownership of the known layout. Reject links and foreign contents."""
+    if folder.resolve() != folder:
+        raise ValueError("unexpected checkpoint path")
+    size = 0
+    for path in folder.rglob("*"):
+        st = path.lstat()
+        name = path.relative_to(folder).as_posix()
+        if stat.S_ISDIR(st.st_mode) and name in subdirs:
+            continue
+        if name not in allowed or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError(f"unexpected checkpoint entry: {path}")
+        size += st.st_blocks * 512
+    return size
+
+
+def validate(folder, row, *, full):
+    record = read(folder / "train_binding.json")
+    body = {k: v for k, v in record.items() if k != "manifest_hash"}
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if (
-        not copy.is_file()
-        or not lockfile.is_file()
-        or (folder / "optimizer.pt").exists()
-        or (root / "state/jobs" / f"{row['step']:012}.json").exists()
-        or any(p.resolve() != p for p in (copy, source / WEIGHTS, lockfile))
+        record["manifest_hash"] != hashlib.sha256(encoded.encode()).hexdigest()
+        or record["key"] != row["key"]
+        or record["step"] != row["step"]
+        or record["parent"] != row["parent"]
+        or record["peft"] != row["metrics"]["peft"]
+        or record["peft_config"] != sha(folder / "adapter" / CONFIG)
+        or record["peft"] != tensors_sha256(folder / "adapter")
+        or (full and record["optimizer"] != sha(folder / "optimizer.pt"))
     ):
-        return 0
-    with lockfile.open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        training = read(folder / "train_binding.json")
-        served = read(folder / "serve_binding.json")
+        raise ValueError(f"checkpoint integrity failure at step {row['step']}")
+    return record
+
+
+def committed(root):
+    """Read a consistent ledger snapshot without ever pruning via a directory glob."""
+    ledger = root / "state/ledger.db"
+    keys = [p.name for p in (root / "ckpt").iterdir() if KEY.fullmatch(p.name)]
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        state = json.loads(db.execute("SELECT body FROM run WHERE id=1").fetchone()[0])
+        pending = db.execute("SELECT body FROM pending WHERE id=1").fetchone()
+        rows = []
+        for key in keys:
+            entry = db.execute(
+                "SELECT step,ended,generation,body FROM steps WHERE key=?", (key,)
+            ).fetchone()
+            if not entry:  # May be between atomic rename and SQL commit, or a control.
+                continue
+            step, ended, generation, body = entry
+            row = json.loads(body)
+            if (step, bool(ended), generation, key) != (
+                row["step"],
+                row["ended"],
+                row["generation"],
+                row["key"],
+            ) or row["identity"] != state["identity"]:
+                raise ValueError("checkpoint does not belong to this run")
+            rows.append(row)
+    rows.sort(key=lambda row: row["step"])
+    if (
+        not rows
+        or rows[-1]["key"] != state["latest"]
+        or rows[-1]["step"] != state["step"]
+    ):
+        raise ValueError("latest committed snapshot missing or advanced, retry later")
+    tip = rows[-1]
+    folder = root / "ckpt" / tip["key"]
+    if folder.resolve() != folder:
+        raise ValueError("invalid latest checkpoint path")
+    validate(folder, tip, full=True)
+    pins = {tip["key"], tip["parent"], "M0"}
+    if pending:
+        batch = json.loads(pending[0])
+        pins.update((batch["key"], batch["parent"]))
+    return state, rows, pins
+
+
+def protected(root, pins):
+    """A generation may be served long after a newer one has begun training."""
+    served = read(root / "serve/latest.json")
+    pins.add(served["key"])
+    current = read(root / "state/current.json")
+    pins.add(current["latest"])
+    for p in (root / "incoming").glob("*/progress.json"):
+        pins.add(read(p)["key"])
+    meta = root / "meta"
+    if (meta / "request.json").exists():
+        job = read(meta / "request.json")
+        result = (
+            read(meta / "decision.json") if (meta / "decision.json").exists() else {}
+        )
+        if (meta / "active.json").exists() or result.get("generation") != job[
+            "generation"
+        ]:
+            pins.add(job["key"])
+    # Gate and steer are checked separately against the ledger for each boundary.
+    for pattern in ("sealed-*.json", "l2_holdout-*.json"):
+        for p in (root / "requests/continuous").glob(pattern):
+            job = read(p)
+            result = root / "reports/continuous" / p.name
+            if not result.exists() or not finished(read(result), job):
+                pins.update((job["key"], job.get("fixed")))
+    return min(current["step"], served["step"]) - 1
+
+
+def finished(report, job):
+    return bool(
+        report.get("finished_at")
+        and report.get("stats", {}).get("responses")
+        and all(report.get(k) == v for k, v in job.items())
+    )
+
+
+def evaluated(root, row):
+    # MedChem-Local-v3 requires all responses, even zero-credit ones.
+    for role, required in (("gate", 192 * 3), ("steer", 32)):
+        job = {"role": role, "generation": row["generation"], "key": row["key"]}
+        name = f"{role}-{row['generation']:09}.json"
+        report = root / "reports/continuous" / name
+        if not report.exists():
+            return False
+        result = read(report)
+        if not finished(result, job) or result["stats"]["responses"] != required:
+            return False
+    return True
+
+
+def shared_export(root, folder, fingerprint):
+    # The evaluator caches by content, independently of generation IDs.
+    for p in (root / "ckpt").glob("*/binding.json"):
         if (
-            training["key"] != key
-            or training["step"] != row["step"]
-            or training["peft"] != row["metrics"]["peft"]
-            or training["peft_config"] != sha(source / "adapter_config.json")
-            or training["peft"] != tensors_sha256(source)
-            or any(served[k] != v for k, v in training.items())
-            or served["served"] != sha(copy)
+            p.parent != folder
+            and KEY.fullmatch(p.parent.name)
+            and read(p)["served"] == fingerprint
         ):
-            raise ValueError("original and export records disagree")
-        size = copy.stat().st_size
+            return True
+    return False
+
+
+def reclaim(root, row, *, apply):
+    folder = root / "ckpt" / row["key"]
+    if (root / "state/jobs" / f"{row['step']:012}.json").exists():
+        return 0
+    if not row["ended"] and (folder / "optimizer.pt").exists():
+        return 0
+    size = inventory(folder, FILES, {"vllm", "adapter"})
+    with (folder / ".export.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        training = validate(folder, row, full=row["ended"])
+        served = read(folder / "serve_binding.json")
+        copy = folder / "vllm" / WEIGHTS
+        # The previous cleaner could have already reclaimed just this copy.
+        if (
+            not KEY.fullmatch(served["served"])
+            or any(served[k] != v for k, v in training.items())
+            or (copy.exists() and sha(copy) != served["served"])
+        ):
+            raise ValueError("inconsistent serving copy")
+        admitted = root / "admitted" / served["served"][:16]
+        remove_admitted = (
+            row["ended"]
+            and admitted.is_dir()
+            and not shared_export(root, folder, served["served"])
+        )
+        if remove_admitted:
+            size += inventory(admitted, {CONFIG, WEIGHTS})
+            if sha(admitted / WEIGHTS) != served["served"]:
+                raise ValueError("admitted export differs from served adapter")
         if apply:
-            copy.unlink()
+            # Only registered artifacts are moved. A crash cannot partially erase a
+            # visible checkpoint. M0 and all external data live outside this tree.
+            with tempfile.TemporaryDirectory(dir=root, prefix=".retiring-") as temp:
+                if remove_admitted:
+                    admitted.rename(Path(temp) / "admitted")
+                folder.rename(Path(temp) / "snapshot")
         return size
 
 
-def sweep(root, cursor=0, *, apply=False):
+def publish(root, result):
+    path = root / "retention.json"
+    previous = read(path) if path.exists() else {}
+    now = result["time"]
+    history = [x for x in previous.get("history", []) if now - 86400 <= x["time"] < now]
+    history.append({"time": now, "retained_bytes": result["retained_bytes"]})
+    result.update(
+        total_removed=previous.get("total_removed", 0) + result["removed"],
+        total_bytes=previous.get("total_bytes", 0) + result["removed_bytes"],
+        history=history,
+    )
+    with tempfile.NamedTemporaryFile("w", dir=root, delete=False) as f:
+        json.dump(result, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def sweep(root, *, apply=False):
     root = root.resolve()
-    latest = read(root / "serve/latest.json")
-    keep = {latest["key"]}
-    for p in (root / "incoming").glob("*/progress.json"):
-        keep.add(read(p)["key"])
-    ledger = root / "state/ledger.db"
-    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
-        tip = db.execute("SELECT MAX(step) FROM steps").fetchone()[0] or 0
-        rows = db.execute(
-            "SELECT step,key,body FROM steps WHERE ended=0 AND step>? AND step<=? "
-            "ORDER BY step LIMIT 128",
-            (cursor, min(tip, latest["step"]) - KEEP),
-        ).fetchall()
-    freed = 0
-    for step, key, body in rows:
-        if key in keep:
-            continue
-        try:
-            row = json.loads(body)
-            if row["key"] == key and row["step"] == step:
-                freed += reclaim(root, row, apply=apply)
-        except (KeyError, TypeError, OSError, ValueError):
-            traceback.print_exc()
-    return (rows[-1][0] if len(rows) == 128 else 0), freed
+    with (root / "retention.lock").open("a") if apply else nullcontext() as lock:
+        if lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        state, rows, pins = committed(root)
+        cutoff = protected(root, pins)
+        errors, removed_bytes, removed = 0, 0, []
+        for row in rows:
+            step, key = row["step"], row["key"]
+            if step < 1 or step >= cutoff or key in pins:
+                continue
+            if row["ended"] and row["generation"] >= state["completed"]:
+                continue
+            try:
+                if row["ended"] and not evaluated(root, row):
+                    continue
+                size = reclaim(root, row, apply=apply)
+                if size:
+                    removed.append(step)
+                    removed_bytes += size
+            except (FileNotFoundError, BlockingIOError):
+                # A concurrent export or reader may still be using this snapshot.
+                continue
+            except ERRORS:
+                errors += 1
+                traceback.print_exc()
+        retained_bytes = 0
+        for path in (root / "ckpt").rglob("*"):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                retained_bytes += st.st_blocks * 512
+        remaining = [row for row in rows if (root / "ckpt" / row["key"]).is_dir()]
+        result = {
+            "time": time.time(),
+            "applied": apply,
+            "removed": len(removed),
+            "removed_bytes": removed_bytes,
+            "remaining": len(remaining),
+            "retained_bytes": retained_bytes,
+            "errors": errors,
+            "boundaries": [row["generation"] for row in remaining if row["ended"]],
+            "through": state["step"],
+            "steps": removed,
+        }
+        if apply:
+            publish(root, result)
+        return {k: v for k, v in result.items() if k != "history"}
 
 
 def main():
@@ -97,7 +301,6 @@ def main():
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     root = args.root.resolve()
-    cursor = 0
     while True:
         if args.watch_epoch:
             supervisor = read(root / "supervisor.json")
@@ -109,16 +312,16 @@ def main():
             ):
                 return
         try:
-            cursor, size = sweep(root, cursor, apply=args.apply)
-            if size or not args.watch_epoch:
-                print(json.dumps({"bytes": size, "applied": args.apply}), flush=True)
-        except (OSError, sqlite3.Error, ValueError, KeyError):
+            result = sweep(root, apply=args.apply)
+            if result["removed"] or result["errors"] or not args.watch_epoch:
+                print(json.dumps(result), flush=True)
+        except ERRORS:
             if not args.watch_epoch:
                 raise
             traceback.print_exc()
         if not args.watch_epoch:
             return
-        time.sleep(10 if cursor else 120)
+        time.sleep(60)
 
 
 if __name__ == "__main__":

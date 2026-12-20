@@ -188,71 +188,105 @@ def test_restart_waiting_for_new_heartbeat_and_active_steer(tmp_path):
     assert "起動済み 8/8 台" in report and "モデル読込" in report
 
 
-def test_disk_projection_uses_published_checkpoint_and_generation_intervals(
+def test_projection_measures_post_cleanup_growth_and_preserves_generation_rows(
     tmp_path, monkeypatch
 ):
     progress = runpy.run_path(str(SCRIPT))
-    published = "a" * 64
-    current = "b" * 64
-    save(
-        tmp_path,
-        "state/current.json",
-        completed=5,
-        step=129,
-        latest=current,
-        updated=202,
-    )
-    for g, (step, updated) in enumerate(
-        [(8, 1), (16, 100), (32, 120), (64, 130), (128, 200)], 1
-    ):
+    save(tmp_path, "state/current.json", completed=5, step=129, latest="a" * 64)
+    for g in range(1, 6):
         save(
             tmp_path,
             f"state/generations/{g:09d}.json",
-            step=step,
-            updated=updated,
-            key=published if g == 5 else str(g),
+            key=str(g),
+            step=g * 8,
+            updated=g,
         )
-    save(tmp_path, "serve/latest.json", step=128, key=published)
-    folder = tmp_path / "ckpt" / published
-    files = [folder / p for p in ("optimizer.pt", "adapter/model", "vllm/model")]
-    for path in files:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"x" * 2**20)
-    (folder / "vllm/hardlink").hardlink_to(files[2])
-    (folder / "alias").symlink_to(files[0])
-    save(folder, ".serve-tmp/partial")
-    save(tmp_path, f"ckpt/{current}/optimizer.pt")
-    actual = sum(p.stat().st_blocks * 512 for p in files)
-    optimizer_bytes = files[0].stat().st_blocks * 512
-    daily = ((actual - optimizer_bytes) * 112 + optimizer_bytes * 3) * 86400 / 100
+    save(tmp_path, "ckpt/" + "a" * 64 + "/optimizer.pt")
+    now = 100000
+    record = {
+        "time": now,
+        "removed": 3,
+        "removed_bytes": 2 * 2**30,
+        "total_removed": 180,
+        "total_bytes": 120 * 2**30,
+        "remaining": 20,
+        "retained_bytes": 16 * 2**30,
+        "boundaries": [2, 4, 5],
+        "history": [
+            {"time": now - 86401, "retained_bytes": 50 * 2**30},
+            {"time": now - 3600, "retained_bytes": 10 * 2**30},
+            {"time": now - 60, "retained_bytes": 15 * 2**30},
+            {"time": now, "retained_bytes": 16 * 2**30},
+        ],
+        "errors": 2,
+    }
+    save(tmp_path, "retention.json", **record)
 
     def disk_usage(path):
         assert path == tmp_path / "ckpt"
-        return SimpleNamespace(free=daily / 2)
+        return SimpleNamespace(free=72 * 2**30)
 
     monkeypatch.setattr(shutil, "disk_usage", disk_usage)
-    result = progress["snapshot"](tmp_path)
+    result = progress["snapshot"](tmp_path, now=now)
     storage = result["storage"]
-    assert storage["checkpoint_key"] == published
-    assert storage["bytes_per_checkpoint"] == actual
-    assert storage["sample_steps"] == 112 and storage["elapsed_s"] == 100
-    assert storage["gib_per_day"] == pytest.approx(daily / 2**30)
+    assert result["retention"] == record
+    assert storage["sample_count"] == 3 and storage["elapsed_s"] == 3600
+    assert storage["gib_per_day"] == pytest.approx(144)
     assert storage["days_remaining"] == pytest.approx(0.5)
     assert storage["pressure"] == "critical"
-    assert storage["free_gib"] == result["free_gib"]
+    assert storage["free_gib"] == result["free_gib"] == 72
     full = progress["render"](result)
     brief = progress["render"](result, brief=True)
     for text in (full, brief):
-        assert "容量逼迫" in text and "GiB/日" in text and "残り 約 0.50 日" in text
+        assert (
+            "容量逼迫" in text
+            and "+144.00 GiB/日" in text
+            and "残り 約 0.50 日" in text
+        )
+        for term in (
+            "直近の回収 3 件（2.00 GiB）",
+            "累計 180 件（120.00 GiB）",
+            "残存 20 件（16.00 GiB）",
+            "保護中の世代末  G2・G4・G5",
+            "回収エラー 2 件",
+        ):
+            assert term in text
     assert all(f"G{g} " in full for g in range(1, 6))
+    stale = progress["snapshot"](tmp_path, now=now + 181)
+    assert stale["storage"]["stale"] and stale["storage"]["days_remaining"] is None
+    assert "3分以上更新" in progress["render"](stale, brief=True)
 
 
-def test_disk_after_restart_ignores_downtime_and_handles_missing_files(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "seconds,change,rate", [(3599, 5, None), (3600, -1, -24), (3600, 0, 0)]
+)
+def test_no_remaining_days_with_insufficient_or_nonpositive_growth(
+    tmp_path, monkeypatch, seconds, change, rate
 ):
     progress = runpy.run_path(str(SCRIPT))
-    key = "c" * 64
-    save(tmp_path, "state/command.json", requested=900)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda path: SimpleNamespace(free=30 * 2**30)
+    )
+    save(tmp_path, "state/command.json", requested=8000)
+    save(
+        tmp_path,
+        "retention.json",
+        time=12000,
+        history=[
+            {"time": 7000, "retained_bytes": 0},  # before restart
+            {"time": 12000 - seconds, "retained_bytes": 3 * 2**30},
+            {"time": 12000, "retained_bytes": (3 + change) * 2**30},
+        ],
+    )
+    result = progress["snapshot"](tmp_path, now=12000)
+    assert result["storage"]["gib_per_day"] == rate
+    assert result["storage"]["days_remaining"] is None
+    report = progress["render"](result)
+    assert "容量注意" in report and "残り 未算出" in report
+
+
+def test_no_estimate_from_writes_or_legacy_cleanup_without_history(tmp_path):
+    key = "a" * 64
     save(
         tmp_path,
         "state/current.json",
@@ -262,28 +296,14 @@ def test_disk_after_restart_ignores_downtime_and_handles_missing_files(
         created=1,
         updated=920,
     )
-    save(tmp_path, "state/generations/000000001.json", key="a", step=8, updated=30)
-    save(tmp_path, f"ckpt/{key}/optimizer.pt")
-    monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: SimpleNamespace(free=30 * 2**30)
-    )
-    result = progress["snapshot"](tmp_path)
-    assert result["storage"]["gib_per_day"] is None
-    assert result["storage"]["days_remaining"] is None
-    assert "容量注意" in progress["render"](result)
     save(tmp_path, "state/generations/000000001.json", key="a", step=8, updated=910)
-    storage = progress["snapshot"](tmp_path)["storage"]
-    assert storage["sample_steps"] == 4 and storage["elapsed_s"] == 10
-    assert storage["gib_per_day"] > 0
-    save(
-        tmp_path,
-        "state/current.json",
-        completed=1,
-        step=12,
-        latest="../other",
-        updated=920,
-    )
-    assert json.loads(cli(tmp_path, "--json"))["storage"]["gib_per_day"] is None
+    save(tmp_path, f"ckpt/{key}/optimizer.pt")
+    assert "チェックポイント回収  記録なし" in cli(tmp_path, "--brief")
+    save(tmp_path, "retention.json", time=time.time(), removed=2)
+    raw = json.loads(cli(tmp_path, "--json"))
+    assert raw["retention"]["removed"] == 2
+    assert raw["storage"]["gib_per_day"] is None
+    assert raw["storage"]["days_remaining"] is None
     assert "計測待ち" in cli(tmp_path, "--brief")
 
 
