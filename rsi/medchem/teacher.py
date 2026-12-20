@@ -17,6 +17,28 @@ from .curriculum import decode_plan, planner_prompt, proposal_task, revision_fee
 from .tasks import unique
 
 
+def review_due(job, bank):
+    """Rotate train anchors through retained specialists, then add weak families."""
+    family = job["slot"]["family"]
+    past = bank.get(family)
+    if not past:
+        return False
+    # A registry written by the previous release only measured two sources.
+    if past.get("probe_sources", 0) >= 4 and past.get("gap", 0) > 0:
+        return True
+    if job["slot"]["purpose"] != "anchor":
+        return False
+    block = job["block"]
+    # One of two paired anchors per block. Reverse parity every four blocks
+    # so a given specialist is not confined to a single task variant.
+    paired = ("prediction", "ranking")
+    if family in paired:
+        return family == paired[(block + block // 4) % 2]
+    # Two more anchors per 16 plans. All six families every three blocks.
+    visible = [f for f in sy.FAMILIES if f not in paired]
+    return family in visible[block % 3 :: 3]
+
+
 def assignments(records, cfg, state, strategy, weak, block):
     """Preserve all eight MedChem anchors, then adapt practice to recent gains."""
     generation = state["completed"] + 1
@@ -242,10 +264,10 @@ def student(job, case, cfg, ask, publish, enqueue):
     )
     answer = reply["answer"] if st._complete(reply) else ""
     job = dict(job, student=key, role="student")
-    # Precommit regardless of correctness. Queue pressure may skip the second
-    # draw; in that case the old one-shot, final-only path still works.
+    # Precommit regardless of correctness. Live workers reserve capacity
+    # before starting the student draw, independently of ordinary retries.
     queued = paired and enqueue(
-        "rescue", dict(job, blind_first=answer, blind_tokens=reply["tokens"])
+        "blind", dict(job, blind_first=answer, blind_tokens=reply["tokens"])
     )
     first = st._SCORER.score(spec, answer)
     stats = {
@@ -371,9 +393,12 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
 def assist(kind, job, case, cfg, ask, publish, strategy):
     task = build(job, case, job["student"])
     if st._hidden(task):
-        if kind == "rescue" and "blind_first" in job:
+        # A previous release may still have paired work in the rescue queue.
+        if kind in ("blind", "rescue") and "blind_first" in job:
             return blind.finish(task, job, cfg, ask, publish, _recipe(job))
         raise ValueError("no teacher retries on hidden labels")
+    if kind == "blind":
+        raise ValueError("expected a hidden task for independent prediction")
     if kind == "review":
         reply = job["reply"]
         first = st._SCORER.score(task.verifier_spec, reply["answer"])

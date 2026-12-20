@@ -22,6 +22,7 @@ _SCORER = MedChemScorer()
 _INVALID = (KeyError, ValueError, IndexError, TypeError, OverflowError, RecursionError)
 # Eight measured anchors, one application and a complementary visual exercise.
 _QUEUE_CAP = 16 - len(sy.FAMILIES) - 2
+_PROTECTED = ("historical", "blind")
 
 
 def _train_only(records):
@@ -293,14 +294,12 @@ def _prioritize(candidates, adaptive, admitted, topics):
     def priority(pair):
         (turn, value, generation), row = pair
         kind = _category(row)
-        # Give each available specialist, repair and planning channel one
-        # opportunity. Do not reserve empty positions for a slow producer.
-        due = (
-            kind in ("historical", "blind", "revision", "proposal")
-            and not admitted[kind]
-        )
+        # Spend the first two opportunities on a verified past teacher and
+        # an independent forecast before repair, planning or ordinary draws.
+        # Re-rank only after successful admission, never on a stale/bad row.
         return (
-            due,
+            kind in _PROTECTED and not admitted[kind],
+            kind in ("revision", "proposal") and not admitted[kind],
             turn,
             -families[row["family"]],
             -topics[row["topic"]],
@@ -434,7 +433,13 @@ class TrainStream:
                 # A strategy can turn off the ordinary self-answer channel
                 # without losing skill-specific retention examples.
                 bucket = "review"
-            if bucket in disabled:
+            protected = live_mix and kind in _PROTECTED
+            reserved = protected and not admitted[kind]
+            if bucket in disabled and not reserved:
+                if protected:
+                    # A trial with no ordinary draws still gets one forecast
+                    # per update. Leave further valid pairs for the next batch.
+                    continue
                 # A disabled category must not fill a replica's bounded inbox.
                 retired.append(row["id"])
                 continue
@@ -450,14 +455,14 @@ class TrainStream:
             if origin == "proposal" and origins["proposal"]:
                 continue
             signal = estimates[row["topic"]]
-            if not slots_left[bucket]:
+            if not slots_left[bucket] and not reserved:
                 if origin != "self" or (
                     signal["change"] >= 0 and not signal["deficit"]
                 ):
                     continue
                 bucket = "review"
-            if not slots_left[bucket]:
-                continue
+                if not slots_left[bucket]:
+                    continue
             try:
                 ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
                 if blocked(ex):
@@ -465,7 +470,9 @@ class TrainStream:
             except _INVALID:
                 rejected.append(row["id"])
                 continue
-            slots_left[bucket] -= 1
+            # Reservations count against the normal self/review budgets
+            # when available, never as additional sources or reasoning turns.
+            slots_left[bucket] = max(0, slots_left[bucket] - 1)
             turns += int(ex.reasoning is not None)
             sources.add(group)
             used.append(row["id"])

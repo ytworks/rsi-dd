@@ -320,8 +320,10 @@ def test_pending_objective_is_durable_on_upgrade(run, monkeypatch, legacy):
     ctrl = run.connect()
     b = ctrl.provider.reserve(ctrl.ledger.state(), set())
     assert b["loss_profile"] == live.reasoning.PROFILE
+    assert b["dedicated_queues"] is True
     if legacy:
         b.pop("loss_profile")
+        b.pop("dedicated_queues")
         b["key"] = digest({k: v for k, v in b.items() if k not in ("key", "examples")})
     ctrl.ledger.reserve(b)
     update = run.trainer.train_step
@@ -329,6 +331,7 @@ def test_pending_objective_is_durable_on_upgrade(run, monkeypatch, legacy):
     def check(examples, lr, **kwargs):
         assert lr == pytest.approx(b["recipe"]["lr"] * (1 if legacy else 0.3))
         assert kwargs["metadata"].get("loss_profile") == b.get("loss_profile")
+        assert bool(kwargs["metadata"]["mix"].get("dedicated_queues")) != legacy
         return update(examples, lr, **kwargs)
 
     monkeypatch.setattr(run.trainer, "train_step", check)

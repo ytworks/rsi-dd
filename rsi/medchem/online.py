@@ -23,6 +23,7 @@ from .model_registry import read_registry
 from .stream import _train_only
 
 ROLES = ("planner", "teacher", "student", "student", "selection")
+WORK_LIMIT = 64
 
 
 class Claims:
@@ -66,19 +67,34 @@ class Work:
 
     def __init__(self, root):
         self.root = root
-        for name in ("question", "rescue", "review", "historical"):
+        for name in ("question", "rescue", "review", "historical", "blind"):
             (root / name).mkdir(exist_ok=True, parents=True)
 
     def size(self, kind):
         return sum(1 for _ in (self.root / kind).glob("*.json"))
 
     def put(self, kind, payload):
-        if self.size(kind) >= 64:
+        # Paired draws already in flight must publish their second half. Stop
+        # *admitting* paired questions at the high-water mark in take() instead.
+        # Overshoot is bounded by the active student requests (at most 48).
+        if kind != "blind" and self.size(kind) >= WORK_LIMIT:
             return False
         write(self.root / kind / (digest(payload) + ".json"), payload)
         return True
 
-    def take(self, kind):
+    def migrate_pairs(self):
+        """Move only unclaimed old-format pairs. Atomic across a restart."""
+        moved = 0
+        while claim := self.take("rescue", pairs_only=True):
+            handle, _ = claim
+            with handle:
+                path = Path(handle.name)
+                path.rename(self.root / "blind" / path.name)
+                moved += 1
+        return moved
+
+    def take(self, kind, *, pairs_only=False):
+        defer_pairs = kind == "question" and self.size("blind") >= WORK_LIMIT
         files = []
         for p in (self.root / kind).glob("*.json"):
             try:
@@ -98,6 +114,11 @@ class Work:
                 job = read(p)
                 if digest(job) != p.stem:
                     raise ValueError("work checksum mismatch")
+                if (pairs_only and "blind_first" not in job) or (
+                    defer_pairs and "blind_policy" in job
+                ):
+                    f.close()
+                    continue
                 return f, job
             except (FileNotFoundError, BlockingIOError):
                 f.close()
@@ -123,6 +144,8 @@ class Worker:
         self.tracking = live.optional(self.directory / "counter.json", {})
         self.tracking.setdefault("sequence", 0)
         self.totals = Counter(self.tracking.get("counts", {}))
+        if replica == 1:
+            self.totals["dedicated_blind_migrated"] += self.work.migrate_pairs()
         self.window = Counter()
         self.topics = {}
         self.plans = deque()
@@ -173,8 +196,8 @@ class Worker:
             if op == "plan":
                 question = teacher.prepare(job, case, ask)
                 family = question["slot"]["family"]
-                past = read_registry(self.registry).get("review_bank", {}).get(family)
-                revisit = bool(past and past.get("gap", 0) > 0)
+                bank = read_registry(self.registry).get("review_bank", {})
+                revisit = teacher.review_due(question, bank)
                 if (
                     revisit
                     and family in ("prediction", "ranking")
@@ -255,7 +278,32 @@ class Worker:
             write(self.directory / "counter.json", self.tracking)
         return self.plans.popleft()
 
-    def next_job(self, active_plans, active_others=0):
+    def teacher_jobs(self, active):
+        """Protect short independent draws from long, multi-call rescues."""
+        cap = min(24, self.cfg["concurrency"])
+        if not self.replica:
+            cap = min(8, cap // 2)
+        if cap < 3:
+            # With fewer lanes than classes, multiplex without starvation.
+            kinds = ("blind", "historical", "rescue", "review")
+            i = self.clock % len(kinds)
+            return kinds[i:] + kinds[:i]
+
+        # GPU 1 keeps 4/24 and 2/24 slots free for incoming forecasts and
+        # replay, respectively. GPU 0 can help but never delays planning.
+        floors = {"blind": cap // 6, "historical": cap // 12}
+        targets = {"blind": cap // 3, "historical": max(1, cap // 6)}
+        free = cap - sum(active.values())
+        reserved = tuple(k for k, n in floors.items() if active[k] < n)
+        if self.replica == 1 and free <= sum(floors[k] - active[k] for k in reserved):
+            return reserved
+        primary = tuple(k for k, n in targets.items() if active[k] < n)
+        regular = ("review", "rescue") if self.clock % 3 == 0 else ("rescue", "review")
+        return tuple(
+            dict.fromkeys((*reserved, *primary, *regular, "blind", "historical"))
+        )
+
+    def next_job(self, active_plans, active_others=0, active=None):
         if self.replica == 0 and self.work.size("question") + active_plans < 48:
             return "plan", self.plan(), None
         if self.replica == 0 and active_others >= min(8, self.cfg["concurrency"] // 2):
@@ -265,11 +313,7 @@ class Worker:
             return None
         self.clock += 1
         if self.replica in (0, 1):
-            kinds = ("rescue", "review", "historical")
-            if self.clock % 5 == 0:
-                kinds = ("historical", "rescue", "review")
-            elif self.clock % 3 == 0:
-                kinds = ("review", "rescue", "historical")
+            kinds = self.teacher_jobs(active or Counter())
         else:
             kinds = ("question",)
         for kind in kinds:
@@ -337,6 +381,11 @@ class Worker:
             self.done += 1
         tokens = stats.pop("tokens", 0)
         calls = stats.pop("calls", 0)
+        if op == "question" and "blind_requested" in stats:
+            for field in ("blind_requested", "blind_skipped"):
+                stats["dedicated_" + field] = stats[field]
+        if op == "blind":
+            stats["dedicated_blind_attempted"] = stats["blind_attempted"]
         if op == "rescue":
             # A teacher and the student can independently solve the same task.
             for field in (
@@ -420,8 +469,9 @@ class Worker:
                         active[workers.submit(self.select)] = "select"
                     capacity = min(cap, 12) if self.selecting() else cap
                     for _ in range(capacity - len(active)):
-                        planning = sum(v == "plan" for v in active.values())
-                        item = self.next_job(planning, len(active) - planning)
+                        counts = Counter(active.values())
+                        planning = counts["plan"]
+                        item = self.next_job(planning, len(active) - planning, counts)
                         if not item:
                             break
                         active[workers.submit(self.solve, *item)] = item[0]

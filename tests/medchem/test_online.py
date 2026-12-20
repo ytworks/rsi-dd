@@ -1,5 +1,6 @@
 """Multiple live roles share the filesystem, never development answers."""
 
+from collections import Counter
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -105,7 +106,8 @@ def test_producer_consumer_continues_after_one_outstanding_task(system):
     assert recovered[1] == delayed[1]
     s1.report("question", s1.solve(*recovered))
     assert planner.work.size("question") == 0
-    assert teacher.work.size("rescue") == hidden > 0
+    assert teacher.work.size("rescue") == 0
+    assert teacher.work.size("blind") == hidden > 0
     for _ in range(hidden):
         op, job, handle = teacher.next_job(0)
         teacher.report(op, teacher.solve(op, job, handle))
@@ -136,6 +138,113 @@ def test_nested_pins_and_missing_snapshot(tmp_path):
     assert read(claims.file)["pins"] == []
 
 
+def test_dedicated_pair_bypasses_full_rescue_and_reserves_executor_lanes(system):
+    planner, teacher, student, *_ = system.workers
+    work = teacher.work
+    for i in range(online.WORK_LIMIT):
+        assert work.put("rescue", {"failed": str(i)})
+    spec = next(
+        job
+        for job in (planner.plan() for _ in range(8))
+        if job["slot"]["family"] == "prediction"
+    )
+    planner.solve("plan", spec)
+    task = teaching.build(spec, planner.data[spec["source"]], "M0")
+    planner.pool.answers[task.task_id] = dumps(task.verifier_spec["expected"])
+    student.report("question", student.solve(*student.next_job(0)))
+    assert student.totals["dedicated_blind_requested"] == 1
+    assert student.totals["dedicated_blind_skipped"] == 0
+    busy = Counter(rescue=18)
+    op, job, handle = teacher.next_job(0, 18, busy)
+    assert op == "blind"
+    teacher.report(op, teacher.solve(op, job, handle))
+    assert teacher.totals["dedicated_blind_attempted"] == 1
+    assert teacher.totals["blind_passed"] == 1
+    assert teacher.next_job(0, 18, busy) is None
+    assert work.put("historical", {"source": "pending"})
+    op, _, handle = teacher.next_job(0, 22, Counter(rescue=18, blind=4))
+    assert op == "historical"
+    handle.close()
+    assert work.size("rescue") == online.WORK_LIMIT
+    assert "rescue" in teacher.teacher_jobs(Counter(blind=8, historical=4))
+
+
+def test_forecast_backpressure_preserves_inflight_and_other_questions(tmp_path):
+    work = online.Work(tmp_path)
+    paired = {"blind_policy": "pair"}
+    normal = {"source": "normal"}
+    work.put("question", paired)
+    work.put("question", normal)
+    for i in range(online.WORK_LIMIT + 1):
+        assert work.put("blind", {"blind_first": str(i)})
+    handle, job = work.take("question")
+    assert job == normal
+    assert work.take("question") is None
+    for p in list((tmp_path / "blind").glob("*.json"))[:2]:
+        p.unlink()
+    second, job = work.take("question")
+    assert job == paired
+    handle.close()
+    second.close()
+
+
+def test_legacy_forecasts_migrate_once_and_skip_active_locks(tmp_path):
+    work = online.Work(tmp_path)
+    held = {"blind_first": "held"}
+    other = {"blind_first": "free"}
+    work.put("rescue", held)
+    handle, _ = work.take("rescue")
+    work.put("rescue", {"failed": "ordinary"})
+    work.put("rescue", other)
+    assert work.migrate_pairs() == 1
+    assert work.size("rescue") == 2
+    assert work.migrate_pairs() == 0
+    handle.close()
+    assert work.migrate_pairs() == 1
+    assert work.migrate_pairs() == 0
+    assert work.size("rescue") == 1 and work.size("blind") == 2
+    for item in (held, other):
+        assert read(tmp_path / "blind" / (digest(item) + ".json")) == item
+
+
+def test_rotation_replays_all_families_even_with_no_regressions(system):
+    planner, teacher, student, *_ = system.workers
+    seen = Counter()
+    bank = {f: {"key": digest(f), "gap": 0} for f in teaching.sy.FAMILIES}
+    write(planner.registry / "registry.json", {"review_bank": bank})
+    for _ in range(12):
+        block = [planner.plan() for i in range(16)]
+        eligible = [job for job in block if teaching.review_due(job, bank)]
+        assert len(eligible) == 3
+        assert sum("blind_policy" in job for job in eligible) == 1
+        assert all(job["slot"]["purpose"] == "anchor" for job in eligible)
+        seen.update(job["slot"]["family"] for job in eligible)
+    assert min(seen.values()) == 4 and set(seen) == set(bank)
+    for job in eligible:
+        planner.solve("plan", job)
+        task = teaching.build(job, planner.data[job["source"]], "M0")
+        planner.pool.answers[task.task_id] = dumps(task.verifier_spec["expected"])
+    assert teacher.work.size("historical") == 2
+    for _ in eligible:
+        student.solve(*student.next_job(0))
+    assert teacher.work.size("blind") == 1
+    for _ in eligible:
+        teacher.solve(*teacher.next_job(0))
+    rows = [read(p) for p in teacher.ready.glob("*.json")]
+    assert len(rows) == 3 and all(r["recipe"]["role"] == "historical" for r in rows)
+    assert sum("blind" in r["recipe"] for r in rows) == 1
+
+
+def test_only_paired_history_can_expand_beyond_routine_anchors(system):
+    planner = system.workers[0]
+    extra = [planner.plan() for _ in range(16)][8]
+    family = extra["slot"]["family"]
+    past = {"key": "M0", "gap": 0.2}
+    assert not teaching.review_due(extra, {family: past})
+    assert not teaching.review_due(extra, {family: dict(past, probe_sources=2)})
+    assert teaching.review_due(extra, {family: dict(past, probe_sources=4)})
+
+
 @pytest.mark.parametrize("family", ["prediction", "structure"])
 def test_regressed_family_serves_history_once_without_replacing_the_student(
     system, family
@@ -145,7 +254,7 @@ def test_regressed_family_serves_history_once_without_replacing_the_student(
     write(
         planner.registry / "registry.json",
         {
-            "review_bank": {family: {"key": history, "gap": 0.1}},
+            "review_bank": {family: {"key": history, "gap": 0.1, "probe_sources": 4}},
         },
     )
     spec = next(

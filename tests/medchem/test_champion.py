@@ -243,3 +243,99 @@ def test_reject_wrong_or_changed_public_cohort(pub):
     pub.records = orig[::-1]
     with pytest.raises(ValueError, match="configuration"):
         pub.tick(12)
+
+
+def test_rolling_probes_rotate_distinct_sources_and_drop_old_scores(pub):
+    pub.finish(12)
+    incumbent = digest(12)
+    assert len(pub.reg["probe_history"]) == 1
+    assert pub.reg["review_bank"]["structure"]["gap"] == 0
+    pub.outcome = lambda *_: False
+    for step, start, gap in [
+        (24, 16, 0.5),
+        (36, 32, 2 / 3),
+        (48, 48, 0.75),
+        (60, 0, 1),
+    ]:
+        pub.finish(step)
+        # Screening and larger contests use the exact same (source, seed) pairs.
+        assert pub.asked[digest(step)][:16] == pub.asked[incumbent][start : start + 16]
+        assert pub.reg["last_probe"]["start"] == start
+        assert pub.reg["pins"] == [incumbent]
+        for row in pub.reg["review_bank"].values():
+            assert row["probe_count"] == min(4, step // 12)
+            assert row["probe_sources"] == 2 * row["probe_count"]
+            assert row["gap"] == pytest.approx(gap)
+    assert [p["step"] for p in pub.reg["probe_history"]] == [24, 36, 48, 60]
+    assert all(
+        set(p) == {"step", "start", "primary_by_family"}
+        for p in pub.reg["probe_history"]
+    )
+    assert len(pub.asked[incumbent]) == 64
+
+
+def test_legacy_registry_upgrades_on_next_probe_and_keeps_active_panel(pub):
+    pub.finish(12)
+    path = pub.path / "registry.json"
+    old = read(path)
+    del old["probe_history"], old["last_probe"]["start"]
+    write(path, old)
+    assert pub.tick(24)
+    assert [p["start"] for p in pub.reg["probe_history"]] == [0, 16]
+    assert pub.reg["candidate_start"] == 16
+    assert pub.tick(36)  # Complete a full comparison slice on step 24.
+    assert pub.tick(36)  # Queue a newer panel.
+    assert pub.reg["candidate_start"] == 16
+    assert pub.reg["last_probe"]["start"] == 32
+    pub.finish(36)
+    assert [p["step"] for p in pub.reg["probe_history"]] == [12, 24, 36]
+    for step in (24, 36):
+        assert sorted(pub.asked[digest(step)]) == sorted(pub.asked[digest(12)])
+
+
+def test_repeated_warmup_panel_and_changed_teacher_are_matched(tmp_path):
+    path = tmp_path / "registry.json"
+    state = c._new("suite")
+    state["scores"]["M0"] = {str(i): [0, 0.5] for i in range(64)}
+    for step, start, value in ((12, 0, 0), (24, 0, 0.5), (36, 16, 0)):
+        state["last_probe"] = {
+            "step": step,
+            "start": start,
+            "primary_by_family": {"structure": value},
+        }
+        c._save(path, state)
+        if start == 0:
+            assert state["review_bank"]["structure"]["gap"] == 0
+    entry = state["review_bank"]["structure"]
+    assert (entry["probe_count"], entry["probe_sources"], entry["gap"]) == (3, 4, 0.25)
+    # The new specialist beats the bank over all eight sources. On the
+    # two observed panels it matches the student exactly. Do not mix tenures.
+    key = digest(48)
+    state["specialists"]["structure"] = key
+    state["scores"][key] = {str(i): [0, (0.5, 0, 1, 1)[i // 16]] for i in range(64)}
+    c._save(path, state)
+    entry = state["review_bank"]["structure"]
+    assert entry["key"] == key and entry["gap"] == 0
+    assert len(state["probe_history"]) == 3
+
+
+def test_pre_upgrade_active_candidate_keeps_first_panel_after_new_probe(pub):
+    pub.finish(12)
+    path = pub.path / "registry.json"
+    # Emulate an ongoing comparison from the last fixed-panel registry.
+    previous = read(path)
+    previous["candidate"] = digest(24)
+    previous["candidate_step"] = previous["last_step"] = 24
+    previous["probes"] = previous["candidate_ordinal"] = 2
+    previous["scores"][digest(24)] = {
+        str(i): previous["scores"][digest(12)][str(i)] for i in range(16)
+    }
+    previous["pins"].append(digest(24))
+    previous["last_probe"].update(step=24, key=digest(24))
+    del previous["last_probe"]["start"], previous["probe_history"]
+    write(path, previous)
+    assert pub.tick(36)
+    assert pub.reg["last_probe"]["start"] == 16
+    pub.finish(36)
+    assert sorted(pub.asked[digest(24)]) == sorted(pub.asked[digest(12)][16:])
+    assert [p["step"] for p in pub.reg["probe_history"]] == [24, 36]

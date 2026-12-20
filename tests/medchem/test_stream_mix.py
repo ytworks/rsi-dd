@@ -234,3 +234,59 @@ def test_disabled_self_or_repair_preserves_historical_review_and_deduplicates_ro
     assert set(used) == {old["id"], historical_blind["id"]}
     assert set(info["retired_ids"]) == {student["id"], repair["id"]}
     assert info["retired_disabled"] == 2 and not info["retired_reference_overflow"]
+
+
+def test_protected_pair_survives_full_inbox_and_competing_sources():
+    trainer = stream.TrainStream(CFG, CASES)
+    # Repair rows have the same sources as specialist work. Even a high
+    # priority repair must not crowd out either independently verified answer.
+    repair = [sample(i, repair=True) for i in range(2)]
+    history = sample(0, "structure", "historical")
+    forecast = sample(1, "prediction")
+    for row in (history, forecast):
+        row["recipe"].pop("turn")
+        row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    ready = repair + [sample(i) for i in range(2, 15)] + [history, forecast]
+    policy = Recipe(thought_slots=2, self_slots=2, focus="rationale")
+    # Normal answers also qualify for the two review slots via the deficit.
+    before = {"gen": 9, "steer_best": {"evidence": 1.0}}
+    batch, cursor, used = trainer.reserve_batch(9, 1, before, ready, policy)
+    info = cursor["last"]
+    assert set(used[:2]) == {history["id"], forecast["id"]}
+    assert not set(used).intersection(row["id"] for row in repair)
+    assert len({ex.task.group_id for ex in batch}) == 16
+    assert info["historical_reviews"] == info["blind_examples"] == 1
+    assert info["historical_blind"] == 0
+    assert info["origins"] == {"review": 2, "self": 2, "reference": 12}
+    assert info["reference_slots"]["anchor"] == 8
+    assert info["reference_slots"]["transfer"] == 1
+    assert info["reasoning_examples"] == 2
+
+
+def test_no_ordinary_draws_keeps_one_forecast_per_update_and_rechecks_replay():
+    trainer = stream.TrainStream(CFG, CASES)
+    policy = Recipe(self_slots=0, thought_slots=2)
+    bad = sample(0, "prediction")
+    bad["recipe"]["blind"]["specialist_answer"] = "{}"
+    bad["id"] = digest({k: bad[k] for k in stream._FIELDS})
+    forecasts = [sample(i, "prediction") for i in (1, 2)]
+    history = [sample(i, "structure", "historical") for i in (3, 4)]
+    ordinary = sample(5)
+    ready = [bad, *forecasts, *history, ordinary]
+    cursor = {"gen": 9}
+    for step in range(2):
+        batch, cursor, used = trainer.reserve_batch(9, step, cursor, ready, policy)
+        info = cursor["last"]
+        assert len({ex.task.group_id for ex in batch}) == 16
+        assert info["origins"] == {"review": 1, "self": 1, "reference": 14}
+        assert info["historical_reviews"] == info["blind_examples"] == 1
+        assert info["reasoning_examples"] == 2
+        assert info["rejected_ids"] == ([bad["id"]] if step == 0 else [])
+        assert info["retired_ids"] == ([ordinary["id"]] if step == 0 else [])
+        removed = set(used + info["retired_ids"] + info["rejected_ids"])
+        ready = [row for row in ready if row["id"] not in removed]
+        cursor = json.loads(dumps(cursor))
+    assert ready == []
+    batch, after, used = trainer.reserve_batch(9, 2, cursor, [], policy)
+    assert len(batch) == 16 and not used
+    assert after["last"]["origins"] == {"reference": 16}

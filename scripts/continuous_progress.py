@@ -84,6 +84,7 @@ def _routing(root, current, replicas):
     educators = _read(directory / "educators.json")
     inflight = _read(directory / "selection-progress.json")
     registry.pop("scores", None)
+    registry.pop("probe_history", None)
     general = registry.get("general", "M0")
     if registry or educators:
         registry["general"] = general
@@ -147,7 +148,7 @@ def _routing(root, current, replicas):
     outstanding = (
         {
             kind: sum(1 for _ in (work / kind).glob("*.json"))
-            for kind in ("question", "rescue", "review", "historical")
+            for kind in ("question", "rescue", "blind", "review", "historical")
         }
         if work.is_dir()
         else None
@@ -158,6 +159,76 @@ def _routing(root, current, replicas):
         "inflight": inflight,
         "outstanding": outstanding,
     }
+
+
+def _add_mix(totals, step, metrics):
+    """Only per-step metrics are increments. Ledger counts already span a generation."""
+    mix = metrics["mix"]
+    if not totals["mix_updates"]:
+        totals["mix_start"] = step
+    totals["mix_updates"] += 1
+    totals["transfer"] += len(mix["transfer_topics"])
+    weight = metrics["trace_weight"]
+    if not 0 <= weight <= 1:
+        raise ValueError("invalid trace weight")
+    totals["trace_weight"] += weight
+    for field in (
+        "historical_reviews",
+        "historical_blind",
+        "blind_examples",
+        "blind_references",
+    ):
+        count = mix.get(field, 0)
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid example count")
+        totals[field] += count
+        if count:
+            totals["last_" + field] = step
+    if mix.get("historical_blind", 0) > min(
+        mix.get("historical_reviews", 0), mix.get("blind_examples", 0)
+    ):
+        raise ValueError("invalid historical overlap")
+
+
+def _mix_history(state, current):
+    """Stream the announced prefix without retaining any samples or writing a cache."""
+    ledger = state / "ledger.db"
+    end = current.get("step", 0)
+    if not end or not ledger.is_file():
+        return None
+    total = Counter()
+    dedicated = Counter()
+    last, latest = 0, "M0"
+    try:
+        uri = ledger.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+            rows = db.execute(
+                "SELECT step, key, body FROM steps WHERE step <= ? ORDER BY step",
+                (end,),
+            )
+            for step, key, body in rows:
+                if step != last + 1:
+                    return None
+                record = json.loads(body)
+                metrics = record["metrics"]
+                if (
+                    record.get("key", key) != key
+                    or record.get("parent", latest) != latest
+                    or record.get("step", step) != step
+                    or metrics.get("step", step) != step
+                ):
+                    return None
+                last, latest = step, key
+                if not metrics.get("mix"):
+                    continue  # Older updates, including restored batches.
+                _add_mix(total, step, metrics)
+                if metrics["mix"].get("dedicated_queues") is True:
+                    _add_mix(dedicated, step, metrics)
+        if last != end or latest != current["latest"] or not total:
+            return None
+        return {"all": dict(total), "dedicated": dict(dedicated)}
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def _generation_reasoning(state, current):
@@ -211,20 +282,8 @@ def _generation_reasoning(state, current):
             first = first or step
             totals["updates"] += 1
             totals.update({k: metrics[k] for k in fields})
-            mix = metrics.get("mix")
-            if mix:
-                if not totals["mix_updates"]:
-                    totals["mix_start"] = step
-                totals["mix_updates"] += 1
-                totals["transfer"] += len(mix["transfer_topics"])
-                totals["trace_weight"] += metrics["trace_weight"]
-                for field in (
-                    "historical_reviews",
-                    "historical_blind",
-                    "blind_examples",
-                    "blind_references",
-                ):
-                    totals[field] += mix.get(field, 0)
+            if metrics.get("mix"):
+                _add_mix(totals, step, metrics)
         if first is None:
             return None
         return {
@@ -428,6 +487,7 @@ def snapshot(root, now=None):
         "train_gpu_seconds": current.get("gpu_seconds", 0),
         "metrics": current.get("metrics", {}),
         "generation_reasoning": _generation_reasoning(state, current),
+        "mix_history": _mix_history(state, current),
         "recipe": current.get("recipe", {}),
         "last_trial": current.get("last_trial", 0),
         "served": served,
@@ -524,8 +584,8 @@ def _difference(comparison):
     return f"{100 * comparison['delta']:+.2f}"
 
 
-def _counts(c):
-    return "  ".join(
+def _counts(c, mix=None):
+    text = "  ".join(
         f"{label} {c.get(key, 0)}"
         for key, label in (
             ("reference", "実測正解"),
@@ -534,6 +594,28 @@ def _counts(c):
             ("revision", "修正"),
             ("review", "復習"),
         )
+    )
+    if mix and "historical_reviews" in mix:
+        past = mix["historical_reviews"]
+        ordinary = c.get("review", 0) - past
+        if ordinary >= 0:
+            text += f"（通常 {ordinary}・過去教師 {past}）"
+    return text
+
+
+def _mix_line(label, totals):
+    def recent(key):
+        step = totals.get("last_" + key)
+        return f"通算{step}" if step else "なし"
+
+    return (
+        f"  {label}  通算{totals['mix_start']}から {totals['mix_updates']} 更新  "
+        f"応用 {totals['transfer']}  独立予測の正解 {totals['blind_examples']}  "
+        f"予測失敗後の実測値 {totals['blind_references']}  過去教師の復習 {totals['historical_reviews']}  "
+        f"うち独立予測と重複 {totals['historical_blind']}  "
+        f"平均思考損失配分 {totals['trace_weight'] / totals['mix_updates']:.2%}  "
+        f"直近投入  独立予測の正解 {recent('blind_examples')}  "
+        f"予測失敗後の実測値 {recent('blind_references')}  過去教師 {recent('historical_reviews')}"
     )
 
 
@@ -703,12 +785,26 @@ def _champion_lines(routing):
             "tradeoff": "複数条件",
             "physchem": "物性計算",
         }
+        bank = registry["review_bank"]
+        rolling = any("probe_count" in row for row in bank.values())
+        if rolling:
+            lines.append(
+                "  定常復習の候補（診断回数・異なる出典数）  "
+                + "  ".join(
+                    f"{names.get(f, f)} {model(row['key'])}（{row.get('probe_count', '—')}回・{row.get('probe_sources', '—')}出典）"
+                    for f, row in bank.items()
+                )
+            )
         lines.append(
-            "  復習元（直近診断で低下）  "
+            (
+                "  復習を強化する形式（診断履歴で低下）  "
+                if rolling
+                else "  復習元（直近診断で低下）  "
+            )
             + (
                 "  ".join(
                     f"{names.get(f, f)} {model(row['key'])}"
-                    for f, row in registry["review_bank"].items()
+                    for f, row in bank.items()
                     if row.get("gap", 0) > 0
                 )
                 or "該当なし"
@@ -902,6 +998,8 @@ def render(s, brief=False):
         )
     if s["status"].get("error"):
         lines.append(f"障害  {s['status']['error']}  {s['status'].get('message', '')}")
+    totals = s.get("generation_reasoning")
+    history = s.get("mix_history") or {}
     if s["step"]:
         latest = s["latest"][:10]
         served = s["served"].get("key", "M0")[:10]
@@ -911,7 +1009,6 @@ def render(s, brief=False):
         update = _latest_update(s["metrics"])
         if update:
             lines.append(f"直近の確定更新  {update}")
-        totals = s.get("generation_reasoning")
         if totals:
             lines.append(
                 f"G{totals['generation']} の推論学習累計  世代内の適用開始は通算 {totals['first_step']} 更新目  "
@@ -923,17 +1020,19 @@ def render(s, brief=False):
                 f"思考 {totals['thinking_tokens']:,} トークン  回答 {totals['answer_tokens']:,} トークン"
             )
             if totals.get("mix_updates"):
+                lines.append(_mix_line("新方式の実投入", totals))
+        if history:
+            lines.append(_mix_line("新方式の全世代累計", history["all"]))
+            if history["dedicated"]:
                 lines.append(
-                    f"  新方式の実投入  通算{totals['mix_start']}から {totals['mix_updates']} 更新  "
-                    f"応用 {totals['transfer']}  独立予測の正解 {totals['blind_examples']}  "
-                    f"予測失敗後の実測値 {totals['blind_references']}  過去教師の復習 {totals['historical_reviews']}  "
-                    f"うち独立予測と重複 {totals['historical_blind']}  "
-                    f"平均思考損失配分 {totals['trace_weight'] / totals['mix_updates']:.2%}"
+                    _mix_line("うち専用枠導入後の実投入", history["dedicated"])
                 )
+        elif totals and totals.get("mix_updates"):
+            lines.append("  新方式の全世代累計  台帳の確認待ち")
     if not brief:
-        lines.append("学習教材の累計  " + _counts(s["totals"]))
+        lines.append("学習教材の累計  " + _counts(s["totals"], history.get("all")))
         if s["within"]:
-            lines.append(f"G{g} の教材  " + _counts(s["counts"]))
+            lines.append(f"G{g} の教材  " + _counts(s["counts"], totals))
         m = s["metrics"]
         if m.get("loss") is not None:
             lines.append(
@@ -948,7 +1047,8 @@ def render(s, brief=False):
     if outstanding:
         lines.append(
             f"処理中・待機中（検証済み教材とは別）  初回解答 {outstanding['question']} 件  "
-            f"再解答 {outstanding['rescue']} 件  推論確認 {outstanding['review']} 件  復習 {outstanding['historical']} 件"
+            f"再解答 {outstanding['rescue']} 件  独立予測専用 {outstanding.get('blind', 0)} 件  "
+            f"推論確認 {outstanding['review']} 件  過去教師の復習 {outstanding['historical']} 件"
         )
     if not brief:
         c = s["rollout_counts"]
@@ -964,12 +1064,22 @@ def render(s, brief=False):
                 lines.append(
                     f"教師による別解 {c.get('teacher_attempted', 0)} 問  正解 {c.get('teacher_recovered', 0)}  未解決 {c.get('teacher_unresolved', 0)}  推論の講評 {c.get('reviewed', 0)} 件  講評失敗 {c.get('review_failed', 0)} 件"
                 )
-            if c.get("blind_requested") or c.get("historical_requested"):
+            if any(
+                k.startswith(("blind_", "historical_", "dedicated_blind_")) for k in c
+            ):
                 lines.append(
                     f"独立予測の教師  {c.get('blind_attempted', 0)} 問  正解 {c.get('blind_passed', 0)}  "
-                    f"うち生徒が外した問題 {c.get('blind_recovered', 0)}  別解依頼見送り {c.get('blind_skipped', 0)}  "
+                    f"うち生徒が外した問題 {c.get('blind_recovered', 0)}  受付累計 {c.get('blind_requested', 0)}  別解依頼見送り {c.get('blind_skipped', 0)}  "
                     f"過去教師の独立予測 {c.get('blind_historical', 0)}  "
+                    f"過去教師の他形式の受付 {c.get('historical_requested', 0)}  "
                     f"過去教師の他形式の正解 {c.get('historical_passed', 0)}/{c.get('historical_attempted', 0)}"
+                )
+            if any(k.startswith("dedicated_blind_") for k in c):
+                lines.append(
+                    f"独立予測専用の処理累計  新規受付 {c.get('dedicated_blind_requested', 0)}  "
+                    f"旧キューから移行 {c.get('dedicated_blind_migrated', 0)}  "
+                    f"完了 {c.get('dedicated_blind_attempted', 0)}  "
+                    f"新規見送り {c.get('dedicated_blind_skipped', 0)}"
                 )
         for r in s["replicas"]:
             b = r["batch"]

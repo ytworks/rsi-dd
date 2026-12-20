@@ -296,6 +296,7 @@ class MedChemProvider:
         ids = [x.key() for x in examples]
         b = {
             "loss_profile": reasoning.PROFILE,
+            "dedicated_queues": not state.get("fixed", False),
             "parent": state["latest"],
             "step": step,
             "generation": gen,
@@ -351,6 +352,10 @@ class MedChemProvider:
             )
             if k in info
         }
+        if b.get("dedicated_queues"):
+            # The reservation, not the installed code on recovery, identifies
+            # the first update made under the dedicated routing policy.
+            mix["dedicated_queues"] = True
         return self.session.train_step(
             examples,
             reasoning.learning_rate(lr) if profile else lr,

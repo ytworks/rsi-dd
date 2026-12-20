@@ -145,7 +145,9 @@ def test_previous_family_winner_survives_specialist_change(tmp_path):
         "key": k1,
         "credit": 1,
         "sources": 8,
-        "gap": 0.5,
+        "gap": 0,
+        "probe_count": 1,
+        "probe_sources": 2,
         "probe_step": 32,
     }
     assert registry["review_bank"]["analogue"]["key"] == k2
@@ -155,6 +157,15 @@ def test_previous_family_winner_survives_specialist_change(tmp_path):
         )
         == k1
     )
+
+    s["last_probe"] = {
+        "step": 44,
+        "start": 16,
+        "primary_by_family": {"structure": 0.25},
+    }
+    champion._save(path, s)
+    assert s["review_bank"]["structure"]["gap"] == 0.625
+    assert s["review_bank"]["analogue"]["probe_count"] == 0
 
 
 def test_shadow_hands_off_public_selection_without_waiting_on_trainer(

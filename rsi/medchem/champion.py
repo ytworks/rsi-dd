@@ -23,6 +23,7 @@ from .tasks import MedChemScorer
 
 SIZE = 64
 BATCH = 16
+PROBE_WINDOW = SIZE // BATCH
 INTERVAL = 12
 # Each batch covers every primary skill at both difficulties and variants
 # and contains two examples of each of the eight task families.
@@ -61,15 +62,45 @@ def _owners(s):
     }
 
 
+def _record_probe(s):
+    """Retain only public family aggregates, including the last legacy probe."""
+    probe = s.get("last_probe") or {}
+    history = s.setdefault("probe_history", [])
+    # The bootstrap M0 is not a student draw. Full comparisons, retries
+    # and registry saves can all revisit the same probe.
+    if probe.get("step", 0) <= (history[-1]["step"] if history else 0):
+        return
+    history.append(
+        {
+            "step": probe["step"],
+            "start": probe.get("start", 0),
+            "primary_by_family": dict(probe.get("primary_by_family", {})),
+        }
+    )
+    del history[:-PROBE_WINDOW]
+
+
+def _next_panel(s):
+    # Until every incumbent has a full first draw, only the original panel
+    # is guaranteed to have matched scores. Never request extra inference.
+    if any(
+        str(i) not in s["scores"][key]
+        for key in set(_models(s).values())
+        for i in range(SIZE)
+    ):
+        return 0
+    return ((s.get("last_probe") or {}).get("start", 0) + BATCH) % SIZE
+
+
 def _remember(s):
     """Keep the best *confirmed specialist* per family, even after replacement.
 
-    Compare the same eight first-draw sources across tenures. Latest probes
-    have only two observations per family and can schedule practice, never
-    replace the bank. No generated answer is retained or replayed here.
+    Compare the same eight first-draw sources across tenures. Recompute
+    paired practice gaps against the current winner even if it changed.
+    The rolling probe history can schedule practice, never replace the bank.
     """
+    _record_probe(s)
     bank = s.setdefault("review_bank", {})
-    probe = s.get("last_probe") or {}
     for pos, family in enumerate(FAMILIES):
         key = s["specialists"][PRIMARY[family]]
         rows = s["scores"].get(key, {})
@@ -80,12 +111,26 @@ def _remember(s):
         if family not in bank or credit > bank[family]["credit"]:
             bank[family] = {"key": key, "credit": credit, "sources": len(indices)}
         best = bank[family]
-        recent = probe.get("primary_by_family", {}).get(family)
-        if recent is not None:
+        # A repeated warm-up panel contributes only its latest measurement.
+        probes = [
+            p
+            for p in s["probe_history"]
+            if p["primary_by_family"].get(family) is not None
+        ]
+        gaps = {}
+        for probe in probes:
+            start = probe["start"]
             matched = mean(
-                s["scores"][best["key"]][str(i)][1] for i in indices if i < BATCH
+                s["scores"][best["key"]][str(i)][1]
+                for i in range(start + pos, start + BATCH, len(FAMILIES))
             )
-            best.update(gap=matched - recent, probe_step=probe["step"])
+            gaps[start] = matched - probe["primary_by_family"][family]
+        best.update(
+            gap=mean(gaps.values()) if len(gaps) >= 2 else 0.0,
+            probe_step=probes[-1]["step"] if probes else None,
+            probe_count=len(probes),
+            probe_sources=len(gaps) * (BATCH // len(FAMILIES)),
+        )
 
 
 def _save(path, s):
@@ -137,9 +182,11 @@ def _measure(key, ask, tasks, indices):
     return rows
 
 
-def _indices(role, count):
+def _indices(role, count, start=0):
     return [
-        i for i in range(count) if role == "general" or SKILLS[i % len(SKILLS)] == role
+        i
+        for i in range(start, start + count)
+        if role == "general" or SKILLS[i % len(SKILLS)] == role
     ]
 
 
@@ -158,8 +205,11 @@ def _contest(s):
     key = s["candidate"]
     challenger = s["scores"][key]
     roles = _models(s)
+    start = s.get("candidate_start", 0)
     probe = {
-        role: _paired(challenger, s["scores"][model], role, _indices(role, BATCH))
+        role: _paired(
+            challenger, s["scores"][model], role, _indices(role, BATCH, start)
+        )
         for role, model in roles.items()
     }
     # Even a weak general solver can improve a specialist. Periodically bypass
@@ -222,6 +272,8 @@ def _advance(s):
             s["candidate"] = s["queued"]
             s["candidate_step"] = s["last_step"]
             s["candidate_ordinal"] = s["probes"]
+            # Newer probes may replace the queued candidate during this contest.
+            s["candidate_start"] = (s.get("last_probe") or {}).get("start", 0)
             s["queued"] = None
         work, outcome = _contest(s)
         if work:
@@ -233,6 +285,7 @@ def _advance(s):
             **outcome,
         }
         s["candidate"] = s["candidate_step"] = None
+        s.pop("candidate_start", None)
     s["stage"] = "idle"
     return None
 
@@ -251,7 +304,8 @@ def _slice(path, s, latest, records, cfg, ask, pin):
     if bootstrap:
         stage, model, indices = "probe", "M0", list(range(BATCH))
     elif due and not (s["candidate"] and s.get("just_probed")):
-        stage, model, indices = "probe", key, list(range(BATCH))
+        start = _next_panel(s)
+        stage, model, indices = "probe", key, list(range(start, start + BATCH))
     else:
         work = _advance(s)
         if not work:
@@ -277,14 +331,14 @@ def _slice(path, s, latest, records, cfg, ask, pin):
         s["scores"].setdefault(model, {}).update(rows)
         s["just_probed"] = stage == "probe"
         if stage == "probe":
+            _record_probe(s)  # Upgrade before overwriting the legacy last_probe.
             s["last_step"] = 0 if bootstrap else step
             s["last_probe"] = {
                 "key": model,
                 "step": s["last_step"],
+                "start": indices[0],
                 "primary_by_family": {
-                    family: mean(
-                        rows[str(i)][1] for i in range(pos, BATCH, len(FAMILIES))
-                    )
+                    family: mean(rows[str(i)][1] for i in indices[pos :: len(FAMILIES)])
                     for pos, family in enumerate(FAMILIES)
                 },
                 **_summary(list(rows.values())),

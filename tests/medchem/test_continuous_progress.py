@@ -706,3 +706,121 @@ def test_selection_gpu_can_also_have_live_student_work(tmp_path):
     text = cli(tmp_path)
     assert "再解答 1 件" in text
     assert "初回解答も実行中 通算146（本線差 1 更新）" in text
+
+
+def test_mixed_training_totals_are_incremental_and_separate_from_rollouts(tmp_path):
+    save(
+        tmp_path,
+        "state/current.json",
+        step=5,
+        completed=1,
+        within=2,
+        latest="k5",
+        counts={"review": 3},
+        totals={"review": 7},
+    )
+    save(tmp_path, "state/generations/000000001.json", step=3, key="k3")
+    ledger = tmp_path / "state/ledger.db"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute(
+            "CREATE TABLE steps(step INTEGER PRIMARY KEY, key TEXT, generation INTEGER, body TEXT)"
+        )
+        for i in range(1, 7):
+            # A legacy step, an earlier v1 step, and a v2 rollout spanning
+            # the boundary. Step 6 has not yet been announced to consumers.
+            m = {
+                "step": i,
+                "loss_profile": "verified",
+                "thinking_examples": 2,
+                "base_thinking_examples": 1,
+                "branch_examples": 16,
+                "thinking_tokens": 555,
+                "discarded_turns": 0,
+                "answer_tokens": 150,
+                "trace_weight": 0.1,
+            }
+            if i > 1:
+                m["mix"] = {
+                    "transfer_topics": ["example"],
+                    "historical_reviews": int(i in (3, 4, 6)),
+                    "historical_blind": int(i == 3),
+                    "blind_examples": int(i in (2, 3, 6)),
+                    "blind_references": int(i == 5),
+                }
+                if i >= 3:
+                    m["mix"]["dedicated_queues"] = True
+            record = {
+                "parent": "M0" if i == 1 else f"k{i - 1}",
+                "metrics": m,
+                "private": "DO-NOT-PRINT",
+            }
+            db.execute(
+                "INSERT INTO steps VALUES(?, ?, ?, ?)",
+                (i, f"k{i}", 1 if i <= 3 else 2, json.dumps(record)),
+            )
+        db.commit()
+    save(
+        tmp_path,
+        "incoming/1/counter.json",
+        counts={
+            "blind_requested": 17,
+            "blind_skipped": 5,
+            "blind_attempted": 16,
+            "blind_passed": 9,
+            "dedicated_blind_migrated": 1,
+            "dedicated_blind_requested": 8,
+            "dedicated_blind_attempted": 8,
+            "dedicated_blind_skipped": 2,
+            "historical_requested": 4,
+            "historical_attempted": 3,
+            "historical_passed": 2,
+        },
+    )
+    save(tmp_path, "incoming/work/blind/held.json", answer="DO-NOT-PRINT")
+    save(
+        tmp_path,
+        "incoming/champions/registry.json",
+        probe_history=[{"private": "DO-NOT-PRINT"}],
+        review_bank={
+            "structure": {"key": "M0", "probe_count": 4, "probe_sources": 6, "gap": 0}
+        },
+    )
+    before = ledger.read_bytes()
+    raw = cli(tmp_path, "--json")
+    assert "DO-NOT-PRINT" not in raw
+    s = json.loads(raw)
+    assert s["queued"] == 0 and s["routing"]["outstanding"]["blind"] == 1
+    all_mix = s["mix_history"]["all"]
+    dedicated = s["mix_history"]["dedicated"]
+    generation = s["generation_reasoning"]
+    assert [r["mix_updates"] for r in (all_mix, dedicated, generation)] == [4, 3, 2]
+    assert [r["blind_examples"] for r in (all_mix, dedicated, generation)] == [2, 1, 0]
+    assert dedicated["historical_blind"] == 1
+    assert dedicated["last_historical_reviews"] == 4
+    assert dedicated["last_blind_examples"] == 3
+    assert dedicated["last_blind_references"] == 5
+    assert "last_blind_examples" not in generation
+    report = cli(tmp_path)
+    for line in (
+        "新方式の実投入  通算4から 2 更新",
+        "新方式の全世代累計  通算2から 4 更新",
+        "うち専用枠導入後の実投入  通算3から 3 更新",
+        "独立予測の正解 1  予測失敗後の実測値 1  過去教師の復習 2  うち独立予測と重複 1",
+        "直近投入  独立予測の正解 通算3  予測失敗後の実測値 通算5  過去教師 通算4",
+        "復習 7（通常 5・過去教師 2）",
+        "復習 3（通常 2・過去教師 1）",
+        "独立予測専用 1 件",
+        "新規受付 8  旧キューから移行 1  完了 8  新規見送り 2",
+        "過去教師の他形式の受付 4  過去教師の他形式の正解 2/3",
+        "構造 M0（4回・6出典）",
+        "復習を強化する形式（診断履歴で低下）  該当なし",
+    ):
+        assert line in report
+    assert ledger.read_bytes() == before
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute("DELETE FROM steps WHERE step = 2")
+        db.commit()
+    missing = json.loads(cli(tmp_path, "--json"))
+    assert missing["mix_history"] is None
+    assert missing["generation_reasoning"] == generation
+    assert "新方式の全世代累計  台帳の確認待ち" in cli(tmp_path, "--brief")

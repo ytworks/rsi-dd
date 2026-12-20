@@ -65,7 +65,7 @@ def pair(spec, first, second, case=CASE, available=True):
         return digest(role), draw(exact if response is True else response)
 
     def enqueue(kind, item):
-        assert kind == "rescue" and "failed" not in item
+        assert kind == "blind" and "failed" not in item
         assert "first_credit" not in item and "verdict" not in item
         if available:
             pending.append(item)
@@ -76,7 +76,7 @@ def pair(spec, first, second, case=CASE, available=True):
         assert not rows and stats["blind_requested"] == 1
         (item,) = pending
         stats.update(
-            teacher.assist("rescue", item, case, CFG, ask, rows.append, Recipe())
+            teacher.assist("blind", item, case, CFG, ask, rows.append, Recipe())
         )
         assert [x[0] for x in calls] == [
             "student",
