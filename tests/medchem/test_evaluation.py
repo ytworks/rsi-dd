@@ -97,6 +97,22 @@ def check():
     return 1000.0
 
 
+def test_correct_long_replies_count_and_truncations_still_fail(cfg, records):
+    tasks = ev.task_set(records, "train_dev", cfg["seed"])[:3]
+    fleet = Fleet()
+    fleet.truncate = True
+    rows = ev.measure(fleet, CANDIDATE, tasks, [7], check)
+    assert ev.summary(rows)["reasoning_tokens"] is None
+    rows[0].update(reasoning_tokens=8050, tokens=9000)
+    rows[1].update(reasoning_tokens=6150, tokens=7900)
+    stats = ev.summary(rows)
+    assert stats["reasoning_reported"] == 2
+    assert stats["reasoning_tokens"] == 7100
+    assert stats["outputs_over_4096"] == 2
+    assert stats["correct_over_4096"] == 1
+    assert stats["truncated"] == 1 / 3 and stats["exact"] == 2 / 3
+
+
 def test_measure_and_summary_keep_each_cell_and_charge_actual_requests(cfg, records):
     tasks = ev.task_set(records, "train_dev", cfg["seed"])[:2]
     fleet = Fleet(lambda key, task: task == tasks[0])

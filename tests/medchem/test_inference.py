@@ -74,6 +74,34 @@ def answer(seed):
     )
 
 
+def test_calibration_uses_two_public_replicas_then_restores_rollout(
+    monkeypatch, tmp_path
+):
+    cfg = dict(config(), concurrency=2, eval_concurrency=1)
+    fleet = inference.Fleet(cfg, tmp_path, tmp_path / "cache")
+    activated, clients = set(), []
+    client = inference.Client
+
+    def watch(urls, **kwargs):
+        clients.append((list(urls), kwargs["max_concurrency"]))
+        return client(urls, **kwargs)
+
+    async def handler(request):
+        if request.url.path == "/v1/models":
+            activated.add(request.url.host)
+            return models()
+        return answer(json.loads(request.content)["seed"])
+
+    intercept(monkeypatch, handler)
+    monkeypatch.setattr(inference, "Client", watch)
+    with pytest.raises(InterruptedError), fleet.calibration_load():
+        fleet.ask("M0", [query(1)], lambda: None, fresh=True)
+        raise InterruptedError
+    fleet.ask("M0", [query(2)], lambda: None)
+    assert activated == {f"vllm{i}" for i in range(5)}
+    assert clients == [(fleet.urls[:2], 2), (fleet.urls, 10)]
+
+
 def test_refills_without_waiting_for_slowest_and_keeps_input_order(monkeypatch, fleet):
     third = asyncio.Event()
     started = []
@@ -137,7 +165,7 @@ def test_error_cancels_peers_and_reuses_only_successes(monkeypatch, fleet, rejec
     assert [a["ids"] for a in answers] == [[1], [2], [3], [4]]
 
 
-def test_planning_uses_separate_effort_and_token_budget_in_cache(monkeypatch, fleet):
+def test_planning_uses_separate_effort_in_cache(monkeypatch, fleet):
     calls = []
 
     async def handler(request):
@@ -152,14 +180,46 @@ def test_planning_uses_separate_effort_and_token_budget_in_cache(monkeypatch, fl
     plan = query(7, "medchem_plan")
     got = fleet.ask("M0", [plan, query(7)], lambda: None)
     assert [r["ids"] for r in got] == [[7], [7]]
-    assert calls == [("low", 1536), ("medium", 4096)]
+    assert calls == [("low", None), (fleet.cfg["effort"], None)]
     fleet.ask("M0", [plan], lambda: None)
     assert len(calls) == 2
     fleet.cfg["plan_effort"] = "minimal"
     fleet.ask("M0", [plan], lambda: None)
-    fleet.cfg["plan_max_tokens"] = 256
-    fleet.ask("M0", [plan], lambda: None)
-    assert calls[2:] == [("minimal", 1536), ("minimal", 256)]
+    assert calls[2:] == [("minimal", None)]
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+def test_all_roles_can_use_remaining_context_and_save_complete_replies(
+    monkeypatch, fleet, evaluation
+):
+    fleet.evaluation = evaluation
+    calls = []
+
+    async def handler(request):
+        if request.url.path == "/v1/models":
+            return models()
+        body = json.loads(request.content)
+        assert body["max_tokens"] is None
+        assert "thinking_token_budget" not in body
+        calls.append(body["seed"])
+        result = answer(body["seed"]).json()
+        result["usage"] = {
+            "completion_tokens": 9273,
+            "completion_tokens_details": {"reasoning_tokens": 9222},
+        }
+        if body["seed"] == 5:
+            result["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=result)
+
+    intercept(monkeypatch, handler)
+    kinds = ("medchem", "medchem_plan", "medchem_retry", "medchem_revision", "medchem")
+    requests = [query(i, kind) for i, kind in enumerate(kinds, 1)]
+    first = fleet.ask("M0", requests, lambda: None)
+    assert first == fleet.ask("M0", requests, lambda: None)
+    assert len(calls) == 5
+    assert all(r["reasoning_tokens"] == 9222 and r["tokens"] == 9273 for r in first)
+    assert first[0]["answer"] == "1" and first[0]["calls"] == 1
+    assert first[-1]["answer"] == "" and first[-1]["truncated"]
 
 
 def test_deadline_applies_to_replica_switch_before_first_completion(monkeypatch, fleet):
@@ -230,6 +290,7 @@ def test_only_fully_verified_active_adapter_skips_recheck(
 def test_retry_effort_is_confined_to_rollouts(monkeypatch, fleet, evaluation, expected):
     seen = []
     fleet.evaluation = evaluation
+    fleet.cfg["effort"] = "medium"
 
     async def handler(request):
         if request.url.path == "/v1/models":
@@ -240,4 +301,4 @@ def test_retry_effort_is_confined_to_rollouts(monkeypatch, fleet, evaluation, ex
 
     intercept(monkeypatch, handler)
     fleet.ask("M0", [query(1), query(2, "medchem_retry")], lambda: None)
-    assert seen == [("medium", 4096), (expected, 4096)]
+    assert seen == [("medium", None), (expected, None)]

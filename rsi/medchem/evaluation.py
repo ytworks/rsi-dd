@@ -81,6 +81,7 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
                 components=v.component_scores,
                 passed=v.passed,
                 invalid="parse_error" in v.flags,
+                reasoning_tokens=reply.get("reasoning_tokens"),
                 **{
                     k: reply[k]
                     for k in ("tokens", "seconds", "calls", "truncated", "gpu_seconds")
@@ -276,6 +277,7 @@ def summary(rows):
     if not rows:
         raise ValueError("empty evaluation")
     cells = _cell_index(rows)
+    reported = [r for r in rows if r.get("reasoning_tokens") is not None]
     parts = {}
     for skill in SKILLS:
         xs = [r["components"][skill] for r in rows if skill in r["components"]]
@@ -291,6 +293,12 @@ def summary(rows):
         "exact": mean(r["passed"] for r in rows),
         "invalid": mean(r["invalid"] for r in rows),
         "truncated": mean(r["truncated"] for r in rows),
+        "reasoning_reported": len(reported),
+        "reasoning_tokens": mean(r["reasoning_tokens"] for r in reported)
+        if reported
+        else None,
+        "outputs_over_4096": sum(r["tokens"] > 4096 for r in rows),
+        "correct_over_4096": sum(r["tokens"] > 4096 and r["passed"] for r in rows),
         "tokens": mean(r["tokens"] for r in rows),
         "calls": mean(r["calls"] for r in rows),
         "median_s": median(r["seconds"] for r in rows),

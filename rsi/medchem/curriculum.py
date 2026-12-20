@@ -108,6 +108,7 @@ def generation_tokens(collection):
 class MedChemCurriculum:
     def __init__(self, cfg, records, fleet):
         self.cfg, self.records, self.fleet = cfg, records, fleet
+        self.on_sample = None
         self.plan_usage = {}
         self.proposals = {}
         self.revisions = {}
@@ -273,6 +274,9 @@ class MedChemCurriculum:
         def sample(indexes, start, stop, *, revision=False, reminder=False):
             if not indexes:
                 return
+            if self.on_sample:
+                phase = "再考" if revision else "追加解答" if start else "初回解答"
+                self.on_sample(f"{phase}・検証 {len(indexes)} 問 × {stop - start} 回")
             requests = []
             for i in indexes:
                 task = tasks[i]
@@ -370,12 +374,8 @@ class MedChemCurriculum:
             if verified:
                 correct += 1
                 _, r, rev = min(verified, key=lambda x: x[1]["tokens"])
-                # Do not let long, unchecked reasoning dominate the verified answer.
-                trace = (
-                    r.get("reasoning")
-                    if not rev and r["tokens"] <= cfg["trace_token_cap"]
-                    else None
-                )
+                # Retain the complete selected turn, never a clipped prefix.
+                trace = None if rev else r.get("reasoning")
                 if trace and "<|" in trace:
                     trace = None
                 ex = Example(task, r["answer"], trace)

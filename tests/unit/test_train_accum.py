@@ -84,6 +84,22 @@ def _grads(torch, loss, model):
     return list(torch.autograd.grad(loss, params))
 
 
+def test_loss_windows_preserve_problem_weight_and_step_count(no_gpu, applied):
+    torch = no_gpu
+    model = torch.nn.Linear(1, 1, bias=False)
+    data = [torch.tensor([1., 2., 3., 4., 7.]), torch.tensor([9.])]
+
+    def pieces(row):
+        for chunk in row.split(2):
+            yield model.weight.sum() * chunk.sum() / len(row), len(chunk), {}
+
+    metrics = rt.run_loop(model, data, pieces, lr=1e-4, grad_accum=2, max_grad_norm=None)
+    assert metrics["tokens"] == 6 and metrics["steps"] == len(applied) == 1
+    assert applied[0][0].item() == pytest.approx((3.4 + 9) / 2)
+    with pytest.raises(ValueError, match="empty micro-batch"):
+        rt.run_loop(model, data, lambda row: iter(()), lr=1e-4)
+
+
 # ---------------------------------------------------------------- tiny modules
 
 def _tiny_lm(torch, seed=0):

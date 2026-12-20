@@ -111,6 +111,52 @@ def test_only_shifted_assistant_positions_are_supervised(example):
             train.encode(proc, replace(example, sampled_ids=invalid), CFG)
 
 
+@pytest.mark.parametrize("distill", [False, True])
+def test_long_windows_keep_images_context_and_all_labels_once(example, distill):
+    proc = LocalProcessor()
+    ex = replace(
+        example,
+        sampled_ids=list(range(10, 210)),
+        privileged="PRIVATE" if distill else None,
+    )
+    a = train.encode(proc, ex, CFG)
+    b = train.encode(proc, ex, CFG, teacher=True) if distill else None
+    prompt_size = (b or a)["ids"].shape[1] - len(ex.sampled_ids)
+    limit = prompt_size + 35
+    small = dict(CFG, max_seq_len=limit)
+    assert (
+        train.encode(proc, ex, small, allow_windows=True)["labels"].tolist()
+        == ex.sampled_ids
+    )
+    windows = list(train.training_windows(a, b, limit))
+    assert len(windows) > 2
+    cursor = 0
+    for student, teacher in windows:
+        if distill:
+            assert torch.equal(student["labels"], teacher["labels"])
+        for part, whole in [(student, a), (teacher, b)]:
+            if whole is None:
+                assert part is None
+                continue
+            seq = part["ids"][0]
+            n = whole["ids"].shape[1] - len(ex.sampled_ids)
+            assert len(seq) <= limit and torch.equal(seq[:n], whole["ids"][0, :n])
+            assert torch.equal(seq[part["cols"] + 1], part["labels"])
+            assert part["pixel_values"] is whole["pixel_values"]
+            assert torch.equal(seq[n : n + 2], a["labels"][:2])
+            if cursor:
+                assert seq[part["cols"][0]] == a["labels"][cursor - 1]
+            assert (
+                part["labels"].tolist()
+                == ex.sampled_ids[cursor : cursor + len(part["labels"])]
+            )
+        cursor += len(student["labels"])
+    assert cursor == len(ex.sampled_ids)
+    assert next(train.training_windows(a, b, 8192))[0] is a
+    with pytest.raises(train.TooLong):
+        list(train.training_windows(a, b, prompt_size))
+
+
 def test_teacher_and_student_must_score_the_same_sampled_sequence(example):
     proc = LocalProcessor()
     ex = replace(example, privileged="PRIVATE", sampled_ids=[77, 46, 32, 65])
@@ -315,8 +361,9 @@ def test_local_inkling_template_and_full_image_expansion(cpu, example):
     )
 
 
+@pytest.mark.parametrize("windowed", [False, True])
 def test_trainer_commits_and_verifies_the_converted_adapter(
-    cpu, tmp_path, monkeypatch, example
+    cpu, tmp_path, monkeypatch, example, windowed
 ):
     """Use the real optimizer and file conversion with a tiny one-projection PEFT stand-in."""
     from rsi.eval.adapter_check import AdapterSpec
@@ -354,6 +401,8 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
     ):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
     cfg = {**CFG, "rank": 2, "grad_accum": 2, "top_k": 16}
+    if windowed:
+        cfg["max_seq_len"] = int(train.encode(proc, example, CFG)["cols"][0]) + 44
     trainer = train.Trainer(tmp_path, cfg, hf=None)
     trainer.proc = proc
     monkeypatch.setattr(trainer, "_load", lambda *_: (model, {}))
@@ -362,9 +411,10 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
     record = train.read(tmp_path / key / "binding.json")
     assert record["metrics"]["steps"] == 1
     assert record["metrics"]["tokens"] == sum(
-        len(train.encode(proc, ex, cfg)["labels"]) for ex in examples
+        len(train.encode(proc, ex, CFG)["labels"]) for ex in examples
     )
     assert record["examples"] == 2 and record["dropped"] == 0
+    assert record["windowed_examples"] == (2 if windowed else 0)
     assert record["trained_topics"] == {"observation": 2}
     assert key == trainer.train(
         examples, "M0", 1e-3, 7, lambda: pytest.fail("cache miss")

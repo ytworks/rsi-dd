@@ -49,7 +49,7 @@ class Example:
         )
 
 
-def encode(proc, ex, cfg, teacher=False):
+def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
     """Use the actual served template. Expand images before constructing shifted labels."""
     import torch
 
@@ -98,7 +98,9 @@ def encode(proc, ex, cfg, teacher=False):
         or any(type(t) is not int or t < 0 or t >= len(proc.tokenizer) for t in target)
     ):
         raise ValueError("invalid model turn")
-    if n + len(target) > cfg["max_seq_len"]:
+    if n >= cfg["max_seq_len"] or (
+        not allow_windows and n + len(target) > cfg["max_seq_len"]
+    ):
         raise TooLong
     labels = torch.tensor(target, dtype=torch.long)
     ids = torch.cat([data.input_ids, labels[None]], dim=1)
@@ -113,6 +115,52 @@ def encode(proc, ex, cfg, teacher=False):
 
 class TooLong(ValueError):
     pass
+
+
+def training_windows(student, teacher, limit):
+    """Keep the full multimodal prompt and supervise each answer token once.
+
+    Long continuations retain the assistant header and a recent suffix. Only
+    the new positions carry loss. Teacher and student use identical boundaries
+    even when their private prompt lengths differ.
+    """
+    import torch
+
+    target = student["labels"]
+    if teacher is not None and not torch.equal(teacher["labels"], target):
+        raise ValueError("distillation requires matching targets")
+    size = len(target)
+    longest = max(b["ids"].shape[1] for b in (student, teacher) if b is not None)
+    if longest <= limit:
+        yield student, teacher
+        return
+    capacity = limit - (longest - size)
+    if capacity <= 0:
+        raise TooLong("image-expanded prompt fills the training window")
+
+    def window(batch, start, end):
+        if batch is None:
+            return None
+        prompt = batch["ids"][0, :-size]
+        history = min(start, capacity - (end - start))
+        header = min(2, history)
+        seq = torch.cat(
+            (prompt, target[:header], target[start - history + header : end])
+        )
+        offset = len(prompt) + history - 1
+        return {
+            **batch,
+            "ids": seq[None],
+            "labels": target[start:end],
+            "cols": torch.arange(offset, offset + end - start),
+        }
+
+    start = 0
+    while start < size:
+        stride = capacity if not start else max(1, capacity // 2)
+        end = min(size, start + stride)
+        yield window(student, start, end), window(teacher, start, end)
+        start = end
 
 
 def positions(model, batch, fn, extra, *, chunk=64):
@@ -239,11 +287,14 @@ class Trainer:
         batches = []
         cache = {}
         cache_bytes = 0
+        windowed = 0
 
         def prepare(ex):
             return (
-                encode(self.proc, ex, cfg),
-                encode(self.proc, ex, cfg, True) if distill else None,
+                encode(self.proc, ex, cfg, allow_windows=True),
+                encode(self.proc, ex, cfg, True, allow_windows=True)
+                if distill
+                else None,
             )
 
         for ex in examples:
@@ -252,6 +303,9 @@ class Trainer:
                 inputs = prepare(ex)
             except TooLong:
                 continue
+            windowed += any(
+                b is not None and b["ids"].shape[1] > cfg["max_seq_len"] for b in inputs
+            )
             batches.append((ex, len(inputs[0]["labels"])))
             size = sum(
                 t.numel() * t.element_size()
@@ -270,12 +324,14 @@ class Trainer:
             )
 
         def step(mb):
-            budget_check()
-            ex = mb[0]
+            ex, answer_length = mb
             student, teacher = cache.pop(id(ex), None) or prepare(ex)
-            total, count, extras = loss(model, student, teacher, top_k=cfg["top_k"])
-            # Each problem has equal objective weight regardless of generated trace length.
-            return total / count, count, extras
+            for a, b in training_windows(student, teacher, cfg["max_seq_len"]):
+                budget_check()
+                total, count, extras = loss(model, a, b, top_k=cfg["top_k"])
+                # The whole problem retains weight one, even with multiple windows.
+                yield total / answer_length, count, extras
+                del total
 
         with rt.resumable(path / "resume", every_s=120):
             stats = rt.run_loop(
@@ -321,6 +377,7 @@ class Trainer:
                 "served": checked.sha256,
                 "examples": len(batches),
                 "dropped": len(examples) - len(batches),
+                "windowed_examples": windowed,
                 "runtime": info,
                 "metrics": stats,
                 "config": digest(cfg),

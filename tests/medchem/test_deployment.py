@@ -201,7 +201,7 @@ def test_fleet_uses_local_images_raw_sample_tokens_and_hard_cutoff(
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         assert body["model"] == BASE and body["return_token_ids"] is True
-        assert body["reasoning_effort"] == "medium" and body["seed"] == 13
+        assert body["reasoning_effort"] == fleet.cfg["effort"] and body["seed"] == 13
         assert body["messages"] == tasks.messages(task)
         seen.append(body)
         await asyncio.sleep(delay[0])

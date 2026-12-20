@@ -8,9 +8,9 @@ meta_fraction: 0.1
 rank: 16
 grad_accum: 16
 lr: 0.0001
+# One training window, including images. Long answers span multiple windows.
 max_seq_len: 8192
-max_tokens: 4096
-effort: medium
+effort: low
 student_samples: 4
 teacher_samples: [4, 8]
 teacher_revisions: 2
@@ -25,9 +25,7 @@ gate_seeds: 3
 min_train: 128
 # Training only. Evaluation always uses the same one-turn inference settings.
 sampling: adaptive
-trace_token_cap: 512
 plan_effort: low
-plan_max_tokens: 1536
 # Only the second draw after a truncated first training draw.
 retry_effort: minimal
 meta_tasks: 16

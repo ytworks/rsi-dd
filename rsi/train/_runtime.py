@@ -431,7 +431,10 @@ def step_groups(n_micro: int, grad_accum: int) -> list[range]:
     return [range(s, min(s + grad_accum, n_micro)) for s in range(0, n_micro, grad_accum)]
 
 
-def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], tuple[Any, int, dict]],
+LossPart = tuple[Any, int, dict]
+
+
+def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], LossPart | Iterator[LossPart]],
              *, lr: float, grad_accum: int = 1, warmup_steps: int = 0, schedule: str = "cosine",
              weight_decay: float = 0.0, max_grad_norm: float | None = 1.0,
              norm_fn: Callable[[Any], float] | None = None,
@@ -439,6 +442,8 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
              after_step: Callable[[int], dict | None] | None = None) -> dict[str, Any]:
     """Optimise the trainable parameters. One optimiser step consumes `grad_accum`
     micro-batches; `loss_fn(batch)` returns (loss, n_tokens, extras-for-the-curve).
+    A generator may yield additive parts of that tuple. Each part gets its own
+    backward pass with the same batch scale, so graphs need not coexist.
     `after_step(n)` is called after optimiser step n (1-based), outside its `step_s`; a dict it
     returns is added to that step's curve record (e.g. a diagnostic measured every k steps).
 
@@ -507,15 +512,22 @@ def run_loop(model: Any, micro_batches: Sequence[Any], loss_fn: Callable[[Any], 
             scale = 1.0 / total if total > 0 else 0.0
         loss_sum, tokens, extras = 0.0, 0, {}
         for mb in group:
-            loss, n_tok, ex = loss_fn(mb)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"non-finite loss at step {step}")
-            (loss * scale).backward()
-            loss_sum += loss.item() * scale
-            tokens += n_tok
-            for k, v in ex.items():
-                extras[k] = extras.get(k, 0.0) + v * scale
-            del loss
+            result = loss_fn(mb)
+            parts = result if isinstance(result, Iterator) else iter((result,))
+            del result
+            any_part = False
+            for loss, n_tok, ex in parts:
+                any_part = True
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"non-finite loss at step {step}")
+                (loss * scale).backward()
+                loss_sum += loss.item() * scale
+                tokens += n_tok
+                for k, v in ex.items():
+                    extras[k] = extras.get(k, 0.0) + v * scale
+                del loss
+            if not any_part:
+                raise ValueError("empty micro-batch loss iterator")
         grad_norm = None
         if max_grad_norm is not None:
             grad_norm = float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm))

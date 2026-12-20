@@ -37,7 +37,7 @@ x-vllm: &vllm
     - --enable-lora
     - --max-lora-rank=16
     - --max-loras=2
-    - --max-model-len=16384
+    - --max-model-len=32768
     - --max-num-seqs=64
     - --limit-mm-per-prompt={"image":8}
 x-judge: &judge

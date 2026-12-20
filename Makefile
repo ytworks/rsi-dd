@@ -72,7 +72,9 @@ lineage:          ## 系譜（scripts/run_lineage.sh。GENS 必須。専用構�
 	@test -n "$(GENS)" || { echo "make lineage needs GENS=N" >&2; exit 64; }
 	$(LAYOUT_DEDICATED) scripts/run_lineage.sh --run $(RUN) --gens $(GENS) $(ARGS)
 
-.PHONY: medchem-check medchem-prepare medchem-verify medchem-8gpu medchem-report medchem-control
+.PHONY: medchem-check medchem-prepare medchem-verify medchem-8gpu medchem-report medchem-progress medchem-control
+medchem-progress:
+	scripts/medchem.sh progress
 medchem-check:
 	scripts/medchem.sh check
 medchem-prepare:

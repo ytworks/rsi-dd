@@ -9,6 +9,8 @@ export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
 [[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
 dc=(docker compose -f docker/medchem.yaml)
 case "${1:-}" in
+    progress)
+        exec python3 scripts/medchem_progress.py --root "$MC_ROOT" ;;
     check)
         "${dc[@]}" --profile prepare config -q
         INFER_GPUS=0,1,2,3,4 EVAL_GPUS=5,6 TRAIN_GPU=7 scripts/runs/layout.sh check --dedicated
@@ -35,7 +37,7 @@ case "${1:-}" in
         exec "${dc[@]}" run --rm --no-deps --pull never -T admin report ;;
     control|verify) export MC_RUN="$1" ;;
     main|prepare|rollback) ;;
-    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|control|report|rollback'; exit 64 ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|control|report|progress|rollback'; exit 64 ;;
 esac
 [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
 mkdir -p "$MC_ROOT"

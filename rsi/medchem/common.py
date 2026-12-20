@@ -30,11 +30,13 @@ def config():
         or cfg["hours"] > 72
         or cfg["generations"] != 6
         or cfg["sampling"] not in {"fixed", "adaptive"}
+        or cfg["effort"] not in {"none", "minimal", "low", "medium"}
+        or cfg["plan_effort"] not in {"minimal", "low", "medium"}
+        or type(cfg["max_seq_len"]) is not int
+        or cfg["max_seq_len"] < 1
         or cfg["retry_effort"] not in {"minimal", "low", "medium"}
         or not 8 <= cfg["meta_tasks"] <= 32
         or cfg["student_samples"] < 2
-        or not 0 < cfg["plan_max_tokens"] <= cfg["max_tokens"]
-        or not 0 < cfg["trace_token_cap"] <= cfg["max_tokens"]
     ):
         raise ValueError("invalid MedChem budget")
     profile = yaml.safe_load((ROOT / "configs/medchem-profile.yaml").read_text())

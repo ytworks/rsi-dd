@@ -1,5 +1,6 @@
 """Run both lineages on the CPU, replacing just the two GPU-facing boundaries."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 
 import pytest
@@ -35,12 +36,22 @@ class Replica:
         self.fresh = 0
         self.activations = []
         self.reject = False
+        self.calibrating = False
+
+    @contextmanager
+    def calibration_load(self):
+        self.calibrating = True
+        try:
+            yield
+        finally:
+            self.calibrating = False
 
     def activate(self, key, *, reload=False):
         self.activations.append((key, reload))
 
     def ask(self, key, queries, check, *, fresh=False):
         check()
+        assert self.calibrating == fresh
         self.fresh += int(fresh)
 
         def respond(task):
@@ -148,6 +159,70 @@ def test_hardware_verification_requires_valid_adapter_evaluation(factory):
     with pytest.raises(ValueError, match="invalid evaluation for adapter"):
         run.verify_hardware()
     assert len(calls) == 2 and not (run.root / "verified.json").exists()
+
+
+def test_progress_does_not_reset_deadline_or_active_start(factory):
+    budget = factory[0]().budget
+    with budget.charge("meta", 5, 2):
+        start = read(budget.path)["active"]["start"]
+        deadline = budget.check()
+        budget.note("初回解答")
+        budget.note("追加解答")
+        span = read(budget.path)["active"]
+        assert span["operation"] == "META 試行 追加解答"
+        assert span["start"] == start <= span["operation_start"]
+        assert budget.check() == deadline
+    assert read(budget.path)["active"] is None
+
+
+def test_interrupted_calibration_keeps_uncached_generation_timing(factory, monkeypatch):
+    create, _ = factory
+    first = create()
+    original = first.curr.collect
+
+    def collect(*args, **kwargs):
+        result = original(*args, **kwargs)
+        now[0] += 80
+        return result
+
+    now = [runner.time.time()]
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(first.curr, "collect", collect)
+
+    def stop(*args, **kwargs):
+        raise InterruptedError
+
+    monkeypatch.setattr(first, "fit", stop)
+    with pytest.raises(InterruptedError):
+        first.calibrate()
+    resumed = create()
+    resumed.calibrate()
+    assert resumed.state["calibration"]["generate_s"] == 10
+    assert "calibration_generate_s" not in resumed.state
+
+
+def test_meta_transport_failure_keeps_strategy_but_bad_request_stops(
+    factory, monkeypatch
+):
+    from rsi.serve.client import RequestRejected
+
+    run = factory[0]()
+    strategy = Strategy()
+    args = (1, "M0", strategy, dict.fromkeys(SKILLS, 0.5), 16)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(run.curr, "strategies", fail)
+    for error in (
+        runner.httpx.ReadTimeout("time"),
+        runner.ServerUnavailable(3, "busy"),
+    ):
+        kept, details = run.improve(*args)
+        assert kept == strategy and details["status"] == "incomplete"
+    error = RequestRejected(400, "bad", "local")
+    with pytest.raises(RequestRejected):
+        run.improve(*args)
 
 
 def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path):

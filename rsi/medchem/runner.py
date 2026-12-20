@@ -9,6 +9,9 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import median
 
+import httpx
+
+from rsi.serve.client import ServerUnavailable
 from rsi.store.schemas import derive_seed
 
 from .common import SKILLS, VERSION, config, digest, read, version, write
@@ -57,6 +60,17 @@ class Budget:
 
     def remaining(self, stage):
         return self.cfg["allocation"][stage] * 3600 - self.book["spent"].get(stage, 0)
+
+    def note(self, operation):
+        """Expose the current operation without starting a new billable interval."""
+        span = self.book["active"]
+        if span is not None:
+            if span["stage"] == "meta" and not operation.startswith("META"):
+                operation = "META 試行 " + operation
+            span["operation"] = operation
+            span["operation_start"] = time.time()
+            write(self.path, self.book)
+            print(f"G{span['gen']}  {operation}", flush=True)
 
     def check(self):
         if time.time() >= self.cutoff:
@@ -137,6 +151,7 @@ class Lineage:
         if self.identity != self.state["identity"]:
             raise ValueError("input, code, dataset or configuration drift")
         self.budget = Budget(self.root / "cost.json", cfg)
+        self.curr.on_sample = self.budget.note
         self.save()
 
     def save(self):
@@ -159,6 +174,7 @@ class Lineage:
 
         check = self.budget.check
         with charge("train", 1):
+            self.budget.note(f"SFT 学習 {len(examples)} 件")
             sft = self.trainer.train(examples, start, strategy.lr, seed, check)
             self.trainer.adapter(sft)
             if sft == start:
@@ -174,6 +190,7 @@ class Lineage:
         if not strategy.opsd:
             return sft
         with charge("generation", 5):
+            self.budget.note("OPSD 用の解答生成")
             rollouts = self.curr.rollouts(
                 sft, examples, check, revision=strategy.revision
             )
@@ -182,6 +199,7 @@ class Lineage:
             if not rollouts:
                 raise ValueError("no complete on-policy student tokens")
         with charge("train", 1):
+            self.budget.note(f"OPSD 学習 {len(rollouts)} 件")
             key = self.trainer.train(rollouts, sft, strategy.lr * 0.5, seed, check)
             self.trainer.adapter(key)
             if key in (sft, start):
@@ -194,10 +212,18 @@ class Lineage:
         with self.budget.charge("setup", 8):
             check = self.budget.check
             st = Strategy()
+            self.budget.note("校正用の出題")
             t = time.time()
             tasks = self.curr.propose("M0", 0, st, {s: 0.5 for s in SKILLS}, 8, check)
             examples, metrics = self.curr.collect("M0", tasks, st, check)
-            generate_s = (time.time() - t) / len(tasks)
+            # A retry after training or evaluation can read all the answers
+            # from cache. Never size G1 using just the time to read them.
+            generate_s = max(
+                self.state.get("calibration_generate_s", 0.0),
+                (time.time() - t) / len(tasks),
+            )
+            self.state["calibration_generate_s"] = generate_s
+            self.save()
             t = time.time()
             samples = self.curr.select(examples, st, 8)
             candidate = self.fit(0, "M0", samples, st, 12345, collection=metrics)
@@ -212,14 +238,23 @@ class Lineage:
                     wall_fit - record["runtime"].get("load_s", 0),
                 )
             fit_s = max(0.01, wall_fit / len(samples))
+
             # Force a real unload and reload. An unchanged response cache cannot pass this check.
-            self.fleet.activate(candidate, reload=True)
-            t = time.time()
-            before = measure(self.fleet, candidate, self.probe, [11], check, fresh=True)
-            # Throughput from five rollout cards, scaled to the two protected replicas.
-            eval_s = 2.5 * (time.time() - t) / len(self.probe)
-            self.fleet.activate(candidate, reload=True)
-            after = measure(self.fleet, candidate, self.probe, [11], check, fresh=True)
+            # A single long answer can dominate latency regardless of GPU count.
+            # Measure both public probes at the protected fleet's actual concurrency.
+            def probe(operation):
+                self.budget.note(operation)
+                self.fleet.activate(candidate, reload=True)
+                started = time.time()
+                with self.fleet.calibration_load():
+                    rows = measure(
+                        self.fleet, candidate, self.probe, [11], check, fresh=True
+                    )
+                return rows, time.time() - started
+
+            before, first_s = probe("校正用 LoRA の初回評価")
+            after, reload_s = probe("校正用 LoRA の再読み込み・再評価")
+            eval_s = (first_s + reload_s) / (len(before) + len(after))
             reproducibility = paired(after, before)
             if (
                 reproducibility["lower"] <= -0.1
@@ -228,10 +263,12 @@ class Lineage:
                 raise ValueError("reload non-inferiority not established")
             if summary(before)["invalid"] == 1:
                 raise ValueError("no valid structured response in calibration")
+            self.budget.note("蒸留用の生成トークン検査")
             if not self.curr.rollouts(candidate, samples, check):
                 raise ValueError(
                     "calibration needs completed student responses with token IDs"
                 )
+            self.budget.note("ベースモデルの開発用評価")
             self.state["calibration"] = {
                 "candidate": candidate,
                 "generate_s": generate_s,
@@ -243,6 +280,7 @@ class Lineage:
                 "after_reload": summary(after),
                 "M0": summary(measure(self.fleet, "M0", self.probe, [11], check)),
             }
+            self.state.pop("calibration_generate_s", None)
         self.save()
 
     def verify_hardware(self):
@@ -332,6 +370,7 @@ class Lineage:
         if cached and cached["key"] == key:
             return cached["weak"]
         with self.budget.charge("gate", 2, gen):
+            self.budget.note("出題配分の評価（steer）")
             stats = self.evaluate("steer", {"current": key}, gen, self.budget.check)[
                 "stats"
             ]["current"]
@@ -358,6 +397,7 @@ class Lineage:
                 self.state["generations"] + ([pending] if pending else []), key
             )
             with self.budget.charge("meta", 5, g):
+                self.budget.note("META 学習戦略の提案")
                 prev = history[-2]["meta"] if len(history) > 1 else None
                 plans = self.curr.strategies(
                     key, g, incumbent, weak, check, previous=prev
@@ -374,6 +414,7 @@ class Lineage:
             for label, st in plans.items():
                 start = spent()
                 with self.budget.charge("meta", 5, g, limit=cap):
+                    self.budget.note(f"META 比較用の出題（{label}）")
                     tasks = self.curr.propose(
                         key, g + 1, st, weak, k, check, trial=True, history=history
                     )
@@ -389,6 +430,7 @@ class Lineage:
                     collection=collection,
                 )
                 with self.budget.charge("meta", 5, g, limit=cap + start - spent()):
+                    self.budget.note(f"META 戦略の評価（{label}）")
                     results[label] = measure(
                         self.fleet, trial, self.meta, [derive_seed(g, "dev")], check
                     )
@@ -428,7 +470,14 @@ class Lineage:
                 difference=info["trials"][winner].get("vs_incumbent"),
             )
             return plans[winner], info
-        except (Exhausted, FloatingPointError, ValueError, TimeoutError) as exc:
+        except (
+            Exhausted,
+            FloatingPointError,
+            ValueError,
+            TimeoutError,
+            httpx.TimeoutException,
+            ServerUnavailable,
+        ) as exc:
             info["reason"] = str(exc)
             return incumbent, info
 
@@ -488,6 +537,7 @@ class Lineage:
                 self.save()
             if "built" not in job:
                 with b.charge("generation", 5, g):
+                    b.note(f"カリキュラムの作成・出題 {job['n']} 問")
                     tasks = self.curr.propose(
                         start,
                         g,
@@ -502,6 +552,7 @@ class Lineage:
                     pool, job["collection"] = self.curr.collect(
                         start, tasks, st, b.check
                     )
+                    b.note("検証済み学習例の選別")
                     examples = self.curr.select(
                         pool, st, max(16, int(0.8 * len(tasks)))
                     )
@@ -509,6 +560,7 @@ class Lineage:
                     g, start, examples, st, seed, collection=job["collection"]
                 )
                 with b.charge("generation", 5, g):
+                    b.note("候補 LoRA の読み込み")
                     self.fleet.activate(new, reload=True)
                 job["built"] = new
                 self.state["current"] = new
@@ -519,6 +571,7 @@ class Lineage:
             self.trainer.adapter(key)
             if "gate" not in job:
                 with b.charge("gate", 2, g):
+                    b.note("昇格評価（gate）")
                     gate = self.evaluate(
                         "gate",
                         {"M0": "M0", "candidate": key, "best": self.state["best"]},
@@ -579,7 +632,8 @@ class Lineage:
         if self.run == "control":
             role = "l2_holdout"
             cohort = {"M0": "M0", "evolved": evolved, "fixed": self.state["current"]}
-        with b.charge("final", 2):
+        with b.charge("final", 2, self.cfg["generations"]):
+            b.note("独立最終評価")
             result = self.evaluate(role, cohort, 6, b.check)
         self.state["finished_at"] = time.time()
         self.state["final"] = result
@@ -626,6 +680,7 @@ def run(run_name):
             8,
             final_start=len(runner.state["generations"]) == cfg["generations"],
         ):
+            runner.budget.note("推論サーバーの起動待ち")
             wait_for_servers(fleet)
         if run_name == "verify":
             runner.verify_hardware()

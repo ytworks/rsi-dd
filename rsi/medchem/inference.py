@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from pathlib import Path
@@ -16,6 +17,15 @@ from rsi.train.data import effort_value
 
 from .common import BASE, digest, read, sha, write
 from .tasks import messages
+
+
+class ContextWindowInference(InferenceConfig):
+    """MedChem lets vLLM allocate the remaining context after image expansion.
+
+    The generic text benchmarks still require an explicit output-token limit.
+    """
+
+    max_tokens: None = None
 
 
 def validate_key(key):
@@ -110,6 +120,18 @@ class Fleet:
         self.active = None
         self._active_key = None
         self._activation_deadline = None
+        self._calibrating = False
+
+    @contextlib.contextmanager
+    def calibration_load(self):
+        """Match evaluation concurrency on rollout GPUs, never the private network."""
+        if self.evaluation or self._calibrating:
+            raise RuntimeError("expected an idle rollout fleet")
+        self._calibrating = True
+        try:
+            yield
+        finally:
+            self._calibrating = False
 
     def activate(self, key, *, reload=False):
         if not reload and self.active is not None and key == self._active_key:
@@ -157,13 +179,18 @@ class Fleet:
         finally:
             self._activation_deadline = None
         cfg = self.cfg
+        # Adapter activation above still covers all five rollout replicas.
+        urls, limit = self.urls, self.limit
+        if self._calibrating:
+            urls = urls[:2]
+            limit = len(urls) * cfg["eval_concurrency"]
 
         async def run():
             async with Client(
-                self.urls,
+                urls,
                 model=name,
-                max_concurrency=self.limit,
-                timeout_s=600,
+                max_concurrency=limit,
+                timeout_s=1800,
                 meter_dir=False,
             ) as client:
 
@@ -171,14 +198,23 @@ class Fleet:
                     check()
                     task, seed, extra = query
                     if task.kind == "medchem_plan":
-                        effort = cfg.get("plan_effort", "low")
-                        tokens = cfg["plan_max_tokens"]
+                        effort = cfg["plan_effort"]
                     elif task.kind == "medchem_retry" and not self.evaluation:
-                        effort, tokens = cfg["retry_effort"], cfg["max_tokens"]
+                        effort = cfg["retry_effort"]
                     else:
-                        effort, tokens = cfg["effort"], cfg["max_tokens"]
+                        effort = cfg["effort"]
+                    policy = ContextWindowInference(
+                        reasoning_effort=effort_value(effort)
+                    )
                     cid = digest(
-                        [name, task.kind, task.task_id, seed, extra, effort, tokens]
+                        [
+                            name,
+                            task.kind,
+                            task.task_id,
+                            seed,
+                            extra,
+                            policy.model_dump(mode="json"),
+                        ]
                     )
                     path = self.cache / cid[:2] / (cid + ".json")
                     if not fresh and path.is_file():
@@ -188,9 +224,7 @@ class Fleet:
                     response = await client.complete_full(
                         task_id=task.task_id,
                         prompt=task.prompt,
-                        config=InferenceConfig(
-                            reasoning_effort=effort_value(effort), max_tokens=tokens
-                        ),
+                        config=policy,
                         seed=seed,
                         ckpt=key,
                         messages=parts,
@@ -208,6 +242,9 @@ class Fleet:
                         "reasoning": response.reasoning,
                         "ids": response.token_ids,
                         "tokens": a.out_tokens,
+                        "reasoning_tokens": (
+                            response.usage.get("completion_tokens_details") or {}
+                        ).get("reasoning_tokens"),
                         "calls": response.n_http_tries,
                         "seconds": a.wall_s,
                         "gpu_seconds": a.gpu_s,
@@ -219,7 +256,7 @@ class Fleet:
                         write(path, obj)
                     return obj
 
-                return await _ordered(queries, self.limit, one, deadline)
+                return await _ordered(queries, limit, one, deadline)
 
         try:
             results = asyncio.run(run())
