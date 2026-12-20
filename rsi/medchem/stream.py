@@ -199,6 +199,10 @@ def _restore(case, row, *, effort="low"):
         proposal = Example(
             planner_prompt(draft, slot, recipe["score"], recipe["level"]), dumps(plan)
         )
+    elif recipe.get("mode") in {"frontier", "weak", "transfer", "review", "explore"}:
+        if type(recipe.get("level")) is not int or recipe["level"] not in (0, 1, 2):
+            raise ValueError("invalid practice level")
+        options["level"] = recipe["level"]
     task = _make(case, slot, seed, gen, parent, **options)
     if (
         task.task_id != row["task_id"]
@@ -283,6 +287,16 @@ class TrainStream:
                 and row["effort"] == self.cfg.get("effort") == "low"
                 and "turn" in row["recipe"]
             )
+            # A teacher can prefer supported explanations but has no authority
+            # to mark an incorrect answer correct or veto a student discovery.
+            review = row["recipe"].get("review", {})
+            advice = review.get("supported") if isinstance(review, dict) else None
+            value += 0.15 * (int(advice is True) - int(advice is False))
+            if (
+                row["recipe"].get("role") in {"general", "specialist", "teaching"}
+                and p < 1
+            ):
+                value += 0.5
             return has_turn, value, row["generation"]
 
         candidates = []

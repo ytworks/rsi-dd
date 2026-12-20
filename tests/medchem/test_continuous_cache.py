@@ -226,3 +226,49 @@ def test_watcher_exits_on_stop_or_epoch_change(monkeypatch, run):
     (run / "state/stop").touch()
     cache.main()
     assert folder(run, 1).exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "field"),
+    [
+        ("registry.json", "general"),
+        ("registry.json", "candidate"),
+        ("registry.json", "queued"),
+        ("educators.json", "teaching"),
+        ("educators.json", "curriculum"),
+        ("registry.json", "specialists"),
+        ("3.pins.json", "pins"),
+    ],
+)
+def test_rolling_and_champion_claims_survive_cleanup_then_release(run, filename, field):
+    file = run / "incoming/champions" / filename
+    one = key(1)
+    value = {"pins": [one], "specialists": {"ranking": one}}.get(field, one)
+    write(file, {field: value})
+    cache.sweep(run, apply=True)
+    assert folder(run, 1).is_dir()
+    write(file, {})
+    cache.sweep(run, apply=True)
+    assert not folder(run, 1).exists()
+
+
+def test_pending_role_trial_retains_both_evaluated_models(run):
+    write(
+        run / "meta/request.json",
+        {
+            "generation": 2,
+            "role": "teaching",
+            "key": key(16),
+            "incumbent_key": key(1),
+            "candidate_key": key(8),
+        },
+    )
+    write(run / "meta/drain.json", {"generation": 2, "id": "draining"})
+    write(run / "meta/role-decision.json", {"generation": 2})
+    for role in ("gate", "steer"):
+        report(run, role)
+    cache.sweep(run, apply=True)
+    assert folder(run, 1).is_dir() and folder(run, 8).is_dir()
+    (run / "meta/drain.json").unlink()
+    cache.sweep(run, apply=True)
+    assert not folder(run, 1).exists() and not folder(run, 8).exists()

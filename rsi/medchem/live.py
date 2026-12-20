@@ -188,7 +188,10 @@ def observations():
     for p in QUEUE.glob("*/last.json"):
         row = optional(p)
         # The anchor supplies examples, not a measure of student competence.
-        if row and p.parent.name == "0" and row.get("key") == "M0":
+        if row and (
+            row.get("role", "student") != "student"
+            or (p.parent.name == "0" and row.get("key") == "M0")
+        ):
             continue
         if row and "by_topic" in row:
             result.append(row)
@@ -630,7 +633,13 @@ def entry():
             status("recovering", error=type(exc).__name__, message=str(exc)[:500])
             raise
     elif a.role == "generate":
-        generate(a.replica)
+        # Keep the original pinned-block worker for the fixed-policy control.
+        if optional(STATE / "command.json", {}).get("fixed"):
+            generate(a.replica)
+        else:
+            from .online import serve
+
+            serve(a.replica)
     elif a.role == "dispatch":
         dispatch()
     elif a.role == "shadow":

@@ -522,3 +522,187 @@ def test_unavailable_or_inconsistent_ledger_never_contributes_partial_totals(
             db.commit()
         text = cli(tmp_path, "--brief")
         assert "累積 147 更新" in text and "推論学習累計" not in text
+
+
+def test_routing_tracks_admissions_and_teacher_roles_without_leaking_scores(tmp_path):
+    ledger = _ledger(tmp_path)
+    before = ledger.read_bytes()
+    save(
+        tmp_path,
+        "incoming/2/progress.json",
+        role="student",
+        key="key147",
+        pool={"active": {"key144": 1, "key146": 2}, "waiting": 1, "last_key": "key146"},
+    )
+    save(
+        tmp_path,
+        "incoming/1/progress.json",
+        role="teacher",
+        pool={"active": {"M0": 2}, "last_key": "M0", "waiting": 0},
+    )
+    save(
+        tmp_path,
+        "incoming/champions/registry.json",
+        general="key145",
+        specialists={"structure": "key144"},
+        candidate="key146",
+        queued="key147",
+        stage="retest",
+        scores={"key144": ["DO-NOT-PRINT"]},
+        last_probe={
+            "step": 147,
+            "n": 16,
+            "credit": 0.8,
+            "exact": 0.5,
+            "reasoning_tokens": 450,
+            "tokens": 551.3,
+            "reasoning_reported": 14,
+        },
+        last_decision={
+            "step": 145,
+            "status": "adopted",
+            "promoted": ["general", "structure"],
+        },
+    )
+    save(tmp_path, "incoming/champions/educators.json", teaching="M0")
+    raw = cli(tmp_path, "--json")
+    assert "DO-NOT-PRINT" not in raw
+    s = json.loads(raw)
+    assert s["best"] is None and len(s["gates"]) == 5
+    routing = s["routing"]
+    assert routing["steps"]["key145"] == 145
+    assert routing["champions"]["curriculum"] == "key145"
+    assert routing["champions"]["teaching"] == "M0"
+    assert s["replicas"][1]["admission"] == {
+        "last_step": 146,
+        "last_lag": 1,
+        "oldest_step": 144,
+        "oldest_lag": 3,
+        "waiting": 1,
+        "requests": 3,
+    }
+    assert s["replicas"][0]["admission"]["last_step"] == 0
+    full = cli(tmp_path)
+    for term in (
+        "初回解答  最終受付 通算146（本線差 1 更新）",
+        "実行中の最古 通算144（本線差 3 更新）",
+        "実行中 3 件  受付待ち 1 件",
+        "解説  最終受付 M0",
+        "教師選抜（train_dev、独立評価の対象外）",
+        "追加シードで再比較  候補 通算146  比較待ち 通算147",
+        "総合 通算145  教材作成 通算145  解説 M0",
+        "分野別  構造 通算144  根拠 通算145",
+        "通算147  16問  平均 80.00 点",
+        "平均推論 450.0 トークン（報告 14/16）",
+        "通算145  採用  総合・構造",
+    ):
+        assert term in full
+    assert "train_dev" in cli(tmp_path, "--brief")
+    assert ledger.read_bytes() == before
+
+
+def test_lag_is_unknown_instead_of_using_desired_model_if_no_ledger(tmp_path):
+    save(tmp_path, "state/current.json", latest="new", step=140)
+    save(
+        tmp_path,
+        "incoming/0/progress.json",
+        role="planner",
+        key="new",
+        pool={"active": {"missing": 1, "new": 2}, "last_key": "missing"},
+    )
+    save(
+        tmp_path,
+        "incoming/4/progress.json",
+        role="selection",
+        pool={"active": {}, "last_key": None},
+    )
+    full = cli(tmp_path)
+    assert "出題  最終受付 未確認  実行中の最古 未確認" in full
+    assert "教師選抜  最終受付 未確認  実行中の最古 なし" in full
+    assert not (tmp_path / "state/ledger.db").exists()
+
+
+def test_role_trials_are_not_masked_by_strategy_decisions(tmp_path):
+    save(tmp_path, "meta/decision.json", generation=3, status="unchanged")
+    save(tmp_path, "meta/request.json", generation=3, role="teaching", budget=7200)
+    save(
+        tmp_path,
+        "meta/progress.json",
+        generation=3,
+        role="teaching",
+        stage="material",
+        arm="candidate",
+        budget=7200,
+        gpu_seconds=1800,
+    )
+    first = cli(tmp_path)
+    assert "戦略比較・判定  G3  現状維持" in first
+    assert "解説教師比較・試験  G3  比較教材の生成  候補" in first
+    assert "0.500 GPU時  予算 2.000 GPU時" in first
+    save(
+        tmp_path,
+        "meta/role-decision.json",
+        generation=3,
+        role="teaching",
+        status="adopted",
+        comparison={"delta": 0.04},
+        teaching_effect={
+            "candidate": {
+                "credit_gain": 0.03,
+                "gain_per_gpu_hour": 0.042,
+                "gain_per_1k_train_tokens": 0.001,
+            }
+        },
+    )
+    text = cli(tmp_path)
+    assert "解説教師比較・試験" not in text
+    assert "解説教師比較・判定  G3  採用  現行との差 +4.00 点" in text
+    assert (
+        "改善量 +3.00 点  GPU時あたり +4.20 点  学習1,000トークンあたり +0.10 点"
+        in text
+    )
+    assert (
+        json.loads(cli(tmp_path, "--json"))["meta"]["role-decision"]["status"]
+        == "adopted"
+    )
+
+
+def test_trial_accumulation_and_inflight_selection(tmp_path):
+    save(tmp_path, "state/current.json", gpu_seconds=3600, step=4, latest="student")
+    save(tmp_path, "incoming/4/counter.json", gpu_seconds=28800)
+    save(tmp_path, "state/policy.json", meta={"fraction": 0.1, "min_gpu_hours": 2})
+    save(tmp_path, "meta/cost.json", spent=900)
+    save(tmp_path, "incoming/champions/registry.json", general="M0")
+    save(
+        tmp_path,
+        "incoming/champions/selection-progress.json",
+        key="student",
+        stage="probe",
+        batch=16,
+        started=1,
+    )
+    report = cli(tmp_path)
+    assert "候補診断  通算4  16問を測定中" in report
+    assert "利用可能 0.750 GPU時  開始に必要な予算 2.000 GPU時" in report
+    save(tmp_path, "meta/drain.json", id="run")
+    save(tmp_path, "incoming/3/drained.json", id="run")
+    save(tmp_path, "incoming/4/drained.json", id="stale")
+    assert "準備完了 1/2 台" in cli(tmp_path)
+
+
+def test_selection_gpu_can_also_have_live_student_work(tmp_path):
+    _ledger(tmp_path)
+    save(
+        tmp_path,
+        "incoming/4/progress.json",
+        role="selection",
+        pool={"active": {"M0": 16, "key146": 3}, "last_key": "M0", "student": "key146"},
+    )
+    save(tmp_path, "incoming/work/rescue/a.json", answer="DO-NOT-PRINT")
+    raw = cli(tmp_path, "--json")
+    assert "DO-NOT-PRINT" not in raw
+    assert json.loads(raw)["queued"] == 0
+    assert json.loads(raw)["routing"]["outstanding"]["rescue"] == 1
+    text = cli(tmp_path)
+    assert "再解答 1 件" in text
+    assert "初回解答も実行中 通算146（本線差 1 更新）" in text

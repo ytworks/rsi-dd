@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -52,6 +53,9 @@ def setup(root):
         "trials",
     ):
         (root / name).mkdir(parents=True, exist_ok=True)
+    # Compose mounts this file into the rollout workers. Create the inode
+    # first so a missing bind source cannot become a directory.
+    (root / "retention.lock").touch(exist_ok=True)
 
 
 @contextmanager
@@ -205,13 +209,17 @@ def required(root, services, shadow):
             up(*needed)
 
 
+ROLES = ("teaching", "curriculum", "strategy")
+
+
 def trial_request(root):
     current = read(root / "state/current.json")
     policy = read(root / "state/policy.json").get("meta")
     if not policy or current.get("fixed") or not current.get("completed"):
         return None
     done = read(root / "meta/decision.json")
-    last = done.get("generation", 0)
+    cost = read(root / "meta/cost.json")
+    last = max(done.get("generation", 0), cost.get("generation", 0))
     if current["completed"] < last + policy["interval"] and last:
         return None
     generation = current["completed"]
@@ -222,7 +230,7 @@ def trial_request(root):
         or not (root / "ckpt" / parent["key"] / "binding.json").is_file()
     ):
         return None
-    spent = read(root / "meta/cost.json").get("spent", 0)
+    spent = cost.get("spent", 0)
     regular = current["gpu_seconds"] + sum(
         read(p).get("gpu_seconds", 0)
         for p in (root / "incoming").glob("*/counter.json")
@@ -231,32 +239,118 @@ def trial_request(root):
     budget = regular * fraction / (1 - fraction) - spent
     if budget < policy["min_gpu_hours"] * 3600:
         return None
-    return {
+    job = {
         "generation": generation,
         "key": parent["key"],
         "recipe": current["recipe"],
         "history": current["history"],
         "budget": budget,
     }
+    champions = root / "incoming/champions"
+    registry = read(champions / "registry.json")
+    if registry:
+        index = (ROLES.index(cost.get("last_role", "strategy")) + 1) % len(ROLES)
+        role = ROLES[index]
+        if role != "strategy":
+            general = registry.get("general", "M0")
+            incumbent = read(champions / "educators.json").get(role, general)
+            candidate = parent["key"] if incumbent != parent["key"] else general
+            if candidate != incumbent:
+                for key in (incumbent, candidate):
+                    if key != "M0" and (
+                        not re.fullmatch(r"[0-9a-f]{64}", key)
+                        or not (root / "ckpt" / key / "binding.json").is_file()
+                    ):
+                        return None
+                job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
+    return job
+
+
+def _finish_role(root, job, decision):
+    """Only the exact paired trial can replace the corresponding educator."""
+    role = job["role"]
+    expected = {
+        "generation": job["generation"],
+        "parent": job["key"],
+        "role": role,
+        "incumbent_key": job["incumbent_key"],
+        "candidate_key": job["candidate_key"],
+    }
+    if any(decision.get(k) != v for k, v in expected.items()):
+        return False
+    if decision.get("status") == "incomplete":
+        return True
+    if (
+        role not in ("teaching", "curriculum")
+        or job["incumbent_key"] == job["candidate_key"]
+        or decision.get("status") not in ("adopted", "unchanged")
+    ):
+        return False
+    winner = job[
+        "candidate_key" if decision["status"] == "adopted" else "incumbent_key"
+    ]
+    if decision.get("winner_key") != winner or (
+        winner != "M0"
+        and (
+            not re.fullmatch(r"[0-9a-f]{64}", winner)
+            or not (root / "ckpt" / winner / "binding.json").is_file()
+        )
+    ):
+        return False
+    path = root / "incoming/champions/educators.json"
+    teachers = read(path)
+    if teachers.get(role, job["incumbent_key"]) not in (job["incumbent_key"], winner):
+        return False
+    # Freeze the tested incumbent even if the solver advanced during a trial.
+    teachers[role] = winner
+    teachers["pins"] = sorted(
+        {teachers[r] for r in ("teaching", "curriculum") if r in teachers}
+    )
+    write(path, teachers)
+    return True
 
 
 def finish_trial(directory, active):
-    job = read(directory / "request.json")
-    decision = read(directory / "decision.json")
-    elapsed = max(0, time.time() - active["start"])
-    if decision.get("generation") != job["generation"]:
-        decision = {
-            "status": "incomplete",
-            "generation": job["generation"],
-            "reason": "shadow service ended before completion",
-            "gpu_seconds": 2 * elapsed,
-        }
-        write(directory / "decision.json", decision)
-    write(
-        directory / "cost.json",
-        {"spent": active["prior"] + max(2 * elapsed, decision["gpu_seconds"])},
-    )
-    (directory / "active.json").unlink()
+    with retention(directory.parent):
+        job = read(directory / "request.json")
+        role = job.get("role", "strategy")
+        path = directory / (
+            "decision.json" if role == "strategy" else "role-decision.json"
+        )
+        decision = read(path)
+        elapsed = max(0, time.time() - active["start"])
+        seconds = decision.get("gpu_seconds")
+        valid = (
+            type(seconds) in (float, int)
+            and math.isfinite(seconds)
+            and seconds >= 0
+            and (
+                decision.get("generation") == job["generation"]
+                if role == "strategy"
+                else _finish_role(directory.parent, job, decision)
+            )
+        )
+        if not valid:
+            decision = {
+                "status": "incomplete",
+                "role": role,
+                "generation": job["generation"],
+                "parent": job["key"],
+                "reason": "shadow ended without a matching result",
+                "gpu_seconds": 2 * elapsed,
+            }
+            write(path, decision)
+        write(
+            directory / "cost.json",
+            {
+                "spent": active["prior"] + max(2 * elapsed, decision["gpu_seconds"]),
+                "generation": job["generation"],
+                "last_role": role,
+                "status": decision["status"],
+            },
+        )
+        (directory / "drain.json").unlink(missing_ok=True)
+        (directory / "active.json").unlink()
 
 
 def shadow_step(root, services):
@@ -270,11 +364,30 @@ def shadow_step(root, services):
         return False
     if not {"vllm3", "vllm4", "generate3", "generate4"} <= services:
         return False
+    drain = directory / "drain.json"
+    acks = [root / f"incoming/{i}/drained.json" for i in (3, 4)]
     with retention(root):
-        job = trial_request(root)
-        if not job:
-            return False
-        write(directory / "request.json", job)
+        pending = read(drain)
+        if pending:
+            if pending.get("generation") != read(directory / "request.json").get(
+                "generation"
+            ):
+                drain.unlink()
+                return False
+            if any(read(path) != pending for path in acks):
+                return False
+        else:
+            job = trial_request(root)
+            if not job:
+                return False
+            write(directory / "request.json", job)
+            # An initial M0 contest can be in flight before the registry is
+            # first published. The selection owner already knows how to drain.
+            if (root / "incoming/champions/registry.json").is_file() or read(
+                root / "incoming/4/progress.json"
+            ).get("role") == "selection":
+                write(drain, {"generation": job["generation"], "id": uuid.uuid4().hex})
+                return False
         write(
             directory / "active.json",
             {
@@ -347,6 +460,7 @@ def serve(root, epoch):
     compose("down", "--timeout", "30")
     if (root / "meta/active.json").exists():
         finish_trial(root / "meta", read(root / "meta/active.json"))
+    (root / "meta/drain.json").unlink(missing_ok=True)
     write(
         root / "supervisor.json", {"time": time.time(), "stopped": True, "epoch": epoch}
     )
@@ -507,6 +621,7 @@ def main():
         "action",
         choices=[
             "start",
+            "attach",
             "resume",
             "stop",
             "supervise",
@@ -561,6 +676,20 @@ def main():
         return
     assets.mkdir(parents=True, exist_ok=True)
     lock = lease(assets)
+    if a.action == "attach":
+        command = read(root / "state/command.json")
+        epoch = command.get("epoch")
+        if (
+            not epoch
+            or read(root / "state/current.json").get("epoch") != epoch
+            or (root / "state/stop").exists()
+            or a.count is not None
+            or "train" not in running()
+        ):
+            ap.error("attach requires an active training epoch with no stop request")
+        setup(root)
+        launch_supervisor(assets, root, name, epoch, lock)
+        return
     if a.count is not None and a.count < 1:
         ap.error("GENS must be positive")
     if a.action == "resume" and not (root / "state/ledger.db").exists():
@@ -603,6 +732,10 @@ def main():
             "requested": time.time(),
         },
     )
+    launch_supervisor(assets, root, name, epoch, lock)
+
+
+def launch_supervisor(assets, root, name, epoch, lock):
     with (root / "supervisor.log").open("ab") as log:
         service = subprocess.Popen(
             [

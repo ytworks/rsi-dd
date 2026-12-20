@@ -1,7 +1,7 @@
 """Bounded paired trials on GPU 4 with a dedicated development replica on GPU 3.
 
-Only the selected recipe can reach the next training generation. Neither the
-candidate adapters nor the development replies are inserted into the stream.
+Strategy trials select a recipe. Role trials select a teacher or planner.
+Neither the trial adapters nor the development replies enter the stream.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from .prepare import stage_cache
 from .session import TrainerSession, export_adapter
 from .stream import TrainStream
 from .tasks import MedChemFamily, unique
+from .teaching_effect import ROLES, compare_roles, role_keys
 
 TRIALS = Path("/trials")
 
@@ -38,6 +39,7 @@ class Budget:
 
     def __init__(self, request, opts):
         self.generation = request["generation"]
+        self.role = request.get("role", "strategy")
         self.start = time.monotonic()
         self.limit = float(request["budget"])
         self.per_arm = opts["max_gpu_hours_per_seed"] * 3600
@@ -71,6 +73,7 @@ class Budget:
             live.META / "progress.json",
             dict(
                 generation=self.generation,
+                role=self.role,
                 stage=stage,
                 arm=arm,
                 seed=seed,
@@ -282,11 +285,30 @@ def _run(request, cfg, opts, budget, folder, result):
     dev_a, dev_b = split_dev(dev, cfg["seed"])
     if len(set(opts["train_seeds"])) != 2 or len(set(opts["eval_seeds"])) != 2:
         raise ValueError("expected two distinct training and evaluation seeds")
-    (folder / parent).symlink_to(live.CKPT / parent, target_is_directory=True)
+    role = request.get("role", "strategy")
+    if role not in (*ROLES, "strategy"):
+        raise ValueError("unknown trial role")
+    teachers = role_keys(request) if role in ROLES else {}
+    for key in {parent, *teachers.values()} - {"M0"}:
+        (folder / key).symlink_to(live.CKPT / key, target_is_directory=True)
     fleet = Fleet(cfg, folder, Path("/tmp/shadow"))
     fleet.urls = ["http://vllm3:8000/v1"]
     fleet.limit = cfg["eval_concurrency"]
     wait_for_servers(fleet, timeout=min(1500, budget.check() - time.time()))
+    if teachers:
+        return compare_roles(
+            request,
+            cfg,
+            opts,
+            budget,
+            folder,
+            result,
+            fleet,
+            train,
+            (dev_a, dev_b),
+            teachers,
+            incumbent,
+        )
     ready = list(_ready(train))
     weak = live.latest_weak()
     budget.phase("proposal")
@@ -411,6 +433,8 @@ def compare():
     opts = live.settings()["meta"]
     budget = Budget(request, opts)
     generation = request["generation"]
+    role = request.get("role", "strategy")
+    is_strategy = role == "strategy"
     decision = {
         "generation": generation,
         "parent_recipe": digest(request["recipe"]),
@@ -418,16 +442,26 @@ def compare():
         "winner": request["recipe"],
         "status": "incomplete",
         "budget": budget.limit,
+        "role": role,
     }
+    if not is_strategy:
+        decision.pop("winner")
+        decision.update(
+            candidate_key=request.get("candidate_key"),
+            incumbent_key=request.get("incumbent_key"),
+            winner_key=request.get("incumbent_key"),
+        )
     try:
         with tempfile.TemporaryDirectory(dir=TRIALS, prefix="trial-") as tmp:
             _run(request, config(), opts, budget, Path(tmp), decision)
         budget.check()
     except Exception as exc:  # noqa: BLE001 - record every failed trial, including GPU errors
         traceback.print_exc()
-        decision.update(
-            status="incomplete", reason=type(exc).__name__, winner=request["recipe"]
-        )
+        decision.update(status="incomplete", reason=type(exc).__name__)
+        if is_strategy:
+            decision["winner"] = request["recipe"]
+        else:
+            decision["winner_key"] = request.get("incumbent_key")
     if budget.current:
         budget.spent[budget.current] += 2 * (time.monotonic() - budget.since)
     decision.update(
@@ -438,13 +472,16 @@ def compare():
         ],
         time=time.time(),
     )
-    write(live.META / f"trial-{generation:09}.json", decision)
+    prefix = "" if is_strategy else f"{role}-" if role in ROLES else "invalid-"
+    write(live.META / f"trial-{prefix}{generation:09}.json", decision)
     if read(live.META / "request.json") == request:
-        write(live.META / "decision.json", decision)
+        name = "decision.json" if is_strategy else "role-decision.json"
+        write(live.META / name, decision)
         write(
             live.META / "progress.json",
             {
                 "generation": generation,
+                "role": role,
                 "stage": decision["status"],
                 "gpu_seconds": decision["gpu_seconds"],
                 "time": time.time(),

@@ -28,6 +28,8 @@ x-generate: &generate
   networks: [rollout]
   volumes:
     - ${MC_ROOT}/state:/state:ro
+    - ${MC_ROOT}/retention.lock:/retention.lock:ro
+    - ${MC_ROOT}/meta:/meta:ro
     - ${MC_ROOT}/serve:/serve:ro
     - ${MC_ROOT}/reports/steer:/steer:ro
     - ${MC_ROOT}/ckpt:/ckpt:ro
@@ -128,4 +130,15 @@ services:
     command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "3"]
   generate4:
     <<: *generate
+    volumes:
+      - ${MC_ROOT}/state:/state:ro
+      - ${MC_ROOT}/retention.lock:/retention.lock:ro
+      - ${MC_ROOT}/meta:/meta:ro
+      - ${MC_ROOT}/serve:/serve:ro
+      - ${MC_ROOT}/reports/steer:/steer:ro
+      - ${MC_ROOT}/ckpt:/ckpt:ro
+      - ${MC_ROOT}/incoming:/incoming
+      - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+      - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
+      - ${MC_INPUT}/public/train_dev.jsonl:/public/train_dev.jsonl:ro
     command: ["python", "-m", "rsi.medchem.live", "generate", "--replica", "4"]

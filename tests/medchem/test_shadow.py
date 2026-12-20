@@ -174,3 +174,237 @@ def test_pooling_cannot_hide_one_negative_learning_seed():
 
     comparison, accepted = shadow.confirm(arm([0.1, 0.1]), arm([1, 0]))
     assert comparison["lower"] > 0 and not accepted
+
+
+class ByteTokens:
+    """Reproduce Inkling's native boundaries without a checkpoint."""
+
+    all_special_ids = tuple(range(256, 261))
+    eos_token_id = 260
+
+    def convert_tokens_to_ids(self, names):
+        from rsi.train.data import (
+            CONTENT_TEXT,
+            CONTENT_THINKING,
+            END_MESSAGE,
+            END_SAMPLING,
+            MESSAGE_MODEL,
+        )
+
+        assert names == [
+            MESSAGE_MODEL,
+            CONTENT_THINKING,
+            CONTENT_TEXT,
+            END_MESSAGE,
+            END_SAMPLING,
+        ]
+        return list(self.all_special_ids)
+
+    def __len__(self):
+        return 261
+
+    def get_added_vocab(self):
+        return {}
+
+    def decode(self, tokens, **kwargs):
+        return bytes(tokens).decode()
+
+    def encode(self, text, *, add_special_tokens):
+        assert add_special_tokens is False
+        return list(text.encode())
+
+
+@pytest.mark.parametrize("role", ["teaching", "curriculum"])
+@pytest.mark.parametrize("scenario", ["adopt", "same_input", "no_parent_gain"])
+def test_paired_student_effect_controls_role_decision(
+    sandbox, monkeypatch, role, scenario
+):
+    from types import SimpleNamespace
+
+    from rsi.medchem import reasoning, stream
+    from rsi.train.data import render_target
+
+    parent = sandbox["key"]
+    request = dict(sandbox, role=role, incumbent_key="M0", candidate_key=parent)
+    write(live.META / "request.json", request)
+    prior_strategy = {"generation": 0, "status": "unchanged"}
+    write(live.META / "decision.json", prior_strategy)
+    runs, seen, queries = {}, defaultdict(list), defaultdict(list)
+    evaluation_groups = defaultdict(list)
+    starts = []
+    calls = []
+
+    class Student:
+        def __init__(self, root, cfg, seed, *, lineage):
+            assert root.is_relative_to(shadow.TRIALS) and lineage == "shadow"
+            self.proc = SimpleNamespace(tokenizer=ByteTokens())
+
+        def start(self, key):
+            assert key == parent
+            starts.append(key)
+            self.parent = key
+
+        def train_step(self, examples, lr, *, parent, key, metadata):
+            assert lr == pytest.approx(3e-5)
+            assert len(examples) == 16 and self.parent == parent and key not in runs
+            self.parent = key
+            name, seed = metadata["arm"], metadata["train_seed"]
+            assert metadata["teacher"] == request[name + "_key"]
+            assert metadata["loss_profile"] == reasoning.PROFILE
+            calls.append(name)
+            tokens = 0
+            for ex in examples:
+                assert ex.task.group_id.startswith("train-")
+                assert stream._verified(ex.task, ex.answer)
+                allowed = (
+                    role == "teaching"
+                    and name == "candidate"
+                    and scenario != "same_input"
+                )
+                assert not ex.reasoning or allowed and not stream._hidden(ex.task)
+                example, n = reasoning.target(self.proc, ex)
+                if example.sampled_ids:
+                    assert n == 5 and example.reasoning == "check"
+                    tokens += len(example.sampled_ids)
+                else:
+                    tokens += len(render_target(example.answer).encode())
+                seen[seed, name].append(ex.task.group_id)
+            runs[key] = name
+            return {"tokens": tokens, "examples": len(examples)}
+
+    class Replica:
+        def __init__(self, cfg, root, cache):
+            self.root = root
+
+        def ask(self, key, batch, check, *, fresh):
+            assert fresh and self.urls == ["http://vllm3:8000/v1"]
+            assert key == "M0" or key in runs or (self.root / key).is_symlink()
+            check()
+            replies = []
+            for task, seed, extra in batch:
+                assert not extra
+                if task.group_id.startswith("train-"):
+                    assert key in {"M0", parent}
+                    queries[key].append((task.task_id, task.prompt, seed))
+                    candidate = key == parent and scenario != "same_input"
+                    if role == "teaching":
+                        assert not stream._hidden(task) and task.kind == "medchem"
+                        answer = (
+                            dumps(task.verifier_spec["expected"]) if candidate else "{}"
+                        )
+                        ids = [
+                            256,
+                            257,
+                            *b"check",
+                            259,
+                            256,
+                            258,
+                            *answer.encode(),
+                            259,
+                            260,
+                        ]
+                        replies.append(
+                            {
+                                "answer": answer,
+                                "reasoning": "check",
+                                "ids": ids,
+                                "tokens": len(ids),
+                            }
+                        )
+                    else:
+                        assert task.kind == "medchem_plan"
+                        answer = (
+                            '{"difficulty":0,"variant":1,"target":0}'
+                            if candidate
+                            else "{}"
+                        )
+                        replies.append({"answer": answer, "tokens": 15})
+                else:
+                    assert task.group_id.startswith("meta_dev-")
+                    name = runs.get(key, "baseline")
+                    evaluation_groups[name].append((task.task_id, seed))
+                    correct = name == "candidate" or (
+                        name == "baseline" and scenario == "no_parent_gain"
+                    )
+                    replies.append(
+                        {
+                            "answer": dumps(task.verifier_spec["expected"])
+                            if correct
+                            else "{}",
+                            "truncated": False,
+                            "tokens": 31,
+                            "seconds": 1,
+                            "gpu_seconds": 1,
+                            "calls": 1,
+                        }
+                    )
+            return replies
+
+    monkeypatch.setattr(shadow, "TrainerSession", Student)
+    monkeypatch.setattr(shadow, "Fleet", Replica)
+    monkeypatch.setattr(shadow, "load", lambda root, role, cfg: records(role))
+    monkeypatch.setattr(shadow, "wait_for_servers", lambda *a, **kw: None)
+    monkeypatch.setattr(shadow, "stage_cache", lambda *a: None)
+    monkeypatch.setattr(shadow, "train_runtime_seed", lambda seed: None)
+    monkeypatch.setattr(shadow, "export_adapter", lambda *a: None)
+    result = shadow.compare()
+    assert len(starts) == 4
+    assert calls == ["incumbent"] * 2 + ["candidate"] * 4 + ["incumbent"] * 2
+    for seed in result["train_seeds"]:
+        assert seen[seed, "candidate"] == seen[seed, "incumbent"]
+        assert len(set(seen[seed, "candidate"])) == 32
+    assert queries[parent] == queries["M0"] and queries[parent]
+    for name in ("candidate", "incumbent"):
+        assert set(evaluation_groups[name]) == set(evaluation_groups["baseline"])
+        assert len(evaluation_groups[name]) == 64
+        effect = result["teaching_effect"][name]
+        assert effect["examples"] == 64 and effect["training_tokens"] > 0
+        assert effect["generated_tokens"] > 0
+    expected = scenario == "adopt"
+    assert result["status"] == ("adopted" if expected else "unchanged")
+    assert result["winner_key"] == (parent if expected else "M0")
+    assert result["role"] == role and "winner" not in result
+    assert result["changed_both_seeds"] == (scenario != "same_input")
+    if expected:
+        effect = result["teaching_effect"]["candidate"]
+        assert effect["credit_gain"] > 0 and effect["gain_per_gpu_hour"] > 0
+        assert (
+            effect["gain_per_1k_train_tokens"] > effect["gain_per_1k_total_tokens"] > 0
+        )
+    assert read(live.META / "decision.json") == prior_strategy
+    assert read(live.META / "role-decision.json") == result
+    assert read(live.META / f"trial-{role}-000000001.json") == result
+    assert "meta_dev-" not in dumps(result) and "check" not in dumps(result)
+    assert not list(shadow.TRIALS.iterdir()) and not list(live.CKPT.iterdir())
+    assert not list(live.QUEUE.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["budget", "bad_key", "overlap", "duplicate"])
+def test_role_trial_failure_never_changes_teacher_or_recipe(
+    sandbox, monkeypatch, failure
+):
+    request = dict(
+        sandbox, role="teaching", incumbent_key="M0", candidate_key=sandbox["key"]
+    )
+    if failure == "budget":
+        request["budget"] = 0
+    if failure == "duplicate":
+        request["candidate_key"] = "M0"
+    if failure == "bad_key":
+        request["candidate_key"] = "../external"
+    monkeypatch.setattr(
+        shadow,
+        "load",
+        lambda root, role, cfg: records("train" if failure == "overlap" else role),
+    )
+    write(live.META / "request.json", request)
+    result = shadow.compare()
+    assert result["status"] == "incomplete"
+    assert result["winner_key"] == "M0"
+    for k in ("role", "incumbent_key", "candidate_key", "generation"):
+        assert result[k] == request[k]
+    assert (
+        result["parent"] == sandbox["key"]
+        and not (live.META / "decision.json").exists()
+    )
+    assert not list(shadow.TRIALS.iterdir())

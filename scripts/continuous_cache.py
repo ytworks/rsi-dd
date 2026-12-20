@@ -130,16 +130,37 @@ def protected(root, pins):
     pins.add(current["latest"])
     for p in (root / "incoming").glob("*/progress.json"):
         pins.add(read(p)["key"])
+    # The selector replaces its registry before releasing the lease on a
+    # candidate. Read transient claims FIRST while holding retention.lock.
+    directory = root / "incoming/champions"
+    for path in (
+        *directory.glob("*.pins.json"),
+        directory / "registry.json",
+        directory / "educators.json",
+    ):
+        if path.exists():
+            row = read(path)
+            pins.update(row.get("pins", []))
+            pins.update(
+                row.get(k)
+                for k in ("general", "teaching", "curriculum", "candidate", "queued")
+            )
+            pins.update(row.get("specialists", {}).values())
     meta = root / "meta"
     if (meta / "request.json").exists():
         job = read(meta / "request.json")
         result = (
             read(meta / "decision.json") if (meta / "decision.json").exists() else {}
         )
-        if (meta / "active.json").exists() or result.get("generation") != job[
-            "generation"
-        ]:
-            pins.add(job["key"])
+        if job.get("role") in ("teaching", "curriculum"):
+            role_path = meta / "role-decision.json"
+            result = read(role_path) if role_path.exists() else {}
+        if (
+            (meta / "active.json").exists()
+            or (meta / "drain.json").exists()
+            or result.get("generation") != job["generation"]
+        ):
+            pins.update(job.get(k) for k in ("key", "incumbent_key", "candidate_key"))
     # Gate and steer are checked separately against the ledger for each boundary.
     for pattern in ("sealed-*.json", "l2_holdout-*.json"):
         for p in (root / "requests/continuous").glob(pattern):

@@ -1,0 +1,398 @@
+"""Nonblocking public rollout services, one adapter owner per inference replica."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import time
+import traceback
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Lock
+
+from rsi.serve.client import RequestRejected
+
+from . import champion, live, teacher
+from .adapter_pool import AdapterPool
+from .common import config, digest, read, write
+from .data import load
+from .inference import validate_key
+from .model_registry import read_registry
+from .stream import _train_only
+
+ROLES = ("planner", "teacher", "student", "student", "selection")
+
+
+class Claims:
+    """Short atomic changes under the host cleaner's lock, not during inference."""
+
+    def __init__(self, directory, replica, root, lock_path=Path("/retention.lock")):
+        self.file = directory / f"{replica}.pins.json"
+        self.root, self.path = root, lock_path
+        self.guard = Lock()
+        self.refs = Counter()
+        self.change(set(), 1)  # clear this owner's stale claims after restart
+
+    def change(self, keys, delta):
+        with self.guard, self.path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if delta > 0:
+                for key in keys:
+                    validate_key(key)
+                    if not (self.root / key / "binding.json").is_file():
+                        raise FileNotFoundError(key)
+            refs = self.refs.copy()
+            for key in keys:
+                refs[key] += delta
+                if not refs[key]:
+                    del refs[key]
+            write(self.file, {"pins": sorted(refs)})
+            self.refs = refs
+
+    @contextmanager
+    def __call__(self, keys):
+        keys = set(keys) - {"M0"}
+        self.change(keys, 1)
+        try:
+            yield
+        finally:
+            self.change(keys, -1)
+
+
+class Work:
+    """Files are locked until completion. A dead worker releases its jobs."""
+
+    def __init__(self, root):
+        self.root = root
+        for name in ("question", "rescue", "review"):
+            (root / name).mkdir(exist_ok=True, parents=True)
+
+    def size(self, kind):
+        return sum(1 for _ in (self.root / kind).glob("*.json"))
+
+    def put(self, kind, payload):
+        if self.size(kind) >= 64:
+            return False
+        write(self.root / kind / (digest(payload) + ".json"), payload)
+        return True
+
+    def take(self, kind):
+        files = []
+        for p in (self.root / kind).glob("*.json"):
+            try:
+                files.append((p.stat().st_mtime_ns, p))
+            except FileNotFoundError:
+                continue
+        for _, p in sorted(files):
+            try:
+                f = p.open("rb")
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(p.stat(), os.fstat(f.fileno())):
+                    f.close()
+                    continue
+                job = read(p)
+                if digest(job) != p.stem:
+                    raise ValueError("work checksum mismatch")
+                return f, job
+            except (FileNotFoundError, BlockingIOError):
+                f.close()
+            except (ValueError, TypeError):
+                p.rename(p.with_suffix(".invalid"))
+                f.close()
+                traceback.print_exc()
+        return None
+
+
+class Worker:
+    def __init__(self, replica, cfg, pool, claims, records, dev):
+        _train_only(records)
+        self.replica, self.cfg, self.pool, self.claims = replica, cfg, pool, claims
+        self.data = {case["group"]: case for case in records}
+        self.records, self.dev = records, dev
+        self.directory = live.QUEUE / str(replica)
+        self.registry = live.QUEUE / "champions"
+        self.ready = self.directory / "ready"
+        self.ready.mkdir(exist_ok=True, parents=True)
+        self.work = Work(live.QUEUE / "work")
+        self.limit = live.settings()["queue_per_replica"]
+        self.tracking = live.optional(self.directory / "counter.json", {})
+        self.tracking.setdefault("sequence", 0)
+        self.totals = Counter(self.tracking.get("counts", {}))
+        self.window = Counter()
+        self.topics = {}
+        self.plans = deque()
+        self.done = 0
+        self.last_time = time.monotonic()
+        self.next_probe = 0
+        self.clock = 0
+        self.last_error = None
+
+    @staticmethod
+    def latest():
+        return live.optional(live.SERVE / "latest.json", {"key": "M0", "step": 0})
+
+    def who(self, role, skill):
+        if role == "student":
+            return self.latest()["key"]
+        reg = read_registry(self.registry)
+        if role in ("specialist", "review"):
+            return reg["specialists"][skill]
+        return reg[role]
+
+    def solve(self, op, job, handle=None):
+        stats = Counter()
+
+        def ask(role, skill, query):
+            key, reply = self.pool.ask_one(
+                lambda: self.who(role, skill), query, follow_latest=role == "student"
+            )
+            stats["tokens"] += reply["tokens"]
+            stats["calls"] += reply.get("calls", 1)
+            stats["role_" + role] += 1
+            return key, reply
+
+        def publish(row):
+            write(self.ready / (row["id"] + ".json"), row)
+            stats["published"] += 1
+            stats["verified_count"] += int(row["origin"] != "proposal")
+            stats["reasoning_published"] += int("turn" in row["recipe"])
+
+        try:
+            case = self.data[job["source"]]
+            if op == "plan":
+                question = teacher.prepare(job, case, ask)
+                if self.work.put("question", question):
+                    stats["planned"] += 1
+                    stats["proposals"] += int("plan" in question)
+            elif op == "question":
+                result = teacher.student(
+                    job, case, self.cfg, ask, publish, self.work.put
+                )
+                stats["topic"] = result.pop("topic")
+                stats.update(result)
+            else:
+                state = read(live.STATE / "current.json")
+                strategy = live.Recipe(**state["recipe"])
+                stats.update(
+                    teacher.assist(op, job, case, self.cfg, ask, publish, strategy)
+                )
+            if handle:
+                Path(handle.name).unlink(missing_ok=True)
+            return stats
+        except RequestRejected as exc:
+            if handle and exc.status_code in {400, 413, 422}:
+                Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
+            raise
+        except (ValueError, KeyError, IndexError):
+            if handle:
+                Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
+            raise
+        finally:
+            if handle:
+                handle.close()
+
+    def select(self):
+        stats = Counter()
+
+        def ask(key, queries):
+            replies = self.pool.ask(key, queries)
+            stats["selection_calls"] += sum(x.get("calls", 1) for x in replies)
+            stats["selection_tokens"] += sum(x["tokens"] for x in replies)
+            return replies
+
+        ran = champion.run_once(
+            self.registry, self.latest(), self.dev, self.cfg, ask, self.claims
+        )
+        return ran, stats
+
+    def plan(self):
+        if not self.plans:
+            state = read(live.STATE / "current.json")
+            block = self.tracking.get("plan_block", self.tracking["sequence"])
+            self.plans.extend(
+                teacher.assignments(
+                    self.records,
+                    self.cfg,
+                    state,
+                    live.Recipe(**state["recipe"]),
+                    live.latest_weak(),
+                    block,
+                )
+            )
+            self.tracking["plan_block"] = block + 1
+            write(self.directory / "counter.json", self.tracking)
+        return self.plans.popleft()
+
+    def next_job(self, active_plans, active_others=0):
+        if self.replica == 0 and self.work.size("question") + active_plans < 48:
+            return "plan", self.plan(), None
+        if self.replica == 0 and active_others >= min(8, self.cfg["concurrency"] // 2):
+            # Long rescue chains must not occupy every planner slot.
+            return None
+        if sum(1 for _ in self.ready.glob("*.json")) >= self.limit:
+            return None
+        self.clock += 1
+        if self.replica in (0, 1):
+            kinds = (
+                ("review", "rescue") if self.clock % 3 == 0 else ("rescue", "review")
+            )
+        else:
+            kinds = ("question",)
+        for kind in kinds:
+            claim = self.work.take(kind)
+            if claim:
+                handle, job = claim
+                return kind, job, handle
+        return None
+
+    def flush(self, active):
+        now = time.monotonic()
+        if active:
+            self.tracking["gpu_seconds"] = (
+                self.tracking.get("gpu_seconds", 0) + now - self.last_time
+            )
+        self.last_time = now
+        snapshot = self.pool.snapshot()
+        s = read(live.STATE / "current.json")
+        # "block" here is an observation window, never a model-switch barrier.
+        row = dict(
+            self.window,
+            role=ROLES[self.replica],
+            pool=snapshot,
+            key=snapshot["last_key"] or "M0",
+            block=self.tracking["sequence"] * 5 + self.replica,
+            generation=s["completed"] + 1,
+            tasks=16,
+            completed=self.done,
+            time=time.time(),
+        )
+        write(self.directory / "progress.json", row)
+        if self.done >= 16:
+            if self.topics:
+                by_topic = {
+                    k: {
+                        "n": len(rows),
+                        "first_primary": sum(r[0] for r in rows) / len(rows),
+                        "recovered": sum(r[1] for r in rows),
+                        "tokens": sum(r[2] for r in rows),
+                    }
+                    for k, rows in self.topics.items()
+                }
+                write(
+                    self.directory / "last.json",
+                    dict(row, role="student", by_topic=by_topic),
+                )
+            self.tracking["sequence"] += 1
+            self.window.clear()
+            self.topics.clear()
+            self.done = 0
+        self.tracking["counts"] = dict(self.totals)
+        if self.last_error:
+            self.tracking["failure"] = self.last_error
+        else:
+            self.tracking.pop("failure", None)
+        write(self.directory / "counter.json", self.tracking)
+
+    def report(self, op, result):
+        if op == "select":
+            ran, stats = result
+            self.next_probe = time.monotonic() + (2 if ran else 12)
+        else:
+            stats = result
+            self.done += 1
+        tokens = stats.pop("tokens", 0)
+        calls = stats.pop("calls", 0)
+        if op == "rescue":
+            # A teacher and the student can independently solve the same task.
+            for field in (
+                "unresolved",
+                "recovered",
+                "retries",
+                "revisions",
+                "corrected",
+            ):
+                stats["teacher_" + field] = stats.pop(field, 0)
+        topic = stats.pop("topic", None)
+        if topic:
+            self.topics.setdefault(topic, []).append(
+                (stats.pop("credit"), stats["recovered"], tokens)
+            )
+        self.tracking["tokens"] = (
+            self.tracking.get("tokens", 0) + tokens + stats["selection_tokens"]
+        )
+        self.tracking["calls"] = (
+            self.tracking.get("calls", 0) + calls + stats["selection_calls"]
+        )
+        self.window.update(stats)
+        self.totals.update(stats)
+        self.last_error = None
+
+    def run(self):
+        active = {}
+        cap = min(24, self.cfg["concurrency"])
+        if self.replica == 4:
+            cap = min(12, cap)
+        last = 0
+        pause = 0
+        ack = self.directory / "drained.json"
+        ack.unlink(missing_ok=True)
+        with ThreadPoolExecutor(max_workers=cap + 1) as workers:
+            while True:
+                for f in list(active):
+                    if f.done():
+                        op = active.pop(f)
+                        try:
+                            self.report(op, f.result())
+                        except Exception as exc:  # noqa: BLE001 - a failed request must not stop the worker
+                            traceback.print_exc()
+                            self.last_error = type(exc).__name__
+                            self.totals["failures"] += 1
+                            pause = time.monotonic() + 3
+                            if op == "select":
+                                self.next_probe = time.monotonic() + 20
+                        if self.done >= 16:
+                            self.flush(True)
+                now = time.monotonic()
+                if now - last >= 3:
+                    self.flush(bool(active))
+                    last = now
+                drain = (
+                    live.optional(live.META / "drain.json")
+                    if self.replica in (3, 4)
+                    else None
+                )
+                if drain:
+                    if not active and live.optional(ack) != drain:
+                        write(ack, drain)
+                    time.sleep(0.5)
+                    continue
+                if ack.exists():
+                    ack.unlink()
+                if now >= pause:
+                    if (
+                        self.replica == 4
+                        and now >= self.next_probe
+                        and "select" not in active.values()
+                    ):
+                        active[workers.submit(self.select)] = "select"
+                    for _ in range(cap - len(active)):
+                        planning = sum(v == "plan" for v in active.values())
+                        item = self.next_job(planning, len(active) - planning)
+                        if not item:
+                            break
+                        active[workers.submit(self.solve, *item)] = item[0]
+                time.sleep(0.2 if active else 0.6)
+
+
+def serve(replica):
+    cfg = config()
+    records = load(live.INPUT, "train", cfg)
+    dev = load(live.INPUT, "train_dev", cfg) if replica == 4 else None
+    claims = Claims(live.QUEUE / "champions", replica, live.CKPT)
+    pool = AdapterPool(cfg, live.CKPT, f"http://vllm{replica}:8000/v1", claims)
+    Worker(replica, cfg, pool, claims, records, dev).run()

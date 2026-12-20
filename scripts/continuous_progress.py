@@ -52,6 +52,88 @@ def _replicas(root):
     return replicas
 
 
+def _routing(root, current, replicas):
+    """Join model fingerprints to committed step numbers; never read answers."""
+    directory = root / "incoming/champions"
+    registry = _read(directory / "registry.json")
+    educators = _read(directory / "educators.json")
+    inflight = _read(directory / "selection-progress.json")
+    registry.pop("scores", None)
+    general = registry.get("general", "M0")
+    if registry or educators:
+        registry["general"] = general
+        for name in ("teaching", "curriculum"):
+            registry[name] = educators.get(name, general)
+    keys = {
+        general,
+        registry.get("candidate"),
+        inflight.get("key"),
+        registry.get("queued"),
+        *registry.get("specialists", {}).values(),
+        registry.get("teaching"),
+        registry.get("curriculum"),
+    }
+    for replica in replicas:
+        pool = replica["batch"].get("pool", {})
+        keys.add(pool.get("last_key"))
+        keys.add(pool.get("student"))
+        keys.update(pool.get("active", {}))
+    end = current.get("step", 0)
+    steps = {"M0": 0}
+    if current.get("latest"):
+        steps[current["latest"]] = end
+    ledger = root / "state/ledger.db"
+    pending = keys - set(steps) - {None}
+    if pending and ledger.is_file():
+        try:
+            uri = ledger.resolve().as_uri() + "?mode=ro"
+            placeholders = ",".join("?" for _ in pending)
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+                rows = db.execute(
+                    f"SELECT key, step FROM steps WHERE key IN ({placeholders}) AND step <= ?",
+                    (*pending, end),
+                ).fetchall()
+            steps.update(rows)
+        except (sqlite3.Error, OSError):
+            pass  # A missing admission record is not the current model.
+    for replica in replicas:
+        pool = replica["batch"].get("pool")
+        if pool is None:
+            continue
+        active = [steps.get(k) for k, n in pool.get("active", {}).items() if n]
+        oldest = min(active) if active and None not in active else None
+        last = steps.get(pool.get("last_key"))
+        replica["admission"] = {
+            "last_step": last,
+            "last_lag": end - last if last is not None else None,
+            "oldest_step": oldest,
+            "oldest_lag": end - oldest if oldest is not None else None,
+            "requests": sum(pool.get("active", {}).values()),
+            "waiting": pool.get("waiting", 0),
+        }
+        if pool.get("student"):
+            student = steps.get(pool["student"])
+            replica["admission"].update(
+                student_step=student,
+                student_lag=end - student if student is not None else None,
+            )
+    work = root / "incoming/work"
+    outstanding = (
+        {
+            kind: sum(1 for _ in (work / kind).glob("*.json"))
+            for kind in ("question", "rescue", "review")
+        }
+        if work.is_dir()
+        else None
+    )
+    return {
+        "steps": steps,
+        "champions": registry,
+        "inflight": inflight,
+        "outstanding": outstanding,
+    }
+
+
 def _generation_reasoning(state, current):
     """Sum actual training targets through the last announced checkpoint only."""
     ledger = state / "ledger.db"
@@ -166,6 +248,32 @@ def _storage(root, retention, requested, now):
         "days_remaining": days,
         "pressure": pressure,
     }
+
+
+def _trial_budget(root, current, rollout):
+    """Mirror trial_request's accounting without scheduling a job."""
+    policy = _read(root / "state/policy.json").get("meta", {})
+    fraction = policy.get("fraction", 0)
+    if not 0 < fraction < 1 or "min_gpu_hours" not in policy:
+        return {}
+    regular = current.get("gpu_seconds", 0) + rollout.get("gpu_seconds", 0)
+    spent = _read(root / "meta/cost.json").get("spent", 0)
+    available = regular * fraction / (1 - fraction) - spent
+    result = {
+        "available_gpu_hours": available / 3600,
+        "min_gpu_hours": policy["min_gpu_hours"],
+    }
+    drain = _read(root / "meta/drain.json")
+    if _read(root / "meta/active.json"):
+        result["status"] = "active"
+    elif drain:
+        result["status"] = "drain"
+        result["acknowledged"] = sum(
+            _read(root / f"incoming/{i}/drained.json") == drain for i in (3, 4)
+        )
+    else:
+        result["status"] = "idle"
+    return result
 
 
 def snapshot(root, now=None):
@@ -284,6 +392,7 @@ def snapshot(root, now=None):
         "last_trial": current.get("last_trial", 0),
         "served": served,
         "serve_error": _read(root / "serve" / "error.json"),
+        "routing": _routing(root, current, replicas),
         "replicas": replicas,
         "rollout_cost": dict(costs),
         "rollout_counts": dict(totals),
@@ -293,9 +402,10 @@ def snapshot(root, now=None):
         "best": best,
         "finals": finals,
         "evaluating": evaluating,
+        "trial_budget": _trial_budget(root, current, costs),
         "meta": {
             k: _read(root / "meta" / (k + ".json"))
-            for k in ("request", "progress", "decision")
+            for k in ("request", "progress", "decision", "role-decision")
         },
         "free_gib": storage["free_gib"],
         "storage": storage,
@@ -454,6 +564,104 @@ def _evaluation(row):
     return f"{label:<6} 未測定  {name}{counts}{target}{failure}"
 
 
+SKILLS = {
+    "structure": "構造",
+    "rationale": "根拠",
+    "ranking": "順位",
+    "prediction": "物性",
+}
+
+
+def _champion_lines(routing):
+    registry = routing.get("champions")
+    if not registry:
+        return []
+
+    def model(key):
+        if not key:
+            return "なし"
+        if key == "M0":
+            return key
+        step = routing["steps"].get(key)
+        return f"通算{step}" if step is not None else f"{key[:10]}（更新番号未確認）"
+
+    general = registry["general"]
+    stage = {
+        "full": "64問の比較",
+        "retest": "追加シードで再比較",
+        "probe": "候補診断",
+        "idle": "候補待ち",
+    }.get(registry.get("stage"), "準備")
+    lines = [
+        f"教師選抜（train_dev、独立評価の対象外）  {stage}  候補 {model(registry.get('candidate'))}  比較待ち {model(registry.get('queued'))}",
+        f"  総合 {model(general)}  教材作成 {model(registry['curriculum'])}  解説 {model(registry['teaching'])}",
+        "  分野別  "
+        + "  ".join(
+            f"{label} {model(registry.get('specialists', {}).get(skill, general))}"
+            for skill, label in SKILLS.items()
+        ),
+    ]
+    running = routing.get("inflight")
+    if running:
+        phase = {"probe": "候補診断", "full": "本比較", "retest": "再比較"}.get(
+            running.get("stage"), "測定"
+        )
+        status = "再試行待ち " + running["error"] if running.get("error") else "測定中"
+        lines.append(
+            f"  {phase}  {model(running['key'])}  {running['batch']}問を{status}  開始 {_when(running['started'])}"
+        )
+    probe = registry.get("last_probe")
+    if probe:
+        lines.append(
+            f"  直近の候補診断  通算{probe['step']}  {probe['n']}問  平均 {_credit(probe['credit'])} 点  完全正解率 {_percent(probe.get('exact'))}"
+        )
+        lines.append(
+            "    "
+            + _inference_stats(dict(probe, responses=probe["n"]), show_truncated=True)
+        )
+    decision = registry.get("last_decision")
+    if decision:
+        outcome = {
+            "screened": "予選終了",
+            "adopted": "採用",
+            "retained": "現行維持",
+        }.get(decision["status"], decision["status"])
+        roles = "・".join(SKILLS.get(x, "総合") for x in decision.get("promoted", []))
+        lines.append(
+            f"  直近の選抜結果  通算{decision['step']}  {outcome}  {roles}".rstrip()
+        )
+    return lines
+
+
+def _admission(replica):
+    data = replica.get("admission")
+    if not data:
+        return ""
+    role = {
+        "planner": "出題",
+        "student": "初回解答",
+        "teacher": "解説",
+        "selection": "教師選抜",
+    }.get(replica["batch"].get("role"), "生成")
+
+    def describe(field):
+        step = data[field + "_step"]
+        if step is None:
+            return "未確認"
+        if step == 0:
+            return "M0"
+        return f"通算{step}（本線差 {data[field + '_lag']} 更新）"
+
+    oldest = describe("oldest") if data["requests"] else "なし"
+    mixed = ""
+    if role == "教師選抜" and "student_step" in data:
+        mixed = "  初回解答も実行中 " + describe("student")
+    return (
+        f"    {role}  最終受付 {describe('last')}  実行中の最古 {oldest}"
+        f"  実行中 {data['requests']} 件  受付待ち {data['waiting']} 件{mixed}"
+    )
+
+
 def _meta(meta):
     names = {
         "preparing": "準備",
@@ -467,20 +675,35 @@ def _meta(meta):
         "incomplete": "未完了",
         "incumbent": "現行",
         "proposed": "モデル提案",
+        "candidate": "候補",
+        "parent_score": "学習前の採点",
+        "restoring": "親の重みを復元",
+        "material": "比較教材の生成",
         "random": "無作為",
         "proposal_has_no_effect": "訓練例と学習率に差がない",
     }
-    decision = meta["decision"]
     lines = []
-    for k, title in (("request", "依頼"), ("progress", "試験"), ("decision", "判定")):
-        item = meta[k]
+    for k, title in (
+        ("request", "依頼"),
+        ("progress", "試験"),
+        ("decision", "判定"),
+        ("role-decision", "判定"),
+    ):
+        item = meta.get(k)
+        if not item:
+            continue
+        role = item.get("role", "strategy")
+        final = meta.get("decision" if role == "strategy" else "role-decision", {})
         if (
-            not item
-            or k != "decision"
-            and item.get("generation", 0) <= decision.get("generation", -1)
+            k in ("request", "progress")
+            and role == final.get("role", "strategy")
+            and item.get("generation", 0) <= final.get("generation", -1)
         ):
             continue
-        parts = [f"戦略比較・{title}", f"G{item.get('generation', '—')}"]
+        label = {"teaching": "解説教師比較", "curriculum": "出題教師比較"}.get(
+            role, "戦略比較"
+        )
+        parts = [f"{label}・{title}", f"G{item.get('generation', '—')}"]
         for key in ("stage", "status", "arm", "reason"):
             value = item.get(key)
             if value:
@@ -493,7 +716,20 @@ def _meta(meta):
             parts.append(f"現行との差 {_difference(item['comparison'])} 点")
         if "gpu_seconds" in item:
             parts.append(f"{item['gpu_seconds'] / 3600:.3f} GPU時")
+        if "budget" in item:
+            parts.append(f"予算 {item['budget'] / 3600:.3f} GPU時")
         lines.append("  ".join(parts))
+        for arm, effect in item.get("teaching_effect", {}).items():
+            measures = "  ".join(
+                f"{label} {100 * effect[key]:+.2f} 点"
+                for key, label in (
+                    ("credit_gain", "改善量"),
+                    ("gain_per_gpu_hour", "GPU時あたり"),
+                    ("gain_per_1k_train_tokens", "学習1,000トークンあたり"),
+                )
+                if effect.get(key) is not None
+            )
+            lines.append(f"  {names.get(arm, arm)}  {measures}")
     return lines or ["戦略比較  まだ試験記録なし"]
 
 
@@ -585,18 +821,35 @@ def render(s, brief=False):
     lines.append(
         f"自己生成  記録あり {len(s['replicas'])} 台  検証済み待機 {s['queued']} 件"
     )
+    outstanding = s.get("routing", {}).get("outstanding")
+    if outstanding:
+        lines.append(
+            f"処理中・待機中（検証済み教材とは別）  初回解答 {outstanding['question']} 件  "
+            f"再解答 {outstanding['rescue']} 件  推論確認 {outstanding['review']} 件"
+        )
     if not brief:
         c = s["rollout_counts"]
         if c:
             lines.append(
-                f"処理済み {c.get('tasks', 0)} 問  初回正解 {c.get('first_correct', 0)}  再試行 {c.get('retries', 0)}  修正成功 {c.get('corrected', 0)}  未解決 {c.get('unresolved', 0)}"
+                f"学習モデルの処理済み {c.get('tasks', 0)} 問  初回正解 {c.get('first_correct', 0)}  再試行 {c.get('retries', 0)}  修正成功 {c.get('corrected', 0)}  学習モデルの未解決 {c.get('unresolved', 0)}"
             )
+            if (
+                c.get("teacher_attempted")
+                or c.get("reviewed")
+                or c.get("review_failed")
+            ):
+                lines.append(
+                    f"教師による別解 {c.get('teacher_attempted', 0)} 問  正解 {c.get('teacher_recovered', 0)}  未解決 {c.get('teacher_unresolved', 0)}  推論の講評 {c.get('reviewed', 0)} 件  講評失敗 {c.get('review_failed', 0)} 件"
+                )
         for r in s["replicas"]:
             b = r["batch"]
             error = "  通信・生成エラーあり" if r["counter"].get("failure") else ""
             lines.append(
                 f"  GPU {r['gpu']}  直近の処理 {b.get('completed', 0)}/{b.get('tasks', '—')} 問  初回正解 {b.get('first_correct', 0)}  検証済み {b.get('verified_count', 0)}  公開 {b.get('published', 0)}  {_when(b.get('time'))}{error}"
             )
+            if detail := _admission(r):
+                lines.append(detail)
+    lines.extend(_champion_lines(s.get("routing", {})))
     for item in s["evaluating"]:
         task = {
             "steer": "出題用の弱点測定",
@@ -680,6 +933,15 @@ def render(s, brief=False):
             f"最終判定  {final['role']}  G{final['generation']}  {final['conclusion']}"
         )
     lines.extend(_meta(s["meta"]))
+    budget = s.get("trial_budget")
+    if budget and budget["status"] == "drain":
+        lines.append(
+            f"比較準備  生成中の応答の完了待ち  GPU 3・4 の準備完了 {budget['acknowledged']}/2 台"
+        )
+    elif budget and budget["status"] == "idle":
+        lines.append(
+            f"比較予算  利用可能 {max(0, budget['available_gpu_hours']):.3f} GPU時  開始に必要な予算 {budget['min_gpu_hours']:.3f} GPU時"
+        )
     if not brief:
         costs = s["rollout_cost"]
         lines.append(

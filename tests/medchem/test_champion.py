@@ -1,0 +1,245 @@
+"""Public solver selection uses immutable tasks and never writes to a student."""
+
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+
+import pytest
+
+pytest.importorskip("rdkit")
+pytest.importorskip("PIL")
+
+from rsi.medchem import champion as c
+from rsi.medchem.common import SKILLS, config, digest, dumps, read, write
+from rsi.medchem.model_registry import read_registry
+
+
+@pytest.fixture(scope="module")
+def records():
+    return [
+        {
+            "group": f"dev-source-{i}",
+            "compounds": [
+                {"smiles": "C" * j + "C1CCCCC1", "value": j} for j in range(4)
+            ],
+            "endpoint": "LogD",
+            "unit": "log10",
+        }
+        for i in range(64)
+    ]
+
+
+class Public:
+    def __init__(self, path, cfg, records):
+        self.path = path
+        self.records = records
+        self.cfg = cfg
+        self.asked = defaultdict(list)
+        self.pins = set()
+        self.outcome = lambda key, task, *_: key != "M0"
+        self.truncated = False
+
+    @contextmanager
+    def pin(self, keys):
+        assert not self.pins
+        self.pins = set(keys)
+        try:
+            yield
+        finally:
+            self.pins.clear()
+
+    def ask(self, key, queries):
+        assert key in self.pins and 0 < len(queries) <= 16
+        replies = []
+        for task, seed, extra in queries:
+            assert not extra and task.group_id.startswith("dev-source-")
+            self.asked[key].append((task.task_id, seed))
+            passed = self.outcome(key, task, seed)
+            replies.append(
+                {
+                    "answer": dumps(task.verifier_spec["expected"])
+                    if passed
+                    else "bad_response",
+                    "reasoning": "forbidden-thought",
+                    "tokens": 7000 if passed else 12,
+                    "reasoning_tokens": 0 if not passed else 6900,
+                    "truncated": self.truncated,
+                }
+            )
+        return replies
+
+    def tick(self, step):
+        latest = {"key": digest(step) if step else "M0", "step": step}
+        return c.run_once(self.path, latest, self.records, self.cfg, self.ask, self.pin)
+
+    @property
+    def reg(self):
+        return read_registry(self.path)
+
+    def finish(self, step):
+        for _ in range(36):
+            if not self.tick(step):
+                return
+        pytest.fail("selection did not reach idle state")
+
+
+@pytest.fixture
+def pub(tmp_path, records):
+    return Public(tmp_path, config(), records)
+
+
+def test_all_slices_balanced_and_source_disjoint():
+    assert sorted(c.ORDER) == list(range(64))
+    for i in range(0, 64, 16):
+        chunk = c.ORDER[i : i + 16]
+        assert Counter(x % 8 for x in chunk) == dict.fromkeys(range(8), 2)
+        assert len({(x % 4, (x // 16) % 2, (x // 8) % 2) for x in chunk}) == 16
+
+
+def test_bootstrap_frozen_incumbent_and_specialists(pub):
+    assert pub.reg["teaching"] == pub.reg["curriculum"] == "M0"
+    assert pub.tick(0)
+    assert not pub.tick(0)
+    assert pub.reg["last_probe"]["n"] == 16
+    assert pub.reg["last_probe"]["reasoning_tokens"] == 0
+    assert pub.tick(15)
+    assert pub.reg["candidate"] == digest(15)
+    assert pub.reg["pins"] == sorted(["M0", digest(15)])
+    assert pub.reg["general"] == "M0"
+    assert pub.reg["stage"] == "full"
+    pub.finish(15)
+    key = digest(15)
+    assert pub.reg["general"] == pub.reg["teaching"] == key
+    assert pub.reg["specialists"] == dict.fromkeys(SKILLS, key)
+    assert pub.reg["last_decision"]["status"] == "adopted"
+    assert pub.reg["last_decision"]["metrics"]["n"] == 64
+    assert pub.reg["last_decision"]["blind_credit"] == 1
+    assert pub.reg["last_probe"]["reasoning_tokens"] == 6900
+    assert pub.asked[key] == pub.asked["M0"]
+    assert len(set(pub.asked[key])) == 64
+    assert pub.reg["pins"] == [key]
+    assert not pub.tick(26)
+    assert not pub.pins
+    literal = (pub.path / "registry.json").read_text()
+    for phrase in (
+        "dev-source-",
+        "bad_response",
+        "forbidden-thought",
+        "smiles",
+        "verifier_spec",
+    ):
+        assert phrase not in literal
+    assert "scores" not in pub.reg
+
+    pub.truncated = True
+    assert pub.tick(27)
+    assert pub.reg["last_decision"]["status"] == "screened"
+    assert pub.reg["last_probe"]["truncated"] == 1
+    assert pub.reg["last_probe"]["credit"] == 0
+    assert pub.reg["general"] == key
+    assert len(pub.asked[key]) == 64
+    assert pub.reg["pins"] == [key]
+
+
+def test_solver_is_independent_from_educators_and_specialists(pub):
+    # An overall weaker model can be strictly better at a single skill.
+    pub.outcome = lambda k, t, _: (
+        (k == "M0") != (t.verifier_spec["skills"][0] == "structure")
+    )
+    pub.finish(12)
+    key = digest(12)
+    assert pub.reg["general"] == "M0"
+    assert pub.reg["last_decision"]["promoted"] == ["structure"]
+    assert pub.reg["specialists"]["structure"] == key
+    assert pub.reg["specialists"]["ranking"] == "M0"
+    assert set(pub.reg["pins"]) == {"M0", key}
+    teacher = digest(7)
+    write(pub.path / "educators.json", {"teaching": teacher, "pins": [teacher]})
+    assert pub.reg["teaching"] == teacher and pub.reg["curriculum"] == "M0"
+    assert set(pub.reg["pins"]) == {"M0", key, teacher}
+    pub.outcome = lambda *_: True
+    pub.finish(24)
+    assert pub.reg["general"] == pub.reg["curriculum"] == digest(24)
+    assert pub.reg["teaching"] == teacher
+    assert pub.reg["specialists"]["structure"] == key
+    write(pub.path / "educators.json", {"teaching": "../bad"})
+    with pytest.raises(ValueError):
+        _ = pub.reg
+
+
+@pytest.mark.parametrize("reproducible", [True, False])
+def test_marginal_result_needs_matched_retest(pub, reproducible):
+    first = {}
+
+    def outcome(key, t, seed):
+        if key == "M0" or t.group_id != "dev-source-0":
+            return False
+        return first.setdefault(key, seed) == seed or reproducible
+
+    pub.outcome = outcome
+    pub.finish(12)
+    key = digest(12)
+    assert pub.asked[key] == pub.asked["M0"]
+    assert len(set(pub.asked[key])) == 128
+    assert pub.reg["general"] == (key if reproducible else "M0")
+    assert pub.reg["specialists"]["structure"] == (key if reproducible else "M0")
+    report = pub.reg["last_decision"]["comparisons"]["general"]
+    assert report["delta"] == 1 / 64
+    assert report["retest_delta"] == int(reproducible) / 64
+    assert report["n"] == 64
+
+
+def test_probe_queue_is_bounded_without_starving_full_comparisons(pub):
+    assert pub.tick(1)
+    assert pub.tick(2)
+    assert pub.tick(20)
+    assert pub.tick(40)
+    assert pub.reg["queued"] == digest(40)
+    assert pub.reg["candidate"] == digest(2)
+    assert pub.tick(60)
+    assert pub.tick(80)
+    assert digest(40) not in pub.reg["pins"]
+    assert pub.reg["queued"] == digest(80)
+    assert pub.reg["candidate"] == digest(2)
+    assert len(pub.asked[digest(2)]) == 48
+    pub.finish(80)
+    assert pub.reg["general"] == digest(2)
+    assert pub.reg["last_decision"]["status"] == "retained"
+    assert pub.reg["last_decision"]["key"] == digest(80)
+    assert len(pub.asked[digest(2)]) == 64
+    assert len(read(pub.path / "registry.json")["scores"]) == 1
+
+
+def test_failed_slice_preserves_pins_and_restarts_without_duplicate_scores(pub):
+    assert pub.tick(0)
+    assert pub.tick(12)
+    prev = pub.reg
+    with pytest.raises(ValueError, match="zip"):
+        c.run_once(
+            pub.path,
+            {"step": 12, "key": digest(12)},
+            pub.records,
+            pub.cfg,
+            lambda *_: [],
+            pub.pin,
+        )
+    assert not pub.pins and pub.reg == prev
+    restarted = Public(pub.path, pub.cfg, pub.records)
+    restarted.finish(12)
+    for model in ["M0", digest(12)]:
+        assert len(set(pub.asked[model] + restarted.asked[model])) == 64
+    assert restarted.reg["general"] == digest(12)
+
+
+def test_reject_wrong_or_changed_public_cohort(pub):
+    orig = pub.records
+    pub.records = [orig[0]] * 64
+    with pytest.raises(ValueError, match="distinct"):
+        pub.tick(12)
+    pub.records = [dict(orig[0], split="gate"), *orig[1:]]
+    with pytest.raises(ValueError, match="train_dev"):
+        pub.tick(12)
+    pub.records = orig
+    assert pub.tick(12)
+    pub.records = orig[::-1]
+    with pytest.raises(ValueError, match="configuration"):
+        pub.tick(12)

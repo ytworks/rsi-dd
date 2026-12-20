@@ -404,3 +404,178 @@ def test_cleaner_starts_as_soon_as_a_third_step_exists(host, tmp_path, monkeypat
     monkeypatch.setattr(host.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
     host.serve(tmp_path, "live")
     assert len(started) == 1 and "scripts.continuous_cache" in started[0]
+
+
+def teacher_state(host, root, generation=7):
+    host.setup(root)
+    settings = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())
+    host.write(root / "state/policy.json", settings)
+    current = {
+        "completed": generation,
+        "recipe": {"lr": 1e-4},
+        "gpu_seconds": 100_000,
+        "history": [],
+        "latest": "b" * 64,
+    }
+    host.write(root / "state/current.json", current)
+    parent = {
+        "key": f"{generation:064x}",
+        "recipe": current["recipe"],
+        "generation": generation,
+    }
+    host.write(root / f"state/generations/{generation:09}.json", parent)
+    host.write(root / "ckpt" / parent["key"] / "binding.json", parent)
+    host.write(root / "incoming/champions/registry.json", {"general": "M0"})
+    return current
+
+
+def paired_result(job, adopted=True):
+    return {
+        "role": job["role"],
+        "parent": job["key"],
+        "generation": job["generation"],
+        "candidate_key": job["candidate_key"],
+        "incumbent_key": job["incumbent_key"],
+        "winner_key": job["candidate_key" if adopted else "incumbent_key"],
+        "gpu_seconds": 30,
+        "status": "adopted" if adopted else "unchanged",
+    }
+
+
+def test_public_trials_drain_exactly_once_and_swap_only_tested_educator(
+    host, tmp_path, monkeypatch
+):
+    root = tmp_path
+    meta = root / "meta"
+    champions = root / "incoming/champions"
+    current = teacher_state(host, root)
+    previous_strategy = {"status": "unchanged", "generation": 2}
+    host.write(meta / "decision.json", previous_strategy)
+    actions = []
+    monkeypatch.setattr(host, "compose", lambda *args, **kw: actions.append(args))
+    monkeypatch.setattr(host, "up", lambda *names, **kw: actions.append(("up", *names)))
+    monkeypatch.setattr(host, "available", lambda: {4: 97000})
+    awake = {"train", "vllm3", "vllm4", "generate3", "generate4"}
+    write = host.write
+
+    def verify(path, data):
+        if path.name in {"request.json", "active.json", "drain.json", "educators.json"}:
+            assert_locked(root)
+        write(path, data)
+
+    monkeypatch.setattr(host, "write", verify)
+    assert not host.shadow_step(root, awake)
+    job = host.read(meta / "request.json")
+    assert job["role"] == "teaching" and job["incumbent_key"] == "M0"
+    assert job["candidate_key"] == job["key"]
+    token = host.read(meta / "drain.json")
+    assert token["generation"] == 7 and token["id"]
+    host.write(root / "incoming/3/drained.json", token)
+    host.write(root / "incoming/4/drained.json", dict(token, id="old"))
+    assert not host.shadow_step(root, awake)
+    assert not actions and not (meta / "active.json").exists()
+    host.write(root / "incoming/4/drained.json", token)
+    assert host.shadow_step(root, awake)
+    assert actions == [
+        ("stop", "-t", "12", "generate3", "generate4", "vllm4"),
+        ("up", "shadow"),
+    ]
+    assert host.shadow_step(root, {"train", "shadow", "vllm3"})
+    host.write(meta / "role-decision.json", paired_result(job))
+    assert not host.shadow_step(root, {"train", "vllm3"})
+    assert not (meta / "drain.json").exists()
+    assert not (meta / "active.json").exists()
+    assert host.read(champions / "educators.json") == {
+        "teaching": job["key"],
+        "pins": [job["key"]],
+    }
+    assert host.read(meta / "decision.json") == previous_strategy
+    assert host.read(root / "state/current.json") == current
+    assert host.read(meta / "cost.json")["spent"] >= 30
+    assert host.trial_request(root) is None
+
+    teacher_state(host, root, 10)
+    next_job = host.trial_request(root)
+    assert next_job["role"] == "curriculum"
+    write(meta / "request.json", next_job)
+    write(meta / "role-decision.json", paired_result(next_job, False))
+    write(meta / "active.json", {"start": host.time.time(), "prior": 30})
+    host.finish_trial(meta, host.read(meta / "active.json"))
+    assert host.read(champions / "educators.json") == {
+        "teaching": job["key"],
+        "curriculum": "M0",
+        "pins": sorted([job["key"], "M0"]),
+    }
+    assert host.read(meta / "cost.json")["spent"] >= 60
+    teacher_state(host, root, 13)
+    assert "role" not in host.trial_request(root)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "parent",
+        "role",
+        "incumbent_key",
+        "candidate_key",
+        "generation",
+        "winner_key",
+        "gpu_seconds",
+    ],
+)
+def test_mismatched_teaching_results_do_not_change_role_or_training(
+    host, tmp_path, field
+):
+    current = teacher_state(host, tmp_path)
+    meta = tmp_path / "meta"
+    job = host.trial_request(tmp_path)
+    decision = paired_result(job)
+    decision[field] = -1 if field in {"generation", "gpu_seconds"} else "mismatch"
+    host.write(meta / "request.json", job)
+    host.write(meta / "role-decision.json", decision)
+    host.write(meta / "active.json", {"start": host.time.time(), "prior": 10})
+    host.finish_trial(meta, host.read(meta / "active.json"))
+    assert not (tmp_path / "incoming/champions/educators.json").exists()
+    assert host.read(meta / "cost.json")["status"] == "incomplete"
+    assert host.read(tmp_path / "state/current.json") == current
+    assert not (meta / "decision.json").exists()
+    assert host.trial_request(tmp_path) is None
+
+
+def test_attach_reuses_live_epoch_without_compose_changes_or_build(
+    host, tmp_path, monkeypatch
+):
+    root = tmp_path / "continuous/main"
+    command = {"epoch": "same", "count": None, "requested": 31}
+    host.write(root / "state/current.json", {"epoch": "same", "step": 55})
+    host.write(root / "state/command.json", command)
+    calls = []
+
+    def detached(args, **kwargs):
+        with pytest.raises(SystemExit):
+            host.lease(tmp_path)
+        calls.append((args, kwargs["pass_fds"]))
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(host, "running", lambda: {"train"})
+    monkeypatch.setattr(host.subprocess, "Popen", detached)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "attach", "--root", str(tmp_path)])
+    host.main()
+    assert len(calls) == 1 and "same" in calls[0][0] and calls[0][1]
+    assert (root / "retention.lock").is_file()
+    assert host.read(root / "state/command.json") == command
+    host.write(root / "state/stop", {})
+    with pytest.raises(SystemExit):
+        host.main()
+    assert len(calls) == 1
+
+
+def test_initial_selection_also_drains_before_first_registry(host, tmp_path):
+    teacher_state(host, tmp_path)
+    (tmp_path / "incoming/champions/registry.json").unlink()
+    host.write(tmp_path / "incoming/4/progress.json", {"role": "selection"})
+    awake = {"train", "generate3", "generate4", "vllm3", "vllm4"}
+    assert not host.shadow_step(tmp_path, awake)
+    assert "role" not in host.read(tmp_path / "meta/request.json")
+    assert host.read(tmp_path / "meta/drain.json")["generation"] == 7
+    assert not (tmp_path / "meta/active.json").exists()
