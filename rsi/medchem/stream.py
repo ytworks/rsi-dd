@@ -16,6 +16,7 @@ from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
 from .curriculum import correction_task, decode_plan, planner_prompt, revision_feedback
 from .inference import Fleet
+from .partial_evidence import STEP_VERIFIER
 from .tasks import MedChemFamily, MedChemScorer, split_drawing, unique
 from .train import Example
 
@@ -765,12 +766,17 @@ class TrainStream:
                     or sy.FAMILY[row["topic"]] != row["family"]
                 ):
                     raise ValueError("invalid queued item")
-                if row["recipe"].get("projection") == "visible_steps" and not (
-                    v3 and strategy.partial_evidence
-                ):
-                    event(row, "component_disabled")
-                    retired.append(row["id"])
-                    continue
+                if row["recipe"].get("projection") == "visible_steps":
+                    # Old selectors must not reserve a topic slot or evict
+                    # verified rows from the eight newest references.
+                    if row["recipe"].get("step_verifier") != STEP_VERIFIER:
+                        event(row, "reverification_failed")
+                        rejected.append(row["id"])
+                        continue
+                    if not (v3 and strategy.partial_evidence):
+                        event(row, "component_disabled")
+                        retired.append(row["id"])
+                        continue
                 if (
                     getattr(strategy, "learning_v2", False)
                     and not strategy.component_recovery

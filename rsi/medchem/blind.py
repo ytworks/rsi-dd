@@ -16,14 +16,18 @@ from rsi.store.schemas import derive_seed
 from . import stream as st
 from .common import digest, dumps
 from .inference import validate_key
-from .partial_evidence import extract_verified_steps, project_steps, verify_steps
+from .partial_evidence import (
+    STEP_VERIFIER,
+    extract_verified_steps,
+    project_steps,
+    verify_steps,
+)
 from .tasks import unique
 from .train import Example
 from .turns import EVIDENCE_VERSION, evidence_matches, forecast_evidence
 
 POLICY = "independent-v1"
 RECOVERY = "forecast-recovery-v2"
-STEP_VERIFIER = "visible-claims-v2"
 
 
 def view(task):

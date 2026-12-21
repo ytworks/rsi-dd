@@ -18,15 +18,17 @@ from .turns import (
     _CLAIM,
     _COUNT,
     _ORDER,
+    _QUALIFIER,
     _calculation,
     _claim_text,
+    _order_annotation_valid,
+    _recorded_assay,
     _unit_declarations,
     forecast_drawings,
 )
 
 VERSION = "visible-facts-v1"
-_RECORDED = re.compile(r"Same assay\. Recorded .*? \((.+?)\): (.+)\.")
-_DIFFERENCE = re.compile(r"\b([A-H])\s*[-−]\s*([A-H])\s*=")
+STEP_VERIFIER = "visible-claims-v3"
 _LIMIT = re.compile(r"at most (\d+) non-hydrogen atoms")
 _FEATURES = ("heavy_atoms", "nitrogens", "oxygens", "halogens")
 
@@ -45,14 +47,11 @@ def _visible(task):
     drawings = forecast_drawings(task)
     spec = task.verifier_spec
     observed = {k: v for k, v in spec["values"].items() if k not in spec["labels"]}
-    (recorded,) = (
-        s for s in task.prompt.splitlines() if s.startswith("Same assay. Recorded ")
-    )
-    parsed = _RECORDED.fullmatch(recorded)
-    if not parsed or not observed:
+    parsed = _recorded_assay(task)
+    if not observed:
         raise ValueError("missing observations")
     rows = {}
-    for item in parsed[2].split("; "):
+    for item in parsed[3].split("; "):
         name, sep, literal = item.partition(" = ")
         tag, label = name.split()
         if not sep or not re.fullmatch(r"E\d+", tag) or label in rows:
@@ -60,45 +59,55 @@ def _visible(task):
         rows[label] = literal
     if rows != {k: str(v) for k, v in observed.items()}:
         raise ValueError("unbound observed measurements")
-    return observed, drawings, recorded, parsed[1]
+    return observed, drawings, parsed[0], parsed[2], parsed[1]
 
 
 def extract_verified_steps(task, reasoning):
     """Recognize only explicitly correct clauses. Never copy text from a failed turn."""
     if not isinstance(reasoning, str) or not reasoning.strip() or "<|" in reasoning:
         return ()
-    observed, drawings, _, unit = _visible(task)
-    plain = _claim_text(reasoning)
+    observed, drawings, _, unit, endpoint = _visible(task)
+    plain = _QUALIFIER.sub(" ", _claim_text(reasoning))
     accepted, contradicted = set(), set()
 
     def check(step, ok):
         (accepted if ok else contradicted).add(step)
 
     unit_step = VerifiedStep("unit", ())
-    for valid in _unit_declarations(plain, unit):
+    for valid in _unit_declarations(plain, unit, endpoint):
         check(unit_step, valid)
-    differences = {c.start(2) for c in _DIFFERENCE.finditer(plain)}
     for claim in _CLAIM.finditer(plain):
-        eid, label, _ = claim.groups()
-        if label not in observed or claim.start() in differences:
+        eid, label, a, b, _ = claim.groups()
+        if a in observed and b in observed and a != b:
+            step = VerifiedStep("difference", (a, b))
+            expected = Decimal(str(observed[a])) - Decimal(str(observed[b]))
+        elif label in observed:
+            step = VerifiedStep("reading", (label,))
+            expected = Decimal(str(observed[label]))
+        else:
             continue
-        step = VerifiedStep("reading", (label,))
         try:
             value, _ = _calculation(plain, claim.end(), standalone=False, unit=unit)
             check(
                 step,
-                value == Decimal(str(observed[label]))
+                value == expected
                 and unit_step not in contradicted
                 and (not eid or f"E{eid} {label} = " in task.prompt),
             )
         except (ArithmeticError, ValueError):
             contradicted.add(step)
-    for a, op, b in _ORDER.findall(plain):
+    for comparison in _ORDER.finditer(plain):
+        a, op, b = comparison.groups()
         if a in observed and b in observed and a != b:
             step = VerifiedStep("higher", tuple(sorted((a, b))))
             check(
                 step,
-                observed[a] > observed[b] if op == ">" else observed[a] < observed[b],
+                _order_annotation_valid(plain, comparison, unit)
+                and (
+                    observed[a] > observed[b]
+                    if op == ">"
+                    else observed[a] < observed[b]
+                ),
             )
     for label, n, feature in _COUNT.findall(plain):
         if label in drawings:
@@ -107,20 +116,6 @@ def extract_verified_steps(task, reasoning):
                 VerifiedStep(name, (label,)),
                 feature_counts(drawings[label])[name] == int(n),
             )
-    for claim in _DIFFERENCE.finditer(plain):
-        a, b = claim.groups()
-        if a not in observed or b not in observed or a == b:
-            continue
-        step = VerifiedStep("difference", (a, b))
-        try:
-            value, _ = _calculation(plain, claim.end(), standalone=False, unit=unit)
-            check(
-                step,
-                value == Decimal(str(observed[a])) - Decimal(str(observed[b]))
-                and unit_step not in contradicted,
-            )
-        except (ArithmeticError, ValueError):
-            contradicted.add(step)
     limit = _LIMIT.search(task.prompt)
     if limit:
         for step in accepted - contradicted:
@@ -133,7 +128,7 @@ def extract_verified_steps(task, reasoning):
 
 
 def _project(task, keys):
-    observed, drawings, recorded, unit = _visible(task)
+    observed, drawings, recorded, unit, _ = _visible(task)
     if (
         type(keys) is not list
         or not keys
@@ -203,7 +198,11 @@ def project_steps(task, keys):
             "prompt": prompt,
             "est_difficulty": 1.0,
             "verifier_spec": dict(
-                spec, visible_steps=True, expected=expected, skills=[spec["family"]]
+                spec,
+                visible_steps=True,
+                step_verifier=STEP_VERIFIER,
+                expected=expected,
+                skills=[spec["family"]],
             ),
         }
     )
@@ -218,6 +217,7 @@ def verify_steps(task, answer):
         prompt, expected = _project(task, keys)
         return bool(
             spec.get("visible_steps") is True
+            and spec.get("step_verifier") == STEP_VERIFIER
             and prompt == task.prompt
             and dumps(decoded) == dumps(expected) == dumps(spec["expected"])
             and images(task)

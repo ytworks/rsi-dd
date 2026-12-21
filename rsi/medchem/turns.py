@@ -19,7 +19,7 @@ from rsi.train.data import (
 
 # Consume complete numeric literals. A comma followed by a digit is part
 # of the number, never punctuation after a shorter claimed measurement.
-EVIDENCE_VERSION = 4
+EVIDENCE_VERSION = 5
 _NUMBER_BODY = (
     r"(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{0,25})?|\.\d{1,25})"
     r"(?:[eE][+−-]?\d{1,3})?"
@@ -28,15 +28,19 @@ _NUMBER = _NUMBER_BODY + r"(?!\w|[.,]\d|,\s+\d|\.[eE][+−-]?\d)"
 _ATTACHED_NUMBER = re.compile(_NUMBER_BODY)
 _LINK = r"(?::|≈|≃|~=|~|\bis\b|\bshould\s+be\b|\bmust\s+be\b)\s*(?=[+−(.-]|\d)"
 _LABEL = rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=\s*|(?i:{_LINK}))"
+_DIFFERENCE = r"\b([A-H])\s*[-−]\s*([A-H])\s*="
+_CONCLUSION = (
+    r'(?i:("value"|\b(?:predicted\s+value|final\s+(?:value|answer)|prediction|'
+    r"(?:the\s+)?(?:most\s+suitable\s+)?estimate))"
+    rf"\s*(?:=\s*(?=[+−(.-]|\d)|{_LINK}))"
+)
+_MEASUREMENT_START = re.compile(rf"{_LABEL}|{_DIFFERENCE}|{_CONCLUSION}")
 # Scan a whole run once, including line breaks and arbitrary indentation.
 # An E starts an evidence ID or label unless it belongs to an exponent.
 _MATH = r"(?:[\d,\s.*/×÷^()+−-]|(?<=[\d.])[eE](?=[+−-]?\d))+"
 _EQUATION = re.compile(_MATH + "(?==)")
 _CLAIM = re.compile(
-    rf"{_LABEL}"
-    r'|(?i:("value"|\b(?:predicted\s+value|final\s+(?:value|answer)|prediction))'
-    rf"\s*(?:=\s*(?=[+−(.-]|\d)|{_LINK}))"
-    rf"|(?<![\w.,])(?=[+−(-]|\d|\.\d){_MATH}"
+    _MEASUREMENT_START.pattern + rf"|(?<![\w.,])(?=[+−(-]|\d|\.\d){_MATH}"
 )
 _ORDER = re.compile(r"(?=\b([A-H])\s*([<>])\s*([A-H])\b)")
 _LIST = re.compile(r'"(order|selected)"\s*:\s*(?=\[)')
@@ -56,25 +60,60 @@ _TOKEN = re.compile(rf"{_NUMBER}|\*\*|[=+*/×÷−^()-]")
 _PRIORITY = {"+": 1, "-": 1, "−": 1, "*": 2, "×": 2, "/": 2, "÷": 2, "^": 4, "**": 4}
 _SPACE = re.compile(r"\s*")
 _SPLIT_NUMBER = re.compile(r",\s*\d|[eE]\s*[+−-]?\s*\d(?!\d*\s+[A-H]\s*=)")
+# The recorded unit is an opaque assay literal. The grammar below describes
+# how it can be bound to a value, never a list of known or forbidden units.
+_UNIT_WORD = re.compile(r"\b(?:units?|measurement scale)\b", re.IGNORECASE)
 _UNIT_DECLARATION = re.compile(
-    r"""\bunits?["']?\s*(?:=|:|is\b)\s*["']?""", re.IGNORECASE
-)
-_UNIT_INTRO = re.compile(
-    r"(?:[,;:]\s*)?(?:as\s+)?(?:(?:measured|reported|expressed|recorded|given|stated)"
-    r"\s+)?(?:in|as)\s+(?!(?:recorded|reported|measured|shown|given|expected)\b)"
-    r"(?:units?\s+of\s+)?",
+    rf"""(?:the\s+)?{_UNIT_WORD.pattern}["']?\s*(?:(?:for (?:this|the) assay|here)\s+)?"""
+    r"(?:=|:|(?:is|are|was|were|of)\b)\s*",
     re.IGNORECASE,
 )
-_SEPARATED_UNIT = re.compile(
-    r"[,;:]\s*(?=[%µμ]|[a-zA-Z]+/|[fpnumk]?M\b|[kmun]?g\b|[mun]?L\b)"
+_UNIT_LINK = re.compile(
+    r"(?:(?:which|this|that)\s+(?:is|was)\s+)?"
+    r"(?:as\s+)?(?:(?:measured|reported|expressed|recorded|given|stated)\s+)?"
+    r"(?:in|as)\s+(?:units?\s+of\s+)?",
+    re.IGNORECASE,
 )
-# A suffix must end the clause or introduce unambiguous prose / another
-# measurement. Treat unknown units as unverified, never as an omitted unit.
-_CLAUSE_END = re.compile(
-    r"""$|[,;:?!\]}]|\.(?=\s|$)|["'](?=$|[\s,.;:!?\]}])"""
-    r"|(?i:and|or|but|so|therefore|whereas|while|as|for|which|from|is|was|suggests|indicates)\b"
-    rf"|{_LABEL}"
+_RECORDED = re.compile(r"Same assay\. Recorded (.*?) \((.+?)\): (.+)\.")
+_LABELED_UNIT = re.compile(r"\b[A-H]\s*(\([^()\n]+\)|\[[^\[\]\n]+\])\s*[:=]")
+# A leading annotation can be an assay header or an introductory phrase.
+# It is checked independently of the numeric suffix. Separate assertions
+# are never included in a unit, even when separated by just a newline.
+_PREFIX_LINK = re.compile(r"\b(?:in|as|using)\s+", re.IGNORECASE)
+_ARTICLE = re.compile(r"(?:this|that|the|a|an|our|my)\s+", re.IGNORECASE)
+_STATEMENT_BREAK = re.compile(r"(?:;\s*|\n+|\.\s+)")
+_HEADER = re.compile(
+    r"(?i:(?:the\s+)?(?:data|assay|observations?|measurements?|readings?|values?|recorded|observed|therefore|so|then|first|next|finally))"
 )
+_NEXT_CLAIM = re.compile(
+    rf"{_MEASUREMENT_START.pattern}|{_COUNT.pattern}|{_ORDER.pattern}"
+    r'|(?i:["\']?above["\']?\s*[:=]\s*(?:true|false)\b)|' + _LIST.pattern
+)
+# An independent sentence can follow a valid observation. Require a new
+# subject and predicate, not just a conjunction or a relative unit clause.
+_NEW_SENTENCE = re.compile(
+    r"(?:(?:I|we)\s+(?:will|need|expect|infer|estimate|predict|can|use|should)"
+    r"|(?:this|that|which)\s+(?:suggests|indicates|implies|means|supports|is)"
+    r"|compare|consider|because|from the table,|the)\s+",
+    re.IGNORECASE,
+)
+_PROSE = re.compile(r"[A-Za-z ,'\t-]+")
+_SUBJECT = re.compile(
+    r"\b(?:[A-H]|structures?|compounds?|drawings?|table|endpoint|others|"
+    r"larger|smaller|higher|lower|largest|smallest|highest|lowest)\b"
+)
+_UNIT_CUE = re.compile(
+    rf"(?i:\bunits?\b|{_PREFIX_LINK.pattern}(?!{_ARTICLE.pattern}))|[a-z][A-Z]"
+)
+_SEPARATOR = re.compile(r"""[\s,;:!?.\]}{"']*""")
+_JOIN = re.compile(
+    r"(?i:(?:and|but|so|therefore|whereas|while|then|similarly|thus)\b)[,\s]*"
+)
+_AS_RECORDED = re.compile(
+    r"as\s+(?:recorded|reported|measured|observed|shown|given|expected)\b",
+    re.IGNORECASE,
+)
+_SOURCE = re.compile(r"from (?:student|teacher|historical|specialist)\b", re.IGNORECASE)
 _WORDS = re.compile(
     r"x(?=\d)|(?:x|plus|minus|times|multiplied|divided|mod|over|to the power)\b"
     r"|\w+\s*\(",
@@ -155,32 +194,172 @@ def _decimal(literal):
     return Decimal(literal.replace(",", "").replace("−", "-"))
 
 
-def _unit_end(text, start, unit):
-    """Compare the complete literal in the series, including compound units."""
-    # Punctuation and conjunctions can introduce another explicit unit.
-    # Check it before accepting the end of a clause, also after a literal.
-    intro = _UNIT_INTRO.match(text, start) or _SEPARATED_UNIT.match(text, start)
-    if intro:
-        start = intro.end()
-    for literal in (unit, f"({unit})"):
+def _literal_end(text, start, unit):
+    """Match the complete source spelling. A matching prefix still needs a boundary."""
+    for left, right in (("", ""), ("(", ")"), ("[", "]"), ('"', '"'), ("'", "'")):
+        literal = left + unit + right
         if text.startswith(literal, start):
-            end = start + len(literal)
-            tail = _SPACE.match(text, end).end()
-            if _UNIT_INTRO.match(text, tail) or _SEPARATED_UNIT.match(text, tail):
-                raise ValueError("ambiguous measurement units")
-            if _CLAUSE_END.match(text, tail) and not _SPLIT_NUMBER.match(text, tail):
-                return end
-    if intro:
-        raise ValueError("unverified measurement unit")
+            return start + len(literal)
     return None
 
 
-def _unit_declarations(text, unit):
-    for claim in _UNIT_DECLARATION.finditer(text):
+def _next_fact(text, pos):
+    """An unrelated sentence can close a measurement, punctuation alone cannot."""
+    while pos < len(text):
+        join = _JOIN.match(text, pos)
+        start = join.end() if join else pos
+        # The quote can open a JSON field or close a quoted measurement.
+        if (
+            _NEXT_CLAIM.match(text, start)
+            or (start and text[start - 1] == '"' and _NEXT_CLAIM.match(text, start - 1))
+            or _EQUATION.match(text, start)
+            or _UNIT_DECLARATION.match(text, start)
+        ):
+            return True
+        # Never accept a prose prefix and silently ignore an appended unit.
+        # Check the complete intervening sentence, then examine the next one.
+        sentence = _NEW_SENTENCE.match(text, start)
+        if not sentence:
+            return False
+        prose = _PROSE.match(text, sentence.end())
+        if not prose or not _SUBJECT.search(prose[0]) or _UNIT_CUE.search(prose[0]):
+            return False
+        if prose.end() < len(text) and text[prose.end()] not in ".;!?\n":
+            return False
+        pos = _SEPARATOR.match(text, prose.end()).end()
+    return True
+
+
+def _annotation_end(text, start, unit, *, required=False):
+    """Consume a complete annotation, including any text after its first unit.
+
+    Only a known assertion, provenance tag or actual end of input closes a
+    measurement. Commas, conjunctions and newlines alone carry no such proof.
+    Return the position after the annotation, leaving the next fact to its
+    own parser. Never skip operators or a continuation of a decimal literal.
+    """
+    if _SPLIT_NUMBER.match(text, start):
+        raise ValueError("split measurement")
+    end = _literal_end(text, start, unit)
+    if end is None and not required:
+        pos = _SEPARATOR.match(text, start).end()
+        if _next_fact(text, pos):
+            return start
+        qualifier = _AS_RECORDED.match(text, pos)
+        if qualifier and _next_fact(
+            text, _SEPARATOR.match(text, qualifier.end()).end()
+        ):
+            return qualifier.end()
+        source = _SOURCE.match(text, pos)
+        if source and _SEPARATOR.match(text, source.end()).end() == len(text):
+            return source.end()
+        link = _UNIT_LINK.match(text, pos)
+        end = _literal_end(text, link.end() if link else pos, unit)
+    if end is None or _SPLIT_NUMBER.match(text, end):
+        raise ValueError("unverified measurement unit")
+    pos = _SEPARATOR.match(text, end).end()
+    if pos == end and pos != len(text):
+        raise ValueError("incomplete measurement unit")
+    source = _SOURCE.match(text, pos) or _AS_RECORDED.match(text, pos)
+    if source:
+        pos = _SEPARATOR.match(text, source.end()).end()
+    if not _next_fact(text, pos):
+        raise ValueError("unverified measurement continuation")
+    return end
+
+
+def _ordinary_phrase(text):
+    return (
+        _ARTICLE.match(text) and _PROSE.fullmatch(text) and not _UNIT_CUE.search(text)
+    )
+
+
+def _headers_valid(text, unit, endpoint):
+    """Validate leading units without ever treating a header as an observation.
+
+    Bind bracketed units, detached column headings and leading 'in ...'
+    phrases to the following measurement. An unknown heading cannot set
+    an implicit unit. Leave earlier independent facts to their own checker.
+    """
+    for label in _LABELED_UNIT.finditer(text):
+        if label[1][1:-1].strip() != unit:
+            return False
+    previous = 0
+    for start in _MEASUREMENT_START.finditer(text):
+        gap = text[previous : start.start()]
+        after_value = previous != 0
+        previous = start.end()
+        # An earlier claim's annotation is checked by _annotation_end.
+        # Here only inspect new clauses that introduce the current value.
+        parts = _STATEMENT_BREAK.split(gap)
+        if after_value:
+            parts = parts[1:]
+        for part in parts:
+            raw = part.strip()
+            heading = raw.rstrip(",.:").strip().replace(f"({endpoint})", "").strip()
+            if not heading or _UNIT_WORD.search(heading):
+                continue
+            if _COUNT.search(heading) or _ORDER.search(heading) or "=" in heading:
+                continue
+            if _HEADER.fullmatch(heading) or heading == endpoint:
+                continue
+            link = _PREFIX_LINK.search(heading)
+            if link:
+                heading = heading[link.end() :].strip()
+                if _ordinary_phrase(heading):
+                    continue
+            elif endpoint and heading.startswith(endpoint):
+                heading = heading[len(endpoint) :].strip(" :")
+            elif not (
+                (raw.endswith(":") and not _ordinary_phrase(heading))
+                or any(c in heading for c in "[]()/%µμ·")
+                or len(heading.split()) == 1
+                and raw.endswith(",")
+            ):
+                continue
+            if _literal_end(heading, 0, unit) != len(heading):
+                return False
+    return True
+
+
+def _unit_declarations(text, unit, endpoint):
+    """Check assay-wide declarations, even when they precede the first value."""
+    for claim in _UNIT_WORD.finditer(text):
+        declaration = _UNIT_DECLARATION.match(text, claim.start())
+        if not declaration:
+            if text.startswith(unit, claim.start()) and _UNIT_WORD.match(unit):
+                continue
+            yield False
+            continue
         try:
-            yield _unit_end(text, claim.end(), unit) is not None
+            _annotation_end(text, declaration.end(), unit, required=True)
+            yield True
         except ValueError:
             yield False
+    if not _headers_valid(text, unit, endpoint):
+        yield False
+
+
+def _order_annotation_valid(text, comparison, unit):
+    """Check the unit after the last operand of a comparison chain."""
+    end = _SPACE.match(text, comparison.end(3)).end()
+    if text.startswith(("<", ">"), end):
+        return True
+    try:
+        _annotation_end(text, end, unit)
+        return True
+    except ValueError:
+        return False
+
+
+def _recorded_assay(task):
+    (line,) = (
+        s for s in task.prompt.splitlines() if s.startswith("Same assay. Recorded ")
+    )
+    parsed = _RECORDED.fullmatch(line)
+    if not parsed:
+        raise ValueError("missing observations")
+    return parsed
 
 
 def _calculation(text, pos, *, standalone, unit=None):
@@ -189,23 +368,22 @@ def _calculation(text, pos, *, standalone, unit=None):
     tokens = []
     while True:
         start = _SPACE.match(text, end).end()
-        if unit and tokens:
-            suffix_end = _unit_end(text, start, unit)
-            if suffix_end is not None:
-                end = suffix_end
-                break
+        if unit and tokens and _literal_end(text, start, unit) is not None:
+            end = _annotation_end(text, start, unit, required=True)
+            break
         token = _TOKEN.match(text, start)
         if not token and unit and unit[0].isalpha():
             # Compact forms such as 5nM still require the entire suffix. Never
             # relax the numeric boundary for an unrecognised continuation.
             attached = _ATTACHED_NUMBER.match(text, start)
-            if attached and _unit_end(text, attached.end(), unit) is not None:
+            if attached and _literal_end(text, attached.end(), unit) is not None:
                 token = attached
         if not token:
             # Allow punctuation, units and ordinary prose. An unsupported
             # mathematical continuation must not certify a numeric prefix.
-            if unit and not _CLAUSE_END.match(text, start):
-                raise ValueError("unverified measurement unit")
+            if unit:
+                end = _annotation_end(text, start, unit)
+                break
             if _SPLIT_NUMBER.match(text, start) or (
                 start < len(text)
                 and text[start] not in ",.;:?]}\"'"
@@ -325,6 +503,7 @@ def forecast_evidence(task, reasoning):
     values = {k: v for k, v in spec["values"].items() if k not in spec["labels"]}
     try:
         drawings = forecast_drawings(task)
+        endpoint, unit, _ = _recorded_assay(task).groups()
     except (ValueError, KeyError, TypeError):
         return -1
     # Only visible observations supply evidence. Conclusions about hidden
@@ -346,14 +525,11 @@ def forecast_evidence(task, reasoning):
     # Strip only known prediction qualifiers. Check units at the end of
     # the expression so any following arithmetic is still visible.
     numeric = _QUALIFIER.sub(" ", plain)
-    unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
     end = 0
     while claim := _CLAIM.search(numeric, end):
-        eid, label, conclusion = claim.groups()
+        eid, label, a, b, conclusion = claim.groups()
         end = claim.end()
-        if conclusion and "value" not in final:
-            continue
-        standalone = not (label or conclusion)
+        standalone = not (label or a or conclusion)
         if standalone and not numeric.startswith("=", end):
             continue  # a free number or expression, not an equality
         try:
@@ -361,11 +537,19 @@ def forecast_evidence(task, reasoning):
                 numeric,
                 claim.start() if standalone else end,
                 standalone=standalone,
-                unit=unit[1] if unit and not standalone else None,
+                unit=unit,
             )
         except (ArithmeticError, ValueError):
             return -1
-        if conclusion and value != Decimal(str(final["value"])):
+        if a:
+            # A - B = x is a difference, never a reading of B. It can
+            # contradict the trace but adds no independent support.
+            if a not in values or b not in values or a == b:
+                return -1
+            if value != Decimal(str(values[a])) - Decimal(str(values[b])):
+                return -1
+            continue
+        if conclusion and "value" in final and value != Decimal(str(final["value"])):
             return -1
         if label is None:
             continue
@@ -416,7 +600,10 @@ def forecast_evidence(task, reasoning):
             if (allowed and value >= Decimal(rule[1])) != (label in final["selected"]):
                 return -1
     comparable.update(declarations)
-    for left, sign, right in _ORDER.findall(plain):
+    for comparison in _ORDER.finditer(numeric):
+        left, sign, right = comparison.groups()
+        if not _order_annotation_valid(numeric, comparison, unit):
+            return -1
         if left in ranks and right in ranks:
             higher, lower = (left, right) if sign == ">" else (right, left)
             if ranks[higher] >= ranks[lower]:
@@ -432,7 +619,7 @@ def forecast_evidence(task, reasoning):
         if label not in drawings or feature_counts(drawings[label])[key] != int(raw):
             return -1
         evidence.add((key, label))
-    if unit and not all(_unit_declarations(plain, unit[1])):
+    if not all(_unit_declarations(numeric, unit, endpoint)):
         return -1
     return len(evidence)
 
@@ -453,9 +640,9 @@ def evidence_matches(task, turn, count):
         return False
     if "evidence_version" in turn:
         version = turn["evidence_version"]
-        if type(version) is not int or version not in (3, EVIDENCE_VERSION):
+        if type(version) is not int or version not in (3, 4, EVIDENCE_VERSION):
             return False
-        if version == EVIDENCE_VERSION:
+        if version in (4, EVIDENCE_VERSION):
             return saved == count
     elif saved == count:
         return True
