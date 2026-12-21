@@ -105,21 +105,37 @@ def test_reject_whole_ambiguous_envelope(task, payload):
         "E3 D = 9 nM.",
         "I compared E99.",
         "D had 5 mg.",
+        "D was 5 mM.",
+        "D had **9**.",
+        "My estimate is **100**.",
+        "IC50 is in **mg/kg**.",
+        "E3 D = 5 nM, as shown in E1.",
+        "D is lower than C.",
         "IC50: mg/kg.",
         '"above": true',
         '"order": ["D", "C"]',
     ],
 )
-def test_body_is_not_supervised_but_independent_verified_facts_survive(task, body):
+def test_free_text_never_becomes_a_hard_label_and_independent_facts_survive(task, body):
     text = body + "\n" + MARK + '{"unit":"nM","facts":{"reading.E3.D":5}}'
-    assert turns.forecast_verdict(task, text) == (-1, "narrative_format")
+    from test_turns import PROC
+
+    from rsi.medchem import trace_objective
+
+    # Only the typed observation earns credit. A free-form claim is a
+    # sampled history for KL, never a reference answer or a hard target.
+    assert turns.forecast_verdict(task, text) == (1, None)
     _, _, (row,) = _collect(JOB, ASSAY, text)
-    assert row["recipe"]["trace_rejection"] == "narrative_format"
     sample = stream._restore(ASSAY, row)
-    for final in (_target(sample), _supervise(sample)[0]):
-        assert final.task.prompt == structured.original(task).prompt
-        assert not final.reasoning and not final.sampled_ids
-        assert json.loads(final.answer)["value"] == 3
+    target, n = _supervise(sample)
+    layout = trace_objective.layout(PROC, target, n)
+    assert layout.tags[: len(body.encode())] == ("prose",) * len(body.encode())
+    assert (body + "\n" + MARK) not in layout.hint
+    assert layout.hint.endswith('{"unit":"nM","facts":{"reading.E3.D":5}}')
+    assert json.loads(target.answer)["value"] == 3
+    final = _target(sample)
+    assert final.task.prompt == structured.original(task).prompt
+    assert not final.reasoning and not final.sampled_ids
     _, _, (_, partial) = _collect(JOB, ASSAY, text, winner=None)
     assert partial["recipe"]["step_keys"] == ["reading.D"]
     assert "turn" not in partial["recipe"]

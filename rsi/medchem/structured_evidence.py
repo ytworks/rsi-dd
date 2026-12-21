@@ -32,27 +32,46 @@ INSTRUCTION = (
 )
 FEATURES = ("heavy_atoms", "nitrogens", "oxygens", "halogens")
 _MARKER = "medchem_evidence"
+# Keep v1 immutable: its literal prompt is part of the stored task identity.
+CURRENT = "assay-json-v2"
+CURRENT_PREFIX = "MEDCHEM_EVIDENCE_V2 "
+CURRENT_INSTRUCTION = (
+    "\nIn your thinking, reason freely about the structures and the measured series. "
+    "Explain which observed compounds inform the prediction and why, including uncertainty. "
+    "Finish your thinking with one line starting with MEDCHEM_EVIDENCE_V2 followed by "
+    'a JSON object with exactly "unit" (copy the assay unit) and "facts" (an object). '
+    "Cite a visible measurement as reading.ROW.ID with its numeric value, using the E-number "
+    "and compound letter. For a candidate X and an observed analogue Y, use delta.FEATURE.X.Y "
+    "for the signed count in X minus that in Y and include Y's reading. FEATURE is heavy_atoms, "
+    "nitrogens, oxygens or halogens. FEATURE.ID gives an individual atom count. "
+    "For two observed compounds use difference.X.Y for X minus Y or higher.X.Y for the ID "
+    'with the larger value or "equal". Include only facts you used, with no predictions. '
+    "Return the requested answer JSON alone in your final response."
+)
+_FORMATS = {
+    FORMAT: (PREFIX, INSTRUCTION),
+    CURRENT: (CURRENT_PREFIX, CURRENT_INSTRUCTION),
+}
 
 
 def request(task, recipe):
     """Stamp new forecast tasks only. Old jobs reconstruct the original prompt."""
     if "evidence_format" not in recipe:
         return task
-    if recipe["evidence_format"] != FORMAT:
+    fmt = recipe["evidence_format"]
+    if fmt not in _FORMATS:
         raise ValueError("unknown forecast evidence format")
     spec = task.verifier_spec
     if spec["family"] != "prediction" and not (
         spec["family"] == "ranking" and task.est_difficulty >= 1
     ):
         return task
-    prompt = task.prompt + INSTRUCTION
+    prompt = task.prompt + _FORMATS[fmt][1]
     return task.model_copy(
         update={
-            "task_id": digest([FORMAT, task.task_id, prompt]),
+            "task_id": digest([fmt, task.task_id, prompt]),
             "prompt": prompt,
-            "verifier_spec": dict(
-                spec, evidence_format=FORMAT, original_id=task.task_id
-            ),
+            "verifier_spec": dict(spec, evidence_format=fmt, original_id=task.task_id),
         }
     )
 
@@ -62,15 +81,16 @@ def original(task):
     if "evidence_format" not in task.verifier_spec:
         return task
     spec = dict(task.verifier_spec)
-    if spec.pop("evidence_format") != FORMAT or not task.prompt.endswith(INSTRUCTION):
+    fmt = spec.pop("evidence_format")
+    if fmt not in _FORMATS or not task.prompt.endswith(_FORMATS[fmt][1]):
         raise ValueError("inconsistent forecast evidence request")
     original_id = spec.pop("original_id")
-    if task.task_id != digest([FORMAT, original_id, task.prompt]):
+    if task.task_id != digest([fmt, original_id, task.prompt]):
         raise ValueError("forecast evidence request mismatch")
     return task.model_copy(
         update={
             "task_id": original_id,
-            "prompt": task.prompt.removesuffix(INSTRUCTION),
+            "prompt": task.prompt.removesuffix(_FORMATS[fmt][1]),
             "verifier_spec": spec,
         }
     )
@@ -148,10 +168,15 @@ def _constant(_):
 
 def verify_payload(task, payload):
     """Verify every field. No verifier instructions or guessed labels from the model."""
-    return _verify(visible_table(task), payload, partial=False)
+    return _verify(
+        visible_table(task),
+        payload,
+        partial=False,
+        fmt=task.verifier_spec["evidence_format"],
+    )
 
 
-def _verify(table, payload, *, partial):
+def _verify(table, payload, *, partial, fmt):
     if not isinstance(payload, str) or not payload or len(payload.splitlines()) != 1:
         raise ValueError("expected a single evidence line")
     data = json.loads(
@@ -182,6 +207,17 @@ def _verify(table, payload, *, partial):
                 else:
                     key = ".".join((op, *sorted((a, b))))
                     valid = value == (a if x > y else b if x < y else "equal")
+            case ["delta", feature, candidate, anchor] if (
+                fmt == CURRENT
+                and feature in FEATURES
+                and candidate in drawings
+                and candidate not in observed
+                and anchor in observed
+            ):
+                key = name
+                valid = type(value) is int and value == feature_delta(
+                    drawings, feature, candidate, anchor
+                )
             case [feature, label] if feature in FEATURES and label in drawings:
                 key = name
                 valid = (
@@ -199,6 +235,11 @@ def _verify(table, payload, *, partial):
             raise ValueError("incorrect observation")
     if not any(key.startswith("reading.") for key in accepted):
         raise ValueError("missing source reading")
+    for key in tuple(accepted):
+        if key.startswith("delta.") and "reading." + key.split(".")[-1] not in accepted:
+            if not partial:
+                raise ValueError("missing measured analogue")
+            del accepted[key]
     if len(accepted) != len(seen):
         # A miss supplies only independently correct observations. Preserve
         # decimal precision, never serialize the failed assertion or prose.
@@ -210,99 +251,109 @@ def _verify(table, payload, *, partial):
     return Proof(tuple(sorted(accepted)), payload)
 
 
+def feature_delta(drawings, feature, candidate, anchor):
+    return (
+        feature_counts(drawings[candidate])[feature]
+        - feature_counts(drawings[anchor])[feature]
+    )
+
+
 class InvalidNarrative(ValueError):
-    """The body violates the channel contract, even if the facts are valid."""
+    """No narrative channel. Its scientific content is never graded as a label."""
 
 
-def _check_references(table, prose):
-    """Check reserved syntax, never count natural language as verified facts.
+def _channels(task, reasoning):
+    if not isinstance(reasoning, str):
+        raise TypeError("invalid thinking field")
+    original(task)
+    fmt = task.verifier_spec["evidence_format"]
+    prefix = _FORMATS[fmt][0]
+    prose, sep, last = reasoning.rstrip().rpartition("\n")
+    if (
+        not sep
+        or _MARKER in prose.lower()
+        or not last.startswith(prefix)
+        or "<|" in reasoning
+    ):
+        raise ValueError("missing or ambiguous evidence line")
+    return prose, last.removeprefix(prefix)
 
-    Chemical terms like sp2, CF3 and donors/acceptors are ordinary words.
-    Numeric literals and structured predictions belong in their own channels.
-    A verbatim quotation of a displayed measurement earns no additional credit.
-    """
-    if not any(c.isalpha() for c in prose) or any(c in prose for c in "{}[]"):
-        raise InvalidNarrative("expected a narrative, not another answer")
-    separators = str.maketrans({c: " " for c in ",;:!?\n\t()\"'‘’“”"})
-    tokens = prose.translate(separators).split()
-    i = 0
-    while i < len(tokens):
-        token = tokens[i].rstrip(".")
-        i += 1
-        if token in table.rows:
-            label = table.rows[token]
-            if (
-                i < len(tokens)
-                and tokens[i].rstrip(".") in table.drawings
-                and tokens[i].rstrip(".") != label
-            ):
-                raise InvalidNarrative("mismatched source label")
-            if i + 1 < len(tokens) and tokens[i + 1] == "=":
-                quote = [label, "=", str(table.observed[label]), *table.unit.split()]
-                actual = tokens[i : i + len(quote)]
-                actual[-1] = actual[-1].rstrip(".")
-                if actual != quote:
-                    raise InvalidNarrative("inconsistent source quotation")
-                i += len(quote)
-            continue
-        if token == table.endpoint:
-            continue
-        stem = token.lstrip("+−-.")
-        if (
-            token.lower() in {"true", "false"}
-            or token.startswith("E")
-            and token[1:].isdecimal()
-            or stem[:1].isnumeric()
-            or any(c in "=<>≤≥≈≃%µμ" for c in token)
-            or token == table.unit
-            or token.partition("/")[0]
-            in {
-                "M",
-                "mM",
-                "uM",
-                "nM",
-                "pM",
-                "fM",
-                "mol",
-                "mmol",
-                "nmol",
-                "g",
-                "mg",
-                "ug",
-                "ng",
-            }
-            or token.lower().endswith(("molar", "moles", "grams", "liters", "litres"))
-        ):
-            raise InvalidNarrative("reserved quantity or answer outside evidence block")
+
+def verified_facts(task, reasoning):
+    """Authenticate the envelope independently of narrative eligibility."""
+    _, payload = _channels(task, reasoning)
+    return verify_payload(task, payload)
 
 
 def split_turn(task, reasoning, *, partial=False):
-    """Keep full-turn and projected-fact eligibility separate.
+    """Parse only the declared evidence channel. Free text is not an oracle.
 
-    Never rewrite the original string or the sampled IDs. Malformed or missing
-    evidence on a new prompt cannot fall back to parsing prose for credit.
+    Free text is a sampled prefix for self-distillation, never a hard target.
+    Genuine sampled IDs are kept even for unusual chemical notation.
     """
     if not isinstance(reasoning, str):
         raise TypeError("invalid thinking field")
     if "evidence_format" not in task.verifier_spec:
         if (
             _MARKER in reasoning.lower()
-            or INSTRUCTION in task.prompt
+            or _MARKER in task.prompt.lower()
             or "original_id" in task.verifier_spec
         ):
             raise ValueError("unexpected evidence format")
         return reasoning, None
-    original(task)
-    prose, sep, last = reasoning.rstrip().rpartition("\n")
-    if (
-        not sep
-        or _MARKER in prose.lower()
-        or not last.startswith(PREFIX)
-        or "<|" in reasoning
-    ):
-        raise ValueError("missing or ambiguous evidence line")
-    table = visible_table(task)
-    proof = _verify(table, last.removeprefix(PREFIX), partial=partial)
-    if not partial:
-        _check_references(table, prose)
+    prose, payload = _channels(task, reasoning)
+    proof = _verify(
+        visible_table(task),
+        payload,
+        partial=partial,
+        fmt=task.verifier_spec["evidence_format"],
+    )
+    if not partial and not prose.strip():
+        raise InvalidNarrative("missing thinking prefix")
     return prose, proof
+
+
+def signals_for_keys(keys):
+    """Capabilities, not the number of easy rows copied or paraphrased."""
+    found = {"anchor"}
+    for key in keys:
+        op = key.partition(".")[0]
+        if op in FEATURES:
+            found.add("structure")
+        elif op in ("higher", "difference"):
+            found.add("contrast")
+        elif op == "delta":
+            found.update(("structure", "transfer"))
+    return tuple(sorted(found))
+
+
+def learning_signals(task, reasoning):
+    if "evidence_format" not in task.verifier_spec:
+        return ()
+    return signals_for_keys(verified_facts(task, reasoning).keys)
+
+
+def skill_priority(skills):
+    if "transfer" in skills:
+        return 3
+    return int("structure" in skills) + int("contrast" in skills)
+
+
+def comparison_key(task, reasoning):
+    """Tie-break between independently correct samples, never certify prose.
+
+    Verified operations take precedence over any surface cue. Only on a tie
+    distinguish a phrase from a one-word acknowledgement or repetition.
+    """
+    prose, proof = split_turn(task, reasoning)
+    explanation = (
+        len(
+            {
+                word.casefold()
+                for word in prose.split()
+                if any(c.isalpha() for c in word)
+            }
+        )
+        > 1
+    )
+    return (skill_priority(signals_for_keys(proof.keys)) if proof else 0, explanation)

@@ -245,7 +245,12 @@ def _pick_trace(task, job, pair, result, reply, effort, policy):
                 evidence_count=count,
                 evidence_version=EVIDENCE_VERSION,
             )
-            eligible.append((count, -turn["tokens"], i, turn))
+            # Receipt counts authenticate the historical record only. Prefer a
+            # substantive explanation and grounded operations. Resolve equal
+            # utility by a precommitted draw, independent of length or role.
+            quality = structured_evidence.comparison_key(question, turn["reasoning"])
+            tie = derive_seed(job["seed"], "forecast-pair", i)
+            eligible.append((quality, tie, i, turn))
     return (max(eligible)[-1], None) if eligible else (None, reason)
 
 
@@ -387,11 +392,14 @@ def finish(task, job, cfg, ask, publish, recipe):
                     continue
                 steps, payload = verified_projection(task, raw["reasoning"])
                 if steps:
-                    options.append(
-                        (len(steps), source, sorted(s.key for s in steps), payload)
-                    )
+                    keys = sorted(s.key for s in steps)
+                    skills = structured_evidence.signals_for_keys(keys)
+                    quality = structured_evidence.skill_priority(skills)
+                    tie = derive_seed(job["seed"], "partial", source)
+                    options.append((quality, tie, source, keys, payload))
             if options:
-                n, source, keys, payload = max(options)
+                _, _, source, keys, payload = max(options)
+                n = len(keys)
                 emit(
                     "reference",
                     dict(

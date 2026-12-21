@@ -11,7 +11,12 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from rsi.continuous.experiments import SEEDS, has_strategy_evidence, validate
+from rsi.continuous.experiments import (
+    SEEDS,
+    has_strategy_evidence,
+    recipe_fingerprints,
+    validate,
+)
 from rsi.medchem.common import digest, read
 from rsi.medchem.evaluation import paired, summary
 from rsi.medchem.strategy_experiment import PairedTrial, compare_strategies
@@ -38,8 +43,10 @@ def _strategy_exposure(root, policy, current):
         or (receipt["field"] == "teacher" and config["configured_step"] == first)
         or config["limit"] != current["recipe"][receipt["field"]]
         or config["limit"] == config["previous"]
-        or digest(dict(current["recipe"], **{config["field"]: config["previous"]}))
-        != decision.get("parent_recipe")
+        or decision.get("parent_recipe")
+        not in recipe_fingerprints(
+            dict(current["recipe"], **{config["field"]: config["previous"]})
+        )
     ):
         raise ValueError("inconsistent committed E8 configuration")
     if (
@@ -51,7 +58,7 @@ def _strategy_exposure(root, policy, current):
         or decision.get("trial_id") != receipt["trial_id"]
         or decision.get("status") != "adopted"
         or decision.get("steps") != 128
-        or decision.get("winner") != current["recipe"]
+        or digest(decision.get("winner")) not in recipe_fingerprints(current["recipe"])
     ):
         raise ValueError("inconsistent committed E8 strategy")
     return {

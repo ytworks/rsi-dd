@@ -152,6 +152,15 @@ def _project(task, keys):
             if limit is None or labels[0] not in task.verifier_spec["labels"]:
                 raise ValueError("unbound size constraint")
             facts[key] = feature_counts(drawings[labels[0]])["heavy_atoms"] <= limit
+        elif (
+            operation == "delta"
+            and len(labels) == 3
+            and labels[0] in structured.FEATURES
+            and labels[1] in task.verifier_spec["labels"]
+            and labels[2] in observed
+            and task.verifier_spec.get("evidence_format") == structured.CURRENT
+        ):
+            facts[key] = structured.feature_delta(drawings, *labels)
         elif len(labels) == 1 and operation in structured.FEATURES:
             facts[key] = feature_counts(drawings[labels[0]])[operation]
         elif (
@@ -180,6 +189,11 @@ def _project(task, keys):
                 "the indicated atoms in the drawing. unit asks for the reported measurement unit. "
                 "Do not infer withheld measurements."
                 + (
+                    " delta.FEATURE.X.Y asks for the feature count in X minus that in Y."
+                    if any(k.startswith("delta.") for k in keys)
+                    else ""
+                )
+                + (
                     f" within_limit.ID asks whether the drawing has at most {limit} non-hydrogen atoms."
                     if any(k.startswith("within_limit.") for k in keys)
                     else ""
@@ -194,7 +208,7 @@ def _verify_payload_keys(task, keys, payload):
     fmt = task.verifier_spec.get("evidence_format")
     if fmt is None and payload is None and "original_id" not in task.verifier_spec:
         return
-    if fmt != structured.FORMAT:
+    if fmt not in (structured.FORMAT, structured.CURRENT):
         raise ValueError("unsupported structured evidence format")
     proof = structured.verify_payload(task, payload)
     if sorted(s.key for s in _proof_steps(task, proof)) != keys:

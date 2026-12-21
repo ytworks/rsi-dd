@@ -157,7 +157,85 @@ def weighted_loss(logits, labels, weights, prior):
     return body * weights
 
 
-def window_loss(model, student, weights, prior, offset, *, pieces=None):
+def _check_rollout(student, teacher, offset):
+    """Allow different prompts, require identical sampled histories and targets."""
+    import torch
+
+    labels = student["labels"]
+    n = len(labels)
+    history = offset - student.get("omitted_history", 0)
+    tail = slice(-history - n, None)
+    if (
+        not 0 <= history <= offset
+        or history != offset - teacher.get("omitted_history", 0)
+        or not torch.equal(teacher["labels"], labels)
+        or not torch.equal(student["ids"][0, -n:], labels)
+        or not torch.equal(student["ids"][:, tail], teacher["ids"][:, tail])
+    ):
+        raise ValueError("prose distillation must score the same rollout")
+    for batch in (student, teacher):
+        first = batch["ids"].shape[1] - n - 1
+        if first < history or not torch.equal(
+            batch["cols"], torch.arange(first, first + n)
+        ):
+            raise ValueError("invalid causal distillation positions")
+
+
+def _prose_loss(model, teacher, lo, hi, top_k):
+    """Distill only the specified rows of this window from the current adapter."""
+    import torch
+
+    from rsi.train import opsd
+
+    cols = teacher["cols"][lo:hi]
+    prefix = {
+        **teacher,
+        "ids": teacher["ids"][:, : int(cols[-1]) + 1],
+        "cols": cols,
+        "labels": teacher["labels"][lo:hi],
+    }
+    with torch.no_grad():
+        targets = train.positions(
+            model, prefix, lambda z: opsd.teacher_topk(z, top_k), ()
+        )
+
+    def loss(logits, labels, weights, prior, rows):
+        # heads.apply_at slices rows with the logits, including on checkpoint
+        # replay. The teacher tensor has only hi - lo rows, in that same order.
+        start, stop = max(lo, rows.start), min(hi, rows.stop)
+        if start >= stop:
+            return weighted_loss(logits, labels, weights, prior)
+        student_rows = slice(start - rows.start, stop - rows.start)
+        teacher_rows = slice(start - lo, stop - lo)
+        ref = tuple(t[teacher_rows] if t is not None else None for t in targets)
+        kl = opsd.kl_from_teacher(logits[student_rows], *ref)
+
+        def original(sl):
+            return weighted_loss(logits[sl], labels[sl], weights[sl], prior[sl])
+
+        parts = [kl * weights[student_rows]]
+        if start > rows.start:
+            parts.insert(0, original(slice(None, student_rows.start)))
+        if stop < rows.stop:
+            parts.append(original(slice(student_rows.stop, None)))
+        return torch.cat(parts)
+
+    return loss
+
+
+def window_loss(
+    model,
+    student,
+    weights,
+    prior,
+    offset,
+    *,
+    pieces=None,
+    teacher=None,
+    prose=None,
+    top_k=256,
+):
+    """Optionally replace CE on a half-open prose span of the full sampled turn."""
     device = next(model.parameters()).device
     labels = student["labels"].to(device)
     n = labels.numel()
@@ -168,7 +246,25 @@ def window_loss(model, student, weights, prior, offset, *, pieces=None):
         weights[offset : offset + n].to(device),
         prior[offset : offset + n],
     )
-    values = train.positions(model, student, weighted_loss, extra)
+    fn = weighted_loss
+    if (teacher is None) != (prose is None):
+        raise ValueError("prose distillation requires both teacher and span")
+    if prose is not None:
+        lo, hi = prose
+        if (
+            type(lo) is not int
+            or type(hi) is not int
+            or not 2 <= lo < hi <= len(weights)
+        ):
+            raise ValueError("invalid prose span")
+        if type(top_k) is not int or top_k < 1:
+            raise ValueError("invalid distillation top_k")
+        _check_rollout(student, teacher, offset)
+        lo, hi = max(0, lo - offset), min(n, hi - offset)
+        if lo < hi:
+            fn = _prose_loss(model, teacher, lo, hi, top_k)
+            extra = (*extra, range(n))
+    values = train.positions(model, student, fn, extra)
     if pieces is not None:
         pieces.append(values.detach())
     return values.sum(), n

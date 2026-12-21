@@ -14,6 +14,7 @@ from rdkit.Chem import rdMolDescriptors
 
 from rsi.store.schemas import derive_seed
 
+from . import structured_evidence
 from .common import digest, dumps
 from .data import LOGS
 from .tasks import (
@@ -325,7 +326,9 @@ def forecast_id(task):
     )
 
 
-def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
+def admission(
+    ex, row, slot, origin, category, hidden, *, forecast=None, reasoning_skills=()
+):
     """Minimal exposure description, without any prompt, target or trace."""
     task = ex.task
     spec = task.verifier_spec
@@ -437,6 +440,11 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
         "turn_source": (recipe.get("turn") or {}).get("source", recipe.get("role"))
         if ex.reasoning
         else None,
+        **(
+            {"reasoning_skills": list(reasoning_skills)}
+            if ex.reasoning and reasoning_skills
+            else {}
+        ),
         "trace_rejection": recipe.get("trace_rejection"),
         "trace_evidence": (recipe.get("turn") or {}).get("evidence_count"),
         "issued_generation": row.get("generation"),
@@ -680,6 +688,34 @@ def verify_staged(task, answer):
         RecursionError,
     ):
         return False
+
+
+def reasoning_priority(skills, covered, estimates):
+    """Prefer a new verified operation, then revisit useful combinations.
+
+    Compare like operations using train-side mastery and review demand only
+    on the adaptive schedule. Repeating a fact never adds another skill.
+    """
+    if not skills:
+        return 0, 0.0, 0
+    fresh = tuple(skill for skill in skills if skill not in covered)
+    need = 0.0
+    if estimates is not None:
+        # These are the corresponding foundation exercises in the syllabus.
+        for skill, topics in (
+            ("structure", ("transcription", "reassembly")),
+            ("contrast", ("observation", "ordering")),
+            ("transfer", ("local_pairs", "cross_check")),
+        ):
+            if skill in fresh:
+                for topic in topics:
+                    signal = estimates[topic]
+                    need = max(need, 1 - signal["estimate"] + signal["review"])
+    return (
+        structured_evidence.skill_priority(fresh),
+        need,
+        structured_evidence.skill_priority(skills),
+    )
 
 
 def priority(row, strategy, step, has_turn):

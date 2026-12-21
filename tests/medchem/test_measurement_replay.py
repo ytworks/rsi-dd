@@ -8,15 +8,84 @@ import pytest
 pytest.importorskip("rdkit")
 pytest.importorskip("PIL")
 
+import test_structured_supervision as structured_cases
 import test_verified_experience as experience
 from test_blind import CASE, CFG
 from test_online_teacher import CASES
 from test_teacher_v3 import make_pair, policy
 from test_turns import PROC
 
-from rsi.medchem import live, reasoning, stream, turns
+from rsi.medchem import live, reasoning, stream, structured_evidence, turns
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.session import _target
+
+_V4_MIXED = r"B is \right2 nM; \textcolor{green}{D} = 5 nM; E = 6 nM; from student"
+_V4_ORDER = _V4_MIXED.replace("E = 6", r"\colorbox{green}{D} > C; E = 6")
+
+
+@pytest.fixture
+def regraded_v7(monkeypatch):
+    case, trace = structured_cases.ASSAY, structured_cases.TRACE
+    _, answer, (row,) = structured_cases._collect(structured_cases.JOB, case, trace)
+    reserved = structured_cases._reserve(case, row)
+    task = reserved.task
+    assert row["recipe"]["turn"]["evidence_version"] == 7
+    # The v1 prompt is part of the serialized task digest from b21e88c.
+    assert task.digest() == row["recipe"]["turn"]["task_hash"] == "1518c10193ead2b5"
+    assert reserved.reasoning == trace
+    split = structured_evidence.split_turn
+
+    def stricter(*args, **kwargs):
+        split(*args, **kwargs)
+        raise structured_evidence.InvalidNarrative("new narrative rule")
+
+    monkeypatch.setattr(structured_evidence, "split_turn", stricter)
+    assert turns.forecast_verdict(task, trace) == (-1, "narrative_format")
+    return task, answer, row, live.dump_example(reserved)
+
+
+def test_stricter_narrative_rule_keeps_the_verified_v7_final_in_both_paths(regraded_v7):
+    task, answer, row, pending = regraded_v7
+    before = dumps([row, pending])
+    queued = structured_cases._reserve(structured_cases.ASSAY, row)
+    assert queued.reasoning is None and queued.sampled_ids is None
+    for source in (queued, live.load_example(pending)):
+        target, count = structured_cases._supervise(source)
+        assert json.loads(target.answer) == json.loads(answer)
+        assert target.task == structured_evidence.original(task)
+        assert count == 0 and target.reasoning is None and target.sampled_ids is None
+    assert dumps([row, pending]) == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Incorrect derived facts leave the support count unchanged.
+        {
+            "reasoning": structured_cases.TRACE.replace(
+                '"difference.D.C":4', '"difference.D.C":-4'
+            )
+        },
+        {"reasoning": structured_cases.TRACE.replace("nM", "mM")},
+        {"reasoning": structured_cases.TRACE.replace("E3.D", "E1.D")},
+        {"reasoning": structured_cases.TRACE + "\n" + structured_cases.TRACE},
+        {"reasoning": structured_cases.TRACE.replace(structured_cases.MARK, "")},
+        {"evidence_count": 4},
+        {"evidence_version": 6},
+        {"task_hash": digest("different task")},
+    ],
+)
+def test_v7_proof_and_metadata_stay_strict_after_narrative_rejection(
+    regraded_v7, change
+):
+    _, _, row, _ = regraded_v7
+    turn = row["recipe"]["turn"]
+    turn.update(change)
+    turn.update(experience.reply(turn["answer"], turn["reasoning"]))
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+
+    with pytest.raises(ValueError, match="unverified forecast reasoning"):
+        stream._restore(structured_cases.ASSAY, row)
 
 
 def _stored_forecast(monkeypatch, trace, version, tally):
@@ -81,6 +150,19 @@ def test_full_turn_is_rechecked_in_queue_and_existing_reservation(
         (4, r"B = 2 nM; \textcolor{green}{D} = 5 mM; from student", 1, False),
         (4, r"B = 2 nM; \colorbox{green}{D} > C; from student", 1, True),
         (4, r"B = 2 nM; \colorbox{green}{D} > C; from student", 2, True),
+        # Color support arrived before \right followed by a digit was stripped.
+        (4, _V4_MIXED, 1, True),  # e760a6f
+        (4, _V4_MIXED, 2, True),  # 8ba59ee through 84ff90f
+        (4, _V4_MIXED, 3, True),  # 085aa9b onward
+        (4, _V4_MIXED.replace("6 nM", "6 mg/kg"), 2, False),
+        (4, _V4_ORDER, 3, True),
+        # 33ca259 grouped the signed fragment, leaving E a separate label.
+        (
+            4,
+            r"\textcolor{green}{D} = 5 nM; \text{-1}E = 6 nM; B = 2 nM; from student",
+            3,
+            False,
+        ),
         # c35d8e3 did not recognize "had" directly followed by a number.
         (6, "D had 5 nM. B = 2 nM; from student", 1, True),
     ],
@@ -110,6 +192,11 @@ def test_historical_renderers_keep_the_same_final_as_pending_reservations(
         (3, "B = 2 nM; **D** = 5 nM; __E__ = 6 nM; E > D > C; B has 3 heavy atoms", 5),
         (3, "B = 2 nM; **D** = 5 mM", 3),
         (4, "B = 2 nM; **D** = 5 nM", 1),
+        # Color exposed the order and the reading together (totals 1, 3, 4).
+        (4, _V4_ORDER, 2),
+        (3, _V4_MIXED, 2),
+        (5, _V4_MIXED, 2),
+        (6, _V4_MIXED, 2),
         (5, r"B = 2 nM; \textcolor{green}{D} = 5 nM", 1),
         (6, "D had 5 nM. B = 2 nM; from student", 2),
         (True, "B = 2 nM; **D** = 5 nM", 1),

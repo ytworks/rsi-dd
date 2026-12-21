@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+DEFAULT_PROSE_SHARE = 0.50
 SEEDS = (417, 733)
 EVAL_SEEDS = (53, 97)
 STEPS = (16, 32, 128)
@@ -17,6 +18,7 @@ FULL_LEARNING = {"numeric_weighting": "value", "self_slots": 8, "thought_slots":
 CONDITIONAL_FIELDS = {
     "max_grad_norm",
     "trace_mass",
+    "prose_share",
     "field_loss",
     "numeric_weighting",
     "numeric_distance",
@@ -60,6 +62,16 @@ V3_ARMS = {
 def fingerprint(data):
     body = json.dumps(data, allow_nan=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
+
+
+def recipe_fingerprints(recipe):
+    """Accept an earlier decision only when the missing coefficient is implicit."""
+    fingerprints = {fingerprint(recipe)}
+    if recipe.get("prose_share") == DEFAULT_PROSE_SHARE:
+        fingerprints.add(
+            fingerprint({k: v for k, v in recipe.items() if k != "prose_share"})
+        )
+    return fingerprints
 
 
 def has_strategy_evidence(receipt, config):

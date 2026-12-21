@@ -14,7 +14,7 @@ from test_online_teacher import BASE, CASES, WEAK
 from test_turns import PROC
 from test_verified_experience import reply
 
-from rsi.medchem import blind, live, reasoning, stream, teacher
+from rsi.medchem import blind, live, reasoning, stream, structured_evidence, teacher
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.partial_evidence import STEP_VERIFIER
 from rsi.medchem.session import _target
@@ -95,23 +95,28 @@ def _supervise(sample):
 def test_live_assignments_replay_the_exact_prompt_and_sampled_turn(family):
     jobs = teacher.assignments(CASES, CFG, BASE, POLICY, WEAK, 0)
     spec = next(j for j in jobs if j["slot"]["family"] == family and not j["planned"])
-    assert spec["evidence_format"] == FORMAT
+    assert spec["evidence_format"] == structured_evidence.CURRENT
     case = next(c for c in CASES if c["group"] == spec["source"])
     task = teacher.build(spec, case, "M0")
-    assert MARK in task.prompt and task.verifier_spec["evidence_format"] == FORMAT
+    assert (
+        structured_evidence.CURRENT_PREFIX in task.prompt
+        and task.verifier_spec["evidence_format"] == structured_evidence.CURRENT
+    )
     tag, label, value = re.search(r"(E\d+) ([A-H]) = (\d+)", task.prompt).groups()
     trace = (
         "I compared the visible drawings.\n"
-        + MARK
+        + structured_evidence.CURRENT_PREFIX
         + dumps({"unit": case["unit"], "facts": {f"reading.{tag}.{label}": int(value)}})
     )
     _, answer, (row,) = _collect(spec, case, trace, "specialist")
-    assert row["recipe"]["evidence_format"] == FORMAT
+    assert row["recipe"]["evidence_format"] == structured_evidence.CURRENT
     assert row["recipe"]["turn"]["evidence_version"] == EVIDENCE_VERSION
     supervised, count = _supervise(_reserve(case, row))
     assert supervised.task.prompt == task.prompt
     assert supervised.task.image_refs == task.image_refs
-    assert supervised.task.verifier_spec["evidence_format"] == FORMAT
+    assert (
+        supervised.task.verifier_spec["evidence_format"] == structured_evidence.CURRENT
+    )
     assert supervised.answer == answer
     assert supervised.reasoning == trace and count == len(trace.encode())
     assert supervised.sampled_ids == reply(answer, trace)["ids"]
@@ -170,7 +175,7 @@ def test_hidden_value_does_not_enter_the_prompt_and_old_jobs_still_replay():
     [
         "E3 D = 5 nM",
         "E3 D = 5 nM\n" + MARK + "{",
-        "D was 5 mM.\n" + TRACE,
+        TRACE.replace("nM", "mM"),
         TRACE.replace("reading.E3.D", "reading.E3.A"),
         TRACE.replace('"unit":"nM"', '"unit":"mg/kg"'),
     ],

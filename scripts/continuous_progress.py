@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import shutil
 import sqlite3
 import sys
@@ -316,6 +317,47 @@ def _mix_history(state, current):
         return None
 
 
+_STRUCTURED = (
+    ("structured_forecast_examples", "予測", "例"),
+    ("structured_thinking_examples", "うち思考付き", "例"),
+    ("structured_thinking_tokens", "思考（終了記号を除く）", "トークン"),
+    ("structured_partial_examples", "部分教材", "例"),
+)
+_NARRATIVE = (
+    ("narrative_distilled", "適用", "例"),
+    ("narrative_teacher_positions", "KL計算", "位置"),
+    ("narrative_context_fallback", "教師の入力長超過で蒸留を省略", "例"),
+    ("narrative_oom_fallback", "メモリ不足で蒸留を省略", "例"),
+    ("narrative_unmapped", "トークンの対応が不明で回答のみ", "例"),
+    ("narrative_prompt_too_long", "入力長超過で回答のみ", "例"),
+)
+_TRACE_PARTS = (
+    ("prose", "説明文"),
+    ("step", "検証済みの事実"),
+    ("protocol", "書式・終了記号"),
+)
+_TRACE_COUNTS = tuple(k for k, _, _ in _STRUCTURED + _NARRATIVE) + tuple(
+    f"trace_{part}_tokens" for part, _ in _TRACE_PARTS
+)
+_TRACE_CONTRIBUTIONS = tuple(
+    f"trace_{part}_{key}" for part, _ in _TRACE_PARTS for key in ("weight", "loss")
+)
+
+
+def _trace_metrics(metrics):
+    """Use reported increments only. Per-example details repeat these values."""
+    measured = {}
+    for key in _TRACE_COUNTS:
+        value = metrics.get(key)
+        if type(value) is int and value >= 0:
+            measured[key] = value
+    for key in _TRACE_CONTRIBUTIONS:
+        value = metrics.get(key)
+        if type(value) in (int, float) and math.isfinite(value):
+            measured[key] = value
+    return measured
+
+
 def _generation_reasoning(state, current):
     """Sum actual training targets through the last announced checkpoint only."""
     ledger = state / "ledger.db"
@@ -347,6 +389,7 @@ def _generation_reasoning(state, current):
         if not rows or len(rows) != end - start or rows[-1][1] != current["latest"]:
             return None
         totals = Counter()
+        trace_updates = Counter()
         first = None
         for step, key, body in rows:
             record = json.loads(body)
@@ -366,6 +409,9 @@ def _generation_reasoning(state, current):
             first = first or step
             totals["updates"] += 1
             totals.update({k: metrics[k] for k in fields})
+            measured = _trace_metrics(metrics)
+            totals.update(measured)
+            trace_updates.update(measured.keys())
             if metrics.get("mix"):
                 _add_mix(totals, step, metrics)
         if first is None:
@@ -376,6 +422,7 @@ def _generation_reasoning(state, current):
             "last_step": end,
             "other_thinking_examples": totals["thinking_examples"]
             - totals["base_thinking_examples"],
+            **({"trace_metric_updates": dict(trace_updates)} if trace_updates else {}),
             **totals,
         }
     except (
@@ -923,6 +970,51 @@ def _forecast_lines(forecast, brief):
     return lines
 
 
+def _trace_lines(metrics, label):
+    """Component positions include end_message. KL covers a subset of prose."""
+    measured = _trace_metrics(metrics)
+    updates = metrics.get("trace_metric_updates", {})
+    if updates:
+        label += "（記録分）"
+    lines = []
+
+    def counts(title, fields):
+        items = [
+            f"{name} {measured[key]:,} {unit}"
+            for key, name, unit in fields
+            if key in measured
+        ]
+        if items:
+            lines.append(f"  {label} {title}  " + "  ".join(items))
+
+    counts("構造化した推論の教材", _STRUCTURED)
+    parts = []
+    for part, name in _TRACE_PARTS:
+        prefix = f"trace_{part}_"
+        terms = []
+        if prefix + "tokens" in measured:
+            terms.append(f"{measured[prefix + 'tokens']:,} トークン")
+        for field, title, fmt in (
+            ("weight", "損失配分", ".2%"),
+            ("loss", "損失寄与", ".5g"),
+        ):
+            key = prefix + field
+            if key in measured:
+                # These are contributions to a batch objective. Never present
+                # a sum of percentages as one update's loss allocation.
+                value = measured[key] / updates.get(key, 1)
+                terms.append(f"{title} {value:{fmt}}")
+        if terms:
+            parts.append(name + " " + "・".join(terms))
+    if parts:
+        note = "終了記号を含む"
+        if updates and any(key in measured for key in _TRACE_CONTRIBUTIONS):
+            note += "。損失配分と寄与は各指標を記録した更新の平均"
+        lines.append(f"  {label} 構造化した思考の内訳（{note}）  " + "  ".join(parts))
+    counts("説明文の自己蒸留", _NARRATIVE)
+    return lines
+
+
 def _latest_update(metrics):
     parts = []
     if metrics.get("loss_profile") is not None:
@@ -940,10 +1032,11 @@ def _latest_update(metrics):
             parts.append(f"{name} {metrics[key]:,} トークン")
     if metrics.get("lr") is not None:
         parts.append(f"学習率 {metrics['lr']:g}")
-    if "trace_weight" in metrics:
-        parts.append(
-            f"思考への損失配分 {metrics['trace_weight']:.2%}  目的関数 {metrics['objective']}  LoRA {metrics['targets']}"
-        )
+    if metrics.get("trace_weight") is not None:
+        parts.append(f"思考への損失配分 {metrics['trace_weight']:.2%}")
+        for key, name in (("objective", "目的関数"), ("targets", "LoRA")):
+            if metrics.get(key) is not None:
+                parts.append(f"{name} {metrics[key]}")
     return "  ".join(parts)
 
 
@@ -1403,6 +1496,7 @@ def render(s, brief=False):
         update = _latest_update(s["metrics"])
         if update:
             lines.append(f"直近の確定更新  {update}")
+        lines.extend(_trace_lines(s["metrics"], "直近の確定更新"))
         if totals:
             lines.append(
                 f"G{totals['generation']} の推論学習累計  世代内の適用開始は通算 {totals['first_step']} 更新目  "
@@ -1413,6 +1507,7 @@ def render(s, brief=False):
                 f"他の自己解答 {totals['other_thinking_examples']:,} 例）  思考部分の除外 {totals['discarded_turns']:,} 例  "
                 f"思考 {totals['thinking_tokens']:,} トークン  回答 {totals['answer_tokens']:,} トークン"
             )
+            lines.extend(_trace_lines(totals, f"G{totals['generation']} 累計"))
             if totals.get("mix_updates"):
                 lines.append(_mix_line("新方式の実投入", totals))
         if history:

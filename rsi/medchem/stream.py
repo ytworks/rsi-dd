@@ -496,14 +496,23 @@ def _category(row):
     return "self"
 
 
-def _prioritize(candidates, adaptive, admitted, topics, ledger=None, targets=None):
+def _prioritize(
+    candidates, live_mix, admitted, topics, ledger, targets, skills, estimates
+):
     """Re-rank after each admission, never after a failed validation."""
-    if not adaptive:
+    if not live_mix and not skills:
         yield from sorted(candidates, key=lambda pair: pair[0], reverse=True)
         return
 
+    covered = set()
+
     def priority(pair):
         (turn, value, generation, cost), row = pair
+        reasoning = practice.reasoning_priority(
+            skills.get(row["id"], ()), covered, estimates
+        )
+        if not live_mix:
+            return turn, reasoning, value, generation, cost
         kind = _category(row)
         need = ()
         if targets is not None:
@@ -522,6 +531,7 @@ def _prioritize(candidates, adaptive, admitted, topics, ledger=None, targets=Non
             turn,
             -families[row["family"]],
             -topics[row["topic"]],
+            reasoning,
             value,
             generation,
             cost,
@@ -538,6 +548,7 @@ def _prioritize(candidates, adaptive, admitted, topics, ledger=None, targets=Non
         for i, item in enumerate(pending, 1):
             yield item
             if sum(admitted.values()) != before:
+                covered.update(skills.get(item[1]["id"], ()))
                 pending = pending[i:]
                 break
         else:
@@ -629,6 +640,7 @@ class TrainStream:
         sources, origins = set(), Counter()
         turns = 0
         admissions, queue_events = {}, []
+        prepared, skills = {}, {}
 
         def event(row, reason):
             if isinstance(row, dict):
@@ -660,6 +672,9 @@ class TrainStream:
                 category,
                 ex.task.kind == "medchem" and _hidden(ex.task),
                 forecast=forecast,
+                reasoning_skills=skills.get(row["id"], ())
+                if row and not getattr(strategy, "direct_only", False)
+                else (),
             )
             if diversity:
                 drawing = admissions[ex.task.group_id]["drawing_id"]
@@ -708,6 +723,15 @@ class TrainStream:
             event(row, "duplicate" if duplicate else "reverification_failed")
             rejected.append(row["id"])
 
+        def restore_candidate(row):
+            return _restore(
+                self.by_id[row["source_id"]],
+                row,
+                effort=self.cfg.get("effort"),
+                strategy=strategy,
+                consumed=consumed,
+            )
+
         def rank(row):
             topic = row["topic"]
             p = row["first_credit"]
@@ -720,6 +744,10 @@ class TrainStream:
                 and row["effort"] == self.cfg.get("effort") == "low"
                 and "turn" in row["recipe"]
                 and _keep_context(strategy, row["recipe"])
+                and (
+                    row["id"] not in prepared
+                    or prepared[row["id"]].reasoning is not None
+                )
             )
             # A teacher can prefer supported explanations but has no authority
             # to mark an incorrect answer correct or veto a student discovery.
@@ -733,7 +761,7 @@ class TrainStream:
             ):
                 value += 0.5
             cost = 0
-            if has_turn and getattr(strategy, "prefer_short", False):
+            if not v3 and has_turn and getattr(strategy, "prefer_short", False):
                 turn = row["recipe"]["turn"]
                 if (
                     not isinstance(turn, dict)
@@ -803,6 +831,30 @@ class TrainStream:
                         raise ValueError("unverified queued reference")
                     measured.append(row)
                 else:
+                    # Reconstruct each structured turn once for this reservation.
+                    # Queue fields, including the saved tally, cannot grant skill
+                    # credit. Never share restored examples between trial arms.
+                    if (
+                        v3
+                        and "evidence_format" in row["recipe"]
+                        and "turn" in row["recipe"]
+                        and row["id"] not in prepared
+                    ):
+                        try:
+                            ex = restore_candidate(row)
+                            if (
+                                ex.reasoning
+                                and "evidence_format" in ex.task.verifier_spec
+                            ):
+                                skills[row["id"]] = (
+                                    structured_evidence.learning_signals(
+                                        ex.task, ex.reasoning
+                                    )
+                                )
+                            prepared[row["id"]] = ex
+                        except _INVALID as exc:
+                            reject(row, exc)
+                            continue
                     candidates.append((rank(row), row))
             except _INVALID:
                 event(row, "invalid")
@@ -873,7 +925,14 @@ class TrainStream:
         admitted, trained = Counter(), Counter()
         historical_blind = 0
         for priority, row in _prioritize(
-            candidates, live_mix, admitted, trained, ledger, targets
+            candidates,
+            live_mix,
+            admitted,
+            trained,
+            ledger,
+            targets,
+            skills,
+            estimates if adaptive else None,
         ):
             group, origin = row["source_id"], row["origin"]
             kind = _category(row)
@@ -922,13 +981,9 @@ class TrainStream:
                     event(row, "review_quota")
                     continue
             try:
-                ex = _restore(
-                    self.by_id[group],
-                    row,
-                    effort=self.cfg.get("effort"),
-                    strategy=strategy,
-                    consumed=consumed,
-                )
+                # V3 has one canonical semantic ID. The live source/consumed
+                # checks above still apply after every earlier admission.
+                ex = prepared.get(row["id"]) or restore_candidate(row)
                 # A planner's input topic can differ from its proposed variant.
                 if origin == "proposal" and not room(
                     ex.task.verifier_spec["topic"], generated=True

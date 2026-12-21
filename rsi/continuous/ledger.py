@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .controller import end_generation
 from .experiments import (
+    DEFAULT_PROSE_SHARE,
     TRAINING_FIELDS,
     fingerprint,
     has_strategy_evidence,
@@ -145,6 +146,10 @@ class Ledger:
             g = b["generation"]
             ended = s["within"] + 1 == limit
             old_recipe = s["recipe"]
+            # Compare a pre-distillation recipe to its migrated view without
+            # rewriting any old pending request, receipt or checkpoint hash.
+            if "prose_share" in b["recipe"] and "prose_share" not in old_recipe:
+                old_recipe = dict(old_recipe, prose_share=DEFAULT_PROSE_SHARE)
             adaptive = s.get("adaptive_strategy") and old_recipe.get("learning_v3")
             if adaptive and old_recipe != b["recipe"]:
                 # Every new decision starts a separate evidence window. The

@@ -18,13 +18,14 @@ from rsi.continuous.experiments import (
     CONDITIONAL_FIELDS,
     FULL_LEARNING,
     TRAINING_FIELDS,
+    recipe_fingerprints,
 )
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.ledger import Ledger
 from rsi.continuous.serving import export_job
 from rsi.store.schemas import Task
 
-from . import field_loss, reasoning
+from . import field_loss, reasoning, trace_objective
 from .common import (
     MODEL_REV,
     ROOT,
@@ -100,6 +101,7 @@ class Recipe(Strategy):
     repair_slots: int = 2
     thought_slots: int = 4
     trace_mass: float = reasoning.TRACE
+    prose_share: float = trace_objective.PROSE_SHARE
     objective: str = "example"
     targets: str = "all"
     enhanced: bool = False
@@ -208,6 +210,7 @@ class Recipe(Strategy):
             "repair_slots": [0, 1, 2, 3],
             "thought_slots": [2, 4, 6, 8],
             "trace_mass": [0.25, 0.40, 0.60],
+            "prose_share": [0.25, 0.50, 0.75],
             "objective": ["example", "skill", "family"],
             "targets": ["all", "attention", "qv"],
         }
@@ -219,7 +222,7 @@ class Recipe(Strategy):
         # cannot silently acquire defaults for omitted fields.
         base = set(Strategy.choices()) | {"self_slots", "repair_slots"}
         loss = {"trace_mass", "thought_slots", "objective", "targets"}
-        if isinstance(raw, dict) and set(raw) in (
+        historical = (
             base,
             base | loss,
             set(cls.choices()) - V3_FIELDS,
@@ -229,6 +232,10 @@ class Recipe(Strategy):
             set(cls.choices()) - loss,
             set(cls.choices()) - V2_FIELDS,
             set(cls.choices()) - V2_FIELDS - loss,
+        )
+        if isinstance(raw, dict) and (
+            set(raw) in historical
+            or (set(raw) | {"prose_share"}) in (*historical, set(cls.choices()))
         ):
             text = dumps({**asdict(cls()), **raw})
         return super().parse(text)
@@ -279,7 +286,7 @@ def recipe_for(state, *, evidence=None):
                 seen = decision["generation"]
                 if (
                     decision["parent_recipe"]
-                    in {digest(state["recipe"]), digest(asdict(current))}
+                    in recipe_fingerprints(asdict(current)) | {digest(state["recipe"])}
                     and decision["status"] == "adopted"
                 ):
                     candidate = Recipe.parse(dumps(decision["winner"]))
@@ -313,6 +320,7 @@ def branch_strategy(state, current):
         return current, None
     try:
         decision = optional(META / "decision.json", {})
+        parents = recipe_fingerprints(asdict(current))
         if (
             decision.get("status") != "adopted"
             or decision.get("role") != "strategy"
@@ -320,7 +328,7 @@ def branch_strategy(state, current):
             or decision.get("parent") != origin["key"]
             or decision.get("generation") != origin["generation"]
             or decision.get("steps") != 128
-            or decision.get("parent_recipe") != digest(asdict(current))
+            or decision.get("parent_recipe") not in parents
             or not decision.get("trial_id")
         ):
             return current, None
@@ -344,7 +352,7 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
         field = change["field"]
         configured = batch["strategy_configured"] = {
             **change,
-            "previous": state["recipe"][field],
+            "previous": getattr(Recipe.parse(dumps(state["recipe"])), field),
             "limit": getattr(recipe, field),
             "configured_step": batch["step"],
         }
@@ -437,6 +445,7 @@ ONLINE_FIELDS = (
     "select",
     "thought_slots",
     "trace_mass",
+    "prose_share",
     "objective",
     "targets",
     "field_loss",

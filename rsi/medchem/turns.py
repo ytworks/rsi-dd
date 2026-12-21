@@ -927,18 +927,31 @@ _EARLY_V4_BOX = re.compile(
     r"|math(?:bf|rm|it|sf|tt|normal|cal|bb))\s*\{"
     rf"|\{{\s*{_STYLE}\s*|{_STYLE}\s*\{{)([^{{}}]{{1,256}})\}}"
 )
+_V4_FRAGMENT = r"(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)"
+_V4_POWER_AFTER = re.compile(r"\s*(?:\^|\*\*|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])")
 
 
-def _early_v4_text(text):
-    """Render labels as e760a6f did, before the v4 color and fragment changes."""
+def _older_v4_text(text, revision):
+    """Render one complete v4 dialect before 085aa9b changed command boundaries."""
+    early = revision == "e760a6f"
+    box = _EARLY_V4_BOX if early else _BOX
+    # 8ba59ee joined signed fragments. 33ca259 grouped signs as arithmetic,
+    # then 84ff90f grouped only the base of an immediately following power.
+    fragment = _V4_FRAGMENT if revision == "33ca259" else r"[+−-]?" + _V4_FRAGMENT
 
     def unbox(match):
         body = re.sub(_STYLE, " ", match[1]).strip()
-        if (
-            re.fullmatch(_MATH, body)
-            and re.search(r"\d", body)
-            and not re.fullmatch(_NUMBER, body)
-        ):
+        if early and re.fullmatch(_NUMBER, body):
+            return f" {body} "
+        if not early and re.fullmatch(fragment, body):
+            if (
+                revision == "84ff90f"
+                and body[0] in "+−-"
+                and _V4_POWER_AFTER.match(match.string, match.end())
+            ):
+                return f"({body})"
+            return body
+        if re.fullmatch(_MATH, body) and re.search(r"\d", body):
             return f"({body})"
         return f" {body} "
 
@@ -952,7 +965,7 @@ def _early_v4_text(text):
         previous = text
         text = _EMPHASIS.sub(r"\2", text)
         text = _FRACTION.sub(r"((\1)/(\2))", text)
-        text = _EARLY_V4_BOX.sub(unbox, text)
+        text = box.sub(unbox, text)
         if text == previous:
             break
     return re.sub(_STYLE, " ", text)
@@ -972,8 +985,9 @@ def _historical_views(version, text):
     plain = _claim_text(text)
     yield plain, plain
     if version == 4 and "\\" in text:
-        early = _early_v4_text(text)
-        yield early, early
+        for revision in ("e760a6f", "8ba59ee", "33ca259", "84ff90f"):
+            historical = _older_v4_text(text, revision)
+            yield historical, historical
 
 
 def _historical_count(text, visible, readings, order):
@@ -1001,13 +1015,13 @@ def evidence_matches(task, turn, count):
         if count is None:
             # A regraded narrative can now be rejected. Authenticate the
             # original fact tally separately before retaining just the final.
-            from .structured_evidence import split_turn
+            from .structured_evidence import verified_facts
 
             try:
-                _, proof = split_turn(task, turn["reasoning"])
+                proof = verified_facts(task, turn["reasoning"])
             except (ArithmeticError, KeyError, TypeError, ValueError, RecursionError):
                 return False
-            return proof is not None and proof.support == saved
+            return proof.support == saved
         return saved == count
     if "evidence_version" in turn:
         if type(version) is not int or version not in (3, 4, 5, 6, EVIDENCE_VERSION):

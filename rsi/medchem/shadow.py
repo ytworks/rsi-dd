@@ -183,11 +183,16 @@ def split_dev(records, seed):
 def alternatives(recipe, ready):
     available = {row.get("origin") for row in ready}
     has_turn = any("turn" in row.get("recipe", {}) for row in ready)
+    structured = recipe.learning_v3 and any(
+        row.get("recipe", {}).get("evidence_format") and "turn" in row["recipe"]
+        for row in ready
+    )
     options = {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
         for k in (*live.ONLINE_FIELDS, "long_window", "direct_only")
         if not (
-            (k in live.V2_FIELDS and not recipe.learning_v2)
+            (k == "prose_share" and not structured)
+            or (k in live.V2_FIELDS and not recipe.learning_v2)
             or (k in live.V3_FIELDS and not recipe.learning_v3)
             or (
                 recipe.learning_v3
@@ -282,6 +287,7 @@ def experiment_options(recipe, ready, previous):
             *live.V3_SWITCHES,
             "effective_lr",
             "trace_mass",
+            "prose_share",
             "objective",
             "targets",
             "teacher",
@@ -342,6 +348,7 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
         "one of that key's listed values. No other keys. Current recipe: "
         + dumps(asdict(incumbent))
         + ". trace_mass controls verified reasoning loss per native turn. "
+        "prose_share divides that loss between self-distillation of the explanation and learning verified facts. "
         "thought_slots bounds such turns per 16 sources. objective mixes uniform "
         "example and group weighting. targets selects LoRA projections to update."
         + ". Skill scores: "
@@ -506,6 +513,13 @@ def trial_fingerprint(steps, recipe):
                     [x.key() for x in batch],
                     live.reasoning.example_masses(batch, recipe.objective),
                     recipe.trace_mass if any(x.sampled_ids for x in batch) else None,
+                    recipe.prose_share
+                    if recipe.learning_v3
+                    and any(
+                        x.sampled_ids and x.task.verifier_spec.get("evidence_format")
+                        for x in batch
+                    )
+                    else None,
                 ]
                 for batch in steps
             ],
@@ -848,6 +862,7 @@ def _run(request, cfg, opts, budget, folder, result):
                         "windowed_examples",
                         "field_loss_examples",
                         "numeric_distance_examples",
+                        "narrative_teacher_positions",
                         "primary_first_examples",
                         "long_window_examples",
                         "long_window_fallback",
@@ -891,6 +906,18 @@ def _run(request, cfg, opts, budget, folder, result):
         for seed in seeds
     ):
         result.update(status="unchanged", reason="numeric_objective_unobserved")
+        return
+    if (
+        incumbent.learning_v3
+        and not control
+        and len({r.prose_share for r in arms.values()}) > 1
+        and any(
+            not result["observed"][f"{name}/{seed}"]["narrative_teacher_positions"]
+            for name in arms
+            for seed in seeds
+        )
+    ):
+        result.update(status="unchanged", reason="prose_objective_unobserved")
         return
     ranking = {}
     for name in arms:

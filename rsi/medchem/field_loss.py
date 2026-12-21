@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
 from dataclasses import replace
 
 # A fixed treatment for the loss experiment, not a fitted optimum.
 SYNTAX_SHARE = 0.20
-_WS = re.compile(r"\s*")
 _FIELD = {
     "record": "record",
     "smiles": "structure",
@@ -24,20 +22,26 @@ _FIELD = {
 
 def _members(text):
     """Offsets into an already verified object, preserving nested values and escapes."""
+
+    def skip(i):
+        while i < len(text) and text[i] in " \t\n\r":
+            i += 1
+        return i
+
     decode = json.JSONDecoder().raw_decode
-    pos = _WS.match(text).end()
+    pos = skip(0)
     if text[pos] != "{":
         raise ValueError("object required")
     while True:
-        key_start = _WS.match(text, pos + 1).end()
+        key_start = skip(pos + 1)
         key, stop = decode(text, key_start)
-        colon = _WS.match(text, stop).end()
+        colon = skip(stop)
         if text[colon] != ":":
             raise ValueError("expected field delimiter")
-        start = _WS.match(text, colon + 1).end()
+        start = skip(colon + 1)
         _, end = decode(text, start)
         yield key, key_start, start, end
-        pos = _WS.match(text, end).end()
+        pos = skip(end)
         if text[pos] == "}":
             return
         if text[pos] != ",":

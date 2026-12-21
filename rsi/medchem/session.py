@@ -19,7 +19,7 @@ from pathlib import Path
 
 from rsi.train import _runtime as rt
 
-from . import field_loss, numeric_loss, reasoning, train
+from . import field_loss, numeric_loss, reasoning, trace_objective, train
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
 from .gradient_audit import GradientAudit, format_key
 from .gradient_probe import GradientProbe
@@ -30,9 +30,10 @@ from .tasks import MedChemScorer, unique
 class InvalidExample(ValueError):
     """Zero-based index of a rejected example. No update was committed."""
 
-    def __init__(self, index, reason, *, numeric_aux=False):
+    def __init__(self, index, reason, *, numeric_aux=False, prose_aux=False):
         self.index = index
         self.numeric_aux = numeric_aux
+        self.prose_aux = prose_aux
         super().__init__(f"example {index}: {reason}")
 
 
@@ -315,6 +316,7 @@ class TrainerSession(train.Trainer):
         strategy_probe=None,
         gradient_audit=None,
         numeric_fallback=frozenset(),
+        prose_fallback=frozenset(),
     ):
         import torch
 
@@ -339,7 +341,8 @@ class TrainerSession(train.Trainer):
             else None
         )
         for i, raw in enumerate(examples):
-            numeric_aux = False
+            numeric_aux = prose_aux = False
+            trace = trace_status = None
             try:
                 ex = _target(raw, keep_turn=bool(profile))
                 if profile:
@@ -351,12 +354,37 @@ class TrainerSession(train.Trainer):
                     ):
                         ex = field_loss.primary_first(ex)
                     ex, thinking = reasoning.target(self.proc, ex)
-                a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
+                if profile and thinking and "evidence_format" in ex.task.verifier_spec:
+                    try:
+                        trace = trace_objective.layout(self.proc, ex, thinking)
+                    except (IndexError, ValueError, TypeError, NotImplementedError):
+                        # An unmappable prefix is never a hard supervision target.
+                        ex, thinking = reasoning.final_only(ex), 0
+                        trace_status = "unmapped"
+                try:
+                    a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
+                except train.TooLong:
+                    if not trace:
+                        raise
+                    ex, thinking = reasoning.final_only(ex), 0
+                    trace, trace_status = None, "prompt_too_long"
+                    a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
                 b = (
                     train.encode(self.proc, ex, self.cfg, True, allow_windows=True)
                     if mode != "sft"
                     else None
                 )
+                if trace:
+                    if i in prose_fallback:
+                        trace_status = "oom_fallback"
+                    else:
+                        prose_aux = True
+                        try:
+                            b = trace.teacher(self.proc, ex, self.cfg)
+                            trace_status = "distilled"
+                        except train.TooLong:
+                            trace_status = "context_fallback"
+                        prose_aux = False
                 limit = self.cfg["max_seq_len"]
                 if extended:
                     # Both arms use the same prompt eligibility. Only the
@@ -379,6 +407,7 @@ class TrainerSession(train.Trainer):
                     legacy = reasoning.partition(n, thinking, trace_mass)
                     tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
                     weights = _target_weights(recipe, ex, legacy, tags)
+                    field_active = weights is not legacy
                     numeric = None
                     numeric_status = None
                     spec = ex.task.verifier_spec
@@ -429,6 +458,22 @@ class TrainerSession(train.Trainer):
                         stats["strategy_weight_changes"] += int(
                             not torch.equal(weights, prior_weights)
                         )
+                    if trace:
+                        # Field weighting and ordinal loss operate on the answer.
+                        # Keep all of that mass unchanged. Never fall back to
+                        # cloning an unverified prefix when the teacher is absent.
+                        share = (
+                            recipe.get("prose_share", trace_objective.PROSE_SHARE)
+                            if b is not None
+                            else 0.0
+                        )
+                        weights = trace.distribute(weights, share)
+                        if (strategy_probe or {}).get("field") == "prose_share":
+                            stats["strategy_weight_changes"] += int(
+                                b is not None and share != strategy_probe["previous"]
+                            )
+                    if trace_status:
+                        stats["narrative_" + trace_status] += 1
                     pieces = []
                     max_omitted = 0
                     max_window = 0
@@ -461,8 +506,28 @@ class TrainerSession(train.Trainer):
                         if omitted and split_at is None:
                             split_at = seen
                         max_omitted = max(max_omitted, omitted)
+                        prose_aux = trace is not None and teacher is not None
+                        distillation = {}
+                        if prose_aux:
+                            distillation = {
+                                "teacher": teacher,
+                                "prose": trace.span,
+                                "top_k": self.cfg["top_k"],
+                            }
+                            first, last = trace.span
+                            stats["narrative_teacher_positions"] += max(
+                                0,
+                                min(last, seen + len(student["labels"]))
+                                - max(first, seen),
+                            )
                         value, tokens = reasoning.window_loss(
-                            self.model, student, weights, prior, seen, pieces=pieces
+                            self.model,
+                            student,
+                            weights,
+                            prior,
+                            seen,
+                            pieces=pieces,
+                            **distillation,
                         )
                         scaled = (
                             value / len(examples)
@@ -477,6 +542,7 @@ class TrainerSession(train.Trainer):
                     if not torch.isfinite(scaled):
                         raise FloatingPointError("non-finite training loss")
                     scaled.backward()
+                    prose_aux = False
                     mean_loss += scaled.detach().item()
                     seen += tokens
                     del value, scaled
@@ -537,7 +603,7 @@ class TrainerSession(train.Trainer):
                         "max_window_tokens": max_window,
                         "max_omitted_history": max_omitted,
                         "primary_first": raw.answer != ex.answer,
-                        "field_loss": weights is not legacy,
+                        "field_loss": field_active,
                         "field_fallback": "unmapped" in tags,
                         "loss": sum(x["loss"] for x in fields.values()),
                         "fields": fields,
@@ -546,6 +612,16 @@ class TrainerSession(train.Trainer):
                         detail["evidence_format"] = raw.task.verifier_spec[
                             "evidence_format"
                         ]
+                    if trace_status:
+                        detail["narrative_status"] = trace_status
+                    if trace:
+                        # A disjoint breakdown within fields.thinking, not
+                        # additional training tokens or a second loss.
+                        parts = trace.summary(coeffs, values, masses[i])
+                        detail["reasoning_components"] = parts
+                        for component, metrics in parts.items():
+                            for key, number in metrics.items():
+                                stats[f"trace_{component}_{key}"] += number
                     if numeric_status:
                         detail["numeric_distance"] = numeric_status
                     if split_at is not None:
@@ -560,7 +636,10 @@ class TrainerSession(train.Trainer):
                 count += n
             except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
                 raise InvalidExample(
-                    i, str(exc) or type(exc).__name__, numeric_aux=numeric_aux
+                    i,
+                    str(exc) or type(exc).__name__,
+                    numeric_aux=numeric_aux,
+                    prose_aux=prose_aux,
                 ) from exc
         audit = {
             "per_example": details,
@@ -660,6 +739,7 @@ class TrainerSession(train.Trainer):
             extended = requested and self.long_window_enabled
             shrink = None
             numeric_fallback = set()
+            prose_fallback = set()
             while True:
                 gradient_audit = (
                     GradientAudit(self.params, recipe.get("targets", "all"))
@@ -679,6 +759,7 @@ class TrainerSession(train.Trainer):
                         strategy_probe=metadata.get("strategy_probe"),
                         gradient_audit=gradient_audit,
                         numeric_fallback=numeric_fallback,
+                        prose_fallback=prose_fallback,
                     )
                     break
                 except InvalidExample as exc:
@@ -689,6 +770,10 @@ class TrainerSession(train.Trainer):
                         # The ordinal input is independent of the answer window.
                         # Bound retries to one fallback per affected example.
                         numeric_fallback.add(retry)
+                    elif exc.prose_aux and retry not in prose_fallback:
+                        # Retry the whole update with zero prefix CE and
+                        # supervision of verified steps and the final answer.
+                        prose_fallback.add(retry)
                     elif shrink is not None:
                         raise
                     elif extended:

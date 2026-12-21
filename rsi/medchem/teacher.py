@@ -126,7 +126,7 @@ def assignments(records, cfg, state, strategy, weak, block):
             }[mode]
         yield {
             **(
-                {"evidence_format": structured_evidence.FORMAT}
+                {"evidence_format": structured_evidence.CURRENT}
                 if v3
                 and slot.family in {"ranking", "prediction"}
                 and (
