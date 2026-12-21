@@ -572,3 +572,81 @@ def test_e8_teacher_requires_verified_material_in_committed_batch(
     if exposed:
         assert exposure["first_step"] == 2
         assert current["strategy_applied"]["row_ids"] == [row["id"]]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_unbounded_main_resumes_legacy_tip_with_full_learning(run, pending):
+    """A migrated main never imports a development cursor or requires its scores."""
+    from rsi.continuous.experiments import spec
+
+    ctrl = run.connect(real_size=True)
+    parent = digest("production-254")
+    write(live.CKPT / parent / "snapshot.json", {"metrics": {"step": 254}})
+    s = ctrl.ledger.state()
+    base = live.Recipe(enhanced=True, **dict.fromkeys(live.AUDIT_SWITCHES, True))
+    old = {k: v for k, v in asdict(base).items() if k not in live.V2_FIELDS}
+    s.update(latest=parent, step=254, completed=5, within=6, recipe=old)
+    with ctrl.ledger.db:
+        ctrl.ledger._set(s)
+    if pending:
+        reservation = ctrl.provider.reserve(s, set())
+        ctrl.ledger.reserve(reservation)
+    ctrl.ledger.db.close()
+
+    ctrl = run.connect(epoch="restart", resume=True, real_size=True)
+    ctrl.provider.enhanced = True
+    live.initialize_policy(ctrl.ledger, ctrl.ledger.state(), None)
+    if pending:
+        assert ctrl.ledger.pending() == reservation
+        assert ctrl.tick(active)["key"] == reservation["key"]
+    else:
+        assert ctrl.ledger.state()["latest"] == parent
+    updated = ctrl.tick(active)
+    expected = live.branch_recipe(base, spec("E10", 254, parent, 16, 417))
+    assert updated["recipe"] == asdict(expected)
+    assert expected.self_slots == expected.thought_slots == 8
+    assert expected.numeric_weighting == "value"
+    assert all(updated["recipe"][flag] for flag in live.LEARNING_SWITCHES)
+    assert updated["step"] == 255 + int(pending) and updated["generation"] == 6
+    assert "experiment" not in updated and ctrl.ledger.state()["target"] is None
+    # A later validated strategy must survive the next host restart.
+    later = ctrl.ledger.state()
+    later["recipe"].update(self_slots=6, numeric_weighting="auxiliary")
+    live.initialize_policy(ctrl.ledger, later, None)
+    assert ctrl.ledger.state()["recipe"]["self_slots"] == 6
+    assert ctrl.ledger.state()["recipe"]["numeric_weighting"] == "auxiliary"
+
+
+def test_short_full_policy_check_stops_after_two_updates_without_restarting_main(
+    run, monkeypatch
+):
+    from rsi.continuous.experiments import spec
+    from rsi.medchem import prepare
+
+    parent = digest("isolated-254")
+    write(live.CKPT / parent / "snapshot.json", {"metrics": {"step": 254}})
+    ctrl = run.connect(real_size=True)
+    state = ctrl.ledger.state()
+    state.update(latest=parent, step=254, within=6, completed=5)
+    with ctrl.ledger.db:
+        ctrl.ledger._set(state)
+    ctrl.ledger.db.close()
+    (live.STATE / "run.db").rename(live.STATE / "ledger.db")
+    write(live.STATE / "published.json", {"key": parent, "step": 254})
+    monkeypatch.setattr(prepare, "stage_cache", lambda *args: None)
+    monkeypatch.setattr(live, "TrainerSession", lambda *args: run.trainer)
+    monkeypatch.setattr(live, "load", lambda *args: run.sources)
+    with pytest.raises(ValueError):
+        spec("E0", 254, parent, 2, 417)
+    write(live.STATE / "branch.json", spec("E10", 254, parent, 2, 417))
+    for epoch in ("check", "resume"):
+        write(
+            live.STATE / "command.json",
+            {"epoch": epoch, "count": None, "resume": epoch == "resume"},
+        )
+        live.mainline()
+        s = read(live.STATE / "current.json")
+        assert s["step"] == 256 and len(run.trainer.updates) == 2
+        assert s["recipe"] == asdict(live.Recipe().main_policy())
+        assert read(live.STATE / "status.json")["stage"] == "stopped"
+        assert not list(live.REQUESTS.glob("*.json"))

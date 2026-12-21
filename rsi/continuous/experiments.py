@@ -9,6 +9,9 @@ SEEDS = (417, 733)
 EVAL_SEEDS = (53, 97)
 STEPS = (16, 32, 128)
 BASE_STEPS = (8, 24, 56, 120, 248)
+# The main learner and its full development arm start from the same policy.
+# This is an initial choice only, not a constraint on later meta-trials.
+FULL_LEARNING = {"numeric_weighting": "value", "self_slots": 8, "thought_slots": 8}
 # E9 has different weights and runtime. It only exists in vision_trial.
 ARMS = {
     "E0": {},
@@ -20,7 +23,7 @@ ARMS = {
     "E6": {"freshness_weighting": True},
     "E7": {},
     "E8": {},
-    "E10": {"numeric_weighting": "value", "self_slots": 8, "thought_slots": 8},
+    "E10": FULL_LEARNING.copy(),
 }
 
 
@@ -37,6 +40,9 @@ def spec(arm, start_step, parent, updates, seed, *, state_digest=None):
         or start_step < 0
     ):
         raise ValueError("unsupported development arm or seed")
+    # Two updates exercise restoring the parent and then the first new LoRA.
+    # This isolated smoke run is not a score comparison or a generation cap.
+    smoke = arm == "E10" and start_step > 0 and updates == 2
     # A strategy can take several asynchronous slices to qualify. Allow a
     # longer, predeclared observation window with exactly the same E0 horizon.
     if (
@@ -44,6 +50,7 @@ def spec(arm, start_step, parent, updates, seed, *, state_digest=None):
         or type(updates) is not int
         or (
             updates not in (STEPS if start_step else BASE_STEPS)
+            and not smoke
             and not (arm in {"E0", "E8"} and updates >= 128)
         )
     ):

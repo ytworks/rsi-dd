@@ -55,6 +55,30 @@ _WORDS = re.compile(
     re.IGNORECASE,
 )
 _SUPER = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
+_EMPHASIS = re.compile(r"(?<![\w)*])(\*\*|__|`)(?=\S)([^\n]{1,256}?)(?<!\s)\1(?!\w)")
+_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256})\}")
+_FRACTION = re.compile(
+    r"\\+(?:[dt]?frac)\s*\{([^{}\n]{1,128})\}\s*\{([^{}\n]{1,128})\}"
+)
+
+
+def _claim_text(reasoning):
+    """Normalize common display markup only for checking, never for training."""
+    text = _EMPHASIS.sub(r"\2", reasoning).replace("$", " ")
+    text = re.sub(r"\\+(?:approx\b|simeq\b)", "≈", text)
+    text = re.sub(r"\\+(?:times\b|cdot\b)", "×", text)
+    text = re.sub(r"\\+[\[\]()]", " ", text)
+    text = re.sub(r"\^\{([+−-]?\d{1,3})\}", r"^\1", text)
+    for _ in range(4):
+        # Retain grouping and everything outside a box. In particular,
+        # \boxed{3} × 1000 must not be read as a prediction of three.
+        previous = text
+        text = _EMPHASIS.sub(r"\2", text)
+        text = _FRACTION.sub(r"((\1)/(\2))", text)
+        text = _BOX.sub(r"(\1)", text)
+        if text == previous:
+            break
+    return text
 
 
 def _decimal(literal):
@@ -183,7 +207,8 @@ def forecast_evidence(task, reasoning):
         return -1
     # Only visible observations supply evidence. Conclusions about hidden
     # targets must agree with the verified final answer, but earn no credit.
-    if not _consistent_conclusions(spec, reasoning):
+    plain = _claim_text(reasoning)
+    if not _consistent_conclusions(spec, plain):
         return -1
     final = spec["expected"]
     ranks = {
@@ -198,7 +223,7 @@ def forecast_evidence(task, reasoning):
     numeric = re.sub(
         r"(?<=[\d)])([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
         lambda m: "^" + m[1].translate(_SUPER),
-        reasoning.replace("$", " ").replace(r"\approx", "≈").replace(r"\times", "×"),
+        plain,
     )
     # A parenthesised unit is not implied multiplication. Strip only the
     # exact assay unit and continue parsing any arithmetic that follows.

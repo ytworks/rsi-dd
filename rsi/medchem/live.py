@@ -14,6 +14,7 @@ from threading import Event, Thread
 import yaml
 
 from rsi.continuous.controller import RunController, steps_for
+from rsi.continuous.experiments import FULL_LEARNING
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.ledger import Ledger
 from rsi.store.schemas import Task
@@ -140,6 +141,12 @@ class Recipe(Strategy):
         ):
             raise ValueError("incomplete learning settings")
         return replace(current, learning_v2=True, **features)
+
+    def main_policy(self):
+        """Use the full recipe on first upgrade, preserving later learned choices."""
+        if self.learning_v2:
+            return self
+        return replace(self.upgraded(), **FULL_LEARNING)
 
     @classmethod
     def choices(cls):
@@ -472,7 +479,9 @@ class MedChemProvider:
     def reserve(self, state, excluded):
         recipe, trial = recipe_for(state)
         if self.enhanced and not state.get("fixed"):
-            recipe = recipe.upgraded()
+            recipe = (
+                recipe.upgraded() if state.get("experiment") else recipe.main_policy()
+            )
         recipe, applied = branch_strategy(state, recipe)
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
@@ -739,7 +748,7 @@ def initialize_policy(ledger, state, branch):
         raise ValueError("missing experiment policy")
     elif not state.get("fixed") and not ledger.pending():
         # Make the same policy visible to the first generators and the trainer.
-        state["recipe"] = asdict(Recipe.parse(dumps(state["recipe"])).upgraded())
+        state["recipe"] = asdict(Recipe.parse(dumps(state["recipe"])).main_policy())
     with ledger.db:
         ledger._set(state)
 
