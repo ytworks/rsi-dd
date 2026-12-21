@@ -44,7 +44,7 @@
 |28|shadow と scripts/continuous_telemetry.py で4更新の診断、16→32→128更新の比較|候補と現行は各段階内で同じ親、出典、順、2 seed。形式別退行を集計|
 |29|開発の親からの改善量とGPU時間当たりの改善を記録|既存 scripts/medchem_l2.py の固定分岐と複数世代の比較は別実験|
 |30|scripts/medchem_final_plan.py で未来の確定時点と系統を事前登録|最終確認データを消費する操作は通常起動から分離|
-|31|forecast.py と scripts/continuous_cache.py がG15以降の追加評価未完を追跡|通常評価優先。永久保存LoRAから一時的に1世代を再配置|
+|31|forecast.py と scripts/continuous_cache.py がM0から全世代の追加評価未完を追跡|通常評価128回答ごとに追加32回答。永久保存LoRAから一時的に1世代を再配置|
 |32|scripts/continuous_restore_check.py が保存済み世代と成績履歴を区別|過去の消失モデルの復元はできない|
 |33|最新と直前の完全状態を照合。任意にCPUでAdamWと乱数を検査|永久LoRAは再推論用。同一ディスク損失の対策は別媒体が必要|
 |34|発行・実受付・完了・投入と実際の生徒キーを突合|更新差の中央値と95%点。旧記録や他世代にまたがる欠損を区別|
@@ -55,6 +55,6 @@
 ## 比較と運用
 
 - `contrasts.py` の4群比較は補完×短系列、回答順×項目損失、復習元の対照。前二つの交互作用は同じ出典と評価seedで両方−一方−他方＋対照。復習対照は旧正答を同じ表記まで復元できる訓練例に絞り、M0と同世代末の教師が別の問題を解いた結果も照合する。条件が揃わなければ比較不能として残す。試験用の短い比較だけで本線方針を変更しない。
-- 学習本線の決定と方針比較を独立させる。比較ごとの所要時間は実測更新秒数×群数×2 seed×2 GPUに、余裕と推論・準備時間を加えた見積もり。費用上限10%は維持。比較中断や予算不足で本線は止まらない。
+- 学習本線の決定と方針比較を独立させる。比較ごとの所要時間は実測更新秒数×群数×2 seed×2 GPUに、余裕と推論・準備時間を加えた見積もり。[継続比較の改修](medchem-v2.md)で累積配分を20%に設定し、0.5 GPU時から分割実行する。比較中断や予算不足で本線は止まらない。
 - 実機で `make medchem-progress` を確認する。過去世代は `python3 -m scripts.continuous_audit --root "$MC_ROOT" --generation 17 --json` で集計する。完全状態とG15は `python3 -m scripts.continuous_restore_check --root "$MC_ROOT" --generation 15`。全履歴に実測がある列と導入以後だけの列を区別する。
 - `python -m pytest -q tests/medchem tests/continuous tests/test_continuous*.py` で対象を確認する。処理系試験は `RSI_INKLING_PROCESSOR` をローカルのスナップショットに設定する。汎用側に同名のテストファイルがあるため、別プロセスで実行する。

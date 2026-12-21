@@ -188,9 +188,9 @@ def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet
     directory = paths["reports"] / forecast.SUITE
     main = fleet.root
     with closing(forecast.ForecastAssessment(fleet, config(), **paths)) as service:
-        for g in (0, 14, 15, 16):
+        for g in (0, 1, 2, 3):
             key = digest(g) if g else "M0"
-            root = main / ".forecast-cache" if g == 15 else main
+            root = main / ".forecast-cache" if g == 1 else main
             if g:
                 folder = root / key
                 write(folder / "vllm/adapter_config.json", {})
@@ -214,11 +214,11 @@ def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet
             )
             fleet.root = main
         assert service.poll() and service.poll()
-        assert (directory / "000000015.json").exists()
-        assert not (directory / "000000014.json").exists()
-        assert not (directory / "000000016.json").exists()
+        assert (directory / "000000001.json").exists()
+        assert not (directory / "000000002.json").exists()
+        assert not (directory / "000000003.json").exists()
         assert fleet.root == main
-        assert service.poll() and not service.poll()
-        assert [k for k, _, _ in fleet.calls] == ["M0"] * 4 + [digest(15)] * 4 + [
-            digest(16)
-        ] * 4
+        assert service.poll() and service.poll() and not service.poll()
+        assert [k for k, _, _ in fleet.calls] == ["M0"] * 4 + [
+            digest(g) for g in (1, 2, 3) for _ in range(4)
+        ]

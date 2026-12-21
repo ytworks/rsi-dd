@@ -191,7 +191,8 @@ def required(root, services, shadow):
         needed.append("train")
     if "dispatcher" not in services:
         needed.append("dispatcher")
-    for i in range(7):
+    development = (root / "state/branch.json").is_file()
+    for i in range(5 if development else 7):
         if i == 4 and shadow:
             continue
         name = f"vllm{i}"
@@ -204,7 +205,7 @@ def required(root, services, shadow):
             and f"generate{i}" not in services
         ):
             needed.append(f"generate{i}")
-    if "assessment" not in services:
+    if not development and "assessment" not in services:
         needed.append("assessment")
     if needed:
         print("Starting", needed, flush=True)
@@ -218,15 +219,76 @@ def required(root, services, shadow):
 ROLES = ("teaching", "curriculum", "strategy")
 
 
+def _available_model(root, key):
+    return key == "M0" or (
+        re.fullmatch(r"[0-9a-f]{64}", key)
+        and (root / "ckpt" / key / "binding.json").is_file()
+    )
+
+
+def _next_trial(root, current, cost, done, registry, job):
+    """Try the longest-waiting eligible role. Missing educators never gate strategy."""
+    last = cost.get("by_role", {})
+    educators = read(root / "incoming/champions/educators.json")
+    for role in sorted(ROLES, key=lambda name: last.get(name, 0)):
+        if last.get(role, 0) >= job["generation"]:
+            continue
+        if role == "strategy":
+            # Do not overwrite a promotion before the learner has seen it.
+            if done.get("status") == "adopted" and done["generation"] > current.get(
+                "last_trial", 0
+            ):
+                continue
+        else:
+            if not registry:
+                continue
+            general = registry.get("general", "M0")
+            incumbent = educators.get(
+                role, "M0" if "family_teachers" in registry else general
+            )
+            candidate = job["key"] if incumbent != job["key"] else general
+            if candidate == incumbent or not all(
+                _available_model(root, k) for k in (candidate, incumbent)
+            ):
+                continue
+            job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
+        job.update(trial_id=uuid.uuid4().hex, slice_id=uuid.uuid4().hex)
+        return job
+    return None
+
+
 def trial_request(root):
+    if not read(root / "state/branch.json").get("meta_trials", True):
+        return None
     current = read(root / "state/current.json")
     policy = read(root / "state/policy.json").get("meta")
     if not policy or current.get("fixed") or not current.get("completed"):
         return None
     done = read(root / "meta/decision.json")
     cost = read(root / "meta/cost.json")
+    resumable = policy.get("resumable_trials") and current["recipe"].get("enhanced")
+    spent = cost.get("spent", 0)
+    regular = current["gpu_seconds"] + sum(
+        read(p).get("gpu_seconds", 0)
+        for p in (root / "incoming").glob("*/counter.json")
+    )
+    fraction = policy["fraction"]
+    if not 0 < fraction <= 0.20:
+        raise ValueError("development trials may use at most 20% of total GPU time")
+    budget = regular * fraction / (1 - fraction) - spent
+    if not math.isfinite(budget) or budget < policy["min_gpu_hours"] * 3600:
+        return None
+    if resumable:
+        paused = read(root / "meta/paused.json")
+        if paused:
+            if not all(
+                _available_model(root, paused.get(field, "M0"))
+                for field in ("key", "candidate_key", "incumbent_key")
+            ):
+                raise ValueError("missing paused trial checkpoint")
+            return dict(paused, budget=budget, slice_id=uuid.uuid4().hex)
     last = max(done.get("generation", 0), cost.get("generation", 0))
-    if current["completed"] < last + policy["interval"] and last:
+    if not resumable and last and current["completed"] < last + policy["interval"]:
         return None
     generation = current["completed"]
     parent = read(root / "state/generations" / f"{generation:09}.json")
@@ -235,15 +297,6 @@ def trial_request(root):
         or parent["recipe"] != current["recipe"]
         or not (root / "ckpt" / parent["key"] / "binding.json").is_file()
     ):
-        return None
-    spent = cost.get("spent", 0)
-    regular = current["gpu_seconds"] + sum(
-        read(p).get("gpu_seconds", 0)
-        for p in (root / "incoming").glob("*/counter.json")
-    )
-    fraction = policy["fraction"]
-    budget = regular * fraction / (1 - fraction) - spent
-    if budget < policy["min_gpu_hours"] * 3600:
         return None
     job = {
         "generation": generation,
@@ -254,7 +307,10 @@ def trial_request(root):
     }
     champions = root / "incoming/champions"
     registry = read(champions / "registry.json")
-    if registry:
+    if resumable:
+        if not _next_trial(root, current, cost, done, registry, job):
+            return None
+    elif registry:
         index = (ROLES.index(cost.get("last_role", "strategy")) + 1) % len(ROLES)
         role = ROLES[index]
         if role != "strategy":
@@ -262,12 +318,8 @@ def trial_request(root):
             incumbent = read(champions / "educators.json").get(role, general)
             candidate = parent["key"] if incumbent != parent["key"] else general
             if candidate != incumbent:
-                for key in (incumbent, candidate):
-                    if key != "M0" and (
-                        not re.fullmatch(r"[0-9a-f]{64}", key)
-                        or not (root / "ckpt" / key / "binding.json").is_file()
-                    ):
-                        return None
+                if not all(_available_model(root, k) for k in (incumbent, candidate)):
+                    return None
                 job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
     plan = telemetry.trial_plan(current, done, job.get("role", "strategy"), policy)
     if budget < plan.pop("hours") * 3600:
@@ -288,7 +340,7 @@ def _finish_role(root, job, decision):
     }
     if any(decision.get(k) != v for k, v in expected.items()):
         return False
-    if decision.get("status") == "incomplete":
+    if decision.get("status") in ("incomplete", "paused", "insufficient"):
         return True
     if (
         role not in ("teaching", "curriculum")
@@ -327,11 +379,22 @@ def finish_trial(directory, active):
         path = directory / (
             "decision.json" if role == "strategy" else "role-decision.json"
         )
-        decision = read(path)
-        elapsed = max(0, time.time() - active["start"])
+        resumable = "trial_id" in job
+        decision = read(directory / "slice-result.json" if resumable else path)
+        # The supervisor may be coming back after the host was powered off.
+        # Count only intervals with a running service or a recorded result.
+        now = time.time()
+        end = min(now, active.get("heartbeat", now) + 10)
+        elapsed = max(0, end - active["start"])
+        matches = not resumable or (
+            all(decision.get(k) == job[k] for k in ("trial_id", "slice_id"))
+            and decision.get("parent") == job["key"]
+            and decision.get("role") == role
+        )
         seconds = decision.get("gpu_seconds")
         valid = (
-            type(seconds) in (float, int)
+            matches
+            and type(seconds) in (float, int)
             and math.isfinite(seconds)
             and seconds >= 0
             and (
@@ -342,14 +405,21 @@ def finish_trial(directory, active):
         )
         if not valid:
             decision = {
-                "status": "incomplete",
+                "status": "paused" if resumable and not matches else "incomplete",
                 "role": role,
                 "generation": job["generation"],
                 "parent": job["key"],
                 "reason": "shadow ended without a matching result",
                 "gpu_seconds": 2 * elapsed,
             }
-            write(path, decision)
+        if decision["status"] == "paused":
+            write(directory / "paused.json", job)
+        else:
+            if resumable or not valid:
+                write(path, decision)
+            (directory / "paused.json").unlink(missing_ok=True)
+        by_role = read(directory / "cost.json").get("by_role", {})
+        by_role[role] = job["generation"]
         write(
             directory / "cost.json",
             {
@@ -357,10 +427,19 @@ def finish_trial(directory, active):
                 "generation": job["generation"],
                 "last_role": role,
                 "status": decision["status"],
+                "by_role": by_role,
             },
         )
         (directory / "drain.json").unlink(missing_ok=True)
         (directory / "active.json").unlink()
+    if (
+        resumable
+        and decision["status"] != "paused"
+        and re.fullmatch(r"[0-9a-f]{32}", job["trial_id"])
+    ):
+        folder = directory.parent / "trials" / ("trial-" + job["trial_id"])
+        if folder.is_dir() and not folder.is_symlink():
+            shutil.rmtree(folder)
 
 
 def shadow_step(root, services):
@@ -368,6 +447,8 @@ def shadow_step(root, services):
     active = read(directory / "active.json")
     if active:
         if "shadow" in services:
+            with retention(root):
+                write(directory / "active.json", {**active, "heartbeat": time.time()})
             return True
         finish_trial(directory, active)
         up("vllm4", "generate3", "generate4")
@@ -398,10 +479,12 @@ def shadow_step(root, services):
             ).get("role") == "selection":
                 write(drain, {"generation": job["generation"], "id": uuid.uuid4().hex})
                 return False
+        start = time.time()
         write(
             directory / "active.json",
             {
-                "start": time.time(),
+                "start": start,
+                "heartbeat": start,
                 "prior": read(directory / "cost.json").get("spent", 0),
             },
         )
@@ -623,13 +706,66 @@ def fork(root, source, gen):
             shutil.copytree(folder, root / "ckpt" / key)
 
 
+def development_score(root):
+    """Evaluate a completed development run with only a public-data worker."""
+    branch = read(root / "state/branch.json")
+    current = read(root / "state/current.json")
+    supervisor = read(root / "supervisor.json")
+    if not (
+        branch
+        and branch == read(root / "serve/development.json")
+        and supervisor.get("stopped")
+        and current.get("epoch") == supervisor.get("epoch")
+        and current.get("experiment") == branch["experiment"]
+        and current["step"] == branch["start_step"] + branch["updates"]
+    ):
+        raise ValueError("a completed development run is required")
+    try:
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "dispatcher",
+            "python",
+            "-m",
+            "rsi.medchem.live",
+            "branch-export",
+            "--key",
+            current["latest"],
+        )
+        up("vllm2", check=True)
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "generate2",
+            "python",
+            "-m",
+            "rsi.medchem.branch_eval",
+        )
+    finally:
+        compose("down", "--timeout", "30")
+
+
 def drain(root):
     """Evaluate immutable requests without starting a single training process."""
     if not (root / "state/current.json").exists():
         raise ValueError("no trained lineage")
-    up("dispatcher", "vllm5", "vllm6", "assessment", check=True)
+    if (root / "state/branch.json").exists():
+        raise ValueError("development branches cannot request private assessments")
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.continuous_cache import _forecast
+
+    marker = root / "state/assessing.json"
+    extra = (root.parent.parent / "private/forecast-v1").is_dir()
+    current = read(root / "state/current.json")
     try:
+        up("dispatcher", "vllm5", "vllm6", "assessment", check=True)
         while True:
+            write(marker, {"time": time.time(), "step": current["step"]})
             pending = list((root / "state/jobs").glob("*.json"))
             for path in (root / "requests/continuous").glob("*.json"):
                 if not (root / "reports/continuous" / path.name).exists():
@@ -638,9 +774,29 @@ def drain(root):
                 not pending
                 and (root / "reports/continuous/gate-000000000.json").exists()
             ):
-                return
+                if not extra:
+                    return
+                with retention(root):
+                    replay = _forecast(root, current)
+                if replay["forecast_errors"]:
+                    raise ValueError("cannot validate supplemental reports or LoRA")
+                if not replay["forecast_pending"]:
+                    return
+                for g in replay["forecast_pending"]:
+                    name = f"gate-{g:09d}.json"
+                    if (
+                        not (root / "reports/continuous" / name).is_file()
+                        or not (root / "requests/continuous" / name).is_file()
+                    ):
+                        raise ValueError(
+                            f"missing immutable gate job for generation {g}"
+                        )
+            elif extra:
+                with retention(root):
+                    _forecast(root, current)
             time.sleep(5)
     finally:
+        marker.unlink(missing_ok=True)
         compose("down", "--timeout", "30")
 
 
@@ -661,6 +817,7 @@ def main():
             "build",
             "control",
             "assess",
+            "dev-score",
             "l2",
         ],
     )
@@ -740,8 +897,18 @@ def main():
             ap.error(str(exc))
         print(f"Branch created. Start with make medchem-8gpu RUN_NAME={name}")
         return
+    branch = read(root / "state/branch.json")
+    if branch != read(root / "serve/development.json"):
+        ap.error("inconsistent development run markers")
+    if a.action == "dev-score" and not branch:
+        ap.error("development scoring is only available on an isolated run")
+    if branch and (a.action == "assess" or a.count is not None):
+        ap.error("development runs have fixed update budgets and public data only")
     setup(root)
     build(assets)
+    if a.action == "dev-score":
+        development_score(root)
+        return
     if a.action == "assess":
         drain(root)
         return

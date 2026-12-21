@@ -412,3 +412,142 @@ def test_role_trial_failure_never_changes_teacher_or_recipe(
         and not (live.META / "decision.json").exists()
     )
     assert not list(shadow.TRIALS.iterdir())
+
+
+def test_primary_admission_guard():
+    from rsi.medchem.common import SKILLS
+
+    comparison = {
+        "detailed_deltas": dict.fromkeys(
+            ["topic/transcription", "topic/reassembly", "topic/estimation"], 0
+        ),
+        "delta": 0.1,
+        "lower": 0.02,
+        "seed_deltas": {"417": 0.09, "733": 0.11},
+        "skill_deltas": dict.fromkeys(SKILLS, 0.1),
+    }
+    assert shadow.admission_reason(comparison) is None
+    comparison["detailed_deltas"]["topic/estimation"] = -0.02
+    assert shadow.admission_reason(comparison) == "primary_regression"
+    del comparison["detailed_deltas"]["topic/estimation"]
+    assert shadow.admission_reason(comparison) == "insufficient_coverage"
+
+
+def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch):
+    request = dict(
+        sandbox,
+        recipe=asdict(live.Recipe().upgraded()),
+        trial_id="a" * 32,
+        slice_id="a" * 32,
+        steps=16,
+    )
+    write(live.META / "request.json", request)
+    updates, cells = {}, set()
+    interruption = ["reply", "step"]
+
+    class Native:
+        def __init__(self, *args):
+            pass
+
+        def ask(self, key, queries, check, *, on_reply, fresh):
+            for index, (task, seed, _) in enumerate(queries):
+                cell = (key, task.task_id, seed)
+                assert cell not in cells
+                cells.add(cell)
+                if task.kind == "medchem_plan":
+                    answer = '{"field_loss":false}'
+                elif updates.get(key) == "proposed":
+                    answer = dumps(task.verifier_spec["expected"])
+                else:
+                    answer = "{}"
+                on_reply(
+                    index,
+                    None,
+                    {
+                        "answer": answer,
+                        "truncated": False,
+                        "tokens": 4,
+                        "seconds": 1,
+                        "calls": 1,
+                        "gpu_seconds": 1,
+                    },
+                )
+                if len(cells) == 7 and interruption[0] == "reply":
+                    interruption.pop(0)
+                    raise TimeoutError()
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.key = None
+
+        def start(self, key):
+            self.key = key
+
+        def train_step(self, examples, lr, *, key, parent, metadata):
+            assert self.key == parent
+            if len(updates) == 4 and interruption:
+                assert interruption.pop(0) == "step"
+                raise TimeoutError()
+            assert key not in updates
+            updates[key] = metadata["arm"]
+            self.key = key
+            return {"tokens": 11}
+
+    monkeypatch.setattr(shadow, "TrainerSession", Session)
+    monkeypatch.setattr(shadow, "Fleet", Native)
+    monkeypatch.setattr(shadow, "load", lambda root, role, cfg: records(role))
+    monkeypatch.setattr(shadow, "wait_for_servers", lambda *a, **kw: None)
+    monkeypatch.setattr(shadow, "stage_cache", lambda *a: None)
+    monkeypatch.setattr(shadow, "train_runtime_seed", lambda seed: None)
+    monkeypatch.setattr(shadow, "export_adapter", lambda *a: None)
+    assert shadow.compare()["status"] == "paused"
+    assert len(cells) == 7
+    write(live.META / "request.json", dict(request, slice_id="b" * 32))
+    assert shadow.compare()["status"] == "paused"
+    assert len(updates) == 4
+    write(live.META / "request.json", dict(request, slice_id="c" * 32))
+    result = shadow.compare()
+    assert result["status"] == "shortlisted"
+    assert result["winner"] == request["recipe"]
+    assert len(updates) == 64
+    assert result["total_gpu_seconds"] >= result["gpu_seconds"]
+    assert read(live.META / "slice-result.json") == result
+    assert not (live.META / "decision.json").exists()
+
+
+def test_retry_trial_uses_real_servable_draws_on_observable_sources(sandbox):
+    from dataclasses import replace
+
+    from rsi.medchem import stream
+    from rsi.medchem.common import SKILLS, config
+
+    cfg = config()
+    base = live.Recipe().upgraded()
+    budget = shadow.Budget(sandbox, live.settings()["meta"])
+    samples = records("train")[:16]
+    weak = dict.fromkeys(SKILLS, 0.5)
+
+    class FixedDraws:
+        n = 0
+
+        def ask(self, key, queries, check, *, fresh):
+            task, _, extra = queries[0]
+            assert not stream._hidden(task)
+            assert key == sandbox["key"]
+            self.n += 1
+            success = self.n == 6 and not extra
+            answer = dumps(task.verifier_spec["expected"]) if success else str(self.n)
+            return [{"answer": answer, "tokens": 5, "calls": 1}]
+
+    outcomes = []
+    for n in (4, 8):
+        arm = replace(base, teacher=n)
+        stats = Counter()
+        rows = shadow.retry_material(
+            sandbox, cfg, samples, 417, 0, weak, arm, FixedDraws(), budget, stats
+        )
+        for row in rows:
+            sample = next(r for r in samples if r["group"] == row["source_id"])
+            assert stream._restore(sample, row)
+        outcomes.append(stats["rescued"])
+    assert outcomes == [0, 1]

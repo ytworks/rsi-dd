@@ -137,6 +137,9 @@ class Worker:
         self.records, self.dev = records, dev
         self.directory = live.QUEUE / str(replica)
         self.registry = live.QUEUE / "champions"
+        self.teacher_selection = live.optional(live.STATE / "branch.json", {}).get(
+            "teacher_selection", True
+        )
         self.ready = self.directory / "ready"
         self.ready.mkdir(exist_ok=True, parents=True)
         self.work = Work(live.QUEUE / "work")
@@ -162,6 +165,8 @@ class Worker:
     def who(self, role, skill, family=None, topic=None):
         if role == "student":
             return self.latest()["key"]
+        if not getattr(self, "teacher_selection", True):
+            return "M0"
         reg = read_registry(self.registry)
         if role == "historical":
             return reg["review_bank"][family]["key"]
@@ -213,7 +218,11 @@ class Worker:
             if op == "plan":
                 question = teacher.prepare(job, case, ask)
                 family = question["slot"]["family"]
-                bank = read_registry(self.registry).get("review_bank", {})
+                bank = (
+                    read_registry(self.registry).get("review_bank", {})
+                    if self.teacher_selection
+                    else {}
+                )
                 revisit = teacher.review_due(question, bank)
                 if (
                     revisit
@@ -300,6 +309,8 @@ class Worker:
 
     def select(self):
         stats = Counter()
+        if not self.teacher_selection:
+            return False, stats
 
         def ask(key, queries):
             replies = self.pool.ask(key, queries)
@@ -307,9 +318,42 @@ class Worker:
             stats["selection_tokens"] += sum(x["tokens"] for x in replies)
             return replies
 
+        def stream(key, queries, save):
+            def publish(index, reply):
+                stats["selection_calls"] += reply.get("calls", 1)
+                stats["selection_tokens"] += reply["tokens"]
+                save(index, reply)
+
+            self.pool.ask(key, queries, on_reply=publish)
+
+        ask.stream = stream
+        latest = self.latest()
+        state = read_registry(self.registry)
+        boundaries = []
+        generation = state.get("observed_generation", 0)
+        if not generation:
+            generation = live.optional(live.STATE / "current.json", {}).get(
+                "inherited_generations", 0
+            )
+        for path in sorted((live.STATE / "generations").glob("*.json")):
+            if int(path.stem) <= generation:
+                continue
+            row = read(path)
+            if row["step"] > latest["step"]:
+                break
+            if (live.CKPT / row["key"] / "binding.json").exists():
+                boundaries.append({k: row[k] for k in ("key", "step", "generation")})
+            elif (live.STATE / "jobs" / f"{row['step']:012}.json").exists():
+                break  # This endpoint has not yet finished exporting.
+        draining = (live.META / "drain.json").exists()
+        latest.update(
+            assist=self.replica == 2 and not draining,
+            parallel=not draining,
+            boundaries=boundaries,
+        )
         ran = champion.run_once(
             self.registry,
-            self.latest(),
+            latest,
             self.dev,
             self.cfg,
             ask,
@@ -476,9 +520,26 @@ class Worker:
         self.last_error = None
 
     def selecting(self):
-        # The public GPU 2 replica takes over during drain and the entire
-        # shadow run. A nonblocking registry lease serializes the handoff.
+        if not getattr(self, "teacher_selection", True):
+            return False
         draining = (live.META / "drain.json").exists()
+        if not draining and self.replica == 2 and hasattr(self, "registry"):
+            # GPU 4 owns the 64-case contest. GPU 2 can independently probe
+            # a newer candidate without holding the registry writer lease.
+            now = time.monotonic()
+            if now >= getattr(self, "_check_probe", 0):
+                s = read_registry(self.registry)
+                latest = self.latest()
+                self._assist_probe = bool(
+                    s.get("candidate")
+                    and (
+                        s.get("boundaries")
+                        or latest.get("ended")
+                        or latest["step"] >= s.get("last_step", 0) + champion.INTERVAL
+                    )
+                )
+                self._check_probe = now + 2
+            return self._assist_probe
         return self.replica == (2 if draining else 4)
 
     def run(self):
@@ -531,7 +592,7 @@ class Worker:
                         and "select" not in active.values()
                     ):
                         active[workers.submit(self.select)] = "select"
-                    capacity = min(cap, 12) if self.selecting() else cap
+                    capacity = min(cap, 12) if "select" in active.values() else cap
                     for _ in range(capacity - len(active)):
                         counts = Counter(active.values())
                         planning = counts["plan"]

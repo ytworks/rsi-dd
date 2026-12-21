@@ -37,7 +37,7 @@ def resolve_specialist(reg, skill, family=None, topic=None):
 
 
 def read_registry(directory: Path) -> dict:
-    """Resolve missing teaching or curriculum roles to the current general solver."""
+    """Enhanced runs require measured student gains to change either educator."""
     directory = Path(directory)
     state = _read(directory / "registry.json")
     educators = _read(directory / "educators.json")
@@ -46,8 +46,9 @@ def read_registry(directory: Path) -> dict:
         skill: _key(state.get("specialists", {}).get(skill, general))
         for skill in SKILLS
     }
+    fallback = "M0" if "family_teachers" in state else general
     teachers = {
-        name: _key(educators.get(name, general)) for name in ("teaching", "curriculum")
+        name: _key(educators.get(name, fallback)) for name in ("teaching", "curriculum")
     }
     family_teachers = {k: _key(v) for k, v in state.get("family_teachers", {}).items()}
     pins = {

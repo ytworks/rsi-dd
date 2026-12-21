@@ -109,6 +109,10 @@ medchem-build:
 medchem-assess:
 	scripts/medchem.sh assess
 
+.PHONY: medchem-dev-score
+medchem-dev-score:
+	scripts/medchem.sh dev-score
+
 .PHONY: medchem-l2
 medchem-l2:
 	@test "$(origin GEN)" != file || { echo "make medchem-l2 GEN=N" >&2; exit 64; }

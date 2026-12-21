@@ -44,7 +44,10 @@ def _score(root, g, key):
 def _forecasts(root, gates):
     """Supplemental forecasts do not contribute to best model or gate lag."""
     directory = root / "reports" / "forecast-v1"
-    if not directory.is_dir():
+    if (
+        not directory.is_dir()
+        and not (root.parent.parent / "private/forecast-v1").is_dir()
+    ):
         return {}
     reports = []
     status = _read(directory / "status.json")
@@ -63,7 +66,25 @@ def _forecasts(root, gates):
             status = {"status": "mismatch"}
             continue
         reports.append(report)
-    return {"reports": reports, "progress": status}
+    done = {r["generation"] for r in reports}
+    missing = {}
+    for gate in gates:
+        g = gate["generation"]
+        if g in done or g == status.get("generation"):
+            continue
+        key = gate["training"].get("key")
+        if gate["evaluation"]["status"] != "scored":
+            reason = "gate_pending"
+        elif not g or (key and (root / "ckpt" / key / ".export.lock").is_file()):
+            reason = "pending"
+        elif key and (root / "ckpt/.forecast-cache" / key / ".export.lock").is_file():
+            reason = "staged"
+        elif (root / "archive-lora" / f"G{g:09d}" / "manifest.json").is_file():
+            reason = "restore_pending"
+        else:
+            reason = "missing"
+        missing[str(g)] = reason
+    return {"reports": reports, "progress": status, "missing": missing}
 
 
 def _replicas(root):
@@ -92,6 +113,7 @@ def _routing(root, current, replicas):
     registry = _read(directory / "registry.json")
     educators = _read(directory / "educators.json")
     inflight = _read(directory / "selection-progress.json")
+    parallel = _read(directory / "parallel.pins.json")
     registry.pop("scores", None)
     registry.pop("confirm_scores", None)
     registry.pop("forms", None)
@@ -100,7 +122,9 @@ def _routing(root, current, replicas):
     if registry or educators:
         registry["general"] = general
         for name in ("teaching", "curriculum"):
-            registry[name] = educators.get(name, general)
+            registry[name] = educators.get(
+                name, "M0" if "family_teachers" in registry else general
+            )
     keys = {
         general,
         registry.get("candidate"),
@@ -169,6 +193,12 @@ def _routing(root, current, replicas):
         "steps": steps,
         "champions": registry,
         "inflight": inflight,
+        "parallel": {
+            k: parallel[k] for k in ("step", "ready", "started", "key") if k in parallel
+        },
+        "parallel_cells": len(_read(directory / "parallel-cells.json"))
+        if parallel
+        else 0,
         "outstanding": outstanding,
     }
 
@@ -381,7 +411,12 @@ def _trial_budget(root, current, rollout):
         plan = telemetry.trial_plan(
             current, _read(root / "meta/decision.json"), role, policy
         )
-        result.update(min_gpu_hours=plan["hours"], steps=plan["steps"], role=role)
+        result.update(
+            min_gpu_hours=plan["hours"],
+            estimate_hours=plan.get("estimate_hours"),
+            steps=plan["steps"],
+            role=role,
+        )
     drain = _read(root / "meta/drain.json")
     if _read(root / "meta/active.json"):
         result["status"] = "active"
@@ -389,6 +424,15 @@ def _trial_budget(root, current, rollout):
         result["status"] = "drain"
         result["acknowledged"] = sum(
             _read(root / f"incoming/{i}/drained.json") == drain for i in (3, 4)
+        )
+    elif paused := _read(root / "meta/paused.json"):
+        result.update(
+            status="paused",
+            role=paused.get("role", "strategy"),
+            steps=paused.get("steps", result.get("steps")),
+            estimate_hours=paused.get("estimate_hours"),
+            parent=paused.get("key"),
+            min_gpu_hours=policy["min_gpu_hours"],
         )
     else:
         result["status"] = "idle"
@@ -486,9 +530,59 @@ def snapshot(root, now=None):
     served = _read(root / "serve" / "latest.json")
     retention = _read(root / "retention.json")
     storage = _storage(root, retention, command.get("requested", 0), now)
+    branch = _read(state / "branch.json")
+    stopped_run = health in {"finished", "stopped"}
+    marker = _read(state / "assessing.json")
+    assessing = bool(
+        marker
+        and marker.get("step") == current.get("step")
+        and 0 <= now - marker.get("time", 0) < 60
+    )
+    forecast = {} if branch else _forecasts(root, gates)
+    if stopped_run:
+        storage = _storage(root, {}, now, now)
+        storage["paused"] = True
+        stage = "stopped"
+        if not assessing:
+            for progress in [
+                *(g["evaluation"] for g in gates),
+                *evaluating,
+                forecast.get("progress", {}),
+            ]:
+                if progress.get("status") == "measuring":
+                    progress["status"] = "interrupted"
+        if (state / "ledger.db").exists():
+            if not __package__:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from scripts.continuous_cache import ERRORS, committed, protected
+            from scripts.continuous_restore_check import check
+
+            try:
+                last, rows, pins = committed(root.resolve())
+                protected(root, pins)
+                retention.update(
+                    resume_inventory=check(root),
+                    through=last["step"],
+                    remaining=len(rows),
+                    boundaries=sorted(r["generation"] for r in rows if r["ended"]),
+                    retained_bytes=sum(
+                        p.lstat().st_blocks * 512
+                        for p in (root / "ckpt").rglob("*")
+                        if p.is_file()
+                    ),
+                    pinned_steps=sorted(
+                        r["step"]
+                        for r in rows
+                        if r["key"] in pins or r["step"] >= last["step"] - 1
+                    ),
+                )
+            except (*ERRORS, IndexError):
+                retention["verification_failed"] = True
     return {
         "time": now,
         "health": health,
+        "assessing": assessing,
+        "branch": branch,
         "stage": stage,
         "heartbeat_age_s": age,
         "stop_requested": stopped,
@@ -522,7 +616,7 @@ def snapshot(root, now=None):
         "rollout_counts": dict(totals),
         "queued": sum(r["queued"] for r in replicas),
         "gates": gates,
-        "forecast": _forecasts(root, gates),
+        "forecast": forecast,
         "eval_lag": completed - contiguous,
         "best": best,
         "finals": finals,
@@ -570,7 +664,9 @@ def _storage_lines(storage, retention):
         "critical": "容量逼迫",
     }[storage["pressure"]]
     available = f"{free:,.1f} GiB" if free is not None else "未確認"
-    if storage["stale"]:
+    if storage.get("paused"):
+        pace = "学習停止中のため算出対象外"
+    elif storage["stale"]:
         pace = "未確認（回収後の計測が3分以上更新されていません）"
     elif rate is None:
         pace = "計測待ち（1時間以上の記録が必要）"
@@ -727,10 +823,20 @@ def _forecast_lines(forecast, brief):
                     )
                 )
             )
+    labels = {
+        "gate_pending": "通常評価待ち",
+        "pending": "未実施",
+        "staged": "復元済み・待機",
+        "restore_pending": "保存LoRAから復元待ち",
+        "missing": "復元元未確認",
+    }
+    for g, reason in forecast.get("missing", {}).items():
+        lines.append(f"  {_name(int(g))} 未測定  {labels[reason]}")
     p = forecast["progress"]
     if p:
         label = {
             "measuring": "採点中",
+            "interrupted": "中断",
             "retry": "再試行待ち",
             "unavailable": "追加出典の準備待ち",
             "mismatch": "重みまたは評価条件の不一致",
@@ -784,9 +890,14 @@ def _evaluation(row):
         "mismatch": "重みID不一致",
         "retry": "再試行待ち",
         "measuring": "評価中",
+        "interrupted": "中断",
     }.get(state, state)
     counts = f"  {ev['completed']}/{ev['total']} 回答" if "completed" in ev else ""
-    target = " M0の比較基準を測定中" if g and ev.get("model") == "M0" else ""
+    target = (
+        " M0の比較基準を測定中"
+        if g and state == "measuring" and ev.get("model") == "M0"
+        else ""
+    )
     failure = (
         f"  {ev.get('reason', '')}  再試行 {ev.get('attempts', 0)} 回"
         if state == "retry"
@@ -834,6 +945,22 @@ def _champion_lines(routing):
             for skill, label in SKILLS.items()
         ),
     ]
+    if parallel := routing.get("parallel"):
+        lines.append(
+            f"  GPU 2 並行診断  通算{parallel.get('step', '—')}  記録済み{routing['parallel_cells']}/16"
+        )
+    if (
+        registry.get("waiting")
+        or registry.get("boundaries")
+        or registry.get("controls")
+    ):
+        lines.append(
+            f"  比較待ち {len(registry.get('waiting', []))}  未診断の世代末 {len(registry.get('boundaries', []))}  画像対照待ち {len(registry.get('controls', []))}"
+        )
+    for role, decision in registry.get("role_decisions", {}).items():
+        lines.append(
+            f"  {role}  {decision.get('status', '未確定')}  差 {_credit(decision.get('delta'))}"
+        )
     specialists = registry.get("family_teachers", {})
     if specialists:
         lines.append(
@@ -962,6 +1089,8 @@ def _meta(meta):
         "confirmation": "再比較",
         "adopted": "採用",
         "unchanged": "現状維持",
+        "paused": "途中保存・再開待ち",
+        "insufficient": "判定材料不足",
         "shortlisted": "長期比較へ（本線保留）",
         "diagnostic": "診断専用",
         "incomplete": "未完了",
@@ -1010,6 +1139,8 @@ def _meta(meta):
             parts.append(f"現行との差 {_difference(item['comparison'])} 点")
         if "gpu_seconds" in item:
             parts.append(f"{item['gpu_seconds'] / 3600:.3f} GPU時")
+        if item.get("total_gpu_seconds") is not None:
+            parts.append(f"試験累計 {item['total_gpu_seconds'] / 3600:.3f} GPU時")
         if "budget" in item:
             parts.append(f"予算 {item['budget'] / 3600:.3f} GPU時")
         lines.append("  ".join(parts))
@@ -1065,12 +1196,33 @@ def render(s, brief=False):
         *_storage_lines(s["storage"], s["retention"]),
         *_hub_lines(s.get("private_hub"), s["time"]),
     ]
+    inactive = s["health"] in {"stopped", "finished"}
+    if s.get("branch"):
+        branch = s["branch"]
+        lines[0] = (
+            f"開発比較  {health}  通算{branch['start_step'] + branch['updates']}更新まで"
+        )
+        lines.append(
+            f"開発比較 {branch['arm']}  更新 {s['step'] - branch['start_step']}/{branch['updates']}  独立評価対象外"
+        )
+    if s.get("assessing"):
+        lines.append("独立評価のみ稼働中")
+    if inactive:
+        lines.append("自己生成・教師選抜・戦略比較は停止。以下は停止時までの記録")
+        if s["retention"].get("verification_failed"):
+            lines.append("停止後の復元情報を再確認できません")
+        elif "pinned_steps" in s["retention"]:
+            lines.append(f"保護中の通算更新 {s['retention']['pinned_steps']}")
     if s["health"] == "running" and s["limit"] and g:
         lines.append(
             f"次の確定  G{g} の {s['within'] + 1} 回目  世代完了まで残り {s['limit'] - s['within']} 更新"
         )
     supervisor = s["supervisor"]
-    if supervisor.get("services") and s["time"] - supervisor["time"] < 45:
+    if (
+        not inactive
+        and supervisor.get("services")
+        and s["time"] - supervisor["time"] < 45
+    ):
         names = set(supervisor["services"])
         cards = [i for i in range(7) if f"vllm{i}" in names]
         if "shadow" in names:
@@ -1083,7 +1235,7 @@ def render(s, brief=False):
     if s.get("training_audit"):
         lines.extend(continuous_audit.lines(s["training_audit"]))
     telemetry_window = s.get("utilization", {})
-    if telemetry_window:
+    if telemetry_window and not inactive:
         lines.append(
             f"直近1時間のGPU使用率（{telemetry_window['observations']}回観測） "
             + "  ".join(f"{k} {v}%" for k, v in telemetry_window["roles"].items())
@@ -1103,7 +1255,9 @@ def render(s, brief=False):
                 if v
             )
         )
-    if retention.get("forecast_pending") or retention.get("forecast_errors"):
+    if (retention.get("forecast_pending") and not inactive) or retention.get(
+        "forecast_errors"
+    ):
         lines.append(
             f"追加評価未完 {retention.get('forecast_pending')}  復元 {retention.get('forecast_replay')}  エラー {retention.get('forecast_errors')}"
         )
@@ -1155,7 +1309,7 @@ def render(s, brief=False):
         f"自己生成  記録あり {len(s['replicas'])} 台  検証済み待機 {s['queued']} 件"
     )
     outstanding = s.get("routing", {}).get("outstanding")
-    if outstanding:
+    if outstanding and not inactive:
         lines.append(
             f"処理中・待機中（検証済み教材とは別）  初回解答 {outstanding['question']} 件  "
             f"再解答 {outstanding['rescue']} 件  独立予測専用 {outstanding.get('blind', 0)} 件  "
@@ -1198,9 +1352,10 @@ def render(s, brief=False):
             lines.append(
                 f"  GPU {r['gpu']}  直近の処理 {b.get('completed', 0)}/{b.get('tasks', '—')} 問  初回正解 {b.get('first_correct', 0)}  検証済み {b.get('verified_count', 0)}  公開 {b.get('published', 0)}  {_when(b.get('time'))}{error}"
             )
-            if detail := _admission(r):
+            if not inactive and (detail := _admission(r)):
                 lines.append(detail)
-    lines.extend(_champion_lines(s.get("routing", {})))
+    routing = s.get("routing", {})
+    lines.extend(_champion_lines(dict(routing, inflight={}) if inactive else routing))
     for item in s["evaluating"]:
         task = {
             "steer": "出題用の弱点測定",
@@ -1209,7 +1364,7 @@ def render(s, brief=False):
         }[item["role"]]
         name = _name(item["generation"]) if "generation" in item else "—"
         lines.append(
-            f"{task}  {name}  直近 {item.get('completed', 0)}/{item.get('total', '—')} 回答  {_when(item.get('updated_at'))}"
+            f"{task}  {name}  {'中断' if item.get('status') == 'interrupted' else '直近'} {item.get('completed', 0)}/{item.get('total', '—')} 回答  {_when(item.get('updated_at'))}"
         )
     diagnostics = [r for r in s["gates"] if r.get("steer")]
     for r in diagnostics[-1:] if brief else diagnostics:
@@ -1219,6 +1374,9 @@ def render(s, brief=False):
             f"出題用の弱点診断（独立評価の対象外）  {_name(r['generation'])}  平均 {_credit(diag['credit'])} 点  完全正解 {round(n * diag['exact'])}/{n} ({_percent(diag['exact'])})"
         )
         lines.append("       " + _inference_stats(diag, show_truncated=True))
+    if s.get("branch"):
+        lines.extend(_meta(s["meta"]))
+        return "\n".join(lines)
     lines.extend(
         [
             "",
@@ -1286,7 +1444,15 @@ def render(s, brief=False):
         )
     lines.extend(_meta(s["meta"]))
     budget = s.get("trial_budget")
-    if budget and budget["status"] == "drain":
+    if budget and budget.get("estimate_hours") is not None:
+        lines.append(
+            f"比較全体の概算 {budget['estimate_hours']:.2f} GPU時  各条件 {budget['steps']} 更新"
+        )
+    if budget and budget["status"] == "paused":
+        lines.append(
+            f"比較一時保存 {budget['role']}  利用可能 {max(0, budget['available_gpu_hours']):.3f} GPU時  再開に必要 {budget['min_gpu_hours']:.3f} GPU時"
+        )
+    elif budget and budget["status"] == "drain" and not inactive:
         lines.append(
             f"比較準備  生成中の応答の完了待ち  GPU 3・4 の準備完了 {budget['acknowledged']}/2 台"
         )

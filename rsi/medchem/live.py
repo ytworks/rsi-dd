@@ -14,6 +14,7 @@ from threading import Event, Thread
 import yaml
 
 from rsi.continuous.controller import RunController, steps_for
+from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.ledger import Ledger
 from rsi.store.schemas import Task
 
@@ -48,9 +49,21 @@ REQUESTS = Path("/requests/continuous")
 
 def settings():
     cfg = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())
-    if cfg["batch_size"] != 16 or not 0 < cfg["meta"]["fraction"] <= 0.1:
+    if cfg["batch_size"] != 16 or not 0 < cfg["meta"]["fraction"] <= 0.20:
         raise ValueError("invalid training profile")
     return cfg
+
+
+LEARNING_SWITCHES = (
+    "retain_student_turns",
+    "retain_teacher_turns",
+    "retain_revision_context",
+    "component_recovery",
+    "numeric_curriculum",
+    "structure_curriculum",
+    "freshness_weighting",
+)
+V2_FIELDS = {*LEARNING_SWITCHES, "learning_v2", "numeric_weighting", "effective_lr"}
 
 
 AUDIT_SWITCHES = (
@@ -93,11 +106,40 @@ class Recipe(Strategy):
     recovery_weight: bool = True
     max_grad_norm: float = 1.0
 
+    learning_v2: bool = False
+    retain_student_turns: bool = False
+    retain_teacher_turns: bool = False
+    retain_revision_context: bool = False
+    component_recovery: bool = False
+    numeric_curriculum: bool = False
+    structure_curriculum: bool = False
+    freshness_weighting: bool = False
+    numeric_weighting: str = "balanced"
+    effective_lr: str = "scaled"
+
+    def actual_lr(self):
+        return {
+            "scaled": reasoning.learning_rate(self.lr),
+            "low": 1.5e-5,
+            "standard": 3e-5,
+            "high": 5e-5,
+        }[self.effective_lr]
+
     def upgraded(self):
-        """Activate once on a fresh reservation. Later decisions can disable individual features."""
-        if self.enhanced:
-            return self
-        return replace(self, enhanced=True, **dict.fromkeys(AUDIT_SWITCHES, True))
+        """Opt in on a fresh reservation only. Never overwrite later strategy decisions."""
+        current = (
+            self
+            if self.enhanced
+            else replace(self, enhanced=True, **dict.fromkeys(AUDIT_SWITCHES, True))
+        )
+        if current.learning_v2:
+            return current
+        features = settings()["learning"]
+        if set(features) != set(LEARNING_SWITCHES) or any(
+            type(v) is not bool for v in features.values()
+        ):
+            raise ValueError("incomplete learning settings")
+        return replace(current, learning_v2=True, **features)
 
     @classmethod
     def choices(cls):
@@ -107,6 +149,8 @@ class Recipe(Strategy):
                 k: [False, True]
                 for k in (
                     *AUDIT_SWITCHES,
+                    *LEARNING_SWITCHES,
+                    "learning_v2",
                     "enhanced",
                     "critic",
                     "direct_only",
@@ -116,9 +160,11 @@ class Recipe(Strategy):
                 )
             },
             "max_grad_norm": [0.5, 1.0, 2.0],
-            "self_slots": [0, 2, 4, 6],
+            "self_slots": [0, 2, 4, 6, 8],
+            "numeric_weighting": ["balanced", "value", "auxiliary"],
+            "effective_lr": ["scaled", "low", "standard", "high"],
             "repair_slots": [0, 1, 2, 3],
-            "thought_slots": [2, 4, 6],
+            "thought_slots": [2, 4, 6, 8],
             "trace_mass": [0.25, 0.40, 0.60],
             "objective": ["example", "skill", "family"],
             "targets": ["all", "attention", "qv"],
@@ -135,6 +181,8 @@ class Recipe(Strategy):
             base,
             base | loss,
             set(cls.choices()) - loss,
+            set(cls.choices()) - V2_FIELDS,
+            set(cls.choices()) - V2_FIELDS - loss,
         ):
             text = dumps({**asdict(cls()), **raw})
         return super().parse(text)
@@ -195,6 +243,10 @@ def recipe_for(state):
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
 ONLINE_FIELDS = (
+    *LEARNING_SWITCHES,
+    "numeric_weighting",
+    "effective_lr",
+    "teacher",
     "lr",
     "schedule",
     "self_slots",
@@ -237,6 +289,21 @@ def load_example(raw):
 
 def identity(cfg):
     data = read(INPUT / "manifest.json")
+    # continuous-v1 originally mixed scheduling settings into its data identity.
+    # Preserve its exact encoding for stopped ledgers. Mutable scheduling
+    # knobs are persisted in policy.json and in each new reservation instead.
+    layout = settings()
+    for section in ("learning", "vision", "evaluation"):
+        layout.pop(section, None)
+    layout["meta"] = {
+        "interval": 3,
+        "min_gpu_hours": 2,
+        "fraction": 0.10,
+        "max_gpu_hours_per_seed": 2,
+        "train_seeds": [417, 733],
+        "eval_seeds": [53, 97],
+        "steps": 2,
+    }
     return digest(
         [
             "continuous-v1",
@@ -246,7 +313,7 @@ def identity(cfg):
             cfg["seed"],
             cfg["rank"],
             cfg["max_seq_len"],
-            settings(),
+            layout,
         ]
     )
 
@@ -334,7 +401,9 @@ class MedChemProvider:
         examples, cursor, used = self.stream.reserve_batch(
             gen,
             state["within"],
-            state["cursor"],
+            dict(state["cursor"], applied_steps=state["step"])
+            if recipe.learning_v2 and state["step"]
+            else state["cursor"],
             ready,
             recipe,
             weak=weak,
@@ -362,6 +431,12 @@ class MedChemProvider:
         topics = history[-1]["collection"]["trained_topics"]
         for topic, count in info["trained_topics"].items():
             topics[topic] = topics.get(topic, 0) + count
+        if recipe.learning_v2:
+            traces = history[-1]["collection"].setdefault("thought_topics", {})
+            for ex in examples:
+                if ex.reasoning:
+                    topic = ex.task.verifier_spec["topic"]
+                    traces[topic] = traces.get(topic, 0) + 1
         ids = [x.key() for x in examples]
         b = {
             "loss_profile": reasoning.PROFILE,
@@ -379,6 +454,8 @@ class MedChemProvider:
             "history": history,
             "counts": info["origins"],
         }
+        if state.get("experiment"):
+            b["experiment"] = state["experiment"]
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
         return json.loads(dumps(b))
@@ -418,6 +495,7 @@ class MedChemProvider:
                 "historical_blind",
                 "blind_examples",
                 "blind_references",
+                "structure_recoveries",
             )
             if k in info
         }
@@ -427,7 +505,7 @@ class MedChemProvider:
             mix["dedicated_queues"] = True
         return self.session.train_step(
             examples,
-            reasoning.learning_rate(lr) if profile else lr,
+            Recipe.parse(dumps(b["recipe"])).actual_lr() if profile else lr,
             key=b["key"],
             parent=b["parent"],
             metadata={
@@ -515,6 +593,46 @@ def retire_optimizer(ledger, step):
                 (folder / "optimizer.pt").unlink(missing_ok=True)
 
 
+def branch_recipe(recipe, branch):
+    """Isolate each change from the full pre-upgrade MedChem recipe."""
+    validate_branch(branch)
+    baseline = replace(
+        recipe.upgraded(),
+        **dict.fromkeys(LEARNING_SWITCHES, False),
+        numeric_weighting="balanced",
+        effective_lr="scaled",
+    )
+    if branch["arm"] == "E10":
+        baseline = replace(baseline, **settings()["learning"])
+    return Recipe.parse(dumps(asdict(replace(baseline, **branch["overrides"]))))
+
+
+def initialize_policy(ledger, state, branch):
+    if branch:
+        validate_branch(branch)
+        if state["step"] == branch["start_step"]:
+            if state["latest"] != branch["parent"]:
+                raise ValueError("wrong experiment parent")
+            state["recipe"] = asdict(
+                branch_recipe(Recipe.parse(dumps(state["recipe"])), branch)
+            )
+            state["experiment"] = branch["experiment"]
+            state["experiment_seed"] = branch["seed"]
+            state["inherited_generations"] = state["completed"]
+        if (
+            state.get("experiment") != branch["experiment"]
+            or state["step"] < branch["start_step"]
+        ):
+            raise ValueError("experiment changed during resume")
+    elif state.get("experiment"):
+        raise ValueError("missing experiment policy")
+    elif not state.get("fixed") and not ledger.pending():
+        # Make the same policy visible to the first generators and the trainer.
+        state["recipe"] = asdict(Recipe.parse(dumps(state["recipe"])).upgraded())
+    with ledger.db:
+        ledger._set(state)
+
+
 def mainline():
     from .prepare import stage_cache
     from .stream import TrainStream
@@ -532,13 +650,26 @@ def mainline():
     code = version()
     if spec.get("fixed"):
         s["fixed"] = True
-        with ledger.db:
-            ledger._set(s)
+    branch = optional(STATE / "branch.json")
+    if branch:
+        if s.get("experiment_code", code) != code:
+            raise ValueError("development code changed during resume")
+        s["experiment_code"] = code
+    initialize_policy(ledger, s, branch)
+    end_step = branch["start_step"] + branch["updates"] if branch else None
+    if branch:
+        opts["experiment"] = branch
+        write(STATE / "policy.json", opts)
     for row in ledger.since(optional(STATE / "published.json", {}).get("step", 0)):
         publish_step(row)
 
     def stopped():
         return (STATE / "stop").exists()
+
+    def complete():
+        return s["completed"] == s["target"] or (
+            end_step is not None and s["step"] >= end_step
+        )
 
     def announce(s):
         write(
@@ -553,13 +684,17 @@ def mainline():
         )
 
     announce(s)
-    if stopped() or s["completed"] == s["target"]:
+    if stopped() or complete():
         status("stopped", step=s["step"])
         return
     status("loading", step=s["step"], generation=s["completed"] + 1)
     stage_cache(Path("/hf"), Path("/tmp/worker-hf"))
     stream = TrainStream(cfg, load(INPUT, "train", cfg))
-    session = TrainerSession(CKPT, cfg, cfg["seed"])
+    if branch:
+        # Preserve the referenced source permutation/cursor and Adam state.
+        # Independently seed batch choices, not the frozen data manifest.
+        stream.experiment_seed = branch["seed"]
+    session = TrainerSession(CKPT, cfg, branch["seed"] if branch else cfg["seed"])
     provider = MedChemProvider(ledger, session, stream, code, enhanced=True)
     controller = RunController(ledger, provider, opts)
     excluded = set()
@@ -573,7 +708,7 @@ def mainline():
         restore(provider, s)
         if future and not stopped():
             ledger.reserve(future.result())
-    while not stopped() and s["completed"] != s["target"]:
+    while not stopped() and not complete():
         status(
             "training",
             generation=s["completed"] + 1,
@@ -625,8 +760,10 @@ def post_request(role, gen, key, **extra):
 
 def dispatch():
     cfg = config()
-    post_request("steer", 0, "M0")
-    post_request("gate", 0, "M0")
+    development = (SERVE / "development.json").exists()
+    if not development:
+        post_request("steer", 0, "M0")
+        post_request("gate", 0, "M0")
     # Failed exports cannot keep newer jobs from being served.
     retry = {}
     while True:
@@ -638,7 +775,7 @@ def dispatch():
             try:
                 export_adapter(CKPT, key, cfg)
                 g = item["generation"]
-                if item["ended"]:
+                if item["ended"] and not development:
                     post_request("steer", g, key)
                     post_request("gate", g, key)
                 if item["step"] >= optional(SERVE / "latest.json", {"step": 0})["step"]:
@@ -745,10 +882,12 @@ def generate(replica):
 def entry():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "role", choices=["train", "generate", "dispatch", "shadow", "fork"]
+        "role",
+        choices=["train", "generate", "dispatch", "shadow", "fork", "branch-export"],
     )
     parser.add_argument("--replica", type=int, choices=range(5))
     parser.add_argument("--gen", type=int)
+    parser.add_argument("--key")
     a = parser.parse_args()
     if a.role == "train":
         try:
@@ -764,6 +903,11 @@ def entry():
             from .online import serve
 
             serve(a.replica)
+    elif a.role == "branch-export":
+        branch = validate_branch(read(SERVE / "development.json"))
+        for key in dict.fromkeys((branch["parent"], a.key)):
+            if key != "M0":
+                export_adapter(CKPT, key, config())
     elif a.role == "dispatch":
         dispatch()
     elif a.role == "shadow":

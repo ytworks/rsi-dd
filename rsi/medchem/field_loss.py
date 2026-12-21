@@ -16,6 +16,7 @@ _FIELD = {
     "unit": "unit",
     "value": "value",
     "graph": "graph",
+    "calculation": "calculation",
     "magnitude": "magnitude",
     "abstain": "abstain",
 }
@@ -54,6 +55,8 @@ def primary_first(ex):
         return ex
     spec = ex.task.verifier_spec
     aux = set()
+    if spec.get("stage_aux"):
+        aux.update(("calculation", "graph"))
     if spec.get("graph_aux"):
         aux.add("graph")
     if spec.get("numeric_aux"):
@@ -133,17 +136,24 @@ def target_spans(proc, ex, labels, thinking):
     return tags + payload + ["syntax"] * 2
 
 
-def normalized_weights(legacy, tags, *, syntax_share=SYNTAX_SHARE):
+def normalized_weights(legacy, tags, *, syntax_share=SYNTAX_SHARE, numeric="balanced"):
     """Keep KL and thinking exact, split answer mass between syntax and components."""
     import torch
 
     if not 0 < syntax_share < 1 or len(legacy) != len(tags):
         raise ValueError("invalid field loss layout")
+    if numeric not in ("balanced", "value", "auxiliary"):
+        raise ValueError("invalid numeric objective")
     if "unmapped" in tags:
         return legacy
     # In structure practice the graph is auxiliary. In composite forecasts
     # the SMILES is auxiliary. Value and unit jointly form the primary answer.
-    aux = {"graph" if "graph" in tags else "structure", "magnitude", "abstain"}
+    aux = {
+        "graph" if "graph" in tags else "structure",
+        "magnitude",
+        "abstain",
+        "calculation",
+    }
     groups = [
         t
         if t in ("thinking", "opening", "syntax")
@@ -160,6 +170,36 @@ def normalized_weights(legacy, tags, *, syntax_share=SYNTAX_SHARE):
     mass = float(legacy[start:].double().sum())
     semantic = (1 - syntax_share) / components
     result = legacy.clone()
+    if numeric != "balanced" and "value" in tags:
+        # Component mass is independent of tokenizer length. Preserve KL,
+        # the original thinking coefficient and the syntax budget exactly.
+        labels = Counter(tags[start:])
+        prior = (
+            {"value": 6, "unit": 1, "calculation": 1, "magnitude": 1}
+            if numeric == "value"
+            else {
+                "value": 3,
+                "unit": 1,
+                "calculation": 4,
+                "magnitude": 4,
+            }
+        )
+        norm = sum(prior.get(tag, 2) for tag in labels if tag != "syntax")
+        result[start:] = torch.tensor(
+            [
+                mass
+                * (
+                    syntax_share
+                    if tag == "syntax"
+                    else (1 - syntax_share) * prior.get(tag, 2) / norm
+                )
+                / labels[tag]
+                for tag in tags[start:]
+            ],
+            dtype=legacy.dtype,
+            device=legacy.device,
+        )
+        return result
     result[start:] = torch.tensor(
         [
             mass * (syntax_share if g == "syntax" else semantic) / counts[g]

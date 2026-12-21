@@ -14,13 +14,14 @@ import tempfile
 import time
 import traceback
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import mean
 
 from rsi.store.schemas import derive_seed
 
-from . import contrasts, live
+from . import contrasts, live, teacher
 from .common import SKILLS, config, digest, dumps, read, write
 from .curriculum import proposal_task
 from .data import load
@@ -28,10 +29,11 @@ from .evaluation import measure, paired, task_set
 from .inference import Fleet, validate_key, wait_for_servers
 from .prepare import stage_cache
 from .session import TrainerSession, export_adapter
-from .stream import TrainStream
+from .stream import TrainStream, _complete, _hidden
 from .syllabus import PRIMARY
-from .tasks import MedChemFamily, unique
+from .tasks import MedChemFamily, MedChemScorer, unique
 from .teaching_effect import ROLES, compare_roles, role_keys
+from .trial_resume import Journal, ReplayFleet
 
 TRIALS = Path("/trials")
 
@@ -44,13 +46,34 @@ class Budget:
         self.role = request.get("role", "strategy")
         self.start = time.monotonic()
         self.limit = float(request["budget"])
+        self.journal = None
+        if request.get("trial_id"):
+            # Startup and draining draw on the same two-card allocation.
+            active = live.optional(live.META / "active.json", {})
+            self.limit -= 2 * max(0, time.time() - active.get("start", time.time()))
         self.per_arm = opts["max_gpu_hours_per_seed"] * 3600
         self.spent = defaultdict(float)
+        self.stage_seconds = defaultdict(float)
         self.current = None
         self.since = self.start
 
     def cost(self):
         return 2 * (time.monotonic() - self.start)
+
+    def freeze(self, field, producer):
+        return self.journal.once(field, producer) if self.journal else producer()
+
+    def update(self, session, *args, **kwargs):
+        if self.journal:
+            return self.journal.train_step(session, *args, **kwargs)
+        return session.train_step(*args, **kwargs)
+
+    def charge(self):
+        if self.current:
+            elapsed = time.monotonic() - self.since
+            self.spent[self.current] += 2 * elapsed
+            self.stage_seconds[self.current[0], self.stage] += elapsed
+            self.current = None
 
     def check(self):
         remaining = self.limit - self.cost()
@@ -68,7 +91,8 @@ class Budget:
     def phase(self, stage, *, arm=None, seed=None, **detail):
         if self.current:
             self.check()
-            self.spent[self.current] += 2 * (time.monotonic() - self.since)
+            self.charge()
+        self.stage = stage
         self.current = (arm, seed) if arm else None
         self.since = time.monotonic()
         write(
@@ -107,11 +131,18 @@ def split_dev(records, seed):
 def alternatives(recipe, ready):
     available = {row.get("origin") for row in ready}
     has_turn = any("turn" in row.get("recipe", {}) for row in ready)
-    return {
+    options = {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
         for k in (*live.ONLINE_FIELDS, "long_window", "direct_only")
         if not (
-            (k in ("direct_only", "long_window") and not (recipe.enhanced and has_turn))
+            (k in live.V2_FIELDS and not recipe.learning_v2)
+            or (k == "teacher" and not recipe.learning_v2)
+            or (k == "numeric_weighting" and not recipe.field_loss)
+            or (k == "lr" and recipe.effective_lr != "scaled")
+            or (
+                k in ("direct_only", "long_window")
+                and not (recipe.enhanced and has_turn)
+            )
             or (
                 k == "critic"
                 and not any("review" in x.get("recipe", {}) for x in ready)
@@ -127,6 +158,15 @@ def alternatives(recipe, ready):
             or (k == "focus" and recipe.schedule != "adaptive")
         )
     }
+    if "effective_lr" in options:
+        options["effective_lr"] = [
+            v
+            for v in options["effective_lr"]
+            if not math.isclose(
+                replace(recipe, effective_lr=v).actual_lr(), recipe.actual_lr()
+            )
+        ]
+    return options
 
 
 def candidates(recipe, options, reply, seed):
@@ -169,7 +209,11 @@ def experiment_options(recipe, ready, previous):
             "cost_weight",
             "recovery_weight",
             "max_grad_norm",
-            "lr",
+            "effective_lr" if recipe.learning_v2 else "lr",
+            "numeric_weighting",
+            "teacher",
+            *live.LEARNING_SWITCHES,
+            "repair_slots",
             "trace_mass",
             "objective",
             None,
@@ -189,7 +233,9 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
     seed = derive_seed("propose", generation, request["key"])
     scores = {k: weak[k] for k in SKILLS}
     # Only approved knobs and aggregate results of earlier completed comparisons.
-    previous = live.optional(live.META / "decision.json", {})
+    previous = budget.freeze(
+        "previous", lambda: live.optional(live.META / "decision.json", {})
+    )
     if "trace_mass" in request["recipe"]:
         index, options = experiment_options(incumbent, ready, previous)
         result.update(experiment_index=index, fields=list(options))
@@ -232,7 +278,7 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
 
 
 def shared_batches(train, ready, seed, n):
-    """Use the same 16 source groups per step across policies, without replacement."""
+    """Match source order. Reuse only after exhausting the full training set."""
     rng = random.Random(seed)
     sources = {x["group"]: x for x in train}
     queued = {row["source_id"] for row in ready if row.get("source_id") in sources}
@@ -242,9 +288,14 @@ def shared_batches(train, ready, seed, n):
     rng.shuffle(preferred)
     rng.shuffle(fallback)
     groups = (preferred + fallback)[: 16 * n]
-    if len(groups) != 16 * n:
+    if len(groups) < 16:
         raise ValueError("insufficient distinct training sources for the trial")
     rng.shuffle(groups)
+    while len(groups) < 16 * n:
+        tail = set(groups[-(len(groups) % 16) :]) if len(groups) % 16 else set()
+        more = sorted(sources)
+        rng.shuffle(more)
+        groups.extend(sorted(more, key=tail.__contains__))
     for i in range(n):
         selected = groups[16 * i : 16 * (i + 1)]
         yield (
@@ -257,7 +308,57 @@ def shared_batches(train, ready, seed, n):
         )
 
 
-def training_sets(request, cfg, opts, train, ready, weak, arms):
+def retry_material(
+    request, cfg, records, seed, block, weak, recipe, fleet, budget, stats
+):
+    """Measure the actual teacher retry policy on a shared, observable train task.
+
+    Pin all roles to the same parent to isolate the draw count. ReplayFleet shares
+    the common prefix. The fitter still verifies and selects these rows normally.
+    """
+    parent = request["key"]
+    state = {
+        "completed": request["generation"],
+        "experiment_seed": seed,
+        "history": request.get("history", []),
+    }
+    jobs = teacher.assignments(records, cfg, state, recipe, weak, block)
+    job = next(
+        x
+        for x in jobs
+        if not x["planned"] and x["slot"]["family"] not in ("prediction", "ranking")
+    )
+    case = next(x for x in records if x["group"] == job["source"])
+    task = teacher.build(job, case, "M0")
+    if _hidden(task):
+        raise ValueError("cannot retry a hidden forecast")
+
+    def ask(_role, _skill, query):
+        budget.check()
+        (reply,) = fleet.ask(parent, [query], budget.check, fresh=True)
+        stats["calls"] += reply.get("calls", 1)
+        stats["tokens"] += reply["tokens"]
+        return parent, reply
+
+    _, first = ask("student", None, (task, derive_seed(job["seed"], "draw", 0), ""))
+    answer = first["answer"] if _complete(first) else ""
+    if MedChemScorer().score(task.verifier_spec, answer).passed:
+        return []
+    rows = []
+    teacher.assist(
+        "rescue",
+        dict(job, student=parent, failed=answer),
+        case,
+        cfg,
+        ask,
+        rows.append,
+        recipe,
+    )
+    stats["rescued"] += len(rows)
+    return rows
+
+
+def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None):
     """Materialize A/B training plans before measuring any of their scores."""
     result = {}
     for seed in opts["train_seeds"]:
@@ -267,6 +368,8 @@ def training_sets(request, cfg, opts, train, ready, weak, arms):
             cursor = {}
             for i, (records, items) in enumerate(batches):
                 stream = TrainStream(dict(cfg, seed=seed), records)
+                if rollout and i % 4 == 0:
+                    items = [*items, *rollout(name, records, seed, i, recipe)]
                 examples, cursor, _ = stream.reserve_batch(
                     request["generation"] + 1,
                     i,
@@ -292,8 +395,9 @@ def trial_fingerprint(steps, recipe):
     # same examples. Likewise a trace coefficient is inert without a turn.
     return digest(
         [
-            recipe.lr,
+            recipe.actual_lr(),
             recipe.targets,
+            recipe.numeric_weighting if recipe.field_loss else None,
             recipe.max_grad_norm,
             recipe.field_loss,
             recipe.primary_first,
@@ -398,6 +502,24 @@ def confirm(baseline, challenger):
     ) > 0
 
 
+def admission_reason(comparison):
+    """Assess primary answers separately. Secondary structure cannot mask a loss."""
+    details = comparison["detailed_deltas"]
+    required = ("topic/transcription", "topic/reassembly", "topic/estimation")
+    skills = comparison["skill_deltas"]
+    if not set(required) <= details.keys() or set(skills) != set(SKILLS):
+        return "insufficient_coverage"
+    if any(details[k] < 0 for k in required):
+        return "primary_regression"
+    if comparison["delta"] <= 0 or max(skills.values()) <= 0:
+        return "no_primary_gain"
+    if min(comparison["seed_deltas"].values()) <= 0:
+        return "seed_disagreement"
+    if comparison["lower"] <= 0:
+        return "insufficient_evidence"
+    return None
+
+
 def _ready(train):
     sources = {r["group"] for r in train}
     for path in sorted(live.QUEUE.glob("*/ready/*.json")):
@@ -438,11 +560,18 @@ def _run(request, cfg, opts, budget, folder, result):
         raise ValueError("unknown trial role")
     teachers = role_keys(request) if role in ROLES else {}
     for key in {parent, *teachers.values()} - {"M0"}:
-        (folder / key).symlink_to(live.CKPT / key, target_is_directory=True)
+        link = folder / key
+        if link.is_symlink():
+            if link.readlink() != live.CKPT / key:
+                raise ValueError("wrong trial parent")
+        else:
+            link.symlink_to(live.CKPT / key, target_is_directory=True)
     fleet = Fleet(cfg, folder, Path("/tmp/shadow"))
     fleet.urls = ["http://vllm3:8000/v1"]
     fleet.limit = cfg["eval_concurrency"]
     wait_for_servers(fleet, timeout=min(1500, budget.check() - time.time()))
+    if budget.journal:
+        fleet = ReplayFleet(fleet, budget.journal)
     if teachers:
         return compare_roles(
             request,
@@ -457,10 +586,12 @@ def _run(request, cfg, opts, budget, folder, result):
             teachers,
             incumbent,
         )
-    ready = list(_ready(train))
-    weak = live.latest_weak()
+    ready = budget.freeze("ready", lambda: list(_ready(train)))
+    weak = budget.freeze("weak", live.latest_weak)
     budget.phase("proposal")
-    previous = live.optional(live.META / "decision.json", {})
+    previous = budget.freeze(
+        "previous", lambda: live.optional(live.META / "decision.json", {})
+    )
     control = request.get("control")
     if incumbent.enhanced:
         result["control_cycle"] = request.get(
@@ -490,13 +621,26 @@ def _run(request, cfg, opts, budget, folder, result):
         result.update(
             prior_trial=request["prior_trial"],
             fields=changes,
-            experiment_index=read(live.META / "decision.json")["experiment_index"],
+            experiment_index=previous["experiment_index"],
         )
     else:
         arms = propose(fleet, request, incumbent, train, ready, weak, budget, result)
         if incumbent.enhanced:
             arms.pop("random", None)
-    sets = training_sets(request, cfg, opts, train, ready, weak, arms)
+    rollout = None
+    if len({x.teacher for x in arms.values()}) > 1:
+        result["retry_trials"] = {}
+
+        def rollout(name, records, seed, block, recipe):
+            budget.phase("retry_material", arm=name, seed=seed, step=block)
+            stats = result["retry_trials"].setdefault(
+                f"{name}/{seed}", {"calls": 0, "tokens": 0, "rescued": 0}
+            )
+            return retry_material(
+                request, cfg, records, seed, block, weak, recipe, fleet, budget, stats
+            )
+
+    sets = training_sets(request, cfg, opts, train, ready, weak, arms, rollout=rollout)
     if control == "review":
         contrasts.compare_review(
             request, train, opts, fleet, budget, sets, live.STATE, result
@@ -504,6 +648,7 @@ def _run(request, cfg, opts, budget, folder, result):
     seeds = opts["train_seeds"]
     result.update(
         arms={k: asdict(v) for k, v in arms.items()},
+        effective_learning_rates={k: v.actual_lr() for k, v in arms.items()},
         train_seeds=seeds,
         eval_seeds=opts["eval_seeds"],
         paired_eval_seeds={
@@ -546,8 +691,9 @@ def _run(request, cfg, opts, budget, folder, result):
         for name in list(arms) if not i else list(reversed(arms)):
             recipe = arms[name]
             budget.phase("training", arm=name, seed=seed)
-            session.start(parent)
-            train_runtime_seed(seed)
+            if not budget.journal:
+                session.start(parent)
+                train_runtime_seed(seed)
             key = parent
             for step, examples in enumerate(sets[name, seed], 1):
                 budget.phase("training", arm=name, seed=seed, step=step)
@@ -562,9 +708,17 @@ def _run(request, cfg, opts, budget, folder, result):
                         [x.key() for x in examples],
                     ]
                 )
-                metrics = session.train_step(
+                if (
+                    budget.journal
+                    and step == 1
+                    and not (budget.journal.path / "steps" / f"{child}.json").exists()
+                ):
+                    session.start(parent)
+                    train_runtime_seed(seed)
+                metrics = budget.update(
+                    session,
                     examples,
-                    live.reasoning.learning_rate(recipe.lr),
+                    recipe.actual_lr(),
                     key=child,
                     parent=key,
                     metadata={
@@ -684,7 +838,10 @@ def _run(request, cfg, opts, budget, folder, result):
             - result["parent_credit"]
             for name in on_b
         }
-    accept = accept and comparison["retained_gain"] > 0
+    reason = admission_reason(comparison) if incumbent.enhanced else None
+    if reason:
+        result["reason"] = reason
+    accept = accept and comparison["retained_gain"] > 0 and not reason
     budget.check()
     result.update(
         comparison=comparison,
@@ -694,6 +851,8 @@ def _run(request, cfg, opts, budget, folder, result):
 
     if incumbent.enhanced:
         treatment = arms[challenger]
+        if reason and reason.startswith("insufficient_"):
+            result["status"] = "insufficient"
         if treatment.long_window or treatment.direct_only:
             # Diagnostic controls cannot remove reasoning or expand live VRAM.
             result.update(status="diagnostic", winner=asdict(incumbent))
@@ -750,27 +909,61 @@ def compare():
             incumbent_key=request.get("incumbent_key"),
             winner_key=request.get("incumbent_key"),
         )
+    if request.get("trial_id"):
+        decision.update(trial_id=request["trial_id"], slice_id=request["slice_id"])
     try:
-        with tempfile.TemporaryDirectory(dir=TRIALS, prefix="trial-") as tmp:
+        if request.get("trial_id"):
+            budget.journal = Journal(TRIALS, request, opts)
+            account = budget.journal.path / "cost.json"
+            previous = live.optional(account, {})
+            for item in previous.get("stage_seconds", []):
+                budget.stage_seconds[item["arm"], item["stage"]] += item["seconds"]
+            workspace = nullcontext(budget.journal.folder)
+        else:
+            workspace = tempfile.TemporaryDirectory(dir=TRIALS, prefix="trial-")
+        with workspace as tmp:
             _run(request, config(), opts, budget, Path(tmp), decision)
         budget.check()
     except Exception as exc:  # noqa: BLE001 - record every failed trial, including GPU errors
         traceback.print_exc()
         decision.update(status="incomplete", reason=type(exc).__name__)
+        if budget.journal and (
+            isinstance(exc, TimeoutError)
+            or budget.cost() >= budget.limit
+            or (live.STATE / "stop").exists()
+        ):
+            decision["status"] = "paused"
         if is_strategy:
             decision["winner"] = request["recipe"]
         else:
             decision["winner_key"] = request.get("incumbent_key")
-    if budget.current:
-        budget.spent[budget.current] += 2 * (time.monotonic() - budget.since)
+    budget.charge()
+    total = budget.cost()
+    if budget.journal:
+        total += previous.get("total_gpu_seconds", 0)
+        for row in previous.get("arm_gpu_seconds", []):
+            budget.spent[row["arm"], row["seed"]] += row["seconds"]
     decision.update(
         gpu_seconds=budget.cost(),
+        total_gpu_seconds=total,
+        stage_seconds=[
+            {"arm": arm, "stage": stage, "seconds": cost}
+            for (arm, stage), cost in budget.stage_seconds.items()
+        ],
         arm_gpu_seconds=[
             {"arm": arm, "seed": seed, "seconds": cost}
             for (arm, seed), cost in budget.spent.items()
         ],
         time=time.time(),
     )
+    if budget.journal:
+        write(
+            account,
+            {
+                k: decision[k]
+                for k in ("total_gpu_seconds", "arm_gpu_seconds", "stage_seconds")
+            },
+        )
     if decision.get("credit_gain"):
         decision["gain_per_gpu_hour"] = {
             arm: gain
@@ -789,6 +982,8 @@ def compare():
     write(live.META / f"trial-{prefix}{generation:09}.json", decision)
     if read(live.META / "request.json") == request:
         name = "decision.json" if is_strategy else "role-decision.json"
+        if "trial_id" in request:
+            name = "slice-result.json"
         write(live.META / name, decision)
         write(
             live.META / "progress.json",

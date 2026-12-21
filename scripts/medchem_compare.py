@@ -1,0 +1,149 @@
+"""Compare public development branches, pairing each source within a training seed.
+
+Read only aggregate development scores and the committed training statistics.
+Neither a selection signal for the mainline nor an independent test.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from statistics import mean
+
+from rsi.continuous.experiments import SEEDS, validate
+from rsi.medchem.common import digest, read
+from rsi.medchem.evaluation import paired, summary
+
+
+def _load(root):
+    folder = root / "incoming/branch-eval"
+    report = read(folder / "summary.json")
+    rows = read(folder / "rows.json")
+    policy = validate(read(root / "state/branch.json"))
+    current = read(root / "state/current.json")
+    if (
+        report["branch"] != policy
+        or report["split"] != "train_dev"
+        or report["experiment"] != policy["experiment"]
+        or current["experiment"] != policy["experiment"]
+        or report["step"] != policy["start_step"] + policy["updates"]
+        or report["step"] != current["step"]
+        or report["latest"] != current["latest"]
+        or report["parent"] != policy["parent"]
+        or digest(rows) != report["rows_digest"]
+    ):
+        raise ValueError("development result does not belong to this branch")
+    for samples in rows.values():
+        if (
+            len(samples) != 128
+            or len({row["group"] for row in samples}) != 64
+            or {row["seed"] for row in samples} != set(policy["eval_seeds"])
+        ):
+            raise ValueError("expected two matched draws on 64 development sources")
+    proxies = [
+        read(path)["gpu_seconds"]
+        for path in (root / "incoming").glob("*/counter.json")
+        if "gpu_seconds" in read(path)
+    ]
+    meta = root / "meta/cost.json"
+    cost = {
+        "training_s": current["gpu_seconds"],
+        "rollout_gpu_s": sum(proxies) if proxies else None,
+        "trial_gpu_s": read(meta)["spent"] if meta.is_file() else None,
+        "rollout_workers_reporting": len(proxies),
+    }
+    return policy, (report["suite"], current["experiment_code"]), rows["latest"], cost
+
+
+def _contrast(a, b):
+    result = {"overall": paired(a, b, two_sided=True)}
+    for role in (
+        "structure",
+        "prediction",
+        "ranking",
+        "transcription",
+        "reassembly",
+        "estimation",
+        "unknown",
+    ):
+
+        def group(rows, role=role):
+            return [
+                dict(r, score=r["primary"])
+                for r in rows
+                if (
+                    r["family"] in ("prediction", "ranking")
+                    if role == "unknown"
+                    else role in (r["family"], r["topic"])
+                )
+            ]
+
+        left, right = group(a), group(b)
+        if left and right:
+            result[role] = dict(
+                paired(left, right, two_sided=True),
+                sources=len({r["group"] for r in left}),
+            )
+    return result
+
+
+def compare(controls, candidates):
+    loaded = {}
+    for role, paths in (("control", controls), ("candidate", candidates)):
+        for path in paths:
+            item = _load(path)
+            policy = item[0]
+            key = role, policy["seed"]
+            if key in loaded or (role == "control") != (policy["arm"] == "E0"):
+                raise ValueError("expected one E0 and one non-control branch per seed")
+            loaded[key] = item
+    if (
+        len(loaded) != 4
+        or len(
+            {
+                (p["parent"], p["start_step"], p["state_digest"], p["updates"], s)
+                for p, s, _, _ in loaded.values()
+            }
+        )
+        != 1
+        or len({v[0]["arm"] for v in loaded.values()}) != 2
+    ):
+        raise ValueError(
+            "match parent, seeds, update count, arms and suite before comparing"
+        )
+    by_seed = {}
+    for seed in SEEDS:
+        _, _, control, cost0 = loaded["control", seed]
+        branch, _, candidate, cost1 = loaded["candidate", seed]
+        by_seed[str(seed)] = {
+            "paired": _contrast(candidate, control),
+            "control": summary(control),
+            "candidate": summary(candidate),
+            "control_cost": cost0,
+            "candidate_cost": cost1,
+        }
+    changes = [item["paired"]["overall"]["delta"] for item in by_seed.values()]
+    return {
+        "split": "train_dev",
+        "descriptive_only": True,
+        "auto_promote": False,
+        "arm": branch["arm"],
+        "updates": branch["updates"],
+        "parent": branch["parent"],
+        "seeds": by_seed,
+        "mean_delta": mean(changes),
+        "both_positive": min(changes) > 0,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--control", nargs=2, type=Path, required=True)
+    parser.add_argument("--candidate", nargs=2, type=Path, required=True)
+    args = parser.parse_args()
+    print(
+        json.dumps(
+            compare(args.control, args.candidate), allow_nan=False, sort_keys=True
+        )
+    )

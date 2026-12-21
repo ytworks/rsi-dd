@@ -25,7 +25,11 @@ def learning_rate(nominal):
 
 def target(proc, verified):
     """Only accept a raw trajectory attached to the same verified final answer."""
-    turn = verified_turn(proc, verified) if verified.task.kind == "medchem" else None
+    turn = (
+        verified_turn(proc, verified)
+        if verified.task.kind in {"medchem", "medchem_revision"}
+        else None
+    )
     if turn is not None:
         ids, n = turn
         return replace(verified, sampled_ids=ids), n

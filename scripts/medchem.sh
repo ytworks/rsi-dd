@@ -27,7 +27,7 @@ case "${1:-}" in
         options=(--force)
         if [[ "$1" == hf-enable ]]; then options+=(--enable); fi
         exec "$hf_bin/python" -m scripts.continuous_release --root "$run_root" "${options[@]}" ;;
-    main|resume|stop|progress|report|control|final|fork|build|assess|l2)
+    main|resume|stop|progress|report|control|final|fork|build|assess|dev-score|l2)
         command="$1"
         [[ "$command" != main ]] || command=start
         extra=()
@@ -67,7 +67,7 @@ case "${1:-}" in
     legacy-control) export MC_RUN=control ;;
     verify) export MC_RUN=verify ;;
     legacy-main|prepare|rollback) ;;
-    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|resume|stop|control|report|progress|fork|final|assess|build'; exit 64 ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|resume|stop|control|report|progress|fork|final|assess|dev-score|build'; exit 64 ;;
 esac
 [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
 mkdir -p "$MC_ROOT"

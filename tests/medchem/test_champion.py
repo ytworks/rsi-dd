@@ -339,3 +339,87 @@ def test_pre_upgrade_active_candidate_keeps_first_panel_after_new_probe(pub):
     pub.finish(36)
     assert sorted(pub.asked[digest(24)]) == sorted(pub.asked[digest(12)][16:])
     assert [p["step"] for p in pub.reg["probe_history"]] == [24, 36]
+
+
+def test_probe_lane_restarts_only_unfinished_cells_and_pins_endpoint(pub):
+    def tick(step, *, assist=False, ask=pub.ask):
+        latest = {
+            "step": step,
+            "key": digest(step),
+            "parallel": True,
+            "assist": assist,
+            "boundaries": []
+            if step < 24
+            else [{"generation": 1, "key": digest(24), "step": 24}],
+        }
+        return c.run_once(
+            pub.path, latest, pub.records, pub.cfg, ask, pub.pin, enhanced=True
+        )
+
+    assert tick(12) and tick(12)
+    assert pub.reg["candidate"] == digest(12)
+    before = pub.reg
+
+    def streamed(key, queries, save):
+        for i, reply in enumerate(pub.ask(key, queries[:3])):
+            save(i, reply)
+        raise TimeoutError
+
+    def interrupted(*args):
+        raise AssertionError
+
+    interrupted.stream = streamed
+    with pytest.raises(TimeoutError):
+        tick(40, assist=True, ask=interrupted)
+    assert pub.reg == before
+    assert read(pub.path / "parallel.pins.json")["pins"] == [digest(24)]
+    assert len(read(pub.path / "parallel-cells.json")) == 3
+    assert tick(40, assist=True)
+    assert len(set(pub.asked[digest(24)])) == len(pub.asked[digest(24)]) == 16
+    assert tick(40)
+    assert not (pub.path / "parallel.pins.json").exists()
+    assert pub.reg["candidate"] == digest(12)
+    assert pub.reg["waiting"][0]["generation"] == 1
+    assert tick(40, assist=True)
+    assert tick(40)
+    assert {digest(24), digest(40)} <= set(pub.reg["pins"])
+    assert pub.reg["queued"] == digest(24)
+
+
+def test_broad_solver_published_before_family_confirmation(pub):
+    for _ in range(12):
+        assert c.run_once(
+            pub.path,
+            {"key": digest(12), "step": 12},
+            pub.records,
+            pub.cfg,
+            pub.ask,
+            pub.pin,
+            enhanced=True,
+        )
+        if pub.reg["stage"] == "confirm":
+            break
+    assert pub.reg["stage"] == "confirm"
+    assert pub.reg["candidate"] == pub.reg["general"] == digest(12)
+    assert pub.reg["role_decisions"]["general"]["previous"] == "M0"
+    assert pub.reg["teaching"] == pub.reg["curriculum"] == "M0"
+    assert set(pub.reg["family_teachers"].values()) == {"M0"}
+
+
+def test_candidate_pool_retains_skill_peak_and_endpoints():
+    state = {}
+    for step in range(1, 14):
+        primary = dict.fromkeys(["general", *SKILLS], step / 20)
+        if step == 1:
+            primary["structure"] = 1
+        c._retain(
+            state,
+            {
+                "step": step,
+                "key": digest(step),
+                "ordinal": step,
+                "generation": 1 if step == 2 else None,
+                "primary": primary,
+            },
+        )
+    assert [x["step"] for x in state["waiting"]] == [2, 1, 13]

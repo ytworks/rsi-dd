@@ -166,6 +166,19 @@ def signals(weak, history, *, best=None, strategy=None):
             + 0.5 * row["support"]
             + 0.5 / (1 + row["seen"]) ** 0.5
         )
+        if getattr(strategy, "freshness_weighting", False) and topic in (
+            "transcription",
+            "reassembly",
+            "estimation",
+            "identity",
+            "local_pairs",
+            "cross_check",
+        ):
+            trace_counts = sum(
+                h["collection"].get("thought_topics", {}).get(topic, 0)
+                for h in history[-6:]
+            )
+            row["priority"] *= 1 + (1 - p) / (1 + trace_counts) ** 0.5
         if enhanced and row["seen"] >= 4 and p >= 0.90 and not row["deficit"]:
             row["priority"] *= 0.25  # the 8 mandatory anchors stay intact
         elif enhanced and p < 0.25:
@@ -316,9 +329,11 @@ def schedule(
 
 def reference_slots(plan, size, estimates, trained):
     """Fit the reference schedule around actual verified examples, never by slicing its tail."""
-    if not 10 <= size <= 16 or len(plan) != 16:
+    if not 8 <= size <= 16 or len(plan) != 16:
         raise ValueError("invalid reference budget")
     anchors = plan[:8]
+    if size == 8:
+        return anchors
     uniform = plan[14].purpose == "uniform"
     if uniform:
         # Reserve one actual application already present in the rotation.

@@ -203,7 +203,7 @@ def compare_roles(
         supervised_token_budget_per_step=allowance,
         trials=[],
     )
-    weak = live.latest_weak()
+    weak = budget.freeze("weak", live.latest_weak)
     budget.phase("loading_parent")
     shadow.stage_cache(Path("/hf"), Path("/tmp/shadow-hf"))
     session = shadow.TrainerSession(folder, cfg, cfg["seed"], lineage="shadow")
@@ -262,13 +262,14 @@ def compare_roles(
                         step,
                         key,
                         fingerprints[arm, seed],
-                        recipe.lr,
+                        recipe.actual_lr(),
                     ]
                 )
                 started = time.monotonic()
-                metrics = session.train_step(
+                metrics = budget.update(
+                    session,
                     examples,
-                    reasoning.learning_rate(recipe.lr),
+                    recipe.actual_lr(),
                     key=child,
                     parent=key,
                     metadata={
@@ -308,6 +309,12 @@ def compare_roles(
                     "input_fingerprint": fingerprints[arm, seed],
                 }
             )
+    if budget.journal:
+        for name in ARMS:
+            costs[name]["generation_gpu_seconds"] = budget.stage_seconds[
+                name, "material"
+            ]
+            costs[name]["training_gpu_seconds"] = budget.stage_seconds[name, "training"]
     effect = {
         arm: summarize(
             costs[arm],
@@ -317,10 +324,14 @@ def compare_roles(
         for arm in ARMS
     }
     comparison, accept = shadow.confirm(scores["incumbent"], scores["candidate"])
+    reason = None
     if recipe.enhanced:
-        comparison["detailed_deltas"] = shadow.detailed_deltas(
-            *([r for batch in scores[name].values() for r in batch] for name in ARMS)
-        )
+        flat = [[r for batch in scores[name].values() for r in batch] for name in ARMS]
+        comparison["detailed_deltas"] = shadow.detailed_deltas(*flat)
+        comparison["skill_deltas"] = shadow.skill_deltas(*flat)
+        reason = shadow.admission_reason(comparison)
+        if reason:
+            result["reason"] = reason
         result["credit_gain"] = {arm: m["credit_gain"] for arm, m in effect.items()}
     changed = all(
         fingerprints["incumbent", seed] != fingerprints["candidate", seed]
@@ -328,6 +339,7 @@ def compare_roles(
     )
     accept = (
         accept
+        and not reason
         and changed
         and effect["candidate"]["credit_gain"] > 0
         and costs["candidate"]["applied"] > 0
@@ -340,3 +352,5 @@ def compare_roles(
         status="adopted" if accept else "unchanged",
         winner_key=teachers["candidate" if accept else "incumbent"],
     )
+    if reason and reason.startswith("insufficient_"):
+        result["status"] = "insufficient"

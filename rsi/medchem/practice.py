@@ -6,6 +6,7 @@ import json
 import math
 import random
 import re
+from collections import Counter
 from decimal import Decimal
 
 from rdkit import Chem
@@ -14,6 +15,7 @@ from rdkit.Chem import rdMolDescriptors
 from rsi.store.schemas import derive_seed
 
 from .common import digest, dumps
+from .data import LOGS
 from .tasks import (
     MedChemScorer,
     canonical,
@@ -22,6 +24,7 @@ from .tasks import (
     split_drawing,
     unique,
 )
+from .turns import forecast_drawings
 
 _LIMIT = re.compile(r"and with at most ([0-9]+) non-hydrogen atoms")
 _GRAPH = "structure-practice-v1"
@@ -54,10 +57,13 @@ def short_case(case, seed, target):
     return dict(case, compounds=compounds[:3])
 
 
-def _sizes(spec):
+def _sizes(spec, *, drawings=None):
+    # An unpersisted task builder still has the original insertion order.
+    if drawings is None:
+        drawings = dict(zip(spec["values"], spec["draw"], strict=True))
     return {
         k: feature_counts(s)["heavy_atoms"]
-        for k, s in zip(spec["values"], spec["draw"], strict=True)
+        for k, s in drawings.items()
         if k in spec["labels"]
     }
 
@@ -72,7 +78,7 @@ def active_constraint(task):
         or derive_seed(task.seed, "active-limit") % 2
     ):
         return task
-    sizes = _sizes(spec)
+    sizes = _sizes(spec, drawings=forecast_drawings(task))
     if len(set(sizes.values())) == 1:
         return task
     limit = min(sizes.values())
@@ -230,6 +236,33 @@ def numeric(task):
     )
 
 
+def _check_measurement(task, expected):
+    """Bind the measured answer to the prompt and the requested drawing."""
+    spec = task.verifier_spec
+    (label,) = spec["labels"]
+    drawings = forecast_drawings(task)
+    assay = re.search(
+        r"^Same assay\. Recorded (\S+) \((.+)\): ", task.prompt, re.MULTILINE
+    )
+    if (
+        not assay
+        or expected["unit"] != assay[2]
+        or spec["log"] is not (assay[1] in LOGS)
+        or f"Predict the missing {assay[1]} of {label} as numerical " not in task.prompt
+        or expected["value"] != spec["values"][label]
+    ):
+        raise ValueError("measurement does not match the question")
+    required = {"value", "unit"}
+    skills = ["prediction"]
+    if f'Give "smiles" for {label},' in task.prompt:
+        required.add("smiles")
+        skills.append("structure")
+        if expected["smiles"] != drawings[label]:
+            raise ValueError("forecast label does not match the target drawing")
+    if set(expected) != required or spec["skills"] != skills:
+        raise ValueError("incomplete measured target")
+
+
 def verify_numeric(task, answer):
     spec = task.verifier_spec
     try:
@@ -244,6 +277,10 @@ def verify_numeric(task, answer):
             value
         ):
             return False
+        if key == "magnitude":
+            _check_measurement(task, expected)
+            if not images(task):
+                return False
         return MedChemScorer().score(dict(spec, expected=expected), dumps(data)).passed
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return False
@@ -267,11 +304,11 @@ def admission(ex, row, slot, origin, category, hidden):
             'Give "selected", all candidate IDs at or above '
         )[2].partition(" ")[0]
     # Stable under cosmetic changes and ID permutations. Only digests leave
-    # the trainer. Map labels before JSON sorting can reorder the value keys.
+    # the trainer. JSON sorting must never change the label/image association.
     drawings = sorted(spec["draw"])
     target = visible = None
     if hidden:
-        by_id = dict(zip(spec["values"], spec["draw"], strict=True))
+        by_id = forecast_drawings(task)
         target = digest(sorted(by_id[k] for k in labels))
         visible = digest(sorted(v for k, v in by_id.items() if k not in labels))
     exercise = digest(
@@ -286,6 +323,7 @@ def admission(ex, row, slot, origin, category, hidden):
             "structure" in spec["skills"],
             spec.get("graph_aux"),
             spec.get("numeric_aux"),
+            *([spec["stage_aux"], spec["stage"]] if spec.get("stage_aux") else []),
             task.kind,
         ]
     )
@@ -311,7 +349,9 @@ def admission(ex, row, slot, origin, category, hidden):
         "hidden": hidden,
         "candidates": len(labels),
         "rows": len(spec.get("values", {})),
-        "constrained": bool(limit and max(_sizes(spec).values()) > int(limit[1])),
+        "constrained": bool(
+            limit and max(_sizes(spec, drawings=by_id).values()) > int(limit[1])
+        ),
         "tied": len(values) != len(set(values)),
         "recovery": result.get("recovery"),
         "trigger": result.get("trigger"),
@@ -323,6 +363,278 @@ def admission(ex, row, slot, origin, category, hidden):
         "teacher_auxiliary": result.get("teacher_auxiliary"),
         "student_invalid": result.get("student_invalid"),
         "teacher_invalid": result.get("teacher_invalid"),
-        "graph_aux": bool(spec.get("graph_aux")),
-        "numeric_aux": bool(spec.get("numeric_aux")),
+        "graph_aux": bool(
+            spec.get("graph_aux")
+            or spec.get("stage_aux")
+            and "graph" in spec["expected"]
+        ),
+        "numeric_aux": bool(
+            spec.get("numeric_aux")
+            or spec.get("stage_aux")
+            and "calculation" in spec["expected"]
+        ),
+        "stage": spec.get("stage"),
+        "issued_step": recipe.get("issued_step"),
+        "turn_candidate": "turn" in recipe,
+        "turn_source": (recipe.get("turn") or {}).get("source", recipe.get("role"))
+        if ex.reasoning
+        else None,
+        "trace_rejection": recipe.get("trace_rejection"),
+        "trace_evidence": (recipe.get("turn") or {}).get("evidence_count"),
+        "issued_generation": row.get("generation"),
+        "projection": recipe.get("projection"),
     }
+
+
+# Only the training stream calls these variants. They never enter MedChem-Local-v3.
+_STAGE = "observed-steps-v2"
+
+
+def use_stages(task, strategy):
+    spec = task.verifier_spec
+    enabled = (
+        spec["topic"] == "estimation" and getattr(strategy, "numeric_curriculum", False)
+    ) or (
+        spec["family"] == "structure"
+        and getattr(strategy, "structure_curriculum", False)
+    )
+    # Preserve unmodified exercises including complete multipart questions.
+    return enabled and int(digest([_STAGE, task.seed, "variant"])[:8], 16) % 2 == 0
+
+
+def _number_steps(spec, level):
+    """Use visible rows only for the worked calculations. Truth is never in the prompt."""
+    (label,) = spec["labels"]
+    values = spec["values"]
+    actual = values[label]
+    if not math.isfinite(actual) or (actual <= 0 and not spec["log"]):
+        raise ValueError("invalid measurement scale")
+    known = sorted(k for k in values if k != label)
+    if len(known) < 2:
+        raise ValueError("expected at least two visible measurements")
+    expected = spec["expected"]
+    if "above" in expected or actual != expected["value"]:
+        raise ValueError("wrong forecast record")
+    lo = min(values[k] for k in known)
+    hi = max(values[k] for k in known)
+    first, second = known[:2]
+    number = Decimal(str(actual))
+    power = number.adjusted() if number else 0
+    components = [
+        (
+            (
+                '"sign" (-1, 0, 1), "integer" (floor of absolute value), "exponent" '
+                "(base 10 scientific notation of the reported number, zero for 0) and "
+                '"mantissa" (signed coefficient)'
+            ),
+            {
+                "sign": int(actual > 0) - int(actual < 0),
+                "integer": math.floor(abs(actual)),
+                "exponent": power,
+                "mantissa": float(number.scaleb(-power)),
+            },
+        ),
+        (
+            f'"difference" ({first} minus {second} using the visible observations)',
+            {
+                "difference": float(
+                    Decimal(str(values[first])) - Decimal(str(values[second]))
+                )
+            },
+        ),
+        (
+            '"lower_ids" and "upper_ids" (all visible IDs at the minimum and maximum, sorted)',
+            {
+                "lower_ids": [k for k in known if values[k] == lo],
+                "upper_ids": [k for k in known if values[k] == hi],
+            },
+        ),
+        (
+            (
+                '"range" (predict below, inside including equality, or above the visible range) '
+                'and "tie" (whether all visible values are equal)'
+            ),
+            {
+                "range": "below"
+                if actual < lo
+                else "above"
+                if actual > hi
+                else "inside",
+                "tie": lo == hi,
+            },
+        ),
+        (
+            (
+                '"magnitude" (floor of the reported value on a log scale, otherwise floor of log10)'
+                ' and "order" (visible IDs in ascending measurement order, ties by ID)'
+            ),
+            {
+                "magnitude": _numeric_field(spec)[1],
+                "order": sorted(known, key=lambda k: (values[k], k)),
+            },
+        ),
+    ]
+    selected = components if level == 5 else [components[level]]
+    return "calculation", selected
+
+
+def _structure_steps(spec, level):
+    raw = spec["expected"]["smiles"]
+    mol = Chem.MolFromSmiles(raw)
+    if mol is None or spec["draw"] != (
+        split_drawing(raw) if len(spec["draw"]) == 2 else [raw]
+    ):
+        raise ValueError("wrong graph drawings")
+    atoms = list(mol.GetAtoms())
+    bonds = list(mol.GetBonds())
+
+    def pair(bond):
+        return "-".join(
+            sorted((bond.GetBeginAtom().GetSymbol(), bond.GetEndAtom().GetSymbol()))
+        )
+
+    core = _graph(raw, spec["draw"])
+    elements = dict(Counter(a.GetSymbol() for a in atoms if a.GetAtomicNum() > 1))
+    neighborhoods = sorted(
+        a.GetSymbol()
+        + ":"
+        + ",".join(
+            sorted(b.GetSymbol() for b in a.GetNeighbors() if b.GetAtomicNum() > 1)
+        )
+        for a in atoms
+        if a.GetAtomicNum() > 1 and a.GetSymbol() != "C"
+    )
+    parts = [
+        (
+            '"elements" (counts by element symbol, omit hydrogens and zero counts)',
+            {"elements": elements},
+        ),
+        (
+            '"heavy" and "rings" (heavy atom count and symmetrized SSSR ring count)',
+            {k: core[k] for k in ("heavy", "rings")},
+        ),
+        (
+            '"neighbors" (sorted list, one string per non-carbon heavy atom, symbol: followed by comma-separated sorted heavy neighbor symbols)',
+            {"neighbors": neighborhoods},
+        ),
+        (
+            '"bonds" (counts by alphabetically sorted element pair X-Y plus colon and bond type SINGLE, DOUBLE, TRIPLE or AROMATIC, heavy atoms only)',
+            {
+                "bonds": dict(
+                    Counter(
+                        f"{pair(b)}:{b.GetBondType()}"
+                        for b in bonds
+                        if min(
+                            b.GetBeginAtom().GetAtomicNum(),
+                            b.GetEndAtom().GetAtomicNum(),
+                        )
+                        > 1
+                    )
+                )
+            },
+        ),
+        (
+            '"charge", "isotopes" (sorted nonzero isotope mass numbers), "chiral" (number of specified chiral atoms)',
+            {
+                "charge": core["charge"],
+                "isotopes": sorted(a.GetIsotope() for a in atoms if a.GetIsotope()),
+                "chiral": sum(
+                    a.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED for a in atoms
+                ),
+            },
+        ),
+    ]
+    if "join" in core:
+        parts.append(
+            (
+                '"join" (element next to each star, in panel order)',
+                {"join": core["join"]},
+            )
+        )
+    return "graph", parts if level == 5 else [parts[level]]
+
+
+def _stage(spec, level):
+    if type(level) is not int or not 0 <= level <= 5:
+        raise ValueError("invalid stage")
+    if spec["family"] == "structure":
+        key, parts = _structure_steps(spec, level)
+    elif spec["topic"] == "estimation" and spec["family"] == "prediction":
+        key, parts = _number_steps(spec, level)
+    else:
+        raise ValueError("unsupported stage")
+    prompt = f'\nInclude a "{key}" object with ' + "; ".join(p[0] for p in parts) + "."
+    return prompt, key, {k: v for _, part in parts for k, v in part.items()}
+
+
+def staged(task, step, strategy):
+    """Train all intermediate levels, then revisit them with new drawings and full targets."""
+    spec = task.verifier_spec
+    upper = min(6, 1 + step // 8)
+    level = int(digest([task.seed, "stage", step])[:8], 16) % upper
+    suffix, key, data = _stage(spec, level)
+    return task.model_copy(
+        update={
+            "prompt": task.prompt + suffix,
+            "task_id": digest([task.task_id, _STAGE, level, suffix]),
+            "verifier_spec": dict(
+                spec,
+                stage_aux=_STAGE,
+                stage=level,
+                expected={**spec["expected"], key: data},
+            ),
+        }
+    )
+
+
+def verify_staged(task, answer):
+    """Recompute the entire auxiliary label, including after ledger serialization."""
+    spec = task.verifier_spec
+    try:
+        if spec.get("stage_aux") != _STAGE or not images(task):
+            return False
+        suffix, key, data = _stage(spec, spec["stage"])
+        expected = dict(spec["expected"])
+        actual = json.loads(answer, object_pairs_hook=unique)
+        if not isinstance(actual, dict) or not task.prompt.endswith(suffix):
+            return False
+        if not dumps(data) == dumps(actual.pop(key)) == dumps(expected.pop(key)):
+            return False
+        if key == "calculation":
+            _check_measurement(task, expected)
+        elif set(expected) != {"smiles"} or spec["skills"] != ["structure"]:
+            return False
+        return (
+            MedChemScorer().score(dict(spec, expected=expected), dumps(actual)).passed
+        )
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        OverflowError,
+        RecursionError,
+    ):
+        return False
+
+
+def priority(row, strategy, step, has_turn):
+    if not getattr(strategy, "freshness_weighting", False):
+        return 0.0
+    recipe = row["recipe"]
+    issued = recipe.get("issued_step")
+    stale = 0.0
+    if (
+        recipe.get("role") != "historical"
+        and type(issued) is int
+        and 0 <= issued < step
+    ):
+        lag = step - 1 - issued
+        stale = lag / (lag + 32.0)
+    result = recipe.get("forecast_result", {})
+    scarce = has_turn and (
+        row["topic"]
+        in ("estimation", "transcription", "reassembly", "identity", "local_pairs")
+        or bool(result.get("student_passed")) != bool(result.get("teacher_passed"))
+    )
+    return (1.0 if scarce else 0.0) - 0.5 * stale

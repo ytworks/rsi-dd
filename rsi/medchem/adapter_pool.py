@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Condition
@@ -241,9 +241,24 @@ class AdapterPool:
             with self._cv:
                 self._totals[outcome] += 1
 
-    def ask(self, key, queries):
+    def ask(self, key, queries, *, on_reply=None):
         """Ordered replies for fixed-key comparisons, sharing the rollout limit."""
         if not queries:
             return []
         with ThreadPoolExecutor(max_workers=min(self.limit, len(queries))) as workers:
-            return list(workers.map(lambda q: self.ask_one(key, q)[1], queries))
+            cells = {
+                workers.submit(self.ask_one, key, q): i for i, q in enumerate(queries)
+            }
+            results = [None] * len(queries)
+            error = None
+            for cell in as_completed(cells):
+                i = cells[cell]
+                if cell.exception() is not None:
+                    error = cell.exception()
+                    continue
+                results[i] = cell.result()[1]
+                if on_reply:
+                    on_reply(i, results[i])
+            if error is not None:
+                raise error
+            return results

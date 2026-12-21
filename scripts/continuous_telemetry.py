@@ -95,4 +95,6 @@ def trial_plan(current, decision, role, policy):
     hours = (8 * steps * seconds * 1.15 / 3600) + (2.5 if role != "strategy" else 1.5)
     if "control" in proposal:
         hours = hours * 2
+    if policy.get("resumable_trials"):
+        return {"hours": floor, "estimate_hours": hours, "steps": steps, **proposal}
     return {"hours": max(floor, hours), "steps": steps, **proposal}

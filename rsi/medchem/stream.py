@@ -13,7 +13,7 @@ from rsi.store.schemas import derive_seed
 from . import practice
 from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
-from .curriculum import decode_plan, planner_prompt, revision_feedback
+from .curriculum import correction_task, decode_plan, planner_prompt, revision_feedback
 from .inference import Fleet
 from .tasks import MedChemFamily, MedChemScorer, split_drawing, unique
 from .train import Example
@@ -100,7 +100,9 @@ def _reference(case, slot, seed, gen, *, short_series=False):
 
 def _verified(task, answer):
     """Return just a complete verified final answer, without a thought transcript."""
-    if task.verifier_spec.get("graph_aux"):
+    if task.verifier_spec.get("stage_aux"):
+        passed = practice.verify_staged(task, answer)
+    elif task.verifier_spec.get("graph_aux"):
         passed = practice.verify_structure(task, answer)
     elif task.verifier_spec.get("numeric_aux"):
         passed = practice.verify_numeric(task, answer)
@@ -159,10 +161,10 @@ def _with_turn(recipe, task, reply, seed):
     return dict(recipe, turn=turn)
 
 
-def _identity(task, origin):
+def _identity(task, origin, recipe=None):
     # Dedupe cosmetic whitespace, drawing style, answer order and generation ID.
     spec = task.verifier_spec
-    return digest(
+    base = digest(
         [
             task.group_id,
             spec["topic"],
@@ -171,6 +173,11 @@ def _identity(task, origin):
             spec["expected"],
         ]
     )
+    if recipe and "revision_context" in recipe:
+        return digest([base, "correction"])
+    if recipe and "projection" in recipe:
+        return digest([base, recipe["projection"]])
+    return base
 
 
 _FIELDS = (
@@ -209,7 +216,7 @@ def _record(task, recipe, origin, answer, first, attempts, tokens, effort):
         "recipe": recipe,
         "answer": answer,
         "answer_hash": digest(answer),
-        "semantic_id": _identity(task, origin),
+        "semantic_id": _identity(task, origin, recipe),
         "first_credit": first.credit,
         "attempts": attempts,
         "tokens": tokens,
@@ -218,7 +225,21 @@ def _record(task, recipe, origin, answer, first, attempts, tokens, effort):
     return dict(row, id=digest(row))
 
 
-def _restore(case, row, *, effort="low"):
+def _keep_context(strategy, recipe):
+    # A frozen queue can be replayed by both trial arms. Apply each policy
+    # only after validating the original turn, without ever retokenizing it.
+    if not getattr(strategy, "learning_v2", False):
+        return True
+    if "revision_context" in recipe:
+        return strategy.retain_revision_context
+    if "trace_policy" in recipe and isinstance(recipe.get("turn"), dict):
+        if recipe["turn"].get("source") == "student":
+            return strategy.retain_student_turns
+        return strategy.retain_teacher_turns
+    return True
+
+
+def _restore(case, row, *, effort="low", strategy=None):
     """Rebuild each prompt, image and verifier from the local training source.
 
     Queued items never supply a verifier, free-form prompt or image. Even a
@@ -230,7 +251,14 @@ def _restore(case, row, *, effort="low"):
         or row["split"] != "train"
         or case["group"] != row["source_id"]
         or type(recipe.get("short_series", False)) is not bool
-        or ("forecast_result" in recipe and "blind" not in recipe)
+        or (
+            {"forecast_result", "projection", "trace_policy"} & recipe.keys()
+            and "blind" not in recipe
+        )
+        or (
+            "revision_context" in recipe
+            and (row["origin"] != "revision" or "blind" in recipe)
+        )
     ):
         raise ValueError("invalid training source or recipe")
     slot = sy.Slot(**recipe["slot"])
@@ -264,14 +292,21 @@ def _restore(case, row, *, effort="low"):
     if (
         task.task_id != row["task_id"]
         or task.verifier_spec["topic"] != row["topic"]
-        or _identity(task, row["origin"]) != row["semantic_id"]
+        or _identity(task, row["origin"], recipe) != row["semantic_id"]
     ):
         raise ValueError("training source mismatch")
     example = _verified(task, row["answer"])
     if "blind" in recipe:
         from .blind import restore
 
-        return restore(task, row, example, effort)
+        restored = restore(task, row, example, effort)
+        if row["origin"] == "proposal":
+            if proposal is None:
+                raise ValueError("missing verified forecast proposal")
+            return proposal
+        if restored.reasoning and not _keep_context(strategy, recipe):
+            return replace(restored, reasoning=None, sampled_ids=None)
+        return restored
     if row["origin"] == "reference":
         raise ValueError("only verified blind pairs can queue a measurement")
     if row["origin"] == "proposal":
@@ -279,6 +314,47 @@ def _restore(case, row, *, effort="low"):
             raise ValueError("unverified proposal")
         return proposal
     turn = recipe.get("turn")
+    if "revision_context" in recipe:
+        ctx = recipe["revision_context"]
+        if (
+            _hidden(task)
+            or not isinstance(ctx, dict)
+            or set(ctx) != {"prior", "task_hash", "seed"}
+            or type(row["attempts"]) is not int
+            or row["attempts"] < 2
+            or row["first_credit"] == 1
+            or ctx["seed"] != derive_seed(seed, "revision", row["attempts"] - 1)
+        ):
+            raise ValueError("invalid correction context")
+        corrected = correction_task(task, ctx["prior"])
+        if ctx["task_hash"] != corrected.digest():
+            raise ValueError("correction prompt mismatch")
+        if "turn" in recipe:
+            if (
+                not isinstance(turn, dict)
+                or type(turn.get("version")) is not int
+                or turn["version"] != 1
+                or turn.get("source") != "revision"
+                or turn.get("finish_reason") != "stop"
+                or not _complete(turn)
+                or turn.get("task_hash") != ctx["task_hash"]
+                or turn.get("seed") != ctx["seed"]
+                or not _has_reasoning(turn)
+                or _verified(corrected, turn["answer"]).answer != example.answer
+            ):
+                raise ValueError("invalid correction turn")
+            if row["effort"] == effort == "low" and _keep_context(strategy, recipe):
+                return Example(
+                    corrected,
+                    turn["answer"],
+                    reasoning=turn["reasoning"],
+                    sampled_ids=turn["ids"],
+                )
+        return (
+            Example(corrected, example.answer)
+            if _keep_context(strategy, recipe)
+            else example
+        )
     if (
         row["origin"] == "self"
         and row["effort"] == effort == "low"
@@ -395,7 +471,13 @@ class TrainStream:
             # Finish the original permutation, including any deferred positions.
             reshuffle_from = max(1, (offset + len(self.order) - 1) // len(self.order))
         stagger = getattr(strategy, "stagger_anchors", False)
-        recover = getattr(strategy, "recover_forecasts", False)
+        recover = getattr(strategy, "recover_forecasts", False) or getattr(
+            strategy, "component_recovery", False
+        )
+        sequence = cursor.get("applied_steps", step)
+        diversity = getattr(strategy, "freshness_weighting", False)
+        drawings = list(cursor.get("recent_drawings", [])) if diversity else []
+        seen_drawings = set(drawings)
         short = getattr(strategy, "short_series", False)
         structure = getattr(strategy, "structure_practice", False)
         numeric = getattr(strategy, "numeric_practice", False)
@@ -405,7 +487,13 @@ class TrainStream:
         recent = list(cursor.get("recent", ()))
         consumed = set(recent)
         excluded = set(exclude)
-        seed = derive_seed(self.cfg["seed"], "batch", gen, step, block)
+        seed = derive_seed(
+            getattr(self, "experiment_seed", self.cfg["seed"]),
+            "batch",
+            gen,
+            step,
+            block,
+        )
         weak = weak or dict.fromkeys(SKILLS, 0.5)
         best = dict(cursor.get("steer_best", {}))
         for family, value in weak.get("families", {}).items():
@@ -413,7 +501,9 @@ class TrainStream:
                 best[family] = max(best.get(family, value), value)
         estimates = sy.signals(weak, history, best=best, strategy=strategy)
         live_mix = hasattr(strategy, "thought_slots")
-        turn_cap = min(_QUEUE_CAP, getattr(strategy, "thought_slots", 2))
+        requested_turns = getattr(strategy, "thought_slots", 2)
+        queue_cap = 16 - len(sy.FAMILIES) if requested_turns == 8 else _QUEUE_CAP
+        turn_cap = min(queue_cap, requested_turns)
         used, selected, rejected, retired, errors = [], [], [], [], []
         sources, origins = set(), Counter()
         turns = 0
@@ -449,6 +539,11 @@ class TrainStream:
                 category,
                 ex.task.kind == "medchem" and _hidden(ex.task),
             )
+            if diversity:
+                drawing = admissions[ex.task.group_id]["drawing_id"]
+                key = digest([drawing, ex.task.verifier_spec["topic"]])
+                seen_drawings.add(key)
+                drawings.append(key)
             source = self.by_id[ex.task.group_id]
             admissions[ex.task.group_id].update(
                 endpoint=source["endpoint"],
@@ -482,9 +577,10 @@ class TrainStream:
                 value += estimates[topic]["priority"]
                 value += sy.PRIMARY[row["family"]] == strategy.focus
             has_turn = (
-                row["origin"] == "self"
+                row["origin"] in ("self", "revision")
                 and row["effort"] == self.cfg.get("effort") == "low"
                 and "turn" in row["recipe"]
+                and _keep_context(strategy, row["recipe"])
             )
             # A teacher can prefer supported explanations but has no authority
             # to mark an incorrect answer correct or veto a student discovery.
@@ -507,6 +603,7 @@ class TrainStream:
                 ):
                     raise ValueError("invalid verified turn length")
                 cost = -turn["tokens"]
+            value += practice.priority(row, strategy, sequence + 1, has_turn)
             return has_turn, value, row["generation"], cost
 
         candidates, measured = [], []
@@ -531,6 +628,15 @@ class TrainStream:
                     or sy.FAMILY[row["topic"]] != row["family"]
                 ):
                     raise ValueError("invalid queued item")
+                if (
+                    getattr(strategy, "learning_v2", False)
+                    and not strategy.component_recovery
+                    and row["recipe"].get("component_recovery")
+                    and ("projection" in row["recipe"] or row["origin"] == "proposal")
+                ):
+                    event(row, "component_disabled")
+                    retired.append(row["id"])
+                    continue
                 if row["semantic_id"] in consumed:
                     event(row, "duplicate")
                     rejected.append(row["id"])
@@ -554,7 +660,7 @@ class TrainStream:
                     rejected.append(row["id"])
 
         slots_left = {
-            "self": min(_QUEUE_CAP, getattr(strategy, "self_slots", 4)),
+            "self": min(queue_cap, getattr(strategy, "self_slots", 4)),
             "revision": min(3, getattr(strategy, "repair_slots", 2)),
             "review": min(2, round(strategy.retention * 16)),
         }
@@ -583,7 +689,7 @@ class TrainStream:
                 retired.append(row["id"])
                 event(row, "disabled")
                 continue
-            if len(selected) >= _QUEUE_CAP:
+            if len(selected) >= queue_cap:
                 event(row, "capacity")
                 continue
             if group in sources or row["semantic_id"] in consumed:
@@ -608,7 +714,21 @@ class TrainStream:
                     event(row, "review_quota")
                     continue
             try:
-                ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
+                ex = _restore(
+                    self.by_id[group],
+                    row,
+                    effort=self.cfg.get("effort"),
+                    strategy=strategy,
+                )
+                if diversity and kind not in _PROTECTED and origin == "self":
+                    spec = ex.task.verifier_spec
+                    if (
+                        digest([digest(sorted(spec["draw"])), spec["topic"]])
+                        in seen_drawings
+                    ):
+                        event(row, "recent_drawing")
+                        retired.append(row["id"])
+                        continue
                 if blocked(ex):
                     event(row, "excluded")
                     rejected.append(row["id"])
@@ -641,7 +761,12 @@ class TrainStream:
         replacements = set()
         batches = defaultdict(list)
         for row in measured:
-            batches[row["topic"]].append(row)
+            topic = (
+                "transcription"
+                if row["recipe"].get("projection") == "structure"
+                else row["topic"]
+            )
+            batches[topic].append(row)
         for topic, rows in batches.items():
             family = sy.FAMILY[topic]
             form = (
@@ -664,7 +789,12 @@ class TrainStream:
                     event(row, "source_collision")
                     continue
                 try:
-                    ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
+                    ex = _restore(
+                        self.by_id[group],
+                        row,
+                        effort=self.cfg.get("effort"),
+                        strategy=strategy,
+                    )
                     if blocked(ex) or row["task_id"] in excluded:
                         event(row, "excluded")
                         rejected.append(row["id"])
@@ -672,7 +802,7 @@ class TrainStream:
                     # A projected task no longer teaches SMILES. Reserve hard
                     # anchors for intact multi-component training examples.
                     level = 2 if "structure" in ex.task.verifier_spec["skills"] else 1
-                    if level != 1 + form // 2:
+                    if family != "structure" and level != 1 + form // 2:
                         event(row, "difficulty")
                         continue
                 except _INVALID:
@@ -691,7 +821,9 @@ class TrainStream:
                     row,
                     sy.Slot(family, form, "anchor", topic),
                     "reference",
-                    "blind_reference",
+                    "structure_recovery"
+                    if family == "structure"
+                    else "blind_reference",
                 )
 
         # A self-generated example may occupy a source near the reference
@@ -733,9 +865,9 @@ class TrainStream:
             for i, family in enumerate(sy.FAMILIES):
                 slots[8 + i] = sy.Slot(family, 1, "practice", sy.FORMS[family][1])
         else:
-            slots = sy.reference_slots(
-                slots, len(cases) + len(replacements), estimates, trained
-            )
+            size = len(cases) + len(replacements)
+            # At 8/9 retain all anchors, then the application if space permits.
+            slots = sy.reference_slots(slots, size, estimates, trained)
         reference_slots = Counter(slot.purpose for slot in slots)
         slots = [
             s for s in slots if s.purpose != "anchor" or s.family not in replacements
@@ -752,7 +884,9 @@ class TrainStream:
                         gen,
                         short_series=short,
                     )
-                    if (
+                    if practice.use_stages(task, strategy):
+                        task = practice.staged(task, sequence, strategy)
+                    elif (
                         structure
                         and task.verifier_spec["family"] == "structure"
                         and derive_seed(task.seed, "practice-graph") % 3 == 0
@@ -793,7 +927,7 @@ class TrainStream:
         topics = Counter(
             ex.task.verifier_spec["topic"]
             for ex in selected
-            if ex.task.kind == "medchem"
+            if ex.task.kind in {"medchem", "medchem_revision"}
         )
         counts.update(topics)
         last = {
@@ -803,7 +937,8 @@ class TrainStream:
             "historical_reviews": admitted["historical"],
             "blind_examples": admitted["blind"] + historical_blind,
             "historical_blind": historical_blind,
-            "blind_references": len(replacements),
+            "blind_references": len(replacements - {"structure"}),
+            "structure_recoveries": int("structure" in replacements),
             "admissions": [admissions[x.task.group_id] for x in selected],
             "queue_events": queue_events,
             "queue_reasons": dict(Counter(e["reason"] for e in queue_events)),
@@ -814,7 +949,11 @@ class TrainStream:
             ),
             "rejected_ids": rejected,
             "retired_ids": retired,
-            "retired_disabled": disabled_count,
+            "retired_disabled": disabled_count
+            - sum(e["reason"] == "recent_drawing" for e in queue_events),
+            "retired_similar": sum(
+                e["reason"] == "recent_drawing" for e in queue_events
+            ),
             "retired_reference_overflow": len(retired) - disabled_count,
             "errors": errors,
             "trained_topics": dict(topics),
@@ -831,6 +970,10 @@ class TrainStream:
             "deferred": deferred,
             "last": last,
         }
+        if getattr(strategy, "learning_v2", False):
+            new_cursor.update(
+                applied_steps=sequence + 1, recent_drawings=drawings[-128:]
+            )
         if reshuffle_from is not None:
             new_cursor["reshuffle_from"] = reshuffle_from
         return selected, new_cursor, used

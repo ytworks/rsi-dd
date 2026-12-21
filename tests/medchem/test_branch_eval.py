@@ -1,0 +1,252 @@
+"""Development branch scoring with synthetic, hash-checked inputs and a fake fleet."""
+
+from collections import defaultdict
+
+import pytest
+
+pytest.importorskip("rdkit")
+pytest.importorskip("PIL")
+
+from rsi.continuous.experiments import EVAL_SEEDS, spec
+from rsi.medchem import branch_eval as be
+from rsi.medchem.common import (
+    MODEL_REV,
+    VERSION,
+    config,
+    digest,
+    dumps,
+    read,
+    sha,
+    write,
+)
+from rsi.store.schemas import derive_seed
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    for name in ("INPUT", "STATE", "SERVE", "CKPT", "QUEUE"):
+        monkeypatch.setattr(be.live, name, tmp_path / name)
+    cfg = config()
+    records = [
+        {
+            "group": f"source-{i}",
+            "split": "train_dev",
+            "endpoint": "LogD",
+            "unit": "log10",
+            "compounds": [
+                {"smiles": "C" * n + "C1CCCCC1", "value": n} for n in range(4)
+            ],
+        }
+        for i in range(64)
+    ]
+    panel = be.live.INPUT / "train_dev.jsonl"
+    panel.parent.mkdir()
+    panel.write_text("\n".join(dumps(r) for r in records))
+    write(
+        panel.parent / "manifest.json",
+        {
+            "benchmark": VERSION,
+            "config": digest(cfg),
+            "files": {"train_dev": sha(panel)},
+        },
+    )
+    tip = digest("new")
+    branch = spec("E1", 0, "M0", 8, 417)
+    write(be.live.STATE / "branch.json", branch)
+    write(be.live.SERVE / "development.json", branch)
+    write(
+        be.live.STATE / "current.json",
+        {
+            "latest": tip,
+            "step": 8,
+            "experiment": branch["experiment"],
+            "experiment_seed": 417,
+        },
+    )
+    root = be.live.CKPT / tip
+    write(root / "vllm/adapter_config.json", {})
+    write(root / "vllm/adapter_model.safetensors", {"mock": True})
+    write(
+        root / "binding.json",
+        {
+            "key": tip,
+            "model_revision": MODEL_REV,
+            "step": 8,
+            "served_config": sha(root / "vllm/adapter_config.json"),
+            "served": sha(root / "vllm/adapter_model.safetensors"),
+        },
+    )
+    draws = defaultdict(list)
+
+    def check(fleet):
+        assert fleet.urls == ["http://vllm2:8000/v1"]
+        assert not fleet.evaluation and fleet.limit == cfg["concurrency"]
+
+    def simulate(self, key, queries, deadline, *, fresh, on_reply):
+        check(self)
+        assert fresh and deadline() is None
+        for i, query in reversed(list(enumerate(queries))):
+            task, seed, extra = query
+            assert extra == "" and task.group_id.startswith("source-")
+            assert seed in {
+                derive_seed("medchem-inference", task.task_id, s) for s in EVAL_SEEDS
+            }
+            assert (task.task_id, seed) not in draws[key]
+            draws[key].append((task.task_id, seed))
+            valid = key == tip
+            on_reply(
+                i,
+                query,
+                {
+                    "answer": dumps(task.verifier_spec["expected"])
+                    if valid
+                    else "mock-failure",
+                    "reasoning": "raw-thought",
+                    "tokens": 80,
+                    "reasoning_tokens": 50 if valid else None,
+                    "seconds": 1.25,
+                    "gpu_seconds": 1.3,
+                    "truncated": False,
+                    "calls": 1,
+                },
+            )
+            if valid and len(draws[key]) == 7:
+                raise RuntimeError("synthetic interruption")
+
+    monkeypatch.setattr(be, "wait_for_servers", check)
+    monkeypatch.setattr(be.Fleet, "ask", simulate)
+    return tip, draws, be.live.QUEUE / "branch-eval"
+
+
+def test_only_unscored_cells_resume_and_arms_share_questions_and_draws(run):
+    tip, draws, output = run
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        be.evaluate()
+    assert len(draws["M0"]) == 128 and len(draws[tip]) == 7
+    assert not (output / "summary.json").exists()
+    report = be.evaluate()
+    assert set(draws["M0"]) == set(draws[tip]) and len(draws[tip]) == 128
+    assert read(output / "summary.json") == report
+    assert report["stats"]["clusters"] == 64 and report["stats"]["responses"] == 128
+    assert report["stats"]["reasoning_tokens"] == 50
+    assert report["baseline"]["reasoning_tokens"] is None
+    assert report["delta"]["delta"] == 1
+    assert report["split"] == "train_dev" and report["blind_forecast"]["sources"] == 16
+    rows = read(output / "rows.json")
+    assert digest(rows) == report["rows_digest"]
+    assert [r["seed"] for r in rows["parent"]] == list(EVAL_SEEDS) * 64
+    assert [r["t"] for r in rows["parent"]] == [r["t"] for r in rows["latest"]]
+    assert not any(s in dumps(rows) for s in ("mock-failure", "raw-thought"))
+    cell = output / "cells/latest-000.json"
+    damaged = read(cell)
+    damaged["row"]["score"] = 0
+    write(cell, damaged)
+    with pytest.raises(ValueError, match="cell provenance"):
+        be.evaluate()
+
+
+@pytest.mark.parametrize("case", ["step", "experiment", "split", "binding"])
+def test_invalid_branch_never_requests_inference(run, case):
+    tip, draws, _ = run
+    current = be.live.STATE / "current.json"
+    if case in ("step", "experiment"):
+        write(current, {**read(current), case: 7})
+    elif case == "split":
+        path = be.live.STATE / "branch.json"
+        write(path, dict(read(path), split="sealed"))
+    else:
+        write(be.live.CKPT / tip / "vllm/adapter_config.json", {"changed": True})
+    with pytest.raises(ValueError):
+        be.evaluate()
+    assert not draws
+
+
+def test_tip_branch_uses_exported_parent_instead_of_m0(run):
+    tip, draws, output = run
+    parent = digest("parent")
+    branch = spec("E4", 13, parent, 16, 733, state_digest=digest("state"))
+    write(be.live.STATE / "branch.json", branch)
+    write(be.live.SERVE / "development.json", branch)
+    write(
+        be.live.STATE / "current.json",
+        {
+            "latest": tip,
+            "step": 29,
+            "experiment": branch["experiment"],
+            "experiment_seed": 733,
+        },
+    )
+    for key, step in ((parent, 13), (tip, 29)):
+        folder = be.live.CKPT / key
+        write(folder / "vllm/adapter_config.json", {})
+        write(folder / "vllm/adapter_model.safetensors", {"key": key})
+        write(
+            folder / "binding.json",
+            {
+                "key": key,
+                "model_revision": MODEL_REV,
+                "step": step,
+                "served_config": sha(folder / "vllm/adapter_config.json"),
+                "served": sha(folder / "vllm/adapter_model.safetensors"),
+            },
+        )
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        be.evaluate()
+    report = be.evaluate()
+    assert report["parent"] == parent and report["step"] == 29
+    assert set(draws) == {parent, tip}
+    assert read(output / "summary.json") == report
+
+
+def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
+    from scripts.medchem_compare import compare
+
+    _, _, output = run
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        be.evaluate()
+    be.evaluate()
+    report = read(output / "summary.json")
+    rows = read(output / "rows.json")
+
+    def branch(arm, seed, steps=8):
+        root = tmp_path / f"{arm}-{seed}-{steps}"
+        policy = spec(arm, 0, "M0", steps, seed)
+        cells = dict(rows, latest=rows["parent"]) if arm == "E0" else rows
+        write(root / "state/branch.json", policy)
+        write(
+            root / "state/current.json",
+            {
+                "step": steps,
+                "experiment": policy["experiment"],
+                "experiment_code": "fixed-code",
+                "latest": report["latest"],
+                "gpu_seconds": 10,
+            },
+        )
+        out = root / "incoming/branch-eval"
+        write(
+            out / "summary.json",
+            dict(
+                report,
+                step=steps,
+                branch=policy,
+                experiment=policy["experiment"],
+                rows_digest=digest(cells),
+            ),
+        )
+        write(out / "rows.json", cells)
+        return root
+
+    controls = [branch("E0", s) for s in (417, 733)]
+    arms = [branch("E10", s) for s in (733, 417)]
+    result = compare(controls, arms)
+    assert (
+        result["mean_delta"] == 1
+        and result["both_positive"]
+        and not result["auto_promote"]
+    )
+    assert result["seeds"]["417"]["paired"]["unknown"]["sources"] == 16
+    with pytest.raises(ValueError):
+        compare(controls, [arms[0], branch("E10", 417, 24)])
+    with pytest.raises(ValueError):
+        compare(controls, [arms[0], arms[0]])

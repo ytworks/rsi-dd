@@ -211,7 +211,7 @@ def test_shadow_trial_uses_real_cost_and_switches_helpers_only(
     host.write(tmp_path / "meta/cost.json", {"spent": 100})
     job = host.trial_request(tmp_path)
     assert job["generation"] == 7
-    assert job["budget"] == pytest.approx((36000 + 90000) / 9 - 100)
+    assert job["budget"] == pytest.approx((36000 + 90000) / 4 - 100)
     actions = []
     monkeypatch.setattr(host, "compose", lambda *args, **kw: actions.append(args))
     monkeypatch.setattr(host, "up", lambda *names, **kw: actions.append(("up", *names)))
@@ -579,3 +579,64 @@ def test_initial_selection_also_drains_before_first_registry(host, tmp_path):
     assert "role" not in host.read(tmp_path / "meta/request.json")
     assert host.read(tmp_path / "meta/drain.json")["generation"] == 7
     assert not (tmp_path / "meta/active.json").exists()
+
+
+def test_continuous_budget_resumes_exact_job_then_rotates_without_generation_delay(
+    host, tmp_path
+):
+    current = teacher_state(host, tmp_path)
+    current["recipe"]["enhanced"] = True
+    state = tmp_path / "state"
+    meta = tmp_path / "meta"
+    parent = state / "generations/000000007.json"
+    host.write(parent, dict(host.read(parent), recipe=current["recipe"]))
+    current["gpu_seconds"] = 7200
+    host.write(state / "current.json", current)
+    job = host.trial_request(tmp_path)
+    assert job["budget"] == 1800
+    assert job["estimate_hours"] > 0.5
+    assert job["role"] == "teaching"
+    host.write(meta / "request.json", job)
+    host.write(
+        meta / "slice-result.json",
+        dict(
+            paired_result(job),
+            status="paused",
+            trial_id=job["trial_id"],
+            slice_id=job["slice_id"],
+            gpu_seconds=1800,
+        ),
+    )
+    active = {"start": host.time.time() - 99999, "prior": 0}
+    active["heartbeat"] = active["start"] + 880
+    host.write(meta / "active.json", active)
+    host.finish_trial(meta, active)
+    assert host.read(meta / "cost.json")["spent"] == 1800
+    assert host.read(meta / "paused.json") == job
+    assert not (meta / "role-decision.json").exists()
+    assert not host.trial_request(tmp_path)
+    host.write(state / "current.json", dict(current, gpu_seconds=23000))
+    resumed = host.trial_request(tmp_path)
+    assert resumed["trial_id"] == job["trial_id"]
+    assert resumed["slice_id"] != job["slice_id"]
+    assert resumed["budget"] == pytest.approx(23000 / 4 - 1800)
+    host.write(meta / "request.json", resumed)
+    host.write(
+        meta / "slice-result.json",
+        dict(
+            paired_result(resumed),
+            trial_id=job["trial_id"],
+            slice_id=resumed["slice_id"],
+        ),
+    )
+    active = {"start": host.time.time(), "prior": 1800}
+    host.write(meta / "active.json", active)
+    host.finish_trial(meta, active)
+    assert not (meta / "paused.json").exists()
+    assert host.read(meta / "cost.json")["spent"] == 1830
+    assert host.trial_request(tmp_path)["role"] == "curriculum"
+    policy = host.read(state / "policy.json")
+    policy["meta"]["fraction"] = 0.21
+    host.write(state / "policy.json", policy)
+    with pytest.raises(ValueError, match="20%"):
+        host.trial_request(tmp_path)

@@ -322,7 +322,7 @@ def test_replay_is_bounded_verifies_bytes_and_releases_when_idle(run):
 
     _archive_era(run)
     result = cache.sweep(run, apply=True)
-    assert result["forecast_pending"] == [15, 16, 17]
+    assert result["forecast_pending"] == [1, 2, 15, 16, 17]
     assert result["forecast_replay"] == 15 and result["forecast_errors"] == 0
     assert not folder(run, 120).exists() and not folder(run, 128).exists()
     slot = run / "ckpt/.forecast-cache" / key(120)
@@ -381,3 +381,19 @@ def test_damaged_forecast_copy_rebuilt_from_the_immutable_generation(run):
     assert result["forecast_errors"] == 1 and result["forecast_replay"] == 15
     assert slot.read_bytes() == original
     assert cache.sweep(run, apply=True)["forecast_errors"] == 0
+
+
+def test_paused_trial_and_unobserved_boundary_are_independently_protected(run):
+    checkpoint(run, 6)
+    write(
+        run / "meta/paused.json",
+        {"key": key(6), "incumbent_key": key(1), "candidate_key": key(20)},
+    )
+    report(run, "gate", 1, 8)
+    report(run, "steer", 1, 8)
+    write(run / "incoming/champions/registry.json", {"observed_generation": 0})
+    assert not cache.sweep(run)["steps"]
+    write(run / "incoming/champions/registry.json", {"observed_generation": 1})
+    assert cache.sweep(run)["steps"] == [8]
+    (run / "meta/paused.json").unlink()
+    assert cache.sweep(run)["steps"] == [1, 6, 8]

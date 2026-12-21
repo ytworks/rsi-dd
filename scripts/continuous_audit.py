@@ -13,6 +13,16 @@ from contextlib import closing
 from pathlib import Path
 from statistics import fmean, median
 
+_REJECTIONS = ("missing_turn", "unverified", "contradiction", "unsupported", "effort")
+_TURN_SOURCES = (
+    "student",
+    "specialist",
+    "historical",
+    "general",
+    "teaching",
+    "revision",
+)
+
 
 def _summary(values):
     values = sorted(x for x in values if x is not None and math.isfinite(x))
@@ -95,6 +105,7 @@ def _snapshot(root, db, current, generation):
     first_step = last_step = None
     boundary_time = None
     end = current["step"]
+    previous_commit = None
 
     # The accepted model key is authoritative. Never infer a missing key's
     # update number from a worker's replica index or intended checkpoint.
@@ -119,6 +130,13 @@ def _snapshot(root, db, current, generation):
         totals["committed_updates"] += 1
         if row.get("updated"):
             clock.append((row["updated"], step))
+            if previous_commit and previous_commit[1] == step - 1:
+                interval = row["updated"] - previous_commit[0]
+                if interval >= 0:
+                    observations["commit_interval_s"].append(interval)
+                else:
+                    errors["commit_clock_reversed"] += 1
+            previous_commit = row["updated"], step
             if row.get("ended"):
                 boundary_time = row["updated"]
         audit = row.get("audit") or {}
@@ -153,6 +171,21 @@ def _snapshot(root, db, current, generation):
         observations["train_seconds"].append(metrics.get("train_s"))
         observations["gradient_norm"].append(metrics.get("grad_norm"))
         observations["clip_scale"].append(metrics.get("clip_scale"))
+        for metric in (
+            "parameter_delta_l2",
+            "prepare_and_backward_s",
+            "optimizer_and_check_s",
+            "serialize_checkpoint_s",
+            "lr",
+            "clip_limit",
+        ):
+            if metric in metrics:
+                observations[metric].append(metrics[metric])
+        totals["long_window_requested"] += int(
+            bool(metrics.get("long_window_requested"))
+        )
+        totals["long_window_fallback"] += int(bool(metrics.get("long_window_fallback")))
+        totals["long_window_examples"] += int(metrics.get("long_window_examples", 0))
         totals["clipped"] += int(metrics.get("clipped", False))
         totals["oom_retried"] += int(metrics.get("oom_retry_index") is not None)
         probe = metrics.get("gradient_probe") or {}
@@ -179,10 +212,73 @@ def _snapshot(root, db, current, generation):
             counts["difficulty"][str(item.get("difficulty"))] += 1
             if item.get("endpoint"):
                 counts["endpoint"][item["endpoint"]] += 1
-            if item.get("recovery"):
-                counts["recovery"][item["recovery"]] += 1
-            if item.get("trigger"):
-                counts["triggers"][item["trigger"]] += 1
+            if item.get("projection") == "structure":
+                # A second, source-verified task derived from the same pair.
+                # It is not another forecast or another independent success.
+                totals["structure_recoveries"] += 1
+            else:
+                if item.get("recovery"):
+                    counts["recovery"][item["recovery"]] += 1
+                if item.get("trigger"):
+                    counts["triggers"][item["trigger"]] += 1
+            if item.get("stage") is not None:
+                stage = item["stage"]
+                if (
+                    type(stage) is not int
+                    or not 0 <= stage <= 5
+                    or family not in ("structure", "prediction")
+                ):
+                    errors["invalid_stage"] += 1
+                else:
+                    stage_key = f"{family}/{stage}"
+                    aux = "graph" if family == "structure" else "calculation"
+                    counts["stage"][stage_key] += 1
+                    counts["stage_weight"][stage_key] += detail["mass"]
+                    for tag, field in detail["fields"].items():
+                        counts["stage_field_weight"][stage_key + "/" + tag] += field[
+                            "weight"
+                        ]
+                        counts["stage_field_loss"][stage_key + "/" + tag] += field[
+                            "loss"
+                        ]
+                        if tag == aux:
+                            counts["stage_aux_weight"][stage_key] += field["weight"]
+                            counts["stage_aux_loss"][stage_key] += field["loss"]
+            if "turn_candidate" in item:
+                totals["candidate_status_known"] += 1
+                if item["turn_candidate"]:
+                    totals["turn_candidates"] += 1
+                    counts["turn_candidates"][topic] += 1
+            status = detail.get("turn_status")
+            if status is not None:
+                if status not in ("trained", "invalid_ids", "answer_only"):
+                    errors["invalid_turn_status"] += 1
+                else:
+                    counts["turn_status"][status] += 1
+                    counts["turn_status_by_topic"][topic + "/" + status] += 1
+                    if status == "trained":
+                        source = item.get("turn_source")
+                        if source not in _TURN_SOURCES:
+                            source = "unknown"
+                        counts["turn_source"][source] += 1
+                        counts["turn_tokens"][source] += detail.get(
+                            "thinking_tokens", 0
+                        )
+                        counts["turn_weight"][source] += (
+                            detail["fields"].get("thinking", {}).get("weight", 0)
+                        )
+                        observations["trace_evidence"].append(
+                            item.get("trace_evidence")
+                        )
+                    elif status == "invalid_ids":
+                        counts["trace_rejection"]["invalid_ids"] += 1
+                    elif item.get("turn_candidate"):
+                        counts["trace_rejection"]["not_used"] += 1
+                    elif item.get("trace_rejection"):
+                        reason = item["trace_rejection"]
+                        counts["trace_rejection"][
+                            reason if reason in _REJECTIONS else "unknown"
+                        ] += 1
             if item.get("hidden"):
                 counts["hidden"][topic] += 1
                 if item.get("student_primary") is not None:
@@ -276,10 +372,20 @@ def _snapshot(root, db, current, generation):
                 "primary_only",
                 "reference_after_primary_miss",
                 "reference_after_aux_miss",
+                "structure_recovery",
+                "proposal",
             ):
                 counts["pair_hits"][result] += stats.get("blind_" + result, 0)
                 counts["pair_hits_by_topic"][actual + "/" + result] += stats.get(
                     "blind_" + result, 0
+                )
+            for source in ("student", "specialist", "historical"):
+                counts["pair_trace_source"][source] += stats.get(
+                    "blind_trace_" + source, 0
+                )
+            for reason in _REJECTIONS:
+                counts["pair_trace_rejection"][reason] += stats.get(
+                    "blind_trace_rejected_" + reason, 0
                 )
         for row_id in event.get("published", []):
             published[row_id] = {
@@ -313,6 +419,23 @@ def _snapshot(root, db, current, generation):
             difference("completion_lag", event.get("completed"), model_step)
     for step, timestamp, item in provenance:
         event = published.get(item["row_id"])
+        issued = item.get("issued_step")
+        if issued is None and event:
+            issued = event.get("issued")
+        if issued is not None:
+            if type(issued) is int and 0 <= issued < step:
+                difference("issue_to_use", step, issued)
+                difference("issue_to_use/" + item["category"], step, issued)
+            else:
+                errors["invalid_issue_step"] += 1
+        issued_generation = item.get("issued_generation")
+        if issued_generation is not None:
+            if type(issued_generation) is int and 1 <= issued_generation <= generation:
+                difference("generation_lag", generation, issued_generation)
+                counts["issued_generation"][str(issued_generation)] += 1
+                totals["prior_generation"] += int(issued_generation < generation)
+            else:
+                errors["invalid_issue_generation"] += 1
         student = item.get("student")
         if not student and item.get("role") == "student":
             student = item.get("teacher_key")
@@ -320,7 +443,6 @@ def _snapshot(root, db, current, generation):
         if event:
             totals["joined"] += 1
             difference("completion_to_use", step, event.get("completed"))
-            difference("issue_to_use", step, event.get("issued"))
             difference("publish_to_use_s", timestamp, event.get("time"))
     totals["queued_examples"] = len(provenance)
     totals["unique_models"] = len(set().union(*models.values()))
@@ -399,11 +521,13 @@ def lines(audit):
     counts = audit["counts"]
     stats = audit["distributions"]
 
-    def percentile(key):
+    def percentile(key, precision=".2f"):
         data = stats.get(key, {})
         if not data.get("n"):
             return "未測定"
-        return f"{data['median']:.2f}/{data['p95']:.2f}（{data['n']}件）"
+        return (
+            f"{data['median']:{precision}}/{data['p95']:{precision}}（{data['n']}件）"
+        )
 
     def joined(group, keys):
         values = counts.get(group, {})
@@ -451,6 +575,7 @@ def lines(audit):
                     ("value", "値"),
                     ("unit", "単位"),
                     ("graph", "グラフ"),
+                    ("calculation", "計算"),
                     ("magnitude", "桁"),
                     ("abstain", "判断保留"),
                     ("syntax", "構文"),
@@ -471,6 +596,59 @@ def lines(audit):
             ),
         ]
     )
+    if counts.get("turn_status"):
+        known = sum(counts["turn_status"].values())
+        result.extend(
+            [
+                (
+                    f"  思考の採否  記録 {known}/{t['examples']}例  収録候補 {t['turn_candidates']}/{t['candidate_status_known']}例  "
+                    f"実学習/ID不一致/正答のみ {joined('turn_status', 'trained invalid_ids answer_only')}例  "
+                    f"思考 {t['thinking_tokens']}トークン"
+                ),
+                (
+                    f"  思考の実学習元  生徒/技能別/過去/総合/解説/修正/不明 {joined('turn_source', 'student specialist historical general teaching revision unknown')}例  "
+                    f"確認した根拠数の中央値/95%点 {percentile('trace_evidence')}"
+                ),
+                (
+                    f"  思考の除外  根拠なし/矛盾/未正解/系列なし/推論設定/候補不使用 "
+                    f"{joined('trace_rejection', 'unsupported contradiction unverified missing_turn effort not_used')}例  "
+                    f"構造のみの救済 {t['structure_recoveries']}例"
+                ),
+            ]
+        )
+    if counts.get("stage"):
+        for family, label in (("prediction", "数値"), ("structure", "構造")):
+            keys = [f"{family}/{level}" for level in range(6)]
+            if any(counts["stage"].get(k) for k in keys):
+                weights = "/".join(
+                    f"{100 * counts.get('stage_aux_weight', {}).get(k, 0) / t['updates']:.2f}"
+                    for k in keys
+                )
+                result.append(
+                    f"  {label}の段階別投入（0〜4/統合） {joined('stage', ' '.join(keys))}例  "
+                    f"全更新中の副問の実効配分 {weights}%"
+                )
+    if counts.get("issued_generation") or stats.get("issue_to_use", {}).get("n"):
+        known = sum(counts.get("issued_generation", {}).values())
+        prior = f"{t['prior_generation']}/{known}例" if known else "未測定"
+        result.append(
+            f"  過去世代の出題から投入 {prior}  出題→投入の中央値/95%点  "
+            f"世代差 {percentile('generation_lag')}  更新差 {percentile('issue_to_use')}"
+        )
+    if "parameter_delta_l2" in stats or "optimizer_and_check_s" in stats:
+        windows = (
+            f"長窓適用 {t['long_window_examples']}例  通常窓に戻した更新 {t['long_window_fallback']}/{t['long_window_requested']}"
+            if t["long_window_requested"]
+            else "長窓指定なし"
+        )
+        result.append(
+            f"  更新の中央値/95%点  確定間隔（秒） {percentile('commit_interval_s')}  "
+            f"準備・逆伝播（秒） {percentile('prepare_and_backward_s', '.4g')}  "
+            f"最適化・確認（秒） {percentile('optimizer_and_check_s', '.4g')}  "
+            f"保存（秒） {percentile('serialize_checkpoint_s', '.4g')}  "
+            f"重み変化のL2ノルム {percentile('parameter_delta_l2', '.4g')}  "
+            f"学習率 {percentile('lr', '.4g')}  {windows}"
+        )
     return result
 
 

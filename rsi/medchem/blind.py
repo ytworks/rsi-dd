@@ -16,7 +16,9 @@ from rsi.store.schemas import derive_seed
 from . import stream as st
 from .common import digest, dumps
 from .inference import validate_key
+from .tasks import unique
 from .train import Example
+from .turns import forecast_evidence
 
 POLICY = "independent-v1"
 RECOVERY = "forecast-recovery-v2"
@@ -67,10 +69,38 @@ def _outcome(task, student, specialist, *, recover=False):
     return first, second, agreement, role, target
 
 
-def _assessment(task, first, second):
+def _components(task, raw):
+    """Grade complete components separately even if the other key was omitted."""
+    spec = task.verifier_spec
+    try:
+        answer = json.loads(raw, object_pairs_hook=unique)
+        if (
+            type(answer) is not dict
+            or answer.keys() - spec["expected"].keys()
+            or not dumps(answer)
+        ):
+            return False, 0.0
+    except st._INVALID:
+        return False, 0.0
+    primary = {k: v for k, v in spec["expected"].items() if k != "smiles"}
+    auxiliary = {"smiles": spec["expected"]["smiles"]}
+
+    def passes(skill, expected):
+        subset = {k: answer[k] for k in expected if k in answer}
+        restricted = dict(spec, skills=[skill], expected=expected)
+        return st._SCORER.score(restricted, dumps(subset)).passed
+
+    return passes(spec["family"], primary), float(passes("structure", auxiliary))
+
+
+def _assessment(task, first, second, components=None):
     primary = task.verifier_spec["skills"][0]
     hit = first.component_scores[primary] == 1
     other = second.component_scores[primary] == 1
+    one = first.component_scores.get("structure")
+    two = second.component_scores.get("structure")
+    if components is not None and one is not None:
+        (hit, one), (other, two) = (_components(task, raw) for raw in components)
     recovery = trigger = None
     if not (first.passed or second.passed):
         if hit or other:
@@ -83,8 +113,8 @@ def _assessment(task, first, second):
         "teacher_passed": second.passed,
         "student_primary": hit,
         "teacher_primary": other,
-        "student_auxiliary": first.component_scores.get("structure"),
-        "teacher_auxiliary": second.component_scores.get("structure"),
+        "student_auxiliary": one,
+        "teacher_auxiliary": two,
         "student_invalid": "parse_error" in first.flags,
         "teacher_invalid": "parse_error" in second.flags,
         "recovery": recovery,
@@ -118,10 +148,90 @@ def _primary_only(task, pair, result):
     )
     # Recheck the sampled primary, but train only on trusted source labels.
     key = "specialist_answer" if result["teacher_primary"] else "student_answer"
-    answer = json.loads(pair[key])
-    del answer["smiles"]
+    answer = json.loads(pair[key], object_pairs_hook=unique)
+    answer.pop("smiles", None)
     st._verified(projected, dumps(answer))
     return st._verified(projected, dumps(expected))
+
+
+def _structure_only(task, pair, result):
+    """Practice the omitted or mistaken drawing separately, never with a mixed trace."""
+    spec = task.verifier_spec
+    lines = task.prompt.splitlines()
+    questions = [s for s in lines if s.startswith('Give "smiles" for ')]
+    if (
+        not lines[0].startswith("Images in order: ")
+        or len(questions) != 1
+        or spec["skills"] != [spec["family"], "structure"]
+        or not result["trigger"]
+    ):
+        raise ValueError("invalid structure rescue")
+    expected = {"smiles": spec["expected"]["smiles"]}
+    prompt = "\n".join((lines[0], questions[0]))
+    projected = task.model_copy(
+        update={
+            "task_id": digest([RECOVERY, task.task_id, prompt, task.image_refs]),
+            "prompt": prompt,
+            "verifier_spec": dict(
+                spec,
+                family="structure",
+                topic="transcription",
+                skills=["structure"],
+                expected=expected,
+            ),
+        }
+    )
+    for role, key in (("teacher", "specialist_answer"), ("student", "student_answer")):
+        if result[role + "_auxiliary"]:
+            sampled = json.loads(pair[key], object_pairs_hook=unique)
+            st._verified(projected, dumps({"smiles": sampled["smiles"]}))
+    return st._verified(projected, dumps(expected))
+
+
+def _trace_check(task, turn, answer, seed):
+    if (
+        not isinstance(turn, dict)
+        or type(turn.get("version")) is not int
+        or turn["version"] != 1
+        or turn.get("finish_reason") != "stop"
+        or not st._complete(turn)
+        or turn.get("task_hash") != task.digest()
+        or type(turn.get("seed")) is not int
+        or turn["seed"] != seed
+        or turn.get("answer") != answer
+        or type(turn.get("tokens")) is not int
+        or turn["tokens"] < 1
+        or not st._has_reasoning(turn)
+    ):
+        return None, "missing_turn"
+    count = forecast_evidence(task, turn["reasoning"])
+    if count < 0:
+        return None, "contradiction"
+    return (count, None) if count else (None, "unsupported")
+
+
+def _pick_trace(task, job, pair, result, reply, effort, policy):
+    """One verified original response per pair. No stitching or relabelling."""
+    if effort != "low":
+        return None, "effort"
+    reason = "unverified"
+    eligible = []
+    for i, role in enumerate(("student", "teacher")):
+        if not result[role + "_passed"] or not policy[role]:
+            continue
+        source = pair["specialist_role"] if i else "student"
+        key = pair["specialist"] if i else job["student"]
+        question = task.model_copy(update={"proposer_ckpt": key})
+        seed = pair["seeds"][i]
+        answer = pair["specialist_answer" if i else "student_answer"]
+        turn = job.get("blind_student_turn") if not i else None
+        if i and st._has_reasoning(reply):
+            turn = st._with_turn({}, question, reply, seed)["turn"]
+        count, reason = _trace_check(question, turn, answer, seed)
+        if count:
+            turn = dict(turn, source=source, evidence_count=count)
+            eligible.append((count, -turn["tokens"], i, turn))
+    return (max(eligible)[-1], None) if eligible else (None, reason)
 
 
 def finish(task, job, cfg, ask, publish, recipe):
@@ -133,9 +243,14 @@ def finish(task, job, cfg, ask, publish, recipe):
     key, reply = ask(who, task.verifier_spec["family"], (view(task), draws[1], ""))
     a = job["blind_first"]
     b = reply["answer"] if st._complete(reply) else ""
-    recover = job.get("recover_forecasts") or cfg.get("recover_forecasts", False)
+    components = job.get("component_recovery", False)
+    recover = (
+        components
+        or job.get("recover_forecasts")
+        or cfg.get("recover_forecasts", False)
+    )
     first, second, agreement, role, target = _outcome(task, a, b, recover=recover)
-    result = _assessment(task, first, second)
+    result = _assessment(task, first, second, (a, b) if components else None)
     stats = {
         "blind_attempted": 1,
         "blind_passed": int(second.passed),
@@ -166,9 +281,6 @@ def finish(task, job, cfg, ask, publish, recipe):
     if role is None:
         return stats
     reference = role == "reference"
-    parent = _parent(role, job["student"], key)
-    task = task.model_copy(update={"proposer_ckpt": parent})
-    clean = st._verified(task, target)
     pair = {
         "policy": POLICY,
         "seeds": draws,
@@ -178,30 +290,67 @@ def finish(task, job, cfg, ask, publish, recipe):
         "specialist_role": who,
         "reference": reference,
     }
-    recipe = dict(recipe, role=who if role == "specialist" else role, blind=pair)
-    if recover:
+    recipe = dict(recipe, blind=pair)
+    if components:
+        recipe["component_recovery"] = True
+    policy = {
+        "student": job.get("retain_student_turns", False),
+        "teacher": job.get("retain_teacher_turns", False),
+    }
+    if recover or any(policy.values()):
         recipe["forecast_result"] = result
-    # The actual specialist turn is never relabelled. Require an independent
-    # primary match as well as a full pass before transferring its reasoning.
+    derived = dict(recipe)
+    if any(policy.values()):
+        recipe["trace_policy"] = policy
+        turn, reason = _pick_trace(
+            task, job, pair, result, reply, cfg["effort"], policy
+        )
+        if turn is not None:
+            recipe["turn"] = turn
+            role = "student" if turn["source"] == "student" else "specialist"
+            target = turn["answer"]
+            stats["blind_trace_" + turn["source"]] = 1
+        else:
+            recipe["trace_rejection"] = reason
+            stats["blind_trace_rejected_" + reason] = 1
+    parent = _parent(role, job["student"], key)
+    task = task.model_copy(update={"proposer_ckpt": parent})
+    clean = st._verified(task, target)
+    recipe["role"] = who if role == "specialist" else role
+    # Reproduce the original agreement policy for legacy tasks.
     if (
-        role == "specialist"
+        not any(policy.values())
+        and role == "specialist"
         and agreement
         and cfg["effort"] == "low"
         and st._has_reasoning(reply)
     ):
         recipe = st._with_turn(recipe, task, reply, draws[1])
-    publish(
-        st._record(
-            task,
-            recipe,
-            "reference" if reference else "self",
-            clean.answer,
-            first,
-            2,
-            job["blind_tokens"] + reply["tokens"],
-            cfg["effort"],
+
+    def emit(origin, body):
+        publish(
+            st._record(
+                task,
+                body,
+                origin,
+                clean.answer,
+                first,
+                2,
+                job["blind_tokens"] + reply["tokens"],
+                cfg["effort"],
+            )
         )
-    )
+
+    emit("reference" if reference else "self", recipe)
+    if components:
+        derived["role"] = recipe["role"]
+        if reference and result["student_auxiliary"] is not None:
+            _structure_only(task, pair, result)
+            emit("reference", dict(derived, projection="structure"))
+            stats["blind_structure_recovery"] = 1
+        if "plan" in recipe and second.passed and not first.passed:
+            emit("proposal", derived)
+            stats["blind_proposal"] = 1
     return stats
 
 
@@ -219,24 +368,93 @@ def restore(task, row, example, effort):
         "reference",
     }:
         raise ValueError("invalid forecast record")
+    if pair["seeds"] != seeds(recipe["seed"]):
+        raise ValueError("invalid forecast seeds")
     recover = "forecast_result" in recipe
     first, second, agreement, role, target = _outcome(
         task, pair["student_answer"], pair["specialist_answer"], recover=recover
     )
-    result = _assessment(task, first, second)
+    components = recipe.get("component_recovery", False)
+    if type(components) is not bool or (components and not recover):
+        raise ValueError("invalid forecast component policy")
+    result = _assessment(
+        task,
+        first,
+        second,
+        (pair["student_answer"], pair["specialist_answer"]) if components else None,
+    )
     if recover and dumps(recipe["forecast_result"]) != dumps(result):
         raise ValueError("inconsistent forecast outcome")
     reference = role == "reference"
     who = _specialist(pair["specialist_role"])
     validate_key(pair["specialist"])
     validate_key(recipe["student"])
+    traced = "trace_policy" in recipe
+    if traced:
+        policy = recipe["trace_policy"]
+        if (
+            not recover
+            or not isinstance(policy, dict)
+            or set(policy) != {"student", "teacher"}
+            or not any(policy.values())
+            or any(type(x) is not bool for x in policy.values())
+            or ("turn" in recipe) == ("trace_rejection" in recipe)
+            or (
+                "trace_rejection" in recipe
+                and recipe["trace_rejection"]
+                not in (
+                    "effort",
+                    "unverified",
+                    "missing_turn",
+                    "contradiction",
+                    "unsupported",
+                )
+            )
+        ):
+            raise ValueError("invalid trace policy")
+        if "turn" in recipe:
+            turn = recipe["turn"]
+            source = turn.get("source") if isinstance(turn, dict) else None
+            if source == "student" and first.passed and policy["student"]:
+                role, target = "student", pair["student_answer"]
+            elif source == who and second.passed and policy["teacher"]:
+                role, target = "specialist", pair["specialist_answer"]
+            else:
+                raise ValueError("invalid forecast trace source")
+            count, _ = _trace_check(
+                task, turn, target, pair["seeds"][int(source != "student")]
+            )
+            if (
+                not count
+                or type(turn.get("evidence_count")) is not int
+                or count != turn["evidence_count"]
+            ):
+                raise ValueError("unverified forecast reasoning")
+    origin = "reference" if reference else "self"
+    if row["origin"] == "proposal":
+        if (
+            not components
+            or first.passed
+            or not second.passed
+            or "turn" in recipe
+            or traced
+        ):
+            raise ValueError("unverified forecast proposal")
+        origin = "proposal"
+    if "projection" in recipe and (
+        not reference
+        or recipe["projection"] != "structure"
+        or not components
+        or traced
+        or "turn" in recipe
+    ):
+        raise ValueError("invalid auxiliary projection")
     if (
         role is None
         or recipe["role"] != (who if role == "specialist" else role)
         or pair["reference"] is not reference
         or pair["policy"] != POLICY
-        or pair["seeds"] != seeds(recipe["seed"])
-        or row["origin"] != ("reference" if reference else "self")
+        or row["origin"] != origin
         or type(row["attempts"]) is not int
         or row["attempts"] != 2
         or row["first_credit"] != first.credit
@@ -245,14 +463,18 @@ def restore(task, row, example, effort):
     ):
         raise ValueError("forecast provenance mismatch")
     if "turn" not in recipe:
+        if "projection" in recipe:
+            return _structure_only(task, pair, result)
         if recover and result["recovery"] == "primary_only":
             return _primary_only(task, pair, result)
         return example
     turn = recipe["turn"]
-    if (
+    if not traced and (
         role != "specialist"
         or not agreement
         or not isinstance(turn, dict)
+        or "source" in turn
+        or "evidence_count" in turn
         or type(turn.get("version")) is not int
         or turn["version"] != 1
         or turn.get("finish_reason") != "stop"

@@ -86,6 +86,23 @@ def revision_feedback(answer, verdict):
     )
 
 
+def correction_task(task, prior):
+    """Recreate the exact repair prompt from a locally regraded failed answer."""
+    if not isinstance(prior, str):
+        raise TypeError("invalid previous answer")
+    verdict = MedChemScorer().score(task.verifier_spec, prior)
+    if verdict.passed:
+        raise ValueError("a passing answer is not a correction context")
+    prompt = task.prompt + revision_feedback(prior, verdict)
+    return task.model_copy(
+        update={
+            "kind": "medchem_revision",
+            "prompt": prompt,
+            "task_id": digest([task.task_id, prompt]),
+        }
+    )
+
+
 def proposal_task(task, text):
     return task.model_copy(
         update={

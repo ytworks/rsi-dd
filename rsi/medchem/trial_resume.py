@@ -1,0 +1,80 @@
+"""Durable state for an isolated A/B trial. No eval or mainline write access."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from .common import digest, read, version, write
+
+
+class Journal:
+    """Bind every saved cell and update to one immutable parent and input snapshot."""
+
+    def __init__(self, root: Path, request, opts):
+        identity = request["trial_id"]
+        if not re.fullmatch(r"[0-9a-f]{32}", identity):
+            raise ValueError("invalid trial identity")
+        self.folder = root / ("trial-" + identity)
+        if self.folder.is_symlink():
+            raise ValueError("invalid trial directory")
+        self.folder.mkdir(exist_ok=True)
+        self.path = self.folder / "journal"
+        inputs = {k: v for k, v in request.items() if k not in {"budget", "slice_id"}}
+        signature = digest(
+            [version(), inputs, opts["train_seeds"], opts["eval_seeds"], opts["steps"]]
+        )
+        if self.once("manifest", lambda: signature) != signature:
+            raise ValueError("trial inputs changed on resume")
+
+    def once(self, field, producer):
+        path = self.path / f"{field}.json"
+        if path.exists():
+            return read(path)
+        value = producer()
+        write(path, value)
+        return value
+
+    def train_step(self, session, examples, lr, *, key, parent, metadata):
+        steps = self.path / "steps"
+        path = steps / f"{key}.json"
+        signature = digest([parent, metadata, lr, [e.key() for e in examples]])
+        if path.exists():
+            saved = read(path)
+            if saved["signature"] != signature:
+                raise ValueError("trial update changed on resume")
+            return saved["metrics"]
+        # Only the last update of a chain needs its full checkpoint. start()
+        # restores the optimizer and RNG. train_step also verifies/adopts a
+        # committed checkpoint if interrupted before this receipt was written.
+        if session.key != parent:
+            session.start(parent)
+        metrics = session.train_step(
+            examples, lr, key=key, parent=parent, metadata=metadata
+        )
+        write(path, {"metrics": metrics, "signature": signature})
+        return metrics
+
+
+class ReplayFleet:
+    """Save each reply as it arrives, then reissue only unfinished cells."""
+
+    def __init__(self, fleet, journal):
+        self.fleet = fleet
+        self.path = journal.path / "replies"
+
+    def ask(self, key, queries, check, *, fresh):
+        paths = [
+            self.path / (digest([key, task.digest(), seed, extra]) + ".json")
+            for task, seed, extra in queries
+        ]
+        missing = [i for i, path in enumerate(paths) if not path.exists()]
+        if missing:
+
+            def persist(index, _query, reply):
+                write(paths[missing[index]], reply)
+
+            self.fleet.ask(
+                key, [queries[i] for i in missing], check, fresh=fresh, on_reply=persist
+            )
+        return [read(path) for path in paths]

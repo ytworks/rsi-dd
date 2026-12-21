@@ -212,3 +212,86 @@ def test_incomplete_batches_are_not_credited_and_missing_reports_are_quiet(
     assert audit.snapshot(tmp_path, dict(state, completed=2, within=0)) == result
     mismatch = audit.snapshot(tmp_path, dict(state, latest="other"))
     assert "取得不可" in audit.lines(mismatch)[0]
+
+
+def test_stage_trace_and_lag_use_actual_admissions_and_optimizer_metrics(tmp_path):
+    def expand(row):
+        items = row["audit"]["admissions"]
+        row["metrics"].update(
+            parameter_delta_l2=0.000025,
+            prepare_and_backward_s=7.98,
+            optimizer_and_check_s=0.02,
+            serialize_checkpoint_s=1.4,
+            lr=0.00003,
+            long_window_requested=True,
+            long_window_examples=2,
+        )
+        data = row["metrics"]["per_example"]
+        for item, detail in zip(items, data, strict=True):
+            item["turn_candidate"] = False
+            detail["turn_status"] = "answer_only"
+        items[0].update(
+            turn_candidate=True,
+            turn_source="student",
+            trace_evidence=2,
+            issued_generation=2,
+            issued_step=1,
+        )
+        data[0].update(turn_status="trained", thinking_tokens=12)
+        data[0]["fields"] = {
+            "primary": {"weight": 1 / 32, "tokens": 4, "loss": 1 / 64},
+            "thinking": {"weight": 1 / 32, "tokens": 13, "loss": 1 / 64},
+        }
+        items[1].update(
+            issued_generation=1,
+            issued_step=0,
+            row_id="prior",
+            projection="structure",
+            recovery="primary_only",
+        )
+        items[2].update(turn_candidate=True, turn_source="specialist")
+        data[2]["turn_status"] = "invalid_ids"
+        items[3].update(trace_rejection="contradiction")
+        items[4].update(stage=0)
+        data[4]["fields"] = {
+            "graph": {"weight": 1 / 32, "tokens": 8, "loss": 1 / 64},
+            "structure": {"weight": 1 / 32, "tokens": 8, "loss": 1 / 64},
+        }
+        items[5].update(stage=5)
+        data[5].update(family="prediction")
+        data[5]["fields"] = {
+            "calculation": {"weight": 1 / 32, "tokens": 12, "loss": 1 / 64},
+            "value": {"weight": 1 / 32, "tokens": 3, "loss": 1 / 64},
+        }
+
+    result = audit.snapshot(tmp_path, fixture(tmp_path, broken=expand))
+    t = result["totals"]
+    counts = result["counts"]
+    stats = result["distributions"]
+    assert t["candidate_status_known"] == 16 and t["turn_candidates"] == 2
+    assert t["prior_generation"] == 1 and t["structure_recoveries"] == 1
+    assert counts["recovery"] == {"primary_only": 2}
+    assert counts["turn_status"] == {"trained": 1, "invalid_ids": 1, "answer_only": 14}
+    assert counts["turn_source"] == {"student": 1}
+    assert counts["turn_weight"] == {"student": 1 / 32}
+    assert counts["turn_tokens"] == {"student": 12}
+    assert counts["trace_rejection"] == {"contradiction": 1, "invalid_ids": 1}
+    assert counts["issued_generation"] == {"1": 1, "2": 1}
+    assert counts["stage"] == {"structure/0": 1, "prediction/5": 1}
+    assert counts["stage_aux_weight"] == {"structure/0": 1 / 32, "prediction/5": 1 / 32}
+    assert counts["stage_field_loss"]["prediction/5/value"] == 1 / 64
+    assert stats["issue_to_use"]["n"] == 2 and stats["issue_to_use"]["median"] == 2.5
+    assert stats["trace_evidence"]["median"] == 2
+    assert stats["parameter_delta_l2"]["median"] == 0.000025
+    assert stats["prepare_and_backward_s"]["median"] == 7.98
+    assert stats["serialize_checkpoint_s"]["median"] == 1.4
+    assert stats["commit_interval_s"]["median"] == 10
+    report = "\n".join(audit.lines(result))
+    for expected in (
+        "思考の採否",
+        "数値の段階別投入",
+        "構造の段階別投入",
+        "重み変化",
+        "過去世代の出題から投入 1/2例",
+    ):
+        assert expected in report

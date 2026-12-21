@@ -345,3 +345,30 @@ def test_base_anchor_does_not_change_student_weaknesses(run):
             {"time": replica, "by_topic": {}, "key": key},
         )
     assert [r["key"] for r in live.observations()] == [digest(123)]
+
+
+@pytest.mark.parametrize("arm", ["E0", "E10"])
+def test_development_budget_is_independent_of_generation_and_survives_resume(
+    run, monkeypatch, arm
+):
+    from rsi.continuous.experiments import spec
+    from rsi.medchem import prepare
+
+    monkeypatch.setattr(prepare, "stage_cache", lambda *args: None)
+    monkeypatch.setattr(live, "TrainerSession", lambda *args: run.trainer)
+    monkeypatch.setattr(live, "load", lambda *args: run.sources)
+    branch = spec(arm, 0, "M0", 8, 417)
+    write(live.STATE / "branch.json", branch)
+    write(live.STATE / "command.json", {"epoch": "dev", "count": None, "resume": False})
+    live.mainline()
+    current = read(live.STATE / "current.json")
+    assert current["step"] == len(run.trainer.updates) == 8
+    assert current["experiment"] == branch["experiment"]
+    assert current["recipe"]["retain_student_turns"] == (arm == "E10")
+    assert not (live.STATE / "stop").exists()
+    write(
+        live.STATE / "command.json", {"epoch": "resume", "count": None, "resume": True}
+    )
+    live.mainline()
+    assert len(run.trainer.updates) == 8
+    assert not list(live.REQUESTS.glob("*.json"))

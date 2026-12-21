@@ -1,0 +1,68 @@
+"""Finite development runs. No access to sealed panels and no production promotion."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+SEEDS = (417, 733)
+EVAL_SEEDS = (53, 97)
+STEPS = (16, 32, 128)
+BASE_STEPS = (8, 24, 56, 120, 248)
+# E9 has different weights and runtime. It only exists in vision_trial.
+ARMS = {
+    "E0": {},
+    "E1": {"retain_student_turns": True, "retain_teacher_turns": True},
+    "E2": {"numeric_curriculum": True, "numeric_weighting": "value"},
+    "E3": {"structure_curriculum": True, "component_recovery": True},
+    "E4": {"retain_revision_context": True},
+    "E5": {"self_slots": 8, "thought_slots": 8, "trace_mass": 0.60},
+    "E6": {"freshness_weighting": True},
+    "E7": {},
+    "E8": {},
+    "E10": {"numeric_weighting": "value", "self_slots": 8, "thought_slots": 8},
+}
+
+
+def fingerprint(data):
+    body = json.dumps(data, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def spec(arm, start_step, parent, updates, seed, *, state_digest=None):
+    if (
+        arm not in ARMS
+        or seed not in SEEDS
+        or type(start_step) is not int
+        or start_step < 0
+    ):
+        raise ValueError("unsupported development arm or seed")
+    if (parent == "M0") != (start_step == 0) or updates not in (
+        STEPS if start_step else BASE_STEPS
+    ):
+        raise ValueError("wrong parent or development horizon")
+    policy = {
+        "format": 1,
+        "arm": arm,
+        "parent": parent,
+        "start_step": start_step,
+        "updates": updates,
+        "seed": seed,
+        "eval_seeds": list(EVAL_SEEDS),
+        "state_digest": state_digest,
+        "overrides": ARMS[arm],
+        "teacher_selection": arm in ("E7", "E10"),
+        "meta_trials": arm in ("E8", "E10"),
+        "split": "train_dev",
+    }
+    return dict(policy, experiment=fingerprint(policy))
+
+
+def validate(branch):
+    expected = spec(
+        *(branch[k] for k in ("arm", "start_step", "parent", "updates", "seed")),
+        state_digest=branch["state_digest"],
+    )
+    if branch != expected:
+        raise ValueError("development protocol changed")
+    return branch

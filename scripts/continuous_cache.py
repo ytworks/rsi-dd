@@ -105,6 +105,8 @@ def committed(root):
 
 def protected(root, pins):
     """A generation may be served long after a newer one has begun training."""
+    if (root / "state/branch.json").exists():
+        pins.add(read(root / "state/branch.json")["parent"])
     served = read(root / "serve/latest.json")
     pins.add(served["key"])
     current = read(root / "state/current.json")
@@ -128,6 +130,9 @@ def protected(root, pins):
             )
             pins.update(row.get("specialists", {}).values())
     meta = root / "meta"
+    if (meta / "paused.json").exists():
+        paused = read(meta / "paused.json")
+        pins.update(paused.get(k) for k in ("key", "incumbent_key", "candidate_key"))
     if (meta / "request.json").exists():
         job = read(meta / "request.json")
         result = (
@@ -353,6 +358,8 @@ def _forecast(root, state):
         "forecast_replay": None,
         "forecast_errors": 0,
     }
+    if (root / "state/branch.json").exists():
+        return result  # development trials never open either private cohort
     try:
         base = root / "reports/forecast-v1/000000000.json"
         baseline = read(base) if base.is_file() else {}
@@ -364,7 +371,9 @@ def _forecast(root, state):
         ):
             result["forecast_errors"] += 1
             baseline = {}
-        for gen, row in boundary_rows(root, state["identity"], 15).items():
+        if not baseline:
+            waiting.append(0)
+        for gen, row in boundary_rows(root, state["identity"], 1).items():
             key = row["key"]
             folder = root / "ckpt/.forecast-cache" / key
             report = root / "reports/forecast-v1" / f"{gen:09d}.json"
@@ -430,12 +439,19 @@ def sweep(root, *, apply=False, archive_only=False):
         if archive_only:
             return archive
         cutoff = protected(root, pins)
+        registry = root / "incoming/champions/registry.json"
+        observed = (
+            read(registry).get("observed_generation") if registry.is_file() else None
+        )
         errors, removed_bytes, removed = archive.get("archive_errors", 0), 0, []
         for row in rows:
             step, key = row["step"], row["key"]
             if step < 1 or step >= cutoff or key in pins:
                 continue
-            if row["ended"] and row["generation"] >= state["completed"]:
+            if row["ended"] and (
+                row["generation"] >= state["completed"]
+                or (observed is not None and row["generation"] > observed)
+            ):
                 continue
             try:
                 if row["ended"] and not evaluated(root, row):

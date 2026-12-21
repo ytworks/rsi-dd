@@ -16,10 +16,12 @@ from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
+import yaml
+
 from rsi.store.schemas import derive_seed
 
 from .assessment import Assessment, _stats, _validate
-from .common import config, digest, read, sha, write
+from .common import ROOT, config, digest, read, sha, write
 from .data import keys
 from .evaluation import breakdown, forecast_comparison
 from .inference import Fleet, wait_for_servers
@@ -72,8 +74,56 @@ def frozen_tasks(private):
     return manifest, tasks
 
 
+class _Interleave:
+    """Yield the fleet only after all replies in a window have been committed."""
+
+    def __init__(self, fleet, window, between):
+        self.fleet, self.window, self.between = fleet, window, between
+
+    def __getattr__(self, attr):
+        return getattr(self.fleet, attr)
+
+    def ask(self, key, queries, check, *, fresh, on_reply):
+        for start in range(0, len(queries), self.window):
+            batch = queries[start : start + self.window]
+
+            def reply(index, query, response, offset=start):
+                on_reply(index + offset, query, response)
+
+            self.fleet.ask(key, batch, check, fresh=fresh, on_reply=reply)
+            if len(batch) == self.window:
+                self.between()
+
+
 class ForecastAssessment(Assessment):
     """Reuse durable assessment cells in a disjoint model/suite namespace."""
+
+    def _run(self, path, progress_path):
+        # No switching during single-use sealed evaluations or steer diagnostics.
+        if not path.name.startswith("gate-") or not (self.private / SUITE).is_dir():
+            return super()._run(path, progress_path)
+        cfg = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())[
+            "evaluation"
+        ]
+        if cfg["forecast_from_generation"] != 0 or cfg["forecast_batch_size"] != 32:
+            raise ValueError("frozen all-generation forecast protocol")
+        fleet = self.fleet
+
+        def between():
+            self.fleet = fleet
+            try:
+                self._poll_forecast()
+            finally:
+                self.fleet = scheduler
+
+        scheduler = _Interleave(
+            fleet, BATCH * cfg["regular_batches_per_forecast"], between
+        )
+        self.fleet = scheduler
+        try:
+            return super()._run(path, progress_path)
+        finally:
+            self.fleet = fleet
 
     def _forecast(self):
         if SUITE not in self.cohorts:
@@ -149,20 +199,15 @@ class ForecastAssessment(Assessment):
         if not (directory / "000000000.json").exists():
             gate = self.reports / "gate-000000000.json"
             return gate if gate.is_file() else None
-        # Preserve the old latest-only policy before the archive era. A
-        # reclaimed generation can be temporarily absent while the host
-        # verifies and stages its export, so continue to the next ready one.
+        # No generation cutoff. A reclaimed adapter may still be staging.
         for gate in gates:
             generation = int(gate.stem.split("-")[1])
-            if generation < 15 and gate != gates[-1]:
-                continue
             if (directory / f"{generation:09d}.json").exists():
                 continue
             key = _validate(self.requests / gate.name)["key"]
             root = self.fleet.root
             if (root / key / ".export.lock").is_file() or (
-                generation >= 15
-                and (root / ".forecast-cache" / key / ".export.lock").is_file()
+                (root / ".forecast-cache" / key / ".export.lock").is_file()
             ):
                 return gate
         return None
@@ -172,7 +217,7 @@ class ForecastAssessment(Assessment):
         key = job["key"]
         original = self.fleet.root
         root = original
-        if key != "M0" and job["generation"] >= 15 and not (root / key).is_dir():
+        if key != "M0" and not (root / key / ".export.lock").is_file():
             root = original / ".forecast-cache"
         lock = root / key / ".export.lock"
         with lock.open("rb") if key != "M0" else nullcontext() as lease:
@@ -197,8 +242,9 @@ class ForecastAssessment(Assessment):
                 self.fleet.root = original
 
     def poll(self):
-        if super().poll():
-            return True
+        return super().poll() or self._poll_forecast()
+
+    def _poll_forecast(self):
         if time.monotonic() < getattr(self, "_next_check", 0):
             return False
         self._next_check = time.monotonic() + 10

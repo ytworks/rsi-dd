@@ -13,7 +13,13 @@ from . import blind
 from . import stream as st
 from . import syllabus as sy
 from .common import dumps
-from .curriculum import decode_plan, planner_prompt, proposal_task, revision_feedback
+from .curriculum import (
+    correction_task,
+    decode_plan,
+    planner_prompt,
+    proposal_task,
+    revision_feedback,
+)
 from .tasks import unique
 
 
@@ -48,7 +54,9 @@ def assignments(records, cfg, state, strategy, weak, block):
     """Preserve all eight MedChem anchors, then adapt practice to recent gains."""
     generation = state["completed"] + 1
     estimates = sy.signals(weak, state["history"], strategy=strategy)
-    seed = derive_seed(cfg["seed"], "online", generation, block)
+    seed = derive_seed(
+        state.get("experiment_seed", cfg["seed"]), "online", generation, block
+    )
     cases = sy.window(
         records,
         16,
@@ -125,6 +133,12 @@ def assignments(records, cfg, state, strategy, weak, block):
             "issued_step": state.get("step", 0),
             "adaptive_review": getattr(strategy, "adaptive_review", False),
             "recover_forecasts": getattr(strategy, "recover_forecasts", False),
+            "retain_student_turns": getattr(strategy, "retain_student_turns", False),
+            "retain_teacher_turns": getattr(strategy, "retain_teacher_turns", False),
+            "retain_revision_context": getattr(
+                strategy, "retain_revision_context", False
+            ),
+            "component_recovery": getattr(strategy, "component_recovery", False),
             "short_series": not planned
             and slot.family in ("ranking", "prediction")
             and getattr(strategy, "short_series", False),
@@ -221,6 +235,7 @@ def _recipe(job):
             "short_series",
             "student",
             "role",
+            "issued_step",
         )
         if k in job
     }
@@ -239,6 +254,7 @@ def publish_answer(
     *,
     revision=False,
     review=None,
+    prior_answer=None,
 ):
     task = build(job, case, key)
     hidden = st._hidden(task)
@@ -256,7 +272,27 @@ def publish_answer(
         recipe["review"] = review
     origin = "revision" if revision else "self"
     solution = recipe
-    if not hidden and not revision and effort == "low" and st._has_reasoning(reply):
+    if revision and job.get("retain_revision_context"):
+        if hidden or first.passed or attempt < 2:
+            raise ValueError("invalid revision provenance")
+        corrected = correction_task(task, prior_answer)
+        seed = derive_seed(job["seed"], "revision", attempt - 1)
+        solution = dict(
+            recipe,
+            revision_context={
+                "prior": prior_answer,
+                "task_hash": corrected.digest(),
+                "seed": seed,
+            },
+        )
+        if effort == "low" and st._has_reasoning(reply):
+            solution = st._with_turn(solution, corrected, reply, seed)
+            solution["turn"]["source"] = "revision"
+        else:
+            solution["trace_rejection"] = (
+                "effort" if effort != "low" else "missing_turn"
+            )
+    elif not hidden and not revision and effort == "low" and st._has_reasoning(reply):
         source = "historical" if recipe.get("role") == "historical" else "draw"
         solution = st._with_turn(
             recipe, task, reply, derive_seed(job["seed"], source, attempt - 1)
@@ -286,9 +322,15 @@ def student(job, case, cfg, ask, publish, enqueue):
     job = dict(job, student=key, role="student", actual_topic=spec["topic"])
     # Precommit regardless of correctness. Live workers reserve capacity
     # before starting the student draw, independently of ordinary retries.
-    queued = paired and enqueue(
-        "blind", dict(job, blind_first=answer, blind_tokens=reply["tokens"])
-    )
+    queued = False
+    if paired:
+        pending = dict(job, blind_first=answer, blind_tokens=reply["tokens"])
+        if job.get("retain_student_turns") and answer and st._has_reasoning(reply):
+            actual = task.model_copy(update={"proposer_ckpt": key})
+            pending["blind_student_turn"] = st._with_turn(
+                {}, actual, reply, blind.seeds(job["seed"])[0]
+            )["turn"]
+        queued = enqueue("blind", pending)
     first = st._SCORER.score(spec, answer)
     stats = {
         "tasks": 1,
@@ -402,6 +444,7 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
                     effort,
                     publish,
                     revision=revision,
+                    prior_answer=answer if revision else None,
                 )
                 stats.update(recovered=1, corrected=int(revision))
                 return stats

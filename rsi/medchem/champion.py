@@ -58,7 +58,13 @@ def _models(s):
 
 def _owners(s):
     history = {row["key"] for row in s.get("review_bank", {}).values()}
+    if s.get("pending_probe"):
+        history.add(s["pending_probe"]["key"])
     history.update(s.get("family_teachers", {}).values())
+    history.update(s.get("candidate_incumbents", {}).values())
+    for queue in ("waiting", "boundaries", "controls"):
+        history.update(item["key"] for item in s.get(queue, []))
+    history.update(row["previous"] for row in s.get("family_candidates", {}).values())
     return history | {
         k for k in (*_models(s).values(), s["candidate"], s["queued"]) if k
     }
@@ -174,15 +180,18 @@ def _summary(rows):
     }
 
 
-def _measure(key, ask, tasks, indices, endpoints=None):
+def _measure(key, ask, tasks, indices, endpoints=None, cache=None):
     queries = []
-    for index in indices:
+    rows = read(cache) if cache and cache.exists() else {}
+    missing = [i for i in indices if str(i) not in rows]
+    for index in missing:
         task = tasks[index % SIZE]
         seed = derive_seed("champion", task.task_id, index // SIZE)
         queries.append((task, seed, ""))
-    rows = {}
     scorer = MedChemScorer()
-    for index, reply in zip(indices, ask(key, queries), strict=True):
+
+    def save(position, reply):
+        index = missing[position]
         task = tasks[index % SIZE]
         spec = task.verifier_spec
         truncated = bool(reply.get("truncated"))
@@ -202,7 +211,16 @@ def _measure(key, ask, tasks, indices, endpoints=None):
                 reasoning=reply.get("reasoning"),
             ),
         ]
-    return rows
+        if cache:
+            write(cache, rows)
+
+    if queries:
+        if hasattr(ask, "stream"):
+            ask.stream(key, queries, save)
+        else:
+            for i, reply in zip(range(len(missing)), ask(key, queries), strict=True):
+                save(i, reply)
+    return {str(i): rows[str(i)] for i in indices}
 
 
 def _indices(role, count, start=0):
@@ -321,7 +339,9 @@ def family_candidates(s):
 def confirm_specialist(s):
     """Schedule paired queries, sharing cells across families and topics."""
     key = s["candidate"]
-    candidates = s.setdefault("family_candidates", family_candidates(s))
+    if "family_candidates" not in s:
+        s["family_candidates"] = family_candidates(s)
+    candidates = s["family_candidates"]
     scores = s["confirm_scores"]
     missing = {}
     for role, entry in candidates.items():
@@ -332,12 +352,14 @@ def confirm_specialist(s):
         # transcription; only count tasks of the realized topic below.
         panel = _positions(family, s["forms"])
         previous = entry["previous"]
+        ready = True
         for model in (key, previous):
             existing = scores.setdefault(model, {})
             absent = {i for i in panel if str(i) not in existing}
             if absent:
+                ready = False
                 missing.setdefault(model, set()).update(absent)
-        if key in missing or previous in missing:
+        if not ready:
             continue
         xs, ys = scores[key], scores[previous]
         positions = [
@@ -360,6 +382,8 @@ def confirm_specialist(s):
             if entry["zero_tie"]
             else "unconfirmed",
         )
+        if passed:
+            s["family_teachers"][role] = key
     for model, indices in missing.items():
         return ("confirm", model, sorted(indices)[:BATCH])
     return None
@@ -392,7 +416,7 @@ def _contest(s):
     """Return missing cells or resolve one paired contest from cached scores."""
     key = s["candidate"]
     challenger = s["scores"][key]
-    roles = _models(s)
+    roles = s.setdefault("candidate_incumbents", _models(s))
     start = s.get("candidate_start", 0)
     probe = {
         role: _paired(
@@ -420,13 +444,20 @@ def _contest(s):
 
     deltas = {}
     promoted = []
+    pending = []
     # For marginal wins confirm the direction on a second, matched draw
     # from the same sources. Replicate draws are never new source clusters.
     for role, model in roles.items():
         incumbent = s["scores"][model]
         indices = _indices(role, SIZE)
         delta, se = _paired(challenger, incumbent, role, indices)
-        entry = {"delta": delta, "paired_se": se, "n": len(indices), "previous": model}
+        entry = {
+            "delta": delta,
+            "paired_se": se,
+            "n": len(indices),
+            "previous": model,
+            "status": "retained",
+        }
         deltas[role] = entry
         if delta <= 0:
             continue
@@ -435,33 +466,46 @@ def _contest(s):
             for target in (key, model):
                 missing = [i for i in repeated if str(i) not in s["scores"][target]]
                 if missing:
-                    return ("retest", target, missing[:BATCH]), None
+                    pending.append(("retest", target, missing[:BATCH]))
+                    entry["status"] = "pending"
+                    break
+            if entry["status"] == "pending":
+                continue
             entry["retest_delta"] = _paired(challenger, incumbent, role, repeated)[0]
             if entry["retest_delta"] <= 0:
                 continue
         promoted.append(role)
+        entry["status"] = "confirmed"
 
-    if "family_teachers" in s:
-        work = confirm_specialist(s)
-        if work:
-            return work, None
-        # One diagnostic slice for M0, then every fourth completed contender.
-        # Its measurements never feed candidate comparison or sampling.
-        if not s.get("baseline_ablation"):
-            return ("ablation", "M0", []), None
-        if (
-            s.get("full_contests", 0) % 4 == 0
-            and s.get("last_ablation", {}).get("key") != key
-        ):
-            return ("ablation", key, []), None
-        _finish_families(s)
-
-    # Commit all role assignments together after all required comparisons.
+    # Evaluate each role against its immutable incumbent. A pending comparison
+    # for another skill must not delay or undo this assignment.
+    s["role_decisions"] = deltas
     for role in promoted:
         if role == "general":
             s["general"], s["general_step"] = key, s["candidate_step"]
         else:
             s["specialists"][role] = key
+
+    if "family_teachers" in s:
+        work = confirm_specialist(s)
+        if work:
+            pending.append(work)
+    if pending:
+        return pending[0], None
+
+    if "family_teachers" in s:
+        # One diagnostic slice for M0, then every fourth completed contender.
+        # It runs after the promotion is durable and does not participate in it.
+        controls = s.setdefault("controls", [])
+        if not s.get("baseline_ablation"):
+            controls.append({"key": "M0", "step": 0})
+        if (
+            s.get("full_contests", 0) % 4 == 0
+            and s.get("last_ablation", {}).get("key") != key
+        ):
+            controls.append({"key": key, "step": s["candidate_step"]})
+        _finish_families(s)
+
     return None, {
         "status": "adopted" if promoted else "retained",
         "promoted": promoted,
@@ -473,16 +517,115 @@ def _contest(s):
     }
 
 
+def _retain(s, entry):
+    """Coalesce only dominated intermediate probes. Endpoints never compete for slots."""
+    slots = s.setdefault("waiting", [])
+    if any(x["key"] == entry["key"] for x in slots):
+        return
+    slots.append(entry)
+    latest = max(slots, key=lambda x: x["step"])
+    keep = {latest["key"]}
+    for role in ("general", *SKILLS):
+        best = max(slots, key=lambda x: (x["primary"][role], x["step"]))
+        keep.add(best["key"])
+    slots[:] = [x for x in slots if x.get("generation") or x["key"] in keep]
+    # Age wins ties. A stream of new snapshots may not indefinitely postpone
+    # full comparisons of older endpoints.
+    slots.sort(key=lambda x: (not x.get("generation"), x["ordinal"]))
+    s["queued"] = slots[0]["key"]
+
+
+def _accept_probe(s, model, step, start, rows, started):
+    indices = list(range(start, start + BATCH))
+    _record_probe(s)
+    s["last_step"] = max(s["last_step"], step)
+    s["last_probe"] = {
+        "key": model,
+        "step": step,
+        "start": start,
+        "diagnostics": diagnostics.summarize(rows.values()),
+        "primary_by_family": {
+            family: mean(rows[str(i)][1] for i in indices[pos :: len(FAMILIES)])
+            for pos, family in enumerate(FAMILIES)
+        },
+        **_summary(list(rows.values())),
+    }
+    if not step:
+        return
+    s["probes"] = s.get("probes", 0) + 1
+    if "family_teachers" not in s:
+        s["queued"] = model
+        s["queued_received"] = started
+        return
+    endpoints = s.setdefault("boundaries", [])
+    boundary = next((x for x in endpoints if x["key"] == model), {})
+    if boundary:
+        endpoints.remove(boundary)
+    primary = {
+        role: mean(rows[str(i)][1] for i in _indices(role, BATCH, start))
+        for role in SKILLS
+    }
+    primary["general"] = s["last_probe"]["credit"]
+    _retain(
+        s,
+        {
+            "key": model,
+            "step": step,
+            "start": start,
+            "received": started,
+            "ordinal": s["probes"],
+            "primary": primary,
+            "generation": boundary.get("generation"),
+        },
+    )
+
+
+def _boundaries(s, latest):
+    known = {x["key"]: x for x in s.get("waiting", [])}
+    for row in latest.get("boundaries", []):
+        g = row["generation"]
+        if g <= s.get("observed_generation", 0):
+            continue
+        key = row["key"]
+        validate_key(key)
+        if key in known:
+            known[key]["generation"] = g
+        elif key != s["candidate"] and key != (s.get("last_decision") or {}).get("key"):
+            s.setdefault("boundaries", []).append(row)
+        s["observed_generation"] = g
+
+
+def _target(s, latest):
+    if s.get("pending_probe"):
+        return s["pending_probe"]
+    if s.get("boundaries"):
+        return s["boundaries"][0]
+    step = latest.get("step", 0)
+    if step > s["last_step"] and (
+        not s["last_step"] or step >= s["last_step"] + INTERVAL
+    ):
+        return latest
+    return None
+
+
 def _advance(s):
-    while s["candidate"] or s["queued"]:
+    while s["candidate"] or s["queued"] or s.get("controls"):
+        if s.get("controls"):
+            s["stage"] = "ablation"
+            return "ablation", s["controls"][0]["key"], []
         if not s["candidate"]:
-            s["candidate"] = s["queued"]
-            s["candidate_step"] = s["last_step"]
-            s["candidate_ordinal"] = s["probes"]
-            s["candidate_received"] = s.pop("queued_received", None)
-            # Newer probes may replace the queued candidate during this contest.
-            s["candidate_start"] = (s.get("last_probe") or {}).get("start", 0)
-            s["queued"] = None
+            waiting = s.get("waiting", [])
+            row = waiting.pop(0) if waiting else {}
+            s["candidate"] = row.get("key", s["queued"])
+            s["candidate_step"] = row.get("step", s["last_step"])
+            s["candidate_ordinal"] = row.get("ordinal", s["probes"])
+            s["candidate_received"] = row.get(
+                "received", s.pop("queued_received", None)
+            )
+            s["candidate_start"] = row.get(
+                "start", (s.get("last_probe") or {}).get("start", 0)
+            )
+            s["queued"] = waiting[0]["key"] if waiting else None
         work, outcome = _contest(s)
         if work:
             s["stage"] = work[0]
@@ -495,6 +638,8 @@ def _advance(s):
         s["candidate"] = s["candidate_step"] = None
         s.pop("candidate_received", None)
         s.pop("candidate_start", None)
+        s.pop("candidate_incumbents", None)
+        s.pop("role_decisions", None)
     s["stage"] = "idle"
     return None
 
@@ -504,14 +649,25 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
     validate_key(key)
     if type(step) is not int or step < 0 or (key == "M0") != (step == 0):
         raise ValueError("invalid published step")
-    # At most every other slice can be preempted by a newer probe. Coalesce
-    # queued snapshots, never replace an in-progress full comparison.
     bootstrap = not s["scores"]
-    due = step > s["last_step"] and (
-        not s["last_step"] or step >= s["last_step"] + INTERVAL
+    if enhanced:
+        _boundaries(s, latest)
+    target = _target(s, latest)
+    due = (
+        target
+        and not latest.get("probe_busy")
+        and not (s["candidate"] and latest.get("parallel"))
+        or s.get("pending_probe")
     )
     upgrading = enhanced and "family_teachers" not in s
-    if not (bootstrap or due or s["candidate"] or s["queued"] or upgrading):
+    if not (
+        bootstrap
+        or due
+        or s["candidate"]
+        or s["queued"]
+        or s.get("controls")
+        or upgrading
+    ):
         return False
     tasks = task_set(records, "train_dev", cfg["seed"])
     ordered = [tasks[i] for i in ORDER]
@@ -519,7 +675,9 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
         _configure_families(s, ordered)
     if bootstrap:
         stage, model, indices = "probe", "M0", list(range(BATCH))
+        step = 0
     elif due and not (s["candidate"] and s.get("just_probed")):
+        step, key = target["step"], target["key"]
         start = _next_panel(s)
         stage, model, indices = "probe", key, list(range(start, start + BATCH))
     else:
@@ -541,11 +699,17 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
             "started": time.time(),
         }
         write(progress, item)
+        if enhanced and stage == "probe" and not bootstrap:
+            s["pending_probe"] = {"key": model, "step": step}
+            _save(path, s)
+        cache = path.with_name(
+            f"slice-{digest([s['suite'], model, stage, indices])}.json"
+        )
         try:
             if stage == "ablation":
                 try:
                     controls = diagnostics.ablate(
-                        model, ordered, ask, s.get("full_contests", 0) // 4
+                        model, ordered, ask, max(0, s.get("full_contests", 0) - 1) // 4
                     )
                 except Exception as exc:  # noqa: BLE001 - isolate optional controls
                     # An auxiliary control never rejects a teacher or
@@ -553,7 +717,7 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
                     controls = {"error": type(exc).__name__}
                 s["last_ablation"] = {
                     "key": model,
-                    "step": 0 if model == "M0" else s["candidate_step"],
+                    "step": s["controls"].pop(0)["step"],
                     "controls": controls,
                 }
                 if model == "M0":
@@ -567,6 +731,7 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
                     ordered,
                     indices,
                     {r["group"]: r["endpoint"] for r in records},
+                    cache,
                 )
                 s["confirm_scores" if stage == "confirm" else "scores"].setdefault(
                     model, {}
@@ -576,27 +741,86 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
             raise
         s["just_probed"] = stage == "probe"
         if stage == "probe":
-            _record_probe(s)  # Upgrade before overwriting the legacy last_probe.
-            s["last_step"] = 0 if bootstrap else step
-            s["last_probe"] = {
-                "key": model,
-                "step": s["last_step"],
-                "start": indices[0],
-                "diagnostics": diagnostics.summarize(rows.values()),
-                "primary_by_family": {
-                    family: mean(rows[str(i)][1] for i in indices[pos :: len(FAMILIES)])
-                    for pos, family in enumerate(FAMILIES)
-                },
-                **_summary(list(rows.values())),
-            }
-            if not bootstrap:
-                s["probes"] = s.get("probes", 0) + 1
-                s["queued"] = model
-                s["queued_received"] = item["started"]
+            s.pop("pending_probe", None)
+            _accept_probe(s, model, step, indices[0], rows, item["started"])
         _advance(s)
         _save(path, s)
+        cache.unlink(missing_ok=True)
         progress.unlink(missing_ok=True)
     return True
+
+
+def _probe_worker(path, s, latest, records, cfg, ask, pin):
+    """Produce a probe without owning or modifying the full comparison registry."""
+    inbox = path.with_name("parallel.pins.json")
+    item = read(inbox) if inbox.exists() else {}
+    if item.get("ready"):
+        return False
+    if not item:
+        if (
+            not s.get("candidate")
+            or s.get("pending_probe")
+            or "family_teachers" not in s
+        ):
+            return False
+        _boundaries(s, latest)
+        target = _target(s, latest)
+        if not target:
+            return False
+        key = target["key"]
+        validate_key(key)
+        item = {
+            "key": key,
+            "step": target["step"],
+            "start": _next_panel(s),
+            "suite": s["suite"],
+            "started": time.time(),
+            "pins": [key],
+            "ready": False,
+        }
+    if item["suite"] != s["suite"]:
+        raise ValueError("different parallel development suite")
+    with pin({item["key"]}):
+        write(inbox, item)
+        tasks = task_set(records, "train_dev", cfg["seed"])
+        rows = _measure(
+            item["key"],
+            ask,
+            [tasks[i] for i in ORDER],
+            list(range(item["start"], item["start"] + BATCH)),
+            {r["group"]: r["endpoint"] for r in records},
+            path.with_name("parallel-cells.json"),
+        )
+        write(inbox, dict(item, ready=True, rows=rows))
+    return True
+
+
+def _collect_probe(path, s, latest, records, cfg, ask, pin):
+    """Only the registry owner transfers durable cells and their model claim."""
+    inbox = path.with_name("parallel.pins.json")
+    if not inbox.exists():
+        return
+    # If the probe lock is free but a partial slice exists, the worker was
+    # interrupted. This also handles taking over both roles on GPU 2.
+    item = read(inbox)
+    resumed = not item["ready"]
+    if resumed:
+        _probe_worker(path, s, latest, records, cfg, ask, pin)
+        item = read(inbox)
+    if item["suite"] != s["suite"]:
+        raise ValueError("different parallel development suite")
+    key = item["key"]
+    if s.get("last_parallel_probe") != key:
+        _boundaries(s, latest)
+        s["scores"].setdefault(key, {}).update(item["rows"])
+        _accept_probe(
+            s, key, item["step"], item["start"], item["rows"], item["started"]
+        )
+        s["last_parallel_probe"] = key
+        _save(path, s)
+    path.with_name("parallel-cells.json").unlink(missing_ok=True)
+    inbox.unlink()
+    return resumed
 
 
 def run_once(
@@ -616,14 +840,36 @@ def run_once(
     suite = digest(
         ["solver-v1", VERSION, MODEL_REV, cfg["seed"], cfg["effort"], ORDER, records]
     )
-    with (directory / "selection.lock").open("a") as lock:
+    with (
+        (directory / "selection.lock").open("a") as lock,
+        (directory / "probe.lock").open("a") as probe,
+    ):
+        helper = enhanced and latest.get("assist")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe if helper else lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
         if not path.exists():
+            if helper:
+                return False
             _save(path, _new(suite))
         s = read(path)
         if s["suite"] != suite:
             raise ValueError("train_dev cohort or inference configuration changed")
+        if helper:
+            return _probe_worker(path, s, latest, records, cfg, ask, pin)
+        if enhanced:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                latest = dict(latest, probe_busy=True)
+            else:
+                if _collect_probe(path, s, latest, records, cfg, ask, pin):
+                    return True
+                if (
+                    latest.get("parallel")
+                    and s["candidate"]
+                    and not s.get("pending_probe")
+                ):
+                    fcntl.flock(probe, fcntl.LOCK_UN)
         return _slice(path, s, latest, records, cfg, ask, pin, enhanced)

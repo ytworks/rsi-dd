@@ -178,6 +178,11 @@ def _target(ex, *, keep_turn=False):
             or plan["difficulty"] not in (0, 1, 2)
         ):
             raise ValueError("invalid curriculum proposal")
+    elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("stage_aux"):
+        from .practice import verify_staged
+
+        if not verify_staged(ex.task, ex.answer):
+            raise ValueError("invalid training stage")
     elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("graph_aux"):
         from .practice import verify_structure
 
@@ -327,7 +332,11 @@ class TrainerSession(train.Trainer):
                     legacy = reasoning.partition(n, thinking, trace_mass)
                     tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
                     weights = (
-                        field_loss.normalized_weights(legacy, tags)
+                        field_loss.normalized_weights(
+                            legacy,
+                            tags,
+                            numeric=recipe.get("numeric_weighting", "balanced"),
+                        )
                         if recipe.get("field_loss") and ex.task.kind != "medchem_plan"
                         else legacy
                     )
@@ -390,7 +399,13 @@ class TrainerSession(train.Trainer):
                         "family": family,
                         "topic": "planner" if planner else spec["topic"],
                         "difficulty": ex.task.est_difficulty,
-                        "composite": bool(spec.get("graph_aux"))
+                        "turn_status": "trained"
+                        if thinking
+                        else "invalid_ids"
+                        if raw.sampled_ids
+                        else "answer_only",
+                        "composite": bool(spec.get("stage_aux"))
+                        or bool(spec.get("graph_aux"))
                         or bool(spec.get("numeric_aux"))
                         or len(spec.get("skills", [])) > 1,
                         "mass": masses[i],
@@ -549,6 +564,7 @@ class TrainerSession(train.Trainer):
             if not norm or not math.isfinite(norm):
                 raise FloatingPointError("zero or invalid gradient")
             before = [p.detach().clone() for p in self.params.values()]
+            optimizer_start = time.monotonic()
             opt.step()
             with torch.no_grad():
                 changed = torch.stack(
@@ -562,6 +578,18 @@ class TrainerSession(train.Trainer):
                 ).all()
                 if not changed or not finite:
                     raise FloatingPointError("unchanged or non-finite training weights")
+                delta_norm = math.sqrt(
+                    float(
+                        torch.stack(
+                            [
+                                (p.detach().float() - ref.float()).square().sum()
+                                for p, ref in zip(
+                                    self.params.values(), before, strict=True
+                                )
+                            ]
+                        ).sum()
+                    )
+                )
             del before
         finally:
             opt.zero_grad(set_to_none=True)
@@ -573,6 +601,9 @@ class TrainerSession(train.Trainer):
             "loss": loss,
             **({"loss_profile": profile, **stats} if profile else {}),
             "grad_norm": norm,
+            "parameter_delta_l2": delta_norm,
+            "optimizer_and_check_s": time.monotonic() - optimizer_start,
+            "prepare_and_backward_s": optimizer_start - t0,
             "clip_limit": clip_limit,
             "clipped": norm > clip_limit,
             "clip_scale": min(1.0, clip_limit / (norm + 1e-6)),
@@ -589,6 +620,7 @@ class TrainerSession(train.Trainer):
         }
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".step-") as tmp:
             staging = Path(tmp)
+            checkpoint_start = time.monotonic()
             saved = rt.save_adapter(model, staging)
             metrics["peft"] = saved["adapter_sha256"]
             if self.binding and self.binding["peft"] == metrics["peft"]:
@@ -604,6 +636,7 @@ class TrainerSession(train.Trainer):
                 },
                 staging / "optimizer.pt",
             )
+            metrics["serialize_checkpoint_s"] = time.monotonic() - checkpoint_start
             record = {
                 "format": 1,
                 "key": key,
