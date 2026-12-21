@@ -54,7 +54,7 @@ _TOKEN = re.compile(rf"{_NUMBER}|\*\*|[=+*/×÷−^()-]")
 _PRIORITY = {"+": 1, "-": 1, "−": 1, "*": 2, "×": 2, "/": 2, "÷": 2, "^": 4, "**": 4}
 _SPACE = re.compile(r"\s*")
 _SPLIT_NUMBER = re.compile(r",\s*\d|[eE]\s*[+−-]?\s*\d(?!\d*\s+[A-H]\s*=)")
-_UNIT_SUFFIX = re.compile(r"\s*(log10|[kmpfnuµμ]?(?:M|g)(?:/[muµμ]?L)?)(?![\w/])")
+_UNIT_SUFFIX = re.compile(r"\s*(log10|[kmpfnuµμ]?(?:M|g|mol)(?:/[dmuµμ]?L)?)(?![\w/])")
 _WORDS = re.compile(
     r"x(?=\d)|(?:x|plus|minus|times|multiplied|divided|mod|over|to the power)\b"
     r"|\w+\s*\(",
@@ -86,7 +86,9 @@ def _unbox(match):
     body = re.sub(_STYLE, " ", match[1]).strip()
     # A style can cover just the mantissa, thousands group, or exponent.
     # Adding spaces here would turn \text{3}e3 into a certified prefix of 3.
-    if re.fullmatch(r"[+−-]?(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)", body):
+    # A leading sign belongs inside the group. Dropping it from the base of
+    # \boxed{-3}^2 would change (-3)^2 into -(3^2).
+    if re.fullmatch(r"[\d.,]+|[\d.,]*[eE][+−-]?\d*", body):
         return body
     if re.fullmatch(_MATH, body) and re.search(r"\d", body):
         return f"({body})"
