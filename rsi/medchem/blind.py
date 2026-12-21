@@ -473,18 +473,12 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
             count, reason = _trace_check(
                 task, turn, target, pair["seeds"][int(source != "student")]
             )
-            # A pending record can predate stricter numeric checks. The
-            # regraded, exact final remains usable without its rejected turn.
-            discard_trace = reason == "contradiction"
-            if (
-                type(turn.get("evidence_count")) is not int
-                or turn["evidence_count"] < 1
-                or (
-                    not discard_trace
-                    and (not count or not evidence_matches(task, turn, count))
-                )
-            ):
+            # First authenticate the tally under the original format. An
+            # authentic old trace can have no support under today's rules.
+            # In that case keep only the independently regraded final.
+            if reason == "missing_turn" or not evidence_matches(task, turn, count):
                 raise ValueError("unverified forecast reasoning")
+            discard_trace = not count
     origin = "reference" if reference else "self"
     if row["origin"] == "proposal":
         if (

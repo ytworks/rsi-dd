@@ -66,6 +66,11 @@ def test_same_number_cannot_mask_a_conflicting_unit():
         "5 nM and prediction in mg/kg",
         "5 nM. I will use D as a reference. Values are in mg/kg.",
         "5 nM. I expect A to be expressed in µM.",
+        "5 micromolar according to the table.",
+        "5 micromolar from the table.",
+        "5 mM measured in nM",
+        "5 in the micromolar range.",
+        "5 in the micromolar scale.",
         "5, given in arbitrary_units",
         "5, which is in mL/min/kg",
         "5. The units are mg/kg.",
@@ -124,6 +129,11 @@ def test_unit_declared_before_the_reading_is_binding(nm, prefix):
         "5, as recorded",
         "5 nM, the units are nM",
         "5 nM. The unit is nM.",
+        "5 nM, as shown in the table.",
+        "5 nM, as reported in the assay.",
+        "5 nM as in the table.",
+        "5 nM, as provided in the table.",
+        "5 nM. Similarity suggests a lower value.",
         r"5\,\mathrm{nM}",
     ],
 )
@@ -214,3 +224,80 @@ def test_difference_must_match_visible_readings_and_adds_no_extra_credit(nm):
     assert forecast_evidence(nm, "E - C = 1 nM") < 0
     assert forecast_evidence(nm, "A - C = 2 nM") < 0
     assert not steps(nm, "A - C = 2 nM")
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "IC50 is reported in {}.",
+        "All readings use {}.",
+        "The table uses {}.",
+        "Results are stated in {}.",
+        "These data are in {}.",
+        "The reported scale is {}.",
+        "In {}.",
+        "IC50 ({}).",
+    ],
+)
+def test_global_declarations_apply_across_independent_observations(nm, declaration):
+    facts = "E3 D = 5 nM. E - C = 5 nM. E > D > C. B has 3 heavy atoms."
+    for unit in ("nM", "mg/kg", "µM", "micromolar", "10^-6 M"):
+        statement = declaration.format(unit)
+        for text in (f"{statement} {facts}", f"{facts} {statement}"):
+            keys = steps(nm, text)
+            if unit == "nM":
+                assert forecast_evidence(nm, text) == 4, text
+                assert {
+                    "reading.D",
+                    "difference.E.C",
+                    "higher.C.D",
+                    "higher.D.E",
+                } <= keys, text
+            else:
+                assert forecast_evidence(nm, text) == -1, text
+                assert keys == {"heavy_atoms.B"}, text
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "was",
+        "measured",
+        "was measured at",
+        "has a measured value of",
+        "is reported as",
+        "had an IC50 of",
+        "is recorded at",
+        "equals",
+        "showed a reading of",
+        "was reported to be",
+        "has been measured at",
+    ],
+)
+def test_repeated_measurements_cannot_hide_a_different_value_or_unit(nm, verb):
+    for reading in ("5 nM", "5 mM", "5 mg/kg", "9 nM"):
+        repeated = f"D {verb} {reading}."
+        for text in (f"{repeated} E3 D = 5 nM", f"E3 D = 5 nM. {repeated}"):
+            valid = reading == "5 nM"
+            assert forecast_evidence(nm, text) == (1 if valid else -1), text
+            assert ("reading.D" in steps(nm, text)) == valid, text
+
+
+@pytest.mark.parametrize("chain", ["E > D > C", "C < D < E", "E >\nD > C"])
+def test_comparison_chain_shares_one_unit_across_all_edges(nm, chain):
+    assert not steps(nm, f"{chain} in the micromolar range.")
+    assert forecast_evidence(nm, f"{chain} in the micromolar range.") == -1
+    for template in (
+        "In {}, X",
+        "X in {}",
+        "X, measured in {}",
+        "X. Units: {}.",
+        "Units: {}. X",
+    ):
+        for unit in ("nM", "mM", "mg/kg", "arbitrary_units"):
+            text = template.replace("X", chain).format(unit)
+            assert forecast_evidence(nm, text) == (2 if unit == "nM" else -1), text
+            keys = {k for k in steps(nm, text) if k.startswith("higher.")}
+            assert keys == ({"higher.C.D", "higher.D.E"} if unit == "nM" else set()), (
+                text
+            )

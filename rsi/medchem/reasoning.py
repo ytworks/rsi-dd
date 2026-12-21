@@ -38,7 +38,7 @@ def target(proc, verified):
 
             if (
                 _hidden(verified.task)
-                and forecast_evidence(verified.task, verified.reasoning) < 0
+                and forecast_evidence(verified.task, verified.reasoning) <= 0
             ):
                 return replace(verified, reasoning=None, sampled_ids=None), 0
         ids, n = turn

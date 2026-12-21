@@ -14,21 +14,10 @@ from decimal import Decimal
 
 from .common import digest, dumps
 from .tasks import feature_counts, images, unique
-from .turns import (
-    _CLAIM,
-    _COUNT,
-    _ORDER,
-    _QUALIFIER,
-    _calculation,
-    _claim_text,
-    _order_annotation_valid,
-    _recorded_assay,
-    _unit_declarations,
-    forecast_drawings,
-)
+from .turns import _claim_text, _recorded_assay, assay_claims, forecast_drawings
 
 VERSION = "visible-facts-v1"
-STEP_VERIFIER = "visible-claims-v3"
+STEP_VERIFIER = "visible-claims-v4"
 _LIMIT = re.compile(r"at most (\d+) non-hydrogen atoms")
 _FEATURES = ("heavy_atoms", "nitrogens", "oxygens", "halogens")
 
@@ -67,17 +56,16 @@ def extract_verified_steps(task, reasoning):
     if not isinstance(reasoning, str) or not reasoning.strip() or "<|" in reasoning:
         return ()
     observed, drawings, _, unit, endpoint = _visible(task)
-    plain = _QUALIFIER.sub(" ", _claim_text(reasoning))
+    claims = assay_claims(_claim_text(reasoning), unit, endpoint)
     accepted, contradicted = set(), set()
 
     def check(step, ok):
         (accepted if ok else contradicted).add(step)
 
-    unit_step = VerifiedStep("unit", ())
-    for valid in _unit_declarations(plain, unit, endpoint):
-        check(unit_step, valid)
-    for claim in _CLAIM.finditer(plain):
-        eid, label, a, b, _ = claim.groups()
+    if claims.unit_declared:
+        check(VerifiedStep("unit", ()), claims.units_valid)
+    for claim in claims.quantities:
+        a, b, label = claim.left, claim.right, claim.label
         if a in observed and b in observed and a != b:
             step = VerifiedStep("difference", (a, b))
             expected = Decimal(str(observed[a])) - Decimal(str(observed[b]))
@@ -86,30 +74,25 @@ def extract_verified_steps(task, reasoning):
             expected = Decimal(str(observed[label]))
         else:
             continue
-        try:
-            value, _ = _calculation(plain, claim.end(), standalone=False, unit=unit)
-            check(
-                step,
-                value == expected
-                and unit_step not in contradicted
-                and (not eid or f"E{eid} {label} = " in task.prompt),
-            )
-        except (ArithmeticError, ValueError):
-            contradicted.add(step)
-    for comparison in _ORDER.finditer(plain):
-        a, op, b = comparison.groups()
+        check(
+            step,
+            claim.value == expected
+            and claims.units_valid
+            and (not claim.eid or f"E{claim.eid} {label} = " in task.prompt),
+        )
+    for a, op, b, valid in claims.comparisons:
         if a in observed and b in observed and a != b:
             step = VerifiedStep("higher", tuple(sorted((a, b))))
             check(
                 step,
-                _order_annotation_valid(plain, comparison, unit)
+                valid
                 and (
                     observed[a] > observed[b]
                     if op == ">"
                     else observed[a] < observed[b]
                 ),
             )
-    for label, n, feature in _COUNT.findall(plain):
+    for label, n, feature in claims.counts:
         if label in drawings:
             name = "heavy_atoms" if "atom" in feature else feature.rstrip("s") + "s"
             check(
