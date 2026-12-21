@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import shutil
 import tempfile
 import time
 import traceback
@@ -19,7 +20,7 @@ from statistics import mean
 
 from rsi.store.schemas import derive_seed
 
-from . import live
+from . import contrasts, live
 from .common import SKILLS, config, digest, dumps, read, write
 from .curriculum import proposal_task
 from .data import load
@@ -108,9 +109,18 @@ def alternatives(recipe, ready):
     has_turn = any("turn" in row.get("recipe", {}) for row in ready)
     return {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
-        for k in live.ONLINE_FIELDS
+        for k in (*live.ONLINE_FIELDS, "long_window", "direct_only")
         if not (
-            (k == "repair_slots" and "revision" not in available)
+            (k in ("direct_only", "long_window") and not (recipe.enhanced and has_turn))
+            or (
+                k == "critic"
+                and not any("review" in x.get("recipe", {}) for x in ready)
+            )
+            or (
+                k == "recover_forecasts"
+                and not any("forecast_result" in x.get("recipe", {}) for x in ready)
+            )
+            or (k == "repair_slots" and "revision" not in available)
             or (k in ("thought_slots", "trace_mass") and not has_turn)
             or (k == "self_slots" and not ({"self", "proposal"} & available))
             or (k == "select" and not available)
@@ -142,6 +152,28 @@ def experiment_options(recipe, ready, previous):
     """Interleave targeted one-factor trials with free model proposals."""
     options = alternatives(recipe, ready)
     rotation = ("trace_mass", "thought_slots", "objective", "targets", None)
+    if recipe.enhanced:
+        rotation = (
+            "field_loss",
+            "primary_first",
+            "stagger_anchors",
+            "recover_forecasts",
+            "structure_practice",
+            "short_series",
+            "numeric_practice",
+            "targets",
+            None,
+            "critic",
+            "direct_only",
+            "long_window",
+            "cost_weight",
+            "recovery_weight",
+            "max_grad_norm",
+            "lr",
+            "trace_mass",
+            "objective",
+            None,
+        )
     start = previous.get("experiment_index", -1) + 1
     for index in range(start, start + len(rotation)):
         field = rotation[index % len(rotation)]
@@ -217,7 +249,11 @@ def shared_batches(train, ready, seed, n):
         selected = groups[16 * i : 16 * (i + 1)]
         yield (
             [sources[k] for k in selected],
-            [x for x in ready if x["source_id"] in selected],
+            [
+                x
+                for x in ready
+                if x["source_id"] in selected and not x.get("receipt_only")
+            ],
         )
 
 
@@ -242,6 +278,10 @@ def training_sets(request, cfg, opts, train, ready, weak, arms):
                 )
                 if {x.task.group_id for x in examples} != {x["group"] for x in records}:
                     raise ValueError("trial training sources diverged")
+                # Match order as well as source sets across treatments.
+                if recipe.enhanced:
+                    position = {r["group"]: j for j, r in enumerate(records)}
+                    examples.sort(key=lambda ex: position[ex.task.group_id])
                 steps.append(examples)
             result[name, seed] = steps
     return result
@@ -254,6 +294,10 @@ def trial_fingerprint(steps, recipe):
         [
             recipe.lr,
             recipe.targets,
+            recipe.max_grad_norm,
+            recipe.field_loss,
+            recipe.primary_first,
+            recipe.long_window,
             [
                 [
                     [x.key() for x in batch],
@@ -279,6 +323,52 @@ def skill_deltas(incumbent, candidate):
     if set(a) != set(SKILLS) or set(b) != set(SKILLS):
         raise ValueError("incomplete skill coverage")
     return {skill: b[skill] - a[skill] for skill in SKILLS}
+
+
+def detailed_deltas(incumbent, candidate):
+    """Equal weight for the eight forms, with separate hidden and secondary scores."""
+
+    def groups(rows):
+        out = defaultdict(list)
+        for item in rows:
+            out["family/" + item["family"]].append(item["primary"])
+            if item.get("topic") in {
+                "estimation",
+                "classification",
+                "ordering",
+                "subset",
+                "transcription",
+                "reassembly",
+                "identity",
+                "local_pairs",
+            }:
+                out["topic/" + item["topic"]].append(item["primary"])
+            if item["family"] not in {
+                "structure",
+                "analogue",
+            } and "structure" in item.get("components", {}):
+                out["secondary/structure"].append(item["components"]["structure"])
+        return out
+
+    a, b = groups(incumbent), groups(candidate)
+    if a.keys() != b.keys() or any(len(a[k]) != len(b[k]) for k in a):
+        raise ValueError("unpaired development rows")
+    return {k: mean(b[k]) - mean(a[k]) for k in a}
+
+
+def retire_intermediate(folder, parent, key):
+    # Only trial-owned, non-final products can be discarded. Never traverse
+    # any of the symlinks to main checkpoints or educator adapters.
+    if key == parent:
+        return
+    validate_key(key)
+    path = folder / key
+    if (
+        not path.is_symlink()
+        and path.is_dir()
+        and (path / "train_binding.json").is_file()
+    ):
+        shutil.rmtree(path)
 
 
 def regression_cost(deltas):
@@ -370,8 +460,47 @@ def _run(request, cfg, opts, budget, folder, result):
     ready = list(_ready(train))
     weak = live.latest_weak()
     budget.phase("proposal")
-    arms = propose(fleet, request, incumbent, train, ready, weak, budget, result)
+    previous = live.optional(live.META / "decision.json", {})
+    control = request.get("control")
+    if incumbent.enhanced:
+        result["control_cycle"] = request.get(
+            "control_cycle", previous.get("control_cycle", -1)
+        )
+    if control:
+        arms = contrasts.design(incumbent, control)
+        result.update(
+            control=control, experiment_index=previous.get("experiment_index", -1)
+        )
+        if control == "review":
+            # Prioritize usable records, not answers, for all four paired controls.
+            ready = [
+                {"source_id": x["source_id"], "receipt_only": True}
+                for x in contrasts.receipts(
+                    live.STATE / "ledger.db", request["generation"]
+                )
+            ]
+    elif "shortlist" in request:
+        candidate = live.Recipe.parse(dumps(request["shortlist"]))
+        changes = [
+            k for k, v in asdict(candidate).items() if getattr(incumbent, k) != v
+        ]
+        if len(changes) != 1 or changes[0] not in live.ONLINE_FIELDS:
+            raise ValueError("invalid shortlisted strategy")
+        arms = {"incumbent": incumbent, "proposed": candidate}
+        result.update(
+            prior_trial=request["prior_trial"],
+            fields=changes,
+            experiment_index=read(live.META / "decision.json")["experiment_index"],
+        )
+    else:
+        arms = propose(fleet, request, incumbent, train, ready, weak, budget, result)
+        if incumbent.enhanced:
+            arms.pop("random", None)
     sets = training_sets(request, cfg, opts, train, ready, weak, arms)
+    if control == "review":
+        contrasts.compare_review(
+            request, train, opts, fleet, budget, sets, live.STATE, result
+        )
     seeds = opts["train_seeds"]
     result.update(
         arms={k: asdict(v) for k, v in arms.items()},
@@ -384,6 +513,13 @@ def _run(request, cfg, opts, budget, folder, result):
         trials=[],
     )
     # A changed policy must actually affect both training seeds.
+    if control:
+        for seed in seeds:
+            if len(
+                {trial_fingerprint(sets[name, seed], arm) for name, arm in arms.items()}
+            ) != len(arms):
+                result.update(status="diagnostic", reason="proposal_has_no_effect")
+                return
     for name in list(arms):
         if name != "incumbent" and any(
             trial_fingerprint(sets[name, seed], arms[name])
@@ -391,13 +527,19 @@ def _run(request, cfg, opts, budget, folder, result):
             for seed in seeds
         ):
             del arms[name]
-    if "proposed" not in arms:
+    if not control and "proposed" not in arms:
         result.update(status="unchanged", reason="proposal_has_no_effect")
         return
     budget.phase("loading_parent")
     stage_cache(Path("/hf"), Path("/tmp/shadow-hf"))
     session = TrainerSession(folder, cfg, cfg["seed"], lineage="shadow")
+    session.long_window_enabled = any(arm.long_window for arm in arms.values())
     checkpoints = {}
+    if incumbent.enhanced:
+        budget.phase("parent_score")
+        parent_rows = score(fleet, parent, dev_b, opts, budget)
+        result["parent_credit"] = mean(r["score"] for r in parent_rows)
+        result["observed"] = {}
     costs, scores = defaultdict(float), defaultdict(list)
     for i, seed in enumerate(seeds):
         # Reverse the order on the second seed to reduce warm-up bias.
@@ -420,7 +562,7 @@ def _run(request, cfg, opts, budget, folder, result):
                         [x.key() for x in examples],
                     ]
                 )
-                session.train_step(
+                metrics = session.train_step(
                     examples,
                     live.reasoning.learning_rate(recipe.lr),
                     key=child,
@@ -433,6 +575,21 @@ def _run(request, cfg, opts, budget, folder, result):
                         "train_seed": seed,
                     },
                 )
+                if incumbent.enhanced:
+                    observed = result["observed"].setdefault(f"{name}/{seed}", {})
+                    for field in (
+                        "tokens",
+                        "windowed_examples",
+                        "field_loss_examples",
+                        "primary_first_examples",
+                        "long_window_examples",
+                        "long_window_fallback",
+                        "clipped",
+                    ):
+                        observed[field] = observed.get(field, 0) + (metrics or {}).get(
+                            field, 0
+                        )
+                retire_intermediate(folder, parent, key)
                 key = child
                 budget.check()
             export_adapter(folder, key, cfg)
@@ -454,11 +611,27 @@ def _run(request, cfg, opts, budget, folder, result):
             )
     ranking = {}
     for name in arms:
-        changes = skill_deltas(scores["incumbent"], scores[name])
+        changes = (detailed_deltas if incumbent.enhanced else skill_deltas)(
+            scores["incumbent"], scores[name]
+        )
         ranking[name] = mean(row["score"] for row in scores[name]) - regression_cost(
             changes
         )
     result["screening_utility"] = ranking
+    if control:
+        result.update(
+            status="diagnostic",
+            control_means={
+                k: mean(r["score"] for r in rows) for k, rows in scores.items()
+            },
+            control_deltas={
+                k: detailed_deltas(scores["incumbent"], rows)
+                for k, rows in scores.items()
+            },
+        )
+        if control in contrasts.FACTORS:
+            result["interaction"] = contrasts.interaction(scores)
+        return
     challenger = max(
         (n for n in arms if n != "incumbent"), key=lambda n: (ranking[n], -costs[n])
     )
@@ -495,6 +668,22 @@ def _run(request, cfg, opts, budget, folder, result):
         skill_deltas=changes,
         retained_gain=comparison["delta"] - regression_cost(changes),
     )
+    if incumbent.enhanced:
+        details = detailed_deltas(
+            *(
+                [r for batch in on_b[name].values() for r in batch]
+                for name in ("incumbent", challenger)
+            )
+        )
+        comparison.update(
+            detailed_deltas=details,
+            retained_gain=comparison["delta"] - regression_cost(details),
+        )
+        result["credit_gain"] = {
+            name: mean(r["score"] for rows in on_b[name].values() for r in rows)
+            - result["parent_credit"]
+            for name in on_b
+        }
     accept = accept and comparison["retained_gain"] > 0
     budget.check()
     result.update(
@@ -502,6 +691,18 @@ def _run(request, cfg, opts, budget, folder, result):
         status="adopted" if accept else "unchanged",
         winner=asdict(arms[challenger] if accept else incumbent),
     )
+
+    if incumbent.enhanced:
+        treatment = arms[challenger]
+        if treatment.long_window or treatment.direct_only:
+            # Diagnostic controls cannot remove reasoning or expand live VRAM.
+            result.update(status="diagnostic", winner=asdict(incumbent))
+        elif accept and opts["steps"] < 128:
+            result.update(
+                status="shortlisted",
+                shortlist=asdict(treatment),
+                winner=asdict(incumbent),
+            )
 
 
 def train_runtime_seed(seed):
@@ -515,6 +716,20 @@ def compare():
     """One request, one isolated trial. A failure has no authority on the mainline."""
     request = read(live.META / "request.json")
     opts = live.settings()["meta"]
+    if request["recipe"].get("enhanced"):
+        role = request.get("role", "strategy")
+        steps = request.get("steps", 16 if role == "strategy" else 4)
+        if steps not in (
+            (16, 32, 128) if role == "strategy" and not request.get("control") else (4,)
+        ):
+            raise ValueError("invalid trial horizon")
+        opts = dict(
+            opts,
+            steps=steps,
+            max_gpu_hours_per_seed=max(
+                opts["max_gpu_hours_per_seed"], request["budget"] / 3600 * 0.35
+            ),
+        )
     budget = Budget(request, opts)
     generation = request["generation"]
     role = request.get("role", "strategy")
@@ -556,6 +771,20 @@ def compare():
         ],
         time=time.time(),
     )
+    if decision.get("credit_gain"):
+        decision["gain_per_gpu_hour"] = {
+            arm: gain
+            * 3600
+            / max(
+                1,
+                sum(
+                    seconds
+                    for (name, _), seconds in budget.spent.items()
+                    if name == arm
+                ),
+            )
+            for arm, gain in decision["credit_gain"].items()
+        }
     prefix = "" if is_strategy else f"{role}-" if role in ROLES else "invalid-"
     write(live.META / f"trial-{prefix}{generation:09}.json", decision)
     if read(live.META / "request.json") == request:

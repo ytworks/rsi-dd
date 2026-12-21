@@ -6,10 +6,11 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from rsi.store.schemas import derive_seed
 
+from . import practice
 from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
 from .curriculum import decode_plan, planner_prompt, revision_feedback
@@ -51,8 +52,22 @@ def _order(records, seed):
     return order
 
 
-def _make(case, slot, seed, gen, key, *, target=None, level=None, variant=None):
-    return _FAMILY.make(
+def _make(
+    case,
+    slot,
+    seed,
+    gen,
+    key,
+    *,
+    target=None,
+    level=None,
+    variant=None,
+    short_series=False,
+):
+    short = short_series and slot.family in ("prediction", "ranking")
+    if short:
+        case = practice.short_case(case, seed, target)
+    task = _FAMILY.make(
         case,
         slot.skill,
         seed,
@@ -63,10 +78,11 @@ def _make(case, slot, seed, gen, key, *, target=None, level=None, variant=None):
         difficulty=1 + slot.form // 2 if level is None else level,
         variant=slot.form % 2 if variant is None else variant,
     )
+    return practice.active_constraint(task) if short else task
 
 
-def _reference(case, slot, seed, gen):
-    task = _make(case, slot, seed, gen, "M0")
+def _reference(case, slot, seed, gen, *, short_series=False):
+    task = _make(case, slot, seed, gen, "M0", short_series=short_series)
     if slot.topic == "reassembly" and task.verifier_spec["topic"] != slot.topic:
         # Not every drawing has an eligible split. Look within the same
         # training source, without consulting measurements or skipping a case.
@@ -78,13 +94,19 @@ def _reference(case, slot, seed, gen):
         # Keep the source, switch to a feasible application and log its real topic.
         family = ("analogue", "prediction", "ranking", "physchem")[seed % 4]
         fallback = sy.Slot(family, 3, "transfer", sy.FORMS[family][3])
-        return _make(case, fallback, seed, gen, "M0")
+        return _make(case, fallback, seed, gen, "M0", short_series=short_series)
     return task
 
 
 def _verified(task, answer):
     """Return just a complete verified final answer, without a thought transcript."""
-    if not _SCORER.score(task.verifier_spec, answer).passed:
+    if task.verifier_spec.get("graph_aux"):
+        passed = practice.verify_structure(task, answer)
+    elif task.verifier_spec.get("numeric_aux"):
+        passed = practice.verify_numeric(task, answer)
+    else:
+        passed = _SCORER.score(task.verifier_spec, answer).passed
+    if not passed:
         raise ValueError("unverified training example")
     clean = dumps(json.loads(answer, object_pairs_hook=unique))
     if "<|" in clean:
@@ -203,6 +225,14 @@ def _restore(case, row, *, effort="low"):
     recomputed record hash cannot make an incorrect answer a training label.
     """
     recipe = row["recipe"]
+    if (
+        any(case.get(k, "train") != "train" for k in ("split", "role"))
+        or row["split"] != "train"
+        or case["group"] != row["source_id"]
+        or type(recipe.get("short_series", False)) is not bool
+        or ("forecast_result" in recipe and "blind" not in recipe)
+    ):
+        raise ValueError("invalid training source or recipe")
     slot = sy.Slot(**recipe["slot"])
     if slot.family not in sy.FORMS or slot.topic != sy.FORMS[slot.family][slot.form]:
         raise ValueError("invalid curriculum slot")
@@ -222,7 +252,15 @@ def _restore(case, row, *, effort="low"):
         if type(recipe.get("level")) is not int or recipe["level"] not in (0, 1, 2):
             raise ValueError("invalid practice level")
         options["level"] = recipe["level"]
-    task = _make(case, slot, seed, gen, parent, **options)
+    task = _make(
+        case,
+        slot,
+        seed,
+        gen,
+        parent,
+        short_series=recipe.get("short_series", False),
+        **options,
+    )
     if (
         task.task_id != row["task_id"]
         or task.verifier_spec["topic"] != row["topic"]
@@ -292,7 +330,7 @@ def _prioritize(candidates, adaptive, admitted, topics):
         return
 
     def priority(pair):
-        (turn, value, generation), row = pair
+        (turn, value, generation, cost), row = pair
         kind = _category(row)
         # Spend the first two opportunities on a verified past teacher and
         # an independent forecast before repair, planning or ordinary draws.
@@ -305,6 +343,7 @@ def _prioritize(candidates, adaptive, admitted, topics):
             -topics[row["topic"]],
             value,
             generation,
+            cost,
         )
 
     pending = candidates
@@ -332,6 +371,18 @@ class TrainStream:
         self.cfg = cfg
         self.by_id = {r["group"]: r for r in records}
         self.order = _order(records, derive_seed(cfg["seed"], "reference-order"))
+        self._epoch = None
+        self._permutation = None
+
+    def _source(self, offset, reshuffle_from):
+        epoch, index = divmod(offset, len(self.order))
+        if reshuffle_from is None or epoch < reshuffle_from:
+            return self.order[index]
+        if epoch != self._epoch:
+            seed = derive_seed(self.cfg["seed"], "reference-order", epoch)
+            self._permutation = _order(list(self.by_id.values()), seed)
+            self._epoch = epoch
+        return self._permutation[index]
 
     def reserve_batch(
         self, gen, step, cursor, ready, strategy, *, weak=None, history=(), exclude=()
@@ -339,6 +390,15 @@ class TrainStream:
         first = not cursor and gen == 1
         block = cursor.get("block", 0) if cursor.get("gen") == gen else 0
         offset = cursor.get("offset", 0)
+        reshuffle_from = cursor.get("reshuffle_from")
+        if reshuffle_from is None and getattr(strategy, "reshuffle_train", False):
+            # Finish the original permutation, including any deferred positions.
+            reshuffle_from = max(1, (offset + len(self.order) - 1) // len(self.order))
+        stagger = getattr(strategy, "stagger_anchors", False)
+        recover = getattr(strategy, "recover_forecasts", False)
+        short = getattr(strategy, "short_series", False)
+        structure = getattr(strategy, "structure_practice", False)
+        numeric = getattr(strategy, "numeric_practice", False)
         counts = Counter(cursor.get("counts", {}) if block else {})
         appearances = Counter(cursor.get("panels", {}))
         deferred = list(cursor.get("deferred", ()))
@@ -351,12 +411,65 @@ class TrainStream:
         for family, value in weak.get("families", {}).items():
             if family in sy.FAMILIES and weak.get("support", {}).get(family, 4) > 0:
                 best[family] = max(best.get(family, value), value)
-        estimates = sy.signals(weak, history, best=best)
+        estimates = sy.signals(weak, history, best=best, strategy=strategy)
         live_mix = hasattr(strategy, "thought_slots")
         turn_cap = min(_QUEUE_CAP, getattr(strategy, "thought_slots", 2))
         used, selected, rejected, retired, errors = [], [], [], [], []
         sources, origins = set(), Counter()
         turns = 0
+        admissions, queue_events = {}, []
+
+        def event(row, reason):
+            if isinstance(row, dict):
+
+                def identifier(key):
+                    name = row.get(key)
+                    if (
+                        isinstance(name, str)
+                        and len(name) == 64
+                        and all(c in "0123456789abcdef" for c in name)
+                    ):
+                        return name
+                    return None
+
+                queue_events.append(
+                    {
+                        "row_id": identifier("id"),
+                        "task_id": identifier("task_id"),
+                        "reason": reason,
+                    }
+                )
+
+        def remember(ex, row, slot, origin, category):
+            admissions[ex.task.group_id] = practice.admission(
+                ex,
+                row,
+                slot,
+                origin,
+                category,
+                ex.task.kind == "medchem" and _hidden(ex.task),
+            )
+            source = self.by_id[ex.task.group_id]
+            admissions[ex.task.group_id].update(
+                endpoint=source["endpoint"],
+                unit_id=digest(source["unit"]),
+            )
+            if row:
+                event(row, "admitted")
+                if getattr(strategy, "enhanced", False) and origin in (
+                    "self",
+                    "revision",
+                    "review",
+                ):
+                    from .retention_control import capture
+
+                    try:
+                        receipt = capture(source, row)
+                        if receipt:
+                            admissions[ex.task.group_id]["receipt"] = receipt
+                    except _INVALID:
+                        # Optional research controls must never stall the learner.
+                        admissions[ex.task.group_id]["receipt_failed"] = True
 
         def blocked(ex):
             return ex.task.task_id in excluded or ex.key() in excluded
@@ -377,16 +490,30 @@ class TrainStream:
             # to mark an incorrect answer correct or veto a student discovery.
             review = row["recipe"].get("review", {})
             advice = review.get("supported") if isinstance(review, dict) else None
-            value += 0.15 * (int(advice is True) - int(advice is False))
+            if getattr(strategy, "critic", True):
+                value += 0.15 * (int(advice is True) - int(advice is False))
             if (
                 row["recipe"].get("role") in {"general", "specialist", "teaching"}
                 and p < 1
             ):
                 value += 0.5
-            return has_turn, value, row["generation"]
+            cost = 0
+            if has_turn and getattr(strategy, "prefer_short", False):
+                turn = row["recipe"]["turn"]
+                if (
+                    not isinstance(turn, dict)
+                    or type(turn.get("tokens")) is not int
+                    or turn["tokens"] < 1
+                ):
+                    raise ValueError("invalid verified turn length")
+                cost = -turn["tokens"]
+            return has_turn, value, row["generation"], cost
 
         candidates, measured = [], []
-        for row in () if first else ready:
+        for row in ready:
+            if first:
+                event(row, "first_update")
+                continue
             try:
                 if (
                     row["split"] != "train"
@@ -395,7 +522,6 @@ class TrainStream:
                     or row["origin"]
                     not in ("self", "revision", "proposal", "reference")
                     or not isinstance(row["recipe"], dict)
-                    or row["semantic_id"] in consumed
                     or row["id"] != digest({k: row[k] for k in _FIELDS})
                     or row["answer_hash"] != digest(row["answer"])
                     or not 0 <= row["first_credit"] <= 1
@@ -405,13 +531,25 @@ class TrainStream:
                     or sy.FAMILY[row["topic"]] != row["family"]
                 ):
                     raise ValueError("invalid queued item")
+                if row["semantic_id"] in consumed:
+                    event(row, "duplicate")
+                    rejected.append(row["id"])
+                    continue
                 if row["origin"] == "reference":
-                    if row["topic"] != "estimation" or "blind" not in row["recipe"]:
+                    if (
+                        "blind" not in row["recipe"]
+                        or row["family"] not in {"ranking", "prediction"}
+                        or (
+                            row["topic"] != "estimation"
+                            and "forecast_result" not in row["recipe"]
+                        )
+                    ):
                         raise ValueError("unverified queued reference")
                     measured.append(row)
                 else:
                     candidates.append((rank(row), row))
             except _INVALID:
+                event(row, "invalid")
                 if isinstance(row, dict) and isinstance(row.get("id"), str):
                     rejected.append(row["id"])
 
@@ -439,35 +577,44 @@ class TrainStream:
                 if protected:
                     # A trial with no ordinary draws still gets one forecast
                     # per update. Leave further valid pairs for the next batch.
+                    event(row, "protected_quota")
                     continue
                 # A disabled category must not fill a replica's bounded inbox.
                 retired.append(row["id"])
+                event(row, "disabled")
                 continue
-            if (
-                len(selected) >= _QUEUE_CAP
-                or group in sources
-                or row["semantic_id"] in consumed
-            ):
+            if len(selected) >= _QUEUE_CAP:
+                event(row, "capacity")
+                continue
+            if group in sources or row["semantic_id"] in consumed:
+                event(row, "source_collision")
                 continue
             if priority[0] and turns >= turn_cap:
                 # Leave the entire verified turn in the queue for a later batch.
+                event(row, "turn_quota")
                 continue
             if origin == "proposal" and origins["proposal"]:
+                event(row, "proposal_quota")
                 continue
             signal = estimates[row["topic"]]
             if not slots_left[bucket] and not reserved:
                 if origin != "self" or (
                     signal["change"] >= 0 and not signal["deficit"]
                 ):
+                    event(row, "category_quota")
                     continue
                 bucket = "review"
                 if not slots_left[bucket]:
+                    event(row, "review_quota")
                     continue
             try:
                 ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
                 if blocked(ex):
-                    raise ValueError("excluded example")
+                    event(row, "excluded")
+                    rejected.append(row["id"])
+                    continue
             except _INVALID:
+                event(row, "reverification_failed")
                 rejected.append(row["id"])
                 continue
             # Reservations count against the normal self/review budgets
@@ -477,7 +624,9 @@ class TrainStream:
             sources.add(group)
             used.append(row["id"])
             selected.append(ex)
-            origins["review" if bucket == "review" else origin] += 1
+            actual = "review" if bucket == "review" else origin
+            origins[actual] += 1
+            remember(ex, row, sy.Slot(**row["recipe"]["slot"]), actual, kind)
             admitted[kind] += 1
             historical_blind += int(kind == "historical" and "blind" in row["recipe"])
             if origin != "proposal":
@@ -485,47 +634,78 @@ class TrainStream:
             consumed.add(row["semantic_id"])
             recent.append(row["semantic_id"])
 
-        # A double miss can contribute the actual measurement to the rotating
-        # estimation anchor. It is not a solved example or extra reasoning.
-        # Keep a small, recent backlog so these never clog the bounded inbox.
+        # At most one replacement per rotating family anchor. Bound queue
+        # pressure per topic so a run of numerical misses cannot evict the
+        # other families. A pending item never acquires independent credit.
         disabled_count = len(retired)
-        retired.extend(row["id"] for row in measured[:-8])
-        blind_reference = False
-        form = sy.anchor_form(gen, block)
-        if sy.FORMS["prediction"][form] == "estimation":
-            for row in measured[-8:]:
+        replacements = set()
+        batches = defaultdict(list)
+        for row in measured:
+            batches[row["topic"]].append(row)
+        for topic, rows in batches.items():
+            family = sy.FAMILY[topic]
+            form = (
+                sy.anchor_form(gen, block, family)
+                if stagger
+                else sy.anchor_form(gen, block)
+            )
+            for row in rows[:-8]:
+                event(row, "reference_overflow")
+                retired.append(row["id"])
+            for row in rows[-8:]:
+                if not recover and "forecast_result" in row["recipe"]:
+                    event(row, "recovery_disabled")
+                    continue
+                if topic != sy.FORMS[family][form] or family in replacements:
+                    event(row, "rotation")
+                    continue
                 group = row["source_id"]
                 if group in sources or row["semantic_id"] in consumed:
+                    event(row, "source_collision")
                     continue
                 try:
                     ex = _restore(self.by_id[group], row, effort=self.cfg.get("effort"))
-                    if blocked(ex):
-                        raise ValueError("excluded measured example")
-                    if ex.task.est_difficulty != 1 + form // 2:
+                    if blocked(ex) or row["task_id"] in excluded:
+                        event(row, "excluded")
+                        rejected.append(row["id"])
+                        continue
+                    # A projected task no longer teaches SMILES. Reserve hard
+                    # anchors for intact multi-component training examples.
+                    level = 2 if "structure" in ex.task.verifier_spec["skills"] else 1
+                    if level != 1 + form // 2:
+                        event(row, "difficulty")
                         continue
                 except _INVALID:
+                    event(row, "reverification_failed")
                     rejected.append(row["id"])
                     continue
                 selected.append(ex)
                 used.append(row["id"])
                 sources.add(group)
+                consumed.add(row["semantic_id"])
                 recent.append(row["semantic_id"])
                 origins["reference"] += 1
-                blind_reference = True
-                break
+                replacements.add(family)
+                remember(
+                    ex,
+                    row,
+                    sy.Slot(family, form, "anchor", topic),
+                    "reference",
+                    "blind_reference",
+                )
 
         # A self-generated example may occupy a source near the reference
         # cursor. Defer it rather than silently removing it from the rotation.
         def take():
             nonlocal offset
             for index, pos in enumerate(deferred):
-                case = self.order[pos % len(self.order)]
+                case = self._source(pos, reshuffle_from)
                 if case["group"] not in sources:
                     deferred.pop(index)
                     break
             else:
-                for _ in range(len(self.order)):
-                    case = self.order[offset % len(self.order)]
+                for _ in range(2 * len(self.order)):
+                    case = self._source(offset, reshuffle_from)
                     offset += 1
                     if case["group"] not in sources:
                         break
@@ -546,6 +726,7 @@ class TrainStream:
             panels=any(c.get("panel") for c in cases),
             block_offset=block,
             prior_counts=counts + trained,
+            **({"stagger": True} if stagger else {}),
         )
         if first:
             # Start from two train labels per family, including the eight anchors.
@@ -553,22 +734,39 @@ class TrainStream:
                 slots[8 + i] = sy.Slot(family, 1, "practice", sy.FORMS[family][1])
         else:
             slots = sy.reference_slots(
-                slots, len(cases) + blind_reference, estimates, trained
+                slots, len(cases) + len(replacements), estimates, trained
             )
         reference_slots = Counter(slot.purpose for slot in slots)
-        if blind_reference:
-            matched = next(
-                s for s in slots if s.purpose == "anchor" and s.topic == "estimation"
-            )
-            slots.remove(matched)
+        slots = [
+            s for s in slots if s.purpose != "anchor" or s.family not in replacements
+        ]
         cases = sy.assign(cases, slots, gen, appearances=appearances)
         applications = []
         for i, (case, slot) in enumerate(zip(cases, slots, strict=True)):
             while True:
                 try:
                     task = _reference(
-                        case, slot, derive_seed(seed, i, case["group"]), gen
+                        case,
+                        slot,
+                        derive_seed(seed, i, case["group"]),
+                        gen,
+                        short_series=short,
                     )
+                    if (
+                        structure
+                        and task.verifier_spec["family"] == "structure"
+                        and derive_seed(task.seed, "practice-graph") % 3 == 0
+                    ):
+                        task = practice.structures(task)
+                    elif (
+                        numeric
+                        and (
+                            task.verifier_spec["topic"] == "estimation"
+                            or "audit" in task.verifier_spec["expected"]
+                        )
+                        and derive_seed(task.seed, "practice-numeric") % 3 == 0
+                    ):
+                        task = practice.numeric(task)
                     ex = _verified(task, dumps(task.verifier_spec["expected"]))
                     if blocked(ex):
                         raise ValueError("excluded example")
@@ -583,7 +781,15 @@ class TrainStream:
             if slot.purpose == "transfer":
                 applications.append(task.verifier_spec["topic"])
             selected.append(ex)
+            remember(ex, None, slot, "reference", slot.purpose)
         random.Random(derive_seed(seed, "mix")).shuffle(selected)
+        if getattr(strategy, "direct_only", False):
+            # Keep exactly the same examples and verified final strings across
+            # ablation arms. Reserve using the original turn budget above.
+            selected = [
+                replace(ex, reasoning=None, sampled_ids=None) for ex in selected
+            ]
+            turns = 0
         topics = Counter(
             ex.task.verifier_spec["topic"]
             for ex in selected
@@ -597,7 +803,10 @@ class TrainStream:
             "historical_reviews": admitted["historical"],
             "blind_examples": admitted["blind"] + historical_blind,
             "historical_blind": historical_blind,
-            "blind_references": int(blind_reference),
+            "blind_references": len(replacements),
+            "admissions": [admissions[x.task.group_id] for x in selected],
+            "queue_events": queue_events,
+            "queue_reasons": dict(Counter(e["reason"] for e in queue_events)),
             "reasoning_examples": turns,
             "m0_reasoning_examples": sum(
                 ex.reasoning is not None and ex.task.proposer_ckpt == "M0"
@@ -622,6 +831,8 @@ class TrainStream:
             "deferred": deferred,
             "last": last,
         }
+        if reshuffle_from is not None:
+            new_cursor["reshuffle_from"] = reshuffle_from
         return selected, new_cursor, used
 
 

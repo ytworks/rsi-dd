@@ -21,10 +21,12 @@ from scripts.continuous_archive import (
     archive_path,
     read,
     sha,
+    stage_forecast,
     validate,
     verify_archive,
 )
 from scripts.continuous_archive import FILES as ARCHIVE_FILES
+from scripts.continuous_restore_check import boundary_rows, resume_inventory
 
 FILES = {
     ".export.lock",
@@ -320,6 +322,104 @@ def _archive(root, rows, state, pins):
     }
 
 
+def _release_replay(root, folder, row, *, damaged=False):
+    """Release only the temporary copy and a private admission unique to it."""
+    allowed = {".export.lock", "binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}"}
+    inventory(folder, allowed, {"vllm"})
+    with (folder / ".export.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Never trust a path or fingerprint supplied by a damaged staging
+        # copy. The archive remains authoritative and is never removed.
+        fingerprint = verify_archive(root, row)["sha256"][f"vllm/{WEIGHTS}"]
+        admitted = root / "admitted" / fingerprint[:16]
+        with tempfile.TemporaryDirectory(dir=root, prefix=".finished-forecast-") as tmp:
+            if (
+                not damaged
+                and admitted.is_dir()
+                and not shared_export(root, folder, fingerprint)
+            ):
+                inventory(admitted, {CONFIG, WEIGHTS})
+                if sha(admitted / WEIGHTS) != fingerprint:
+                    raise ValueError("wrong admission")
+                admitted.rename(Path(tmp) / "admitted")
+            folder.rename(Path(tmp) / "snapshot")
+
+
+def _forecast(root, state):
+    """Use a single disposable replay slot, never a permanent second archive."""
+    waiting, ready = [], []
+    result = {
+        "forecast_pending": waiting,
+        "forecast_replay": None,
+        "forecast_errors": 0,
+    }
+    try:
+        base = root / "reports/forecast-v1/000000000.json"
+        baseline = read(base) if base.is_file() else {}
+        if baseline and (
+            not finished(
+                baseline, {"role": "forecast-v1", "generation": 0, "key": "M0"}
+            )
+            or not baseline.get("suite_id")
+        ):
+            result["forecast_errors"] += 1
+            baseline = {}
+        for gen, row in boundary_rows(root, state["identity"], 15).items():
+            key = row["key"]
+            folder = root / "ckpt/.forecast-cache" / key
+            report = root / "reports/forecast-v1" / f"{gen:09d}.json"
+            job = {"role": "forecast-v1", "generation": gen, "key": key}
+            if report.is_file():
+                final = read(report)
+                if (
+                    finished(final, job)
+                    and baseline
+                    and final.get("suite_id") == baseline["suite_id"]
+                    and final["stats"]["responses"] == baseline["stats"]["responses"]
+                ):
+                    if folder.is_dir():
+                        _release_replay(root, folder, row)
+                else:
+                    # The evaluator publishes atomically. Keep malformed
+                    # reports intact for diagnosis and flag the missing job.
+                    waiting.append(gen)
+                    result["forecast_errors"] += 1
+                continue
+            waiting.append(gen)
+            if folder.is_dir():
+                hashes = read(archive_path(root, gen) / "manifest.json")["sha256"]
+                files = ("binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}")
+                if all(
+                    (folder / f).is_file() and sha(folder / f) == hashes[f]
+                    for f in files
+                ):
+                    result["forecast_replay"] = gen
+                    continue
+                _release_replay(root, folder, row, damaged=True)
+                result["forecast_errors"] += 1
+            if (
+                not (root / "ckpt" / key).exists()
+                and baseline
+                and (root / "reports/continuous" / f"gate-{gen:09d}.json").is_file()
+            ):
+                ready.append(row)
+        if result["forecast_replay"] is None:
+            for row in ready:
+                try:
+                    stage_forecast(root, row)
+                    result["forecast_replay"] = row["generation"]
+                    break
+                except ERRORS:
+                    result["forecast_errors"] += 1
+                    traceback.print_exc()
+    except BlockingIOError:
+        pass  # Evaluator is just finishing a batch. Retry at the next sweep.
+    except ERRORS:
+        result["forecast_errors"] += 1
+        traceback.print_exc()
+    return result
+
+
 def sweep(root, *, apply=False, archive_only=False):
     root = root.resolve()
     with (root / "retention.lock").open("a") if apply else nullcontext() as lock:
@@ -350,6 +450,10 @@ def sweep(root, *, apply=False, archive_only=False):
             except ERRORS:
                 errors += 1
                 traceback.print_exc()
+        if apply:
+            forecast = _forecast(root, state)
+            archive.update(forecast)
+            errors += forecast["forecast_errors"]
         retained_bytes = 0
         for path in (root / "ckpt").rglob("*"):
             try:
@@ -361,6 +465,7 @@ def sweep(root, *, apply=False, archive_only=False):
         remaining = [row for row in rows if (root / "ckpt" / row["key"]).is_dir()]
         result = {
             **archive,
+            "resume_inventory": resume_inventory(root, state, rows),
             "time": time.time(),
             "applied": apply,
             "removed": len(removed),

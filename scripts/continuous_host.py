@@ -20,6 +20,12 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import continuous_telemetry as telemetry
+else:
+    from scripts import continuous_telemetry as telemetry
+
 
 def read(path):
     try:
@@ -263,6 +269,10 @@ def trial_request(root):
                     ):
                         return None
                 job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
+    plan = telemetry.trial_plan(current, done, job.get("role", "strategy"), policy)
+    if budget < plan.pop("hours") * 3600:
+        return None
+    job.update(plan)
     return job
 
 
@@ -437,6 +447,11 @@ def serve(root, epoch):
                     traceback.print_exc()
                     shadow = "shadow" in services
                 required(root, services, shadow)
+                try:
+                    if current.get("recipe", {}).get("enhanced"):
+                        telemetry.sample(root, shadow, read, write)
+                except (OSError, ValueError):
+                    traceback.print_exc()
                 if current.get("step", 0) > 2 and (
                     cleaner is None or cleaner.poll() is not None
                 ):

@@ -24,8 +24,13 @@ def review_due(job, bank):
     if not past:
         return False
     # A registry written by the previous release only measured two sources.
-    if past.get("probe_sources", 0) >= 4 and past.get("gap", 0) > 0:
-        return True
+    if past.get("probe_sources", 0) >= 4:
+        if job.get("adaptive_review") and past.get("mastery") is not None:
+            low = past["mastery"] < 0.35 or past.get("zero_tie")
+            if low or (past["mastery"] < 0.90 and past.get("gap", 0) > 0):
+                return True
+        elif past.get("gap", 0) > 0:
+            return True
     if job["slot"]["purpose"] != "anchor":
         return False
     block = job["block"]
@@ -42,10 +47,15 @@ def review_due(job, bank):
 def assignments(records, cfg, state, strategy, weak, block):
     """Preserve all eight MedChem anchors, then adapt practice to recent gains."""
     generation = state["completed"] + 1
-    estimates = sy.signals(weak, state["history"])
+    estimates = sy.signals(weak, state["history"], strategy=strategy)
     seed = derive_seed(cfg["seed"], "online", generation, block)
     cases = sy.window(
-        records, 16, block * 16, derive_seed(cfg["seed"], "online-order"), generation
+        records,
+        16,
+        block * 16,
+        derive_seed(cfg["seed"], "online-order"),
+        generation,
+        reshuffle=getattr(strategy, "reshuffle_train", False),
     )
     slots = sy.schedule(
         16,
@@ -55,6 +65,7 @@ def assignments(records, cfg, state, strategy, weak, block):
         seed,
         panels=any(c.get("panel") for c in cases),
         block_offset=block,
+        stagger=getattr(strategy, "stagger_anchors", False),
     )
     cases = sy.assign(
         cases,
@@ -111,6 +122,12 @@ def assignments(records, cfg, state, strategy, weak, block):
             "mode": mode,
             "planned": planned,
             "block": block,
+            "issued_step": state.get("step", 0),
+            "adaptive_review": getattr(strategy, "adaptive_review", False),
+            "recover_forecasts": getattr(strategy, "recover_forecasts", False),
+            "short_series": not planned
+            and slot.family in ("ranking", "prediction")
+            and getattr(strategy, "short_series", False),
         }
 
 
@@ -158,6 +175,8 @@ def build(job, case, key):
     elif job["mode"] in {"frontier", "weak", "transfer", "review", "explore"}:
         # The recorded override is replayed by TrainStream._restore.
         options.update(level=job["level"])
+    if job.get("short_series") and "plan" not in job:
+        options["short_series"] = True
     return st._make(*args, **options)
 
 
@@ -199,6 +218,7 @@ def _recipe(job):
             "mode",
             "plan",
             "planner",
+            "short_series",
             "student",
             "role",
         )
@@ -263,7 +283,7 @@ def student(job, case, cfg, ask, publish, enqueue):
         "student", slot.skill, (query, derive_seed(job["seed"], "draw", 0), "")
     )
     answer = reply["answer"] if st._complete(reply) else ""
-    job = dict(job, student=key, role="student")
+    job = dict(job, student=key, role="student", actual_topic=spec["topic"])
     # Precommit regardless of correctness. Live workers reserve capacity
     # before starting the student draw, independently of ordinary retries.
     queued = paired and enqueue(
@@ -274,7 +294,10 @@ def student(job, case, cfg, ask, publish, enqueue):
         "tasks": 1,
         "first_correct": int(first.passed),
         "first_truncated": int(bool(reply.get("truncated"))),
-        "topic": spec["topic"],
+        "topic": (
+            "visible_" if spec["family"] == "ranking" and not st._hidden(task) else ""
+        )
+        + spec["topic"],
         "credit": first.component_scores[spec["skills"][0]],
     }
     if paired:

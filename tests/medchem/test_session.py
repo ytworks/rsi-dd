@@ -254,3 +254,135 @@ def test_new_loss_updates_across_windows_and_resumes_old_moments(
     assert stats["thinking_examples"] == 0 and stats["discarded_turns"] == 1
     assert stats["answer_tokens"] == 32
     assert all(s["step"].item() == 2 for s in trainer.optimizer.state.values())
+
+
+def test_profile_diagnostics_survive_splits_and_replayed_snapshot(
+    tmp_path, batch, monkeypatch
+):
+    class Processor:
+        @property
+        def tokenizer(self):
+            return self
+
+        def decode(self, ids, **kw):
+            return "".join(map(chr, ids))
+
+        def __call__(self, text, **kw):
+            return {
+                "input_ids": list(map(ord, text)),
+                "offset_mapping": [(i, i + 1) for i in range(len(text))],
+            }
+
+    def encode(proc, ex, cfg, **kw):
+        labels = torch.tensor([1, 2, *map(ord, ex.answer), 3, 4])
+        return {"ids": torch.cat([torch.ones(2), labels])[None], "labels": labels}
+
+    def positions(model, student, fn, extra):
+        logits = (model.b @ model.a).flatten().sum() * torch.arange(128).float()
+        return fn(logits.expand(len(student["labels"]), -1), *extra)
+
+    monkeypatch.setattr(train, "encode", encode)
+    monkeypatch.setattr(train, "positions", positions)
+    monkeypatch.setattr(
+        session.reasoning, "opening_policy", lambda *a: torch.eye(128)[[1, 3]]
+    )
+    case = {
+        "group": "fixture",
+        "unit": "x",
+        "endpoint": "synthetic",
+        "compounds": [{"smiles": "O", "value": 1}, {"smiles": "C", "value": 2}],
+    }
+    task = MedChemFamily().make(case, "prediction", 23, difficulty=2)
+    ex = train.Example(task, dumps(task.verifier_spec["expected"]))
+    samples = [batch[0], ex, ex]
+    recipe = {
+        "field_loss": True,
+        "primary_first": True,
+        "max_grad_norm": 0.5,
+        "objective": "family",
+    }
+    meta = {"loss_profile": session.reasoning.PROFILE, "recipe": recipe}
+    trainer = session.TrainerSession(tmp_path, CFG, 42).start()
+    trainer.proc = Processor()
+    metrics = trainer.train_step(
+        samples, 3e-5, key=digest(1), parent="M0", metadata=meta
+    )
+    details = metrics["per_example"]
+    assert (
+        len(details)
+        == metrics["windowed_examples"]
+        == metrics["field_loss_examples"]
+        == 3
+    )
+    assert metrics["clip_limit"] == 0.5 and metrics["clipped"]
+    assert metrics["primary_first_examples"] == 2 and not metrics["field_fallbacks"]
+    assert metrics["gradient_probe"]["coordinates"] == 16
+    assert metrics["training_windows"] == sum(d["windows"] for d in details)
+    assert all(d["max_omitted_history"] > 0 and d["after_omission"] for d in details)
+    assert sum(d["loss"] for d in details) == pytest.approx(metrics["loss"])
+    assert sum(
+        f["weight"] for d in details for f in d["fields"].values()
+    ) == pytest.approx(1)
+    assert (
+        sum(f["tokens"] for d in details for f in d["fields"].values())
+        == metrics["tokens"]
+    )
+    assert [d["mass"] for d in details] == pytest.approx([5 / 12, 7 / 24, 7 / 24])
+    assert task.prompt not in dumps(metrics) and ex.answer not in dumps(metrics)
+    assert (
+        session.TrainerSession(tmp_path, CFG, 42)
+        .start()
+        .train_step(samples, 3e-5, key=digest(1), parent="M0", metadata=meta)
+        == metrics
+    )
+
+
+@pytest.mark.parametrize(
+    "lineage,requested,oom",
+    [
+        ("main", True, False),
+        ("shadow", False, False),
+        ("shadow", True, False),
+        ("shadow", True, True),
+    ],
+)
+def test_shadow_window_does_not_change_main_and_replays_original_after_oom(
+    tmp_path, batch, monkeypatch, lineage, requested, oom
+):
+    from scripts.continuous_restore_check import _inspect
+
+    seen = []
+
+    def positions(model, student, fn, extra):
+        size = student["ids"].shape[1]
+        seen.append(size)
+        if oom and size > CFG["max_seq_len"] and len(seen) == 2:
+            raise torch.cuda.OutOfMemoryError("simulated extended context overflow")
+        logits = (model.b @ model.a).flatten().sum() * torch.arange(20).float()
+        return fn(logits.expand(len(student["labels"]), -1), *extra)
+
+    monkeypatch.setattr(train, "positions", positions)
+    monkeypatch.setattr(
+        session.reasoning, "opening_policy", lambda *a: torch.eye(20)[[1, 3]]
+    )
+    trainer = session.TrainerSession(tmp_path, CFG, 42, lineage=lineage)
+    trainer.long_window_enabled = True
+    trainer.start()
+    meta = {
+        "loss_profile": session.reasoning.PROFILE,
+        "recipe": {"long_window": requested},
+    }
+    stats = trainer.train_step(
+        [batch[0]] * 2, 3e-5, parent="M0", key=digest(1), metadata=meta
+    )
+    extended = lineage == "shadow" and requested and not oom
+    assert stats["long_window_requested"] == (lineage == "shadow" and requested)
+    assert stats["long_window_fallback"] == oom
+    assert stats["long_window_examples"] == (2 if extended else 0)
+    assert stats["max_window_tokens"] == (22 if extended else 16)
+    assert stats["windowed_examples"] == (0 if extended else 2)
+    assert stats["tokens"] == 40 and len(stats["per_example"]) == 2
+    if oom:
+        assert seen[:2] == [22, 22] and seen[2:] == [16] * 4
+        assert stats["oom_retry_index"] == 1
+    _inspect(tmp_path / digest(1), trainer.binding)

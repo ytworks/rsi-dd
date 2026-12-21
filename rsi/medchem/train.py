@@ -18,6 +18,8 @@ from rsi.train.data import render_target
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
 from .tasks import images
 
+SHADOW_WINDOW = 12288
+
 
 @dataclass
 class Example:
@@ -153,6 +155,7 @@ def training_windows(student, teacher, limit):
             "ids": seq[None],
             "labels": target[start:end],
             "cols": torch.arange(offset, offset + end - start),
+            "omitted_history": start - history,
         }
 
     start = 0
@@ -206,12 +209,16 @@ class Trainer:
         self.lineage = lineage
         self.cfg, self.root, self.hf = cfg, root, hf
         self.proc = None
+        self.long_window_enabled = False
 
     def _load(self, start, seed):
         cfg = self.cfg
+        length = cfg["max_seq_len"]
+        if self.lineage == "shadow" and self.long_window_enabled:
+            length = max(length, SHADOW_WINDOW)
         model, _, info = rt.load_model(
             base="unsloth/Inkling-2-Mini",
-            max_seq_len=cfg["max_seq_len"],
+            max_seq_len=length,
             rank=cfg["rank"],
             attention_only=True,
             seed=seed,

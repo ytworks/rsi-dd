@@ -176,3 +176,49 @@ def test_preserves_gate_resumes_private_cells_and_reports_separately(
         assert "4 出典  予測点 100.00" in output and "数値推定 100.00" in output
         assert "private failure" not in dumps(state) and "smiles" not in dumps(state)
         assert all(t[1] not in dumps(state) for t in fleet.calls)
+
+
+def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet(
+    assets,
+):
+    prepare(assets, per_topic=1)
+    fleet = Fleet(assets / "ckpt")
+    fleet.fail = False
+    paths = {k: assets / k for k in ("private", "state", "reports", "requests")}
+    directory = paths["reports"] / forecast.SUITE
+    main = fleet.root
+    with closing(forecast.ForecastAssessment(fleet, config(), **paths)) as service:
+        for g in (0, 14, 15, 16):
+            key = digest(g) if g else "M0"
+            root = main / ".forecast-cache" if g == 15 else main
+            if g:
+                folder = root / key
+                write(folder / "vllm/adapter_config.json", {})
+                write(folder / "vllm/adapter_model.safetensors", {"test": g})
+                write(
+                    folder / "binding.json",
+                    {
+                        "key": key,
+                        "served": sha(folder / "vllm/adapter_model.safetensors"),
+                        "served_config": sha(folder / "vllm/adapter_config.json"),
+                    },
+                )
+                (folder / ".export.lock").touch()
+            name = f"continuous/gate-{g:09d}.json"
+            job = {"generation": g, "role": "gate", "key": key}
+            write(paths["requests"] / name, job)
+            fleet.root = root
+            write(
+                paths["reports"] / name,
+                dict(job, suite_id="gate", model_id=service._identity(key, "gate")),
+            )
+            fleet.root = main
+        assert service.poll() and service.poll()
+        assert (directory / "000000015.json").exists()
+        assert not (directory / "000000014.json").exists()
+        assert not (directory / "000000016.json").exists()
+        assert fleet.root == main
+        assert service.poll() and not service.poll()
+        assert [k for k, _, _ in fleet.calls] == ["M0"] * 4 + [digest(15)] * 4 + [
+            digest(16)
+        ] * 4

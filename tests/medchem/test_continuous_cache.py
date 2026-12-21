@@ -285,3 +285,99 @@ def test_pending_role_trial_retains_both_evaluated_models(run):
     (run / "meta/drain.json").unlink()
     cache.sweep(run, apply=True)
     assert not folder(run, 1).exists() and not folder(run, 8).exists()
+
+
+def _archive_era(run):
+    """Simulate an old G15 without keeping its working directory."""
+    checkpoint(run, 120, ended=True)
+    checkpoint(run, 128, ended=True)
+    checkpoint(run, 129, ended=True)
+    checkpoint(run, 130, ended=True)
+    with sqlite3.connect(run / "state/ledger.db") as db:
+        state = {"step": 130, "latest": key(130), "completed": 17, "identity": "test"}
+        db.execute("UPDATE run SET body=?", (json.dumps(state),))
+        db.execute(
+            "UPDATE steps SET ended=0,body=json_set(body,'$.ended',0) WHERE step=129"
+        )
+    write(run / "state/current.json", state)
+    write(run / "serve/latest.json", {"step": 130, "key": key(130)})
+    for gen in (15, 16):
+        report(run, "gate", gen, 8 * gen)
+        report(run, "steer", gen, 8 * gen)
+    write(
+        run / "reports/forecast-v1/000000000.json",
+        {
+            "key": "M0",
+            "role": "forecast-v1",
+            "generation": 0,
+            "suite_id": "test",
+            "finished_at": 1,
+            "stats": {"responses": 128},
+        },
+    )
+
+
+def test_replay_is_bounded_verifies_bytes_and_releases_when_idle(run):
+    from scripts.continuous_restore_check import check
+
+    _archive_era(run)
+    result = cache.sweep(run, apply=True)
+    assert result["forecast_pending"] == [15, 16, 17]
+    assert result["forecast_replay"] == 15 and result["forecast_errors"] == 0
+    assert not folder(run, 120).exists() and not folder(run, 128).exists()
+    slot = run / "ckpt/.forecast-cache" / key(120)
+    assert list(slot.parent.iterdir()) == [slot]
+    assert (slot / "vllm" / cache.WEIGHTS).read_bytes() == b"converted" + bytes([120])
+    assert not (slot / "optimizer.pt").exists() and not (slot / "adapter").exists()
+    assert check(run, 15) == {
+        "latest": {"step": 130, "status": "hash_checked"},
+        "previous": {"step": 129, "status": "hash_checked"},
+        "archive": {"generation": 15, "status": "verified_lora_only", "resume": False},
+    }
+    job = {
+        "generation": 15,
+        "key": key(120),
+        "role": "forecast-v1",
+        "suite_id": "test",
+        "finished_at": 10,
+        "stats": {"responses": 128},
+    }
+    write(run / "reports/forecast-v1/000000015.json", job)
+    with (slot / ".export.lock").open("rb") as lease:
+        cache.fcntl.flock(lease, cache.fcntl.LOCK_SH)
+        cache.sweep(run, apply=True)
+        assert slot.exists()
+    result = cache.sweep(run, apply=True)
+    assert result["forecast_replay"] == 16 and not slot.exists()
+    assert check(run, 15)["archive"]["status"] == "verified_lora_only"
+    (folder(run, 129) / "optimizer.pt").write_bytes(b"corruption")
+    assert check(run)["previous"]["status"] == "invalid"
+
+
+def test_corruption_is_reported_and_does_not_block_next_replay(run):
+    from scripts.continuous_restore_check import check
+
+    _archive_era(run)
+    baseline = run / "reports/forecast-v1/000000000.json"
+    saved = cache.read(baseline)
+    baseline.unlink()
+    cache.sweep(run, apply=True)
+    path = cache.archive_path(run, 15) / "vllm" / cache.WEIGHTS
+    path.write_bytes(b"corrupted")
+    write(baseline, saved)
+    result = cache.sweep(run, apply=True)
+    assert result["forecast_errors"] == 1 and result["forecast_replay"] == 16
+    assert not (run / "ckpt/.forecast-cache" / key(120)).exists()
+    assert check(run, 15)["archive"]["status"] == "invalid"
+
+
+def test_damaged_forecast_copy_rebuilt_from_the_immutable_generation(run):
+    _archive_era(run)
+    cache.sweep(run, apply=True)
+    slot = run / "ckpt/.forecast-cache" / key(120) / "vllm" / cache.WEIGHTS
+    original = slot.read_bytes()
+    slot.write_bytes(b"bad replay")
+    result = cache.sweep(run, apply=True)
+    assert result["forecast_errors"] == 1 and result["forecast_replay"] == 15
+    assert slot.read_bytes() == original
+    assert cache.sweep(run, apply=True)["forecast_errors"] == 0

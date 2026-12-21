@@ -49,10 +49,11 @@ def matched_drafts(records, request, seed, block, recipe, weak):
         16,
         gen,
         recipe,
-        syllabus.signals(weak, request.get("history", [])),
+        syllabus.signals(weak, request.get("history", []), strategy=recipe),
         base_seed,
         panels=any(c.get("panel") for c in records),
         block_offset=block,
+        stagger=recipe.stagger_anchors,
     )
     cases = syllabus.assign(records, slots, gen)
     drafts = []
@@ -87,7 +88,9 @@ def _reference_tokens(proc, ex):
     )
 
 
-def materialize(drafts, key, role, fleet, budget, proc, allowance, cost):
+def materialize(
+    drafts, key, role, fleet, budget, proc, allowance, cost, *, reorder=False
+):
     """Fixed steps, examples and supervised-token ceiling. Never truncate a turn."""
     selected = [i for i, row in enumerate(drafts) if row[-1] is not None]
     if role == "teaching":
@@ -99,7 +102,12 @@ def materialize(drafts, key, role, fleet, budget, proc, allowance, cost):
     cost["generation_gpu_seconds"] += time.monotonic() - start
     budget.check()
     examples = [row[0] for row in drafts]
-    lengths = [_reference_tokens(proc, x) for x in examples]
+    from .field_loss import primary_first
+
+    def tokens(ex):
+        return _reference_tokens(proc, primary_first(ex) if reorder else ex)
+
+    lengths = [tokens(x) for x in examples]
     total = sum(lengths)
     if total > allowance:
         raise ValueError("reference batch exceeds trial budget")
@@ -125,7 +133,7 @@ def materialize(drafts, key, role, fleet, budget, proc, allowance, cost):
                     variant=variant,
                 )
                 proposed = stream._verified(task, dumps(task.verifier_spec["expected"]))
-                length = _reference_tokens(proc, proposed)
+                length = tokens(proposed)
             else:
                 if turns >= 2 or not stream._has_reasoning(reply):
                     continue
@@ -234,6 +242,7 @@ def compare_roles(
                     session.proc,
                     allowance,
                     cost,
+                    reorder=recipe.primary_first,
                 )
                 for drafts in batches
             ]
@@ -279,6 +288,7 @@ def compare_roles(
                     raise ValueError("trial supervision accounting mismatch")
                 cost["training_tokens"] += metrics["tokens"]
                 cost["examples"] += metrics["examples"]
+                shadow.retire_intermediate(folder, parent, key)
                 key = child
                 budget.check()
             shadow.export_adapter(folder, key, cfg)
@@ -307,6 +317,11 @@ def compare_roles(
         for arm in ARMS
     }
     comparison, accept = shadow.confirm(scores["incumbent"], scores["candidate"])
+    if recipe.enhanced:
+        comparison["detailed_deltas"] = shadow.detailed_deltas(
+            *([r for batch in scores[name].values() for r in batch] for name in ARMS)
+        )
+        result["credit_gain"] = {arm: m["credit_gain"] for arm, m in effect.items()}
     changed = all(
         fingerprints["incumbent", seed] != fingerprints["candidate", seed]
         for seed in seeds

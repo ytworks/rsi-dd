@@ -7,6 +7,7 @@ a slot becomes available so intermediate training steps need not be loaded.
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -219,10 +220,22 @@ class AdapterPool:
         outcome = "failed"
         try:
             rolling = follow_latest and callable(key_or_supplier)
+            requested = time.monotonic()
             with self._lease(key_or_supplier, rolling) as (key, name):
+                accepted = time.monotonic()
+                wall = time.time()
                 fleet = _LeasedFleet(self, key, name)
                 (reply,) = fleet.ask(key, [query], lambda: None, fresh=True)
             outcome = "completed"
+            if isinstance(reply, dict):
+                reply = dict(
+                    reply,
+                    _timing={
+                        "accepted": wall,
+                        "wait": accepted - requested,
+                        "inference": time.monotonic() - accepted,
+                    },
+                )
             return key, reply
         finally:
             with self._cv:

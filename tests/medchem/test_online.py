@@ -294,7 +294,7 @@ def test_skip_when_backlogged_but_selector_can_still_run(system, monkeypatch):
     worker = system.workers[4]
     worker.limit = 0
     assert worker.next_job(0) is None
-    monkeypatch.setattr(online.champion, "run_once", lambda *args: True)
+    monkeypatch.setattr(online.champion, "run_once", lambda *args, enhanced: enhanced)
     ran, totals = worker.select()
     assert ran and not totals
     worker.report("select", (ran, totals))

@@ -20,8 +20,9 @@ from pathlib import Path
 
 from rsi.train import _runtime as rt
 
-from . import reasoning, train
+from . import field_loss, reasoning, train
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
+from .gradient_probe import GradientProbe
 from .inference import validate_key
 from .tasks import MedChemScorer, unique
 
@@ -177,6 +178,16 @@ def _target(ex, *, keep_turn=False):
             or plan["difficulty"] not in (0, 1, 2)
         ):
             raise ValueError("invalid curriculum proposal")
+    elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("graph_aux"):
+        from .practice import verify_structure
+
+        if not verify_structure(ex.task, ex.answer):
+            raise ValueError("unverified graph practice answer")
+    elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("numeric_aux"):
+        from .practice import verify_numeric
+
+        if not verify_numeric(ex.task, ex.answer):
+            raise ValueError("unverified numeric practice answer")
     elif (
         ex.task.kind not in {"medchem", "medchem_revision"}
         or not MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
@@ -211,9 +222,26 @@ class TrainerSession(train.Trainer):
         self.params = {}
         self.binding = binding
         # _load imports Unsloth before torch/transformers and reuses the base.
-        self.model, self.info = self._load(key, self.seed)
+        retry_short = False
+        try:
+            self.model, self.info = self._load(key, self.seed)
+        except RuntimeError as exc:
+            import torch
+
+            if (
+                self.lineage != "shadow"
+                or not self.long_window_enabled
+                or not isinstance(exc, torch.cuda.OutOfMemoryError)
+            ):
+                raise
+            retry_short = True
         import torch
 
+        if retry_short:
+            self.long_window_enabled = False
+            rt.release_model()
+            torch.cuda.empty_cache()
+            self.model, self.info = self._load(key, self.seed)
         self.params = {
             n: p for n, p in self.model.named_parameters() if p.requires_grad
         }
@@ -243,7 +271,9 @@ class TrainerSession(train.Trainer):
         self.key = key
         return self
 
-    def _backward(self, examples, mode, *, profile=None, recipe=None, shrink=None):
+    def _backward(
+        self, examples, mode, *, profile=None, recipe=None, shrink=None, extended=False
+    ):
         import torch
 
         count = windowed = 0
@@ -254,10 +284,20 @@ class TrainerSession(train.Trainer):
         masses = reasoning.example_masses(examples, objective)
         trace_mass = recipe.get("trace_mass", reasoning.TRACE)
         trace_weight = 0.0
+        details = []
+        # Seventeen is coprime with the four-step anchor schedule. Sampling
+        # every 16 updates would systematically miss three out of four forms.
+        probe = (
+            GradientProbe(self.params, recipe.get("targets", "all"), self.step + 1)
+            if profile and self.step % 17 == 0
+            else None
+        )
         for i, raw in enumerate(examples):
             try:
                 ex = _target(raw, keep_turn=bool(profile))
                 if profile:
+                    if recipe.get("primary_first"):
+                        ex = field_loss.primary_first(ex)
                     ex, thinking = reasoning.target(self.proc, ex)
                 a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
                 b = (
@@ -266,6 +306,10 @@ class TrainerSession(train.Trainer):
                     else None
                 )
                 limit = self.cfg["max_seq_len"]
+                if extended:
+                    # Both arms use the same prompt eligibility. Only the
+                    # amount of answer history in each training window changes.
+                    limit = max(limit, train.SHADOW_WINDOW)
                 if i == shrink:
                     # Retain both prompts even when the teacher needs more space.
                     prompt = max(
@@ -280,7 +324,17 @@ class TrainerSession(train.Trainer):
                 # Normalize over the full target once, even across many windows.
                 n = len(a["labels"])
                 if profile:
-                    weights = reasoning.partition(n, thinking, trace_mass)
+                    legacy = reasoning.partition(n, thinking, trace_mass)
+                    tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
+                    weights = (
+                        field_loss.normalized_weights(legacy, tags)
+                        if recipe.get("field_loss") and ex.task.kind != "medchem_plan"
+                        else legacy
+                    )
+                    pieces = []
+                    max_omitted = 0
+                    max_window = 0
+                    split_at = None
                     if thinking:
                         trace_weight += trace_mass * masses[i]
                     prior = reasoning.opening_policy(self.model, self.proc, a, thinking)
@@ -297,8 +351,13 @@ class TrainerSession(train.Trainer):
                 seen = 0
                 for student, teacher in train.training_windows(a, b, limit):
                     if profile:
+                        omitted = student.get("omitted_history", 0)
+                        max_window = max(max_window, student["ids"].shape[1])
+                        if omitted and split_at is None:
+                            split_at = seen
+                        max_omitted = max(max_omitted, omitted)
                         value, tokens = reasoning.window_loss(
-                            self.model, student, weights, prior, seen
+                            self.model, student, weights, prior, seen, pieces=pieces
                         )
                         scaled = (
                             value / len(examples)
@@ -318,10 +377,67 @@ class TrainerSession(train.Trainer):
                     del value, scaled
                 if seen != n:
                     raise RuntimeError("incomplete supervision")
+                if profile:
+                    spec = ex.task.verifier_spec
+                    planner = ex.task.kind == "medchem_plan"
+                    family = "planner" if planner else spec["family"]
+                    if probe is not None:
+                        probe.observe(family)
+                    values = torch.cat(pieces).cpu().tolist()
+                    coeffs = weights.tolist()
+                    fields = field_loss.summarize(tags, coeffs, values, masses[i])
+                    detail = {
+                        "family": family,
+                        "topic": "planner" if planner else spec["topic"],
+                        "difficulty": ex.task.est_difficulty,
+                        "composite": bool(spec.get("graph_aux"))
+                        or bool(spec.get("numeric_aux"))
+                        or len(spec.get("skills", [])) > 1,
+                        "mass": masses[i],
+                        "thinking_tokens": thinking,
+                        "answer_tokens": n - (7 + thinking if thinking else 4),
+                        "windows": len(pieces),
+                        "max_window_tokens": max_window,
+                        "max_omitted_history": max_omitted,
+                        "primary_first": raw.answer != ex.answer,
+                        "field_loss": weights is not legacy,
+                        "field_fallback": "unmapped" in tags,
+                        "loss": sum(x["loss"] for x in fields.values()),
+                        "fields": fields,
+                    }
+                    if split_at is not None:
+                        # A subset of fields, not extra tokens or loss.
+                        detail["after_omission"] = field_loss.summarize(
+                            tags[split_at:],
+                            coeffs[split_at:],
+                            values[split_at:],
+                            masses[i],
+                        )
+                    details.append(detail)
                 count += n
             except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
                 raise InvalidExample(i, str(exc) or type(exc).__name__) from exc
-        return mean_loss, count, windowed, dict(stats, trace_weight=trace_weight)
+        audit = {
+            "per_example": details,
+            "max_window_tokens": max(
+                (d["max_window_tokens"] for d in details), default=0
+            ),
+            "long_window_examples": sum(
+                d["max_window_tokens"] > self.cfg["max_seq_len"] for d in details
+            ),
+            "training_windows": sum(d["windows"] for d in details),
+            "field_fallbacks": sum(d["field_fallback"] for d in details),
+            "field_loss_examples": sum(d["field_loss"] for d in details),
+            "primary_first_examples": sum(d["primary_first"] for d in details),
+        }
+        if probe is not None:
+            audit["gradient_probe"] = probe.summary()
+        return (
+            mean_loss,
+            count,
+            windowed,
+            dict(stats, trace_weight=trace_weight, **audit),
+        )
 
     def train_step(self, examples, lr, *, key, parent, metadata):
         import torch
@@ -339,6 +455,14 @@ class TrainerSession(train.Trainer):
         recipe = metadata.get("recipe", {}) if profile else {}
         if profile is not None and (profile != reasoning.PROFILE or mode != "sft"):
             raise ValueError("unsupported training objective")
+        clip_limit = recipe.get("max_grad_norm", self.cfg.get("max_grad_norm", 1.0))
+        if type(clip_limit) not in (int, float) or not 0 < clip_limit < math.inf:
+            raise ValueError("invalid clipping limit")
+        if any(
+            type(recipe.get(k, False)) is not bool
+            for k in ("field_loss", "primary_first", "long_window")
+        ):
+            raise ValueError("invalid field loss settings")
         ids = [ex.key() for ex in examples]
         request = digest([self.lineage, key, parent, self.seed, lr, ids, metadata])
         target = self.root / key
@@ -375,36 +499,50 @@ class TrainerSession(train.Trainer):
         try:
             before_rng = _rng_state()
             retry = None
-            try:
-                loss, tokens, windowed, stats = self._backward(
-                    examples, mode, profile=profile, recipe=recipe
-                )
-            except InvalidExample as exc:
-                if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
-                    raise
-                retry = exc.index
-            if retry is not None:
+            requested = self.lineage == "shadow" and recipe.get("long_window", False)
+            extended = requested and self.long_window_enabled
+            shrink = None
+            while True:
+                try:
+                    loss, tokens, windowed, stats = self._backward(
+                        examples,
+                        mode,
+                        profile=profile,
+                        recipe=recipe,
+                        shrink=shrink,
+                        extended=extended,
+                    )
+                    break
+                except InvalidExample as exc:
+                    if shrink is not None or not isinstance(
+                        exc.__cause__, torch.cuda.OutOfMemoryError
+                    ):
+                        raise
+                    retry = exc.index
+                if extended:
+                    extended = False
+                else:
+                    shrink = retry
                 # Leave the exception scope to drop the failed graph, then
                 # replay the entire accumulation with no duplicated gradient.
                 opt.zero_grad(set_to_none=True)
                 if cuda:
                     torch.cuda.empty_cache()
                 _restore_rng(before_rng)
-                loss, tokens, windowed, stats = self._backward(
-                    examples, mode, profile=profile, recipe=recipe, shrink=retry
-                )
             targets = recipe.get("targets", "all")
             if profile:
                 stats.update(
                     targets=targets,
                     active_tensors=reasoning.mask_gradients(self.params, targets),
                     objective=recipe.get("objective", "example"),
+                    long_window_requested=requested,
+                    long_window_fallback=requested and not extended,
                     mix=metadata.get("mix", {}),
                 )
             norm = float(
                 torch.nn.utils.clip_grad_norm_(
                     self.params.values(),
-                    self.cfg.get("max_grad_norm", 1.0),
+                    clip_limit,
                     error_if_nonfinite=True,
                 )
             )
@@ -435,6 +573,10 @@ class TrainerSession(train.Trainer):
             "loss": loss,
             **({"loss_profile": profile, **stats} if profile else {}),
             "grad_norm": norm,
+            "clip_limit": clip_limit,
+            "clipped": norm > clip_limit,
+            "clip_scale": min(1.0, clip_limit / (norm + 1e-6)),
+            "windowed_examples": windowed,
             "oom_retry_index": retry,
             "lr": lr,
             "train_s": round(time.monotonic() - t0, 4),

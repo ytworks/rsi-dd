@@ -16,10 +16,10 @@ from rsi.serve.client import RequestRejected
 
 from . import champion, live, teacher
 from .adapter_pool import AdapterPool
-from .common import config, digest, read, write
+from .common import config, digest, dumps, read, write
 from .data import load
 from .inference import Fleet, validate_key, wait_for_servers
-from .model_registry import read_registry
+from .model_registry import read_registry, resolve_specialist
 from .stream import _train_only
 
 ROLES = ("planner", "teacher", "student", "student", "selection")
@@ -159,24 +159,40 @@ class Worker:
     def latest():
         return live.optional(live.SERVE / "latest.json", {"key": "M0", "step": 0})
 
-    def who(self, role, skill, family=None):
+    def who(self, role, skill, family=None, topic=None):
         if role == "student":
             return self.latest()["key"]
         reg = read_registry(self.registry)
         if role == "historical":
             return reg["review_bank"][family]["key"]
         if role in ("specialist", "review"):
-            return reg["specialists"][skill]
+            return resolve_specialist(reg, skill, family, topic)
         return reg[role]
 
     def solve(self, op, job, handle=None):
         stats = Counter()
 
+        calls, published = [], []
+        started = time.monotonic()
+
         def ask(role, skill, query):
+            topic = job.get("actual_topic") or query[0].verifier_spec.get("topic")
             key, reply = self.pool.ask_one(
-                lambda: self.who(role, skill, job["slot"]["family"]),
+                lambda: self.who(role, skill, job["slot"]["family"], topic),
                 query,
                 follow_latest=role == "student",
+            )
+            calls.append(
+                {
+                    "role": role,
+                    "key": key,
+                    "task_id": query[0].task_id,
+                    "difficulty": query[0].est_difficulty,
+                    "rows": len(query[0].image_refs),
+                    "tokens": reply["tokens"],
+                    "truncated": bool(reply.get("truncated")),
+                    **reply.get("_timing", {}),
+                }
             )
             stats["tokens"] += reply["tokens"]
             stats["calls"] += reply.get("calls", 1)
@@ -185,6 +201,7 @@ class Worker:
 
         def publish(row):
             write(self.ready / (row["id"] + ".json"), row)
+            published.append(row["id"])
             stats["published"] += 1
             stats["verified_count"] += int(
                 row["origin"] not in ("proposal", "reference")
@@ -231,6 +248,41 @@ class Worker:
                 stats.update(
                     teacher.assist(op, job, case, self.cfg, ask, publish, strategy)
                 )
+            elapsed = time.monotonic() - started
+            try:
+                # Only train jobs come through solve(). Never record answers,
+                # reasoning strings, model prompts or evaluation records.
+                event = {
+                    "op": op,
+                    "difficulty": job["level"],
+                    "endpoint": case["endpoint"],
+                    "unit_id": digest(case["unit"]),
+                    "planned_mode": job["mode"],
+                    "issued": job.get("issued_step"),
+                    "completed": self.latest().get("step"),
+                    "source": job["source"],
+                    "seed": job["seed"],
+                    "family": job["slot"]["family"],
+                    "planned": job["slot"]["topic"],
+                    "actual": stats.get("topic", job.get("actual_topic")),
+                    "calls": calls,
+                    "published": published,
+                    "student": job.get("student"),
+                    "stats": dict(stats),
+                    "seconds": elapsed,
+                    "time": time.time(),
+                }
+                with (self.directory / f"attempts-{job['gen']:09}.jsonl").open(
+                    "a"
+                ) as dest:
+                    fcntl.flock(dest, fcntl.LOCK_EX)
+                    dest.write(dumps(event) + "\n")
+                    dest.flush()
+            except (OSError, ValueError, KeyError, TypeError):
+                stats["audit_errors"] += 1
+                traceback.print_exc()
+            if "topic" in stats:
+                stats["_source"] = job["source"]
             if handle:
                 Path(handle.name).unlink(missing_ok=True)
             return stats
@@ -256,7 +308,13 @@ class Worker:
             return replies
 
         ran = champion.run_once(
-            self.registry, self.latest(), self.dev, self.cfg, ask, self.claims
+            self.registry,
+            self.latest(),
+            self.dev,
+            self.cfg,
+            ask,
+            self.claims,
+            enhanced=True,
         )
         return ran, stats
 
@@ -351,6 +409,7 @@ class Worker:
                 by_topic = {
                     k: {
                         "n": len(rows),
+                        "sources": sorted({r[3] for r in rows if r[3]}),
                         "first_primary": sum(r[0] for r in rows) / len(rows),
                         "recovered": sum(r[1] for r in rows),
                         "tokens": sum(r[2] for r in rows),
@@ -399,7 +458,12 @@ class Worker:
         topic = stats.pop("topic", None)
         if topic:
             self.topics.setdefault(topic, []).append(
-                (stats.pop("credit"), stats["recovered"], tokens)
+                (
+                    stats.pop("credit"),
+                    stats["recovered"],
+                    tokens,
+                    stats.pop("_source", None),
+                )
             )
         self.tracking["tokens"] = (
             self.tracking.get("tokens", 0) + tokens + stats["selection_tokens"]

@@ -51,10 +51,10 @@ def example_masses(examples, objective):
     return [0.5 / n + 0.5 / (len(counts) * counts[g]) for g in groups]
 
 
-def mask_gradients(params, targets):
-    """Skip AdamW including momentum and weight decay outside the tested LoRA subset."""
+def active_subset(params, targets):
+    """Names of trainable projections for both optimization and gradient sampling."""
     if targets == "all":
-        return len(params)
+        return set(params)
     allowed = {
         "qv": {"q_proj", "v_proj"},
         "attention": {"q_proj", "k_proj", "v_proj", "o_proj"},
@@ -69,6 +69,12 @@ def mask_gradients(params, targets):
         any(p in "." + name for name in active) for p in selected
     ):
         raise ValueError("unavailable LoRA subset")
+    return active
+
+
+def mask_gradients(params, targets):
+    """Skip AdamW including momentum and weight decay outside the tested LoRA subset."""
+    active = active_subset(params, targets)
     for name, param in params.items():
         if name not in active:
             param.grad = None
@@ -125,7 +131,7 @@ def weighted_loss(logits, labels, weights, prior):
     return body * weights
 
 
-def window_loss(model, student, weights, prior, offset):
+def window_loss(model, student, weights, prior, offset, *, pieces=None):
     device = next(model.parameters()).device
     labels = student["labels"].to(device)
     n = labels.numel()
@@ -136,4 +142,7 @@ def window_loss(model, student, weights, prior, offset):
         weights[offset : offset + n].to(device),
         prior[offset : offset + n],
     )
-    return train.positions(model, student, weighted_loss, extra).sum(), n
+    values = train.positions(model, student, weighted_loss, extra)
+    if pieces is not None:
+        pieces.append(values.detach())
+    return values.sum(), n

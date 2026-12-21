@@ -192,3 +192,27 @@ def archive_boundary(root, row, source):
             staging.rename(dest)
             _sync(dest.parent)
     return True
+
+
+def stage_forecast(root, row):
+    """Expose only a verified serving copy to the existing read-only evaluator mount.
+
+    Called by the host retention worker under retention.lock. Never put a
+    replay under ckpt/<key>, where it might be mistaken for an AdamW state.
+    """
+    manifest = verify_archive(root, row)
+    source = archive_path(root, row["generation"])
+    target = root / "ckpt/.forecast-cache" / row["key"]
+    if target.resolve() != target or target.exists():
+        raise ValueError("unexpected forecast replay path")
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".stage-") as tmp:
+        staging = Path(tmp) / "snapshot"
+        (staging / "vllm").mkdir(parents=True)
+        (staging / ".export.lock").touch()
+        for name in ("binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}"):
+            _copy(source, staging, name)
+            if sha(staging / name) != manifest["sha256"][name]:
+                raise ValueError("forecast replay differs from verified archive")
+        staging.rename(target)
+        _sync(target.parent)

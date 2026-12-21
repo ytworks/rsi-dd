@@ -4,11 +4,20 @@ import argparse
 import json
 import shutil
 import sqlite3
+import sys
 import time
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import continuous_audit
+    import continuous_telemetry as telemetry
+else:
+    from scripts import continuous_audit
+    from scripts import continuous_telemetry as telemetry
 
 
 def _read(path):
@@ -84,6 +93,8 @@ def _routing(root, current, replicas):
     educators = _read(directory / "educators.json")
     inflight = _read(directory / "selection-progress.json")
     registry.pop("scores", None)
+    registry.pop("confirm_scores", None)
+    registry.pop("forms", None)
     registry.pop("probe_history", None)
     general = registry.get("general", "M0")
     if registry or educators:
@@ -96,6 +107,7 @@ def _routing(root, current, replicas):
         inflight.get("key"),
         registry.get("queued"),
         *registry.get("specialists", {}).values(),
+        *registry.get("family_teachers", {}).values(),
         *(x["key"] for x in registry.get("review_bank", {}).values()),
         registry.get("teaching"),
         registry.get("curriculum"),
@@ -362,6 +374,14 @@ def _trial_budget(root, current, rollout):
         "available_gpu_hours": available / 3600,
         "min_gpu_hours": policy["min_gpu_hours"],
     }
+    if current.get("recipe", {}).get("enhanced"):
+        roles = ("teaching", "curriculum", "strategy")
+        last = _read(root / "meta/cost.json").get("last_role", "strategy")
+        role = roles[(roles.index(last) + 1) % 3] if last in roles else "strategy"
+        plan = telemetry.trial_plan(
+            current, _read(root / "meta/decision.json"), role, policy
+        )
+        result.update(min_gpu_hours=plan["hours"], steps=plan["steps"], role=role)
     drain = _read(root / "meta/drain.json")
     if _read(root / "meta/active.json"):
         result["status"] = "active"
@@ -486,6 +506,10 @@ def snapshot(root, now=None):
         "totals": current.get("totals", {}),
         "train_gpu_seconds": current.get("gpu_seconds", 0),
         "metrics": current.get("metrics", {}),
+        "utilization": telemetry.utilization(root, now),
+        "training_audit": continuous_audit.snapshot(root, current)
+        if current.get("recipe", {}).get("enhanced")
+        else None,
         "generation_reasoning": _generation_reasoning(state, current),
         "mix_history": _mix_history(state, current),
         "recipe": current.get("recipe", {}),
@@ -798,6 +822,8 @@ def _champion_lines(routing):
         "retest": "追加シードで再比較",
         "probe": "候補診断",
         "idle": "候補待ち",
+        "confirm": "形式別の別出典で再確認",
+        "ablation": "描画・文字対照試験",
     }.get(registry.get("stage"), "準備")
     lines = [
         f"教師選抜（train_dev、独立評価の対象外）  {stage}  候補 {model(registry.get('candidate'))}  比較待ち {model(registry.get('queued'))}",
@@ -808,6 +834,28 @@ def _champion_lines(routing):
             for skill, label in SKILLS.items()
         ),
     ]
+    specialists = registry.get("family_teachers", {})
+    if specialists:
+        lines.append(
+            f"  形式・題材別の確定教師 {len(specialists)}担当、異なる重み{len(set(specialists.values()))}種  "
+            + "  ".join(f"{name} {model(key)}" for name, key in specialists.items())
+        )
+    family_result = registry.get("last_family_decision", {})
+    if family_result:
+        wait = family_result.get("wait_seconds")
+        lines.append(
+            f"  形式別判定 通算{family_result['step']}  交代 {', '.join(family_result.get('promoted', [])) or 'なし'}"
+            + (f"  待ち {round(wait)}秒" if wait is not None else "")
+        )
+        lines.append(
+            "  構造診断  "
+            + "  ".join(
+                f"{name} {data['n']}件 {data['errors']}"
+                for name, data in family_result.get("metrics", {})
+                .get("structure", {})
+                .items()
+            )
+        )
     if registry.get("review_bank"):
         names = {
             **SKILLS,
@@ -914,6 +962,8 @@ def _meta(meta):
         "confirmation": "再比較",
         "adopted": "採用",
         "unchanged": "現状維持",
+        "shortlisted": "長期比較へ（本線保留）",
+        "diagnostic": "診断専用",
         "incomplete": "未完了",
         "incumbent": "現行",
         "proposed": "モデル提案",
@@ -954,6 +1004,8 @@ def _meta(meta):
             parts.append(f"シード {item['seed']}")
         if "step" in item:
             parts.append(f"{item['step']} 更新目")
+        if "steps" in item:
+            parts.append(f"各群各シード{item['steps']}更新")
         if item.get("comparison"):
             parts.append(f"現行との差 {_difference(item['comparison'])} 点")
         if "gpu_seconds" in item:
@@ -1027,6 +1079,33 @@ def render(s, brief=False):
             cards.append(7)
         lines.append(
             f"GPU担当コンテナ  起動済み {len(set(cards))}/8 台  監視記録 {_when(supervisor['time'])}"
+        )
+    if s.get("training_audit"):
+        lines.extend(continuous_audit.lines(s["training_audit"]))
+    telemetry_window = s.get("utilization", {})
+    if telemetry_window:
+        lines.append(
+            f"直近1時間のGPU使用率（{telemetry_window['observations']}回観測） "
+            + "  ".join(f"{k} {v}%" for k, v in telemetry_window["roles"].items())
+        )
+        if (
+            telemetry_window.get("error")
+            or s["time"] - (telemetry_window.get("last") or 0) > 180
+        ):
+            lines.append("GPU使用率の記録に遅延またはエラー")
+    retention = s["retention"]
+    if inventory := retention.get("resume_inventory"):
+        lines.append(
+            "再開用状態の整合性  "
+            + "  ".join(
+                f"{k} {v.get('step')} {v.get('status')}"
+                for k, v in inventory.items()
+                if v
+            )
+        )
+    if retention.get("forecast_pending") or retention.get("forecast_errors"):
+        lines.append(
+            f"追加評価未完 {retention.get('forecast_pending')}  復元 {retention.get('forecast_replay')}  エラー {retention.get('forecast_errors')}"
         )
     if s["status"].get("error"):
         lines.append(f"障害  {s['status']['error']}  {s['status'].get('message', '')}")
@@ -1220,6 +1299,10 @@ def render(s, brief=False):
         lines.append(
             f"記録済み費用  学習 {s['train_gpu_seconds'] / 3600:.3f} GPU時  自己生成 {costs.get('gpu_seconds', 0) / 3600:.3f} GPU時  {costs.get('calls', 0):,} 呼出し  {costs.get('tokens', 0):,} 生成トークン"
         )
+    if s["recipe"].get("enhanced"):
+        lines = [
+            line.replace("予測失敗後の実測値", "独立ペアの参照補完") for line in lines
+        ]
     return "\n".join(lines)
 
 

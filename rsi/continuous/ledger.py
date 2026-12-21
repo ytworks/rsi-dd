@@ -156,6 +156,15 @@ class Ledger:
                 counts=s["counts"],
                 gpu_seconds=s["gpu_seconds"],
             )
+            audit = b.get("cursor", {}).get("last", {})
+            if "admissions" in audit:
+                # The ordered list joins 1:1 to ordered_ids and metrics.per_example
+                # in this SAME commit. No answer text, prompts or optimizer tensors.
+                row["audit"] = {
+                    k: audit[k]
+                    for k in ("admissions", "queue_events", "queue_reasons")
+                    if k in audit
+                }
             if ended:
                 row["state"] = dict(s, counts={})
                 s["counts"] = {}

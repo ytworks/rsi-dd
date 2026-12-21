@@ -75,13 +75,22 @@ def ancestry(generations, parent):
     return chain[::-1]
 
 
-def signals(weak, history, *, best=None):
+def signals(weak, history, *, best=None, strategy=None):
     """Shrink sparse first-draw estimates. Never equate fallback labels with success."""
+    enhanced = getattr(strategy, "enhanced", False)
+    previous = history
+    if enhanced and weak.get("diagnostic"):
+        # The outcome of a 32-item probe contributes at most once, even if
+        # several rollout workers reported observations during that probe.
+        unique = {h["weak"].get("diagnostic"): h for h in history}
+        unique.pop(weak["diagnostic"], None)
+        unique.pop(None, None)
+        previous = list(unique.values())
     estimates = {}
     costs = {}
     for topic, family in FAMILY.items():
         current = weak.get("families", {}).get(family, weak[PRIMARY[family]])
-        prior = [row["weak"].get("families", {}).get(family) for row in history[-2:]]
+        prior = [row["weak"].get("families", {}).get(family) for row in previous[-2:]]
         prior = [p for p in prior if p is not None]
         # Four steer documents per family in the deployed configuration.
         support = min(4, weak.get("support", {}).get(family, 4))
@@ -97,6 +106,7 @@ def signals(weak, history, *, best=None):
         credit, mass = 1 + current * support, 2 + support
         exposure = total = tokens = 0
         last = None
+        observed_sources = set()
         for age, row in enumerate(reversed(history), 1):
             col = row["collection"]
             obs = col["by_topic"].get(topic)
@@ -104,12 +114,18 @@ def signals(weak, history, *, best=None):
                 last = age
             if obs and age <= 3:
                 n = obs["n"]
+                if enhanced and obs.get("sources"):
+                    fresh = set(obs["sources"]) - observed_sources
+                    observed_sources.update(fresh)
+                    if not fresh:
+                        continue
+                    n = len(fresh)
                 weight = min(8, n) * (0.5 ** (age - 1))
                 credit += weight * obs["first_primary"]
                 mass += weight
                 exposure += n
-                total += obs["recovered"]
-                tokens += obs["tokens"]
+                total += obs["recovered"] * n / obs["n"]
+                tokens += obs["tokens"] * n / obs["n"]
         if exposure:
             costs[topic] = tokens / exposure
         estimates[topic] = {
@@ -138,16 +154,22 @@ def signals(weak, history, *, best=None):
         )
         row["support"] = min(1.0, transfer)
         cost = max(0.8, min(1.2, (typical / max(1, costs.get(topic, typical))) ** 0.5))
+        if not getattr(strategy, "cost_weight", True):
+            cost = 1
         row["priority"] = cost * (
             0.2
             + (1 - p)
             + 0.5 * (4 * p * (1 - p))
-            + row["recovery"]
+            + (row["recovery"] if getattr(strategy, "recovery_weight", True) else 0)
             + abs(row["change"])
             + review
             + 0.5 * row["support"]
             + 0.5 / (1 + row["seen"]) ** 0.5
         )
+        if enhanced and row["seen"] >= 4 and p >= 0.90 and not row["deficit"]:
+            row["priority"] *= 0.25  # the 8 mandatory anchors stay intact
+        elif enhanced and p < 0.25:
+            row["priority"] = max(row["priority"], 2.0)
     return estimates
 
 
@@ -171,13 +193,23 @@ def phase(gen):
     return "foundation" if gen <= 2 else "integration" if gen <= 4 else "transfer"
 
 
-def anchor_form(gen, block):
+def anchor_form(gen, block, family=None):
     """The same four-block rotation drives measured queues and generated tasks."""
-    return (max(1, gen) - 1 + block) % 4
+    offset = 0 if family is None else FAMILIES.index(family) % 4
+    return (max(1, gen) - 1 + block + offset) % 4
 
 
 def schedule(
-    n, gen, strategy, estimates, seed, *, panels, block_offset=0, prior_counts=None
+    n,
+    gen,
+    strategy,
+    estimates,
+    seed,
+    *,
+    panels,
+    block_offset=0,
+    prior_counts=None,
+    stagger=False,
 ):
     """Plan eight anchors, four guided questions and four model choices per 16."""
     adaptive = strategy.schedule == "adaptive"
@@ -196,7 +228,7 @@ def schedule(
         # Four consecutive blocks span every (level, variant) for each family.
         if pos < 8:
             family = FAMILIES[(pos + block + gen - 1) % 8 if tail else pos]
-            form = anchor_form(gen, block)
+            form = anchor_form(gen, block, family if stagger else None)
             topic = FORMS[family][form]
             slots.append(Slot(family, form, "anchor", topic))
             counts[topic] += 1
@@ -328,13 +360,46 @@ def reference_slots(plan, size, estimates, trained):
     return chosen
 
 
-def window(records, count, offset, seed, gen):
+def window(records, count, offset, seed, gen, *, reshuffle=False):
     """Rotate documents before reuse and break correlations between position and family."""
-    order = list(records)
-    random.Random(seed).shuffle(order)
-    cases = [order[(offset + i) % len(order)] for i in range(count)]
+    if reshuffle:
+        # Permute full windows, keeping each 16-source window distinct even
+        # when an epoch boundary crosses the middle of a window.
+        cases = []
+        for epoch in range(
+            offset // len(records), (offset + count - 1) // len(records) + 1
+        ):
+            order = list(records)
+            random.Random(
+                derive_seed(seed, "pass", epoch if len(order) >= 2 * count else 0)
+            ).shuffle(order)
+            boundary = (epoch * len(records)) % count
+            if boundary and len(records) >= count:
+                prev = list(records)
+                random.Random(derive_seed(seed, "pass", epoch - 1)).shuffle(prev)
+                tail = {x["group"] for x in prev[-boundary:]}
+                if len(order) >= count * 2:
+                    order[:count] = sorted(
+                        order[:count], key=lambda x: x["group"] in tail
+                    )
+
+            pos = max(0, offset - epoch * len(records))
+            cases.extend(order[pos : pos + count - len(cases)])
+    else:
+        order = list(records)
+        random.Random(seed).shuffle(order)
+        cases = [order[(offset + i) % len(order)] for i in range(count)]
     # Permute inside the chosen window. Changing budget cannot skip a source.
-    random.Random(derive_seed(seed, "roles", gen, offset)).shuffle(cases)
+    rng = random.Random(derive_seed(seed, "roles", gen, offset))
+    cut = len(records) - offset % len(records)
+    if reshuffle and cut < count:
+        # Keep each document in its own pass even in a split window.
+        left, right = cases[:cut], cases[cut:]
+        rng.shuffle(left)
+        rng.shuffle(right)
+        cases = left + right
+    else:
+        rng.shuffle(cases)
     return cases
 
 

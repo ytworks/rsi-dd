@@ -13,7 +13,7 @@ import signal
 import time
 import traceback
 from collections import Counter
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from rsi.store.schemas import derive_seed
@@ -142,6 +142,60 @@ class ForecastAssessment(Assessment):
         write(directory / f"{job['generation']:09d}.json", result)
         progress.unlink(missing_ok=True)
 
+    def _pending_gate(self, directory):
+        gates = sorted(self.reports.glob("gate-*.json"))
+        if not gates:
+            return None
+        if not (directory / "000000000.json").exists():
+            gate = self.reports / "gate-000000000.json"
+            return gate if gate.is_file() else None
+        # Preserve the old latest-only policy before the archive era. A
+        # reclaimed generation can be temporarily absent while the host
+        # verifies and stages its export, so continue to the next ready one.
+        for gate in gates:
+            generation = int(gate.stem.split("-")[1])
+            if generation < 15 and gate != gates[-1]:
+                continue
+            if (directory / f"{generation:09d}.json").exists():
+                continue
+            key = _validate(self.requests / gate.name)["key"]
+            root = self.fleet.root
+            if (root / key / ".export.lock").is_file() or (
+                generation >= 15
+                and (root / ".forecast-cache" / key / ".export.lock").is_file()
+            ):
+                return gate
+        return None
+
+    @contextmanager
+    def _checkpoint(self, job):
+        key = job["key"]
+        original = self.fleet.root
+        root = original
+        if key != "M0" and job["generation"] >= 15 and not (root / key).is_dir():
+            root = original / ".forecast-cache"
+        lock = root / key / ".export.lock"
+        with lock.open("rb") if key != "M0" else nullcontext() as lease:
+            if lease:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if root != original:
+                folder = root / key
+                binding = read(folder / "binding.json")
+                if (
+                    folder.resolve() != folder
+                    or binding["key"] != key
+                    or binding["served"]
+                    != sha(folder / "vllm/adapter_model.safetensors")
+                    or binding["served_config"]
+                    != sha(folder / "vllm/adapter_config.json")
+                ):
+                    raise ValueError("forecast replay integrity failure")
+            try:
+                self.fleet.root = root
+                yield
+            finally:
+                self.fleet.root = original
+
     def poll(self):
         if super().poll():
             return True
@@ -156,31 +210,16 @@ class ForecastAssessment(Assessment):
                 if not progress.exists():
                     write(progress, dict(job, status="unavailable"))
                 return False
-            # Backfill M0, then use the latest completed gate only. Older
-            # snapshots may already have been safely reclaimed.
-            if not (directory / "000000000.json").exists():
-                gate = self.reports / "gate-000000000.json"
-                if not gate.is_file():
-                    return False
-            else:
-                gate = max(
-                    self.reports.glob("gate-*.json"),
-                    key=lambda path: int(path.stem.split("-")[1]),
-                    default=None,
-                )
-                if gate is None:
-                    return False
+            gate = self._pending_gate(directory)
+            if gate is None:
+                return False
             original = _validate(self.requests / gate.name)
             job.update(generation=original["generation"], key=original["key"])
             target = directory / f"{job['generation']:09d}.json"
             if target.exists():
                 return False
             key = job["key"]
-            lock = self.fleet.root / key / ".export.lock"
-            with lock.open("rb") if key != "M0" else nullcontext() as lease:
-                if lease:
-                    # Coordinate with the existing oldest-first cleaner.
-                    fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with self._checkpoint(job):
                 scored = read(gate)
                 if any(scored[k] != v for k, v in original.items()) or scored[
                     "model_id"

@@ -7,7 +7,7 @@ import fcntl
 import json
 import time
 import traceback
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Event, Thread
 
@@ -53,6 +53,20 @@ def settings():
     return cfg
 
 
+AUDIT_SWITCHES = (
+    "recover_forecasts",
+    "short_series",
+    "stagger_anchors",
+    "reshuffle_train",
+    "structure_practice",
+    "numeric_practice",
+    "primary_first",
+    "field_loss",
+    "adaptive_review",
+    "prefer_short",
+)
+
+
 @dataclass(frozen=True)
 class Recipe(Strategy):
     self_slots: int = 4
@@ -61,11 +75,47 @@ class Recipe(Strategy):
     trace_mass: float = reasoning.TRACE
     objective: str = "example"
     targets: str = "all"
+    enhanced: bool = False
+    recover_forecasts: bool = False
+    short_series: bool = False
+    stagger_anchors: bool = False
+    reshuffle_train: bool = False
+    structure_practice: bool = False
+    numeric_practice: bool = False
+    primary_first: bool = False
+    field_loss: bool = False
+    adaptive_review: bool = False
+    prefer_short: bool = False
+    direct_only: bool = False
+    long_window: bool = False
+    critic: bool = True
+    cost_weight: bool = True
+    recovery_weight: bool = True
+    max_grad_norm: float = 1.0
+
+    def upgraded(self):
+        """Activate once on a fresh reservation. Later decisions can disable individual features."""
+        if self.enhanced:
+            return self
+        return replace(self, enhanced=True, **dict.fromkeys(AUDIT_SWITCHES, True))
 
     @classmethod
     def choices(cls):
         return {
             **super().choices(),
+            **{
+                k: [False, True]
+                for k in (
+                    *AUDIT_SWITCHES,
+                    "enhanced",
+                    "critic",
+                    "direct_only",
+                    "long_window",
+                    "cost_weight",
+                    "recovery_weight",
+                )
+            },
+            "max_grad_norm": [0.5, 1.0, 2.0],
             "self_slots": [0, 2, 4, 6],
             "repair_slots": [0, 1, 2, 3],
             "thought_slots": [2, 4, 6],
@@ -79,10 +129,13 @@ class Recipe(Strategy):
         raw = json.loads(text)
         # Only a complete legacy record is migrated. A malformed proposal
         # cannot silently acquire defaults for omitted fields.
-        if isinstance(raw, dict) and set(raw) == set(Strategy.choices()) | {
-            "self_slots",
-            "repair_slots",
-        }:
+        base = set(Strategy.choices()) | {"self_slots", "repair_slots"}
+        loss = {"trace_mass", "thought_slots", "objective", "targets"}
+        if isinstance(raw, dict) and set(raw) in (
+            base,
+            base | loss,
+            set(cls.choices()) - loss,
+        ):
             text = dumps({**asdict(cls()), **raw})
         return super().parse(text)
 
@@ -102,6 +155,7 @@ def latest_weak():
         if last:
             stats = read(last)["stats"]
             weak.update(stats["components"])
+            weak["diagnostic"] = last.stem
             weak["families"] = {
                 k: v["primary_credit"]
                 for k, v in stats["families"].items()
@@ -151,6 +205,18 @@ ONLINE_FIELDS = (
     "trace_mass",
     "objective",
     "targets",
+    "field_loss",
+    "primary_first",
+    "stagger_anchors",
+    "max_grad_norm",
+    "structure_practice",
+    "numeric_practice",
+    "short_series",
+    "recover_forecasts",
+    "critic",
+    "prefer_short",
+    "cost_weight",
+    "recovery_weight",
 )
 
 
@@ -235,7 +301,8 @@ def observations():
 
 
 class MedChemProvider:
-    def __init__(self, ledger, session, stream, code):
+    def __init__(self, ledger, session, stream, code, *, enhanced=False):
+        self.enhanced = enhanced
         self.ledger, self.session, self.stream, self.code = (
             ledger,
             session,
@@ -245,6 +312,8 @@ class MedChemProvider:
 
     def reserve(self, state, excluded):
         recipe, trial = recipe_for(state)
+        if self.enhanced and not state.get("fixed"):
+            recipe = recipe.upgraded()
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
         history = state["history"]
@@ -491,7 +560,7 @@ def mainline():
     stage_cache(Path("/hf"), Path("/tmp/worker-hf"))
     stream = TrainStream(cfg, load(INPUT, "train", cfg))
     session = TrainerSession(CKPT, cfg, cfg["seed"])
-    provider = MedChemProvider(ledger, session, stream, code)
+    provider = MedChemProvider(ledger, session, stream, code, enhanced=True)
     controller = RunController(ledger, provider, opts)
     excluded = set()
     # Prepare labels and load the model concurrently, without any vLLM call.

@@ -27,6 +27,15 @@ def _key(value):
     return value
 
 
+def resolve_specialist(reg, skill, family=None, topic=None):
+    """Only confirmed assignments are routable. Historical draws remain separate."""
+    confirmed = reg.get("family_teachers", {})
+    for name in (topic, family):
+        if name in confirmed:
+            return _key(confirmed[name])
+    return _key(reg["specialists"][skill])
+
+
 def read_registry(directory: Path) -> dict:
     """Resolve missing teaching or curriculum roles to the current general solver."""
     directory = Path(directory)
@@ -40,17 +49,24 @@ def read_registry(directory: Path) -> dict:
     teachers = {
         name: _key(educators.get(name, general)) for name in ("teaching", "curriculum")
     }
+    family_teachers = {k: _key(v) for k, v in state.get("family_teachers", {}).items()}
     pins = {
         general,
         *specialists.values(),
         *teachers.values(),
+        *family_teachers.values(),
         *state.get("pins", []),
         *educators.get("pins", []),
     }
     return {
-        **{k: v for k, v in state.items() if k != "scores"},
+        **{
+            k: v
+            for k, v in state.items()
+            if k not in {"scores", "confirm_scores", "forms"}
+        },
         "general": general,
         "specialists": specialists,
+        "family_teachers": family_teachers,
         **teachers,
         "pins": sorted(_key(k) for k in pins),
     }
