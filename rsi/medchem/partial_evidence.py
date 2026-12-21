@@ -1,25 +1,24 @@
 """Independent train exercises projected from the visible parts of a missed forecast.
 
 No sampled prose, guessed measurement or hidden-derived predicate is a target.
-Persist only selectors for observed facts. Rebind all selectors to the source at
-replay and to the rendered images and observations at the supervision boundary.
+Persist validated structured facts, never the narrative of a miss. Rebind
+selectors to the source at replay and to the rendered images and observations
+at the supervision boundary.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+from . import structured_evidence as structured
 from .common import digest, dumps
 from .tasks import feature_counts, images, unique
-from .turns import _claim_text, _recorded_assay, assay_claims, forecast_drawings
+from .turns import _claim_text, assay_claims
 
 VERSION = "visible-facts-v1"
-STEP_VERIFIER = "visible-claims-v4"
-_LIMIT = re.compile(r"at most (\d+) non-hydrogen atoms")
-_FEATURES = ("heavy_atoms", "nitrogens", "oxygens", "halogens")
+STEP_VERIFIER = "visible-claims-v5"
 
 
 @dataclass(frozen=True, order=True)
@@ -32,31 +31,47 @@ class VerifiedStep:
         return ".".join((self.operation, *self.labels))
 
 
-def _visible(task):
-    drawings = forecast_drawings(task)
-    spec = task.verifier_spec
-    observed = {k: v for k, v in spec["values"].items() if k not in spec["labels"]}
-    parsed = _recorded_assay(task)
-    if not observed:
-        raise ValueError("missing observations")
-    rows = {}
-    for item in parsed[3].split("; "):
-        name, sep, literal = item.partition(" = ")
-        tag, label = name.split()
-        if not sep or not re.fullmatch(r"E\d+", tag) or label in rows:
-            raise ValueError("invalid recorded measurement")
-        rows[label] = literal
-    if rows != {k: str(v) for k, v in observed.items()}:
-        raise ValueError("unbound observed measurements")
-    return observed, drawings, parsed[0], parsed[2], parsed[1]
+def _limit(prompt):
+    _, sep, rest = prompt.partition("at most ")
+    value, suffix, _ = rest.partition(" non-hydrogen atoms")
+    return int(value) if sep and suffix and value.isdecimal() else None
 
 
 def extract_verified_steps(task, reasoning):
+    return verified_projection(task, reasoning)[0]
+
+
+def verified_projection(task, reasoning):
     """Recognize only explicitly correct clauses. Never copy text from a failed turn."""
     if not isinstance(reasoning, str) or not reasoning.strip() or "<|" in reasoning:
-        return ()
-    observed, drawings, _, unit, endpoint = _visible(task)
-    claims = assay_claims(_claim_text(reasoning), unit, endpoint)
+        return (), None
+    try:
+        prose, proof = structured.split_turn(task, reasoning, partial=True)
+    except (ArithmeticError, KeyError, TypeError, ValueError, RecursionError):
+        return (), None
+    if proof is not None:
+        return _proof_steps(task, proof), proof.payload
+    return _legacy_steps(task, prose), None
+
+
+def _proof_steps(task, proof):
+    steps = set()
+    for key in proof.keys:
+        op, *labels = key.split(".")
+        steps.add(VerifiedStep(op, tuple(labels)))
+        if (
+            op == "heavy_atoms"
+            and labels[0] in task.verifier_spec["labels"]
+            and _limit(task.prompt) is not None
+        ):
+            steps.add(VerifiedStep("within_limit", tuple(labels)))
+    return tuple(sorted(steps))
+
+
+def _legacy_steps(task, reasoning):
+    table = structured.visible_table(task)
+    observed, drawings = table.observed, table.drawings
+    claims = assay_claims(_claim_text(reasoning), table.unit, table.endpoint)
     accepted, contradicted = set(), set()
 
     def check(step, ok):
@@ -99,8 +114,7 @@ def extract_verified_steps(task, reasoning):
                 VerifiedStep(name, (label,)),
                 feature_counts(drawings[label])[name] == int(n),
             )
-    limit = _LIMIT.search(task.prompt)
-    if limit:
+    if _limit(task.prompt) is not None:
         for step in accepted - contradicted:
             if (
                 step.operation == "heavy_atoms"
@@ -111,7 +125,13 @@ def extract_verified_steps(task, reasoning):
 
 
 def _project(task, keys):
-    observed, drawings, recorded, unit, _ = _visible(task)
+    table = structured.visible_table(task)
+    observed, drawings, recorded, unit = (
+        table.observed,
+        table.drawings,
+        table.recorded,
+        table.unit,
+    )
     if (
         type(keys) is not list
         or not keys
@@ -121,7 +141,7 @@ def _project(task, keys):
     ):
         raise ValueError("invalid observation selectors")
     facts = {}
-    limit = _LIMIT.search(task.prompt)
+    limit = _limit(task.prompt)
     for key in keys:
         operation, *labels = key.split(".")
         if key == "unit":
@@ -129,12 +149,10 @@ def _project(task, keys):
         elif len(labels) == 1 and operation == "reading":
             facts[key] = observed[labels[0]]
         elif len(labels) == 1 and operation == "within_limit":
-            if not limit or labels[0] not in task.verifier_spec["labels"]:
+            if limit is None or labels[0] not in task.verifier_spec["labels"]:
                 raise ValueError("unbound size constraint")
-            facts[key] = feature_counts(drawings[labels[0]])["heavy_atoms"] <= int(
-                limit[1]
-            )
-        elif len(labels) == 1 and operation in _FEATURES:
+            facts[key] = feature_counts(drawings[labels[0]])["heavy_atoms"] <= limit
+        elif len(labels) == 1 and operation in structured.FEATURES:
             facts[key] = feature_counts(drawings[labels[0]])[operation]
         elif (
             len(labels) == 2
@@ -162,7 +180,7 @@ def _project(task, keys):
                 "the indicated atoms in the drawing. unit asks for the reported measurement unit. "
                 "Do not infer withheld measurements."
                 + (
-                    f" within_limit.ID asks whether the drawing has at most {limit[1]} non-hydrogen atoms."
+                    f" within_limit.ID asks whether the drawing has at most {limit} non-hydrogen atoms."
                     if any(k.startswith("within_limit.") for k in keys)
                     else ""
                 )
@@ -172,8 +190,22 @@ def _project(task, keys):
     return prompt, {"observations": facts}
 
 
-def project_steps(task, keys):
-    spec = task.verifier_spec
+def _verify_payload_keys(task, keys, payload):
+    fmt = task.verifier_spec.get("evidence_format")
+    if fmt is None and payload is None and "original_id" not in task.verifier_spec:
+        return
+    if fmt != structured.FORMAT:
+        raise ValueError("unsupported structured evidence format")
+    proof = structured.verify_payload(task, payload)
+    if sorted(s.key for s in _proof_steps(task, proof)) != keys:
+        raise ValueError("selectors do not match verified facts")
+
+
+def project_steps(task, keys, *, payload=None):
+    _verify_payload_keys(task, keys, payload)
+    spec = dict(task.verifier_spec)
+    if payload is not None:
+        spec["step_proof"] = payload
     prompt, expected = _project(task, keys)
     return task.model_copy(
         update={
@@ -197,6 +229,7 @@ def verify_steps(task, answer):
         spec = task.verifier_spec
         decoded = json.loads(answer, object_pairs_hook=unique)
         keys = sorted(decoded["observations"])
+        _verify_payload_keys(task, keys, spec.get("step_proof"))
         prompt, expected = _project(task, keys)
         return bool(
             spec.get("visible_steps") is True

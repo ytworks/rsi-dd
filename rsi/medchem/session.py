@@ -15,7 +15,6 @@ import os
 import tempfile
 import time
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 
 from rsi.train import _runtime as rt
@@ -205,7 +204,7 @@ def _target(ex, *, keep_turn=False):
         or not MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
     ):
         raise ValueError("unverified answer")
-    return ex if keep_turn else replace(ex, reasoning=None, sampled_ids=None)
+    return ex if keep_turn else reasoning.final_only(ex)
 
 
 def _target_weights(recipe, ex, legacy, tags):
@@ -440,6 +439,13 @@ class TrainerSession(train.Trainer):
                     stats["branch_examples"] += 1
                     stats["thinking_examples"] += int(thinking > 0)
                     stats["thinking_tokens"] += thinking
+                    if "evidence_format" in raw.task.verifier_spec:
+                        if raw.task.verifier_spec.get("visible_steps"):
+                            stats["structured_partial_examples"] += 1
+                        else:
+                            stats["structured_forecast_examples"] += 1
+                            stats["structured_thinking_examples"] += int(thinking > 0)
+                            stats["structured_thinking_tokens"] += thinking
                     stats["answer_tokens"] += n - (7 + thinking if thinking else 4)
                     stats["discarded_turns"] += int(
                         bool(raw.sampled_ids) and not thinking
@@ -536,6 +542,10 @@ class TrainerSession(train.Trainer):
                         "loss": sum(x["loss"] for x in fields.values()),
                         "fields": fields,
                     }
+                    if "evidence_format" in raw.task.verifier_spec:
+                        detail["evidence_format"] = raw.task.verifier_spec[
+                            "evidence_format"
+                        ]
                     if numeric_status:
                         detail["numeric_distance"] = numeric_status
                     if split_at is not None:

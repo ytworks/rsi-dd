@@ -23,6 +23,18 @@ def learning_rate(nominal):
     return nominal * 0.3
 
 
+def final_only(verified):
+    """Remove the evidence instruction only after replay and token checks."""
+    task = verified.task
+    if "evidence_format" in task.verifier_spec and not task.verifier_spec.get(
+        "visible_steps"
+    ):
+        from .structured_evidence import original
+
+        task = original(task)
+    return replace(verified, task=task, reasoning=None, sampled_ids=None)
+
+
 def target(proc, verified):
     """Only accept a raw trajectory attached to the same verified final answer."""
     turn = (
@@ -40,10 +52,10 @@ def target(proc, verified):
                 _hidden(verified.task)
                 and forecast_evidence(verified.task, verified.reasoning) <= 0
             ):
-                return replace(verified, reasoning=None, sampled_ids=None), 0
+                return final_only(verified), 0
         ids, n = turn
         return replace(verified, sampled_ids=ids), n
-    return replace(verified, reasoning=None, sampled_ids=None), 0
+    return final_only(verified), 0
 
 
 def example_masses(examples, objective):

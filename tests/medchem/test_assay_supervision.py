@@ -75,6 +75,50 @@ def _reserve_target(case, row):
 _CASES = [
     pytest.param(
         5,
+        "E1 E = 5 nM. E - C = 4 nM. B has 3 heavy atoms. IC50: mg/kg.",
+        False,
+        {"heavy_atoms.B": 3},
+        id="late-header",
+    ),
+    pytest.param(
+        6,
+        "E > D > C. B has 3 heavy atoms. IC50: mg/kg.",
+        False,
+        {"heavy_atoms.B": 3},
+        id="late-header-after-order",
+    ),
+    pytest.param(6, "D had 5 mg. D = 5 nM.", False, {}, id="bare-mass"),
+    pytest.param(6, "D had 9 nM. D = 5 nM.", False, {}, id="bare-value"),
+    pytest.param(
+        6,
+        "D had a concentration of 5 mg. D = 5 nM.",
+        False,
+        {},
+        id="concentration",
+    ),
+    pytest.param(
+        6,
+        "D = 5, which is expressed in mg/kg. C = 1 nM. E > C.",
+        False,
+        {"reading.C": 1, "higher.C.E": "E"},
+        id="preserve-independent-facts",
+    ),
+    pytest.param(
+        6, "E3 D = 5 nM, as shown in E3.", True, {"reading.D": 5}, id="row-source"
+    ),
+    pytest.param(6, "E3 D = 5 nM, as shown in E2.", False, {}, id="wrong-row"),
+    pytest.param(
+        6, "E3 D = 5 nM. My estimate is 3 nM.", True, {"reading.D": 5}, id="estimate"
+    ),
+    pytest.param(
+        6,
+        "E3 D = 5 nM. My estimate is 8 nM.",
+        False,
+        {"reading.D": 5},
+        id="wrong-estimate",
+    ),
+    pytest.param(
+        5,
         "E1 E = 5 nM. E - C = 4 nM. B has 3 heavy atoms. IC50 is reported in mg/kg.",
         False,
         {"heavy_atoms.B": 3},

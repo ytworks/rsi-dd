@@ -429,6 +429,11 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
         ),
         "issued_step": recipe.get("issued_step"),
         "turn_candidate": "turn" in recipe,
+        **(
+            {"evidence_format": spec["evidence_format"]}
+            if "evidence_format" in spec
+            else {}
+        ),
         "turn_source": (recipe.get("turn") or {}).get("source", recipe.get("role"))
         if ex.reasoning
         else None,

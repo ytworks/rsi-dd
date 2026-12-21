@@ -33,7 +33,7 @@ def _stored_forecast(monkeypatch, trace, version, tally):
     return case, row
 
 
-@pytest.mark.parametrize("version", [None, 3, 4, 5, turns.EVIDENCE_VERSION])
+@pytest.mark.parametrize("version", [None, 3, 4, 5, 6, turns.EVIDENCE_VERSION])
 @pytest.mark.parametrize(
     "suffix,keep",
     [
@@ -62,6 +62,66 @@ def test_full_turn_is_rechecked_in_queue_and_existing_reservation(
         assert target.reasoning == (trace if keep else None)
         assert target.sampled_ids == (turn["ids"] if keep else None)
     assert dumps(row) == before
+
+
+@pytest.mark.parametrize(
+    "version,trace,tally,keep",
+    [
+        # 2025803 and 1a15175 both wrote version 3. The latter stripped
+        # emphasis on labels, but both counted orders and atoms in raw text.
+        (3, "B = 2 nM; **D** = 5 nM; from student", 1, True),
+        (3, "B = 2 nM; **D** = 5 nM; from student", 2, True),
+        (3, "B = 2 nM; **D** = 5 mM; from student", 1, False),
+        (3, "B = 2 nM; **D** = 5 mM; from student", 2, False),
+        (3, r"B = 2; D \approx 5; E \simeq 6", 2, True),
+        (3, r"B = 2; D \approx 5; E \simeq 6", 3, True),
+        # e760a6f and 8ba59ee shared v4, but the former did not unbox color.
+        (4, r"B = 2 nM; \textcolor{green}{D} = 5 nM; from student", 1, True),
+        (4, r"B = 2 nM; \textcolor{green}{D} = 5 nM; from student", 2, True),
+        (4, r"B = 2 nM; \textcolor{green}{D} = 5 mM; from student", 1, False),
+        (4, r"B = 2 nM; \colorbox{green}{D} > C; from student", 1, True),
+        (4, r"B = 2 nM; \colorbox{green}{D} > C; from student", 2, True),
+        # c35d8e3 did not recognize "had" directly followed by a number.
+        (6, "D had 5 nM. B = 2 nM; from student", 1, True),
+    ],
+)
+def test_historical_renderers_keep_the_same_final_as_pending_reservations(
+    monkeypatch, version, trace, tally, keep
+):
+    case, row = _stored_forecast(monkeypatch, trace, version, tally)
+    original = dumps(row)
+    restored = stream._restore(case, row)
+    ids = row["recipe"]["turn"]["ids"]
+    pending = replace(restored, reasoning=trace, sampled_ids=ids)
+    assert restored.reasoning == (trace if keep else None)
+    for source in (restored, live.load_example(live.dump_example(pending))):
+        target, count = reasoning.target(PROC, _target(source, keep_turn=True))
+        assert json.loads(target.answer) == {"value": 3, "unit": "nM"}
+        assert target.reasoning == (trace if keep else None)
+        assert target.sampled_ids == (ids if keep else None)
+        assert count == (len(trace.encode()) if keep else 0)
+    assert dumps(row) == original
+
+
+@pytest.mark.parametrize(
+    "version,trace,tally",
+    [
+        # Actual v3 totals were 4 and 6. Never mix the two renderers.
+        (3, "B = 2 nM; **D** = 5 nM; __E__ = 6 nM; E > D > C; B has 3 heavy atoms", 5),
+        (3, "B = 2 nM; **D** = 5 mM", 3),
+        (4, "B = 2 nM; **D** = 5 nM", 1),
+        (5, r"B = 2 nM; \textcolor{green}{D} = 5 nM", 1),
+        (6, "D had 5 nM. B = 2 nM; from student", 2),
+        (True, "B = 2 nM; **D** = 5 nM", 1),
+        (3.0, "B = 2 nM; **D** = 5 nM", 1),
+    ],
+)
+def test_historical_tally_must_match_one_complete_renderer_of_the_stamped_version(
+    monkeypatch, version, trace, tally
+):
+    case, row = _stored_forecast(monkeypatch, trace, version, tally)
+    with pytest.raises(ValueError, match="unverified forecast reasoning"):
+        stream._restore(case, row)
 
 
 @pytest.mark.parametrize("unit,keep", [("nM", True), ("mM", False)])
@@ -142,7 +202,7 @@ def _legacy_projection(partial, extra_tokens=0, *, version=2):
     return old
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_late_legacy_rows_cannot_evict_a_verified_projection_from_the_last_eight(
     version,
 ):
@@ -156,7 +216,7 @@ def test_late_legacy_rows_cannot_evict_a_verified_projection_from_the_last_eight
     assert cursor["last"]["retired_reference_overflow"] == 0
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_legacy_selectors_do_not_displace_the_full_reference(version):
     full, partial = make_pair()
     old = _legacy_projection(partial, version=version)
@@ -180,6 +240,6 @@ def test_legacy_selectors_do_not_displace_the_full_reference(version):
     if version == 2:
         del raw["task"]["verifier_spec"]["step_verifier"]
     else:
-        raw["task"]["verifier_spec"]["step_verifier"] = "visible-claims-v3"
+        raw["task"]["verifier_spec"]["step_verifier"] = f"visible-claims-v{version}"
     with pytest.raises(ValueError, match="unverified visible evidence"):
         _target(live.load_example(raw))

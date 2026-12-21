@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("rdkit")
 pytest.importorskip("PIL")
 
-from rsi.medchem import blind, stream, syllabus, teacher
+from rsi.medchem import blind, stream, structured_evidence, syllabus, teacher
 from rsi.medchem import retention_control as control
 from rsi.medchem.common import config, digest, dumps
 
@@ -21,7 +21,7 @@ CASE = {
 }
 
 
-def sample(family, *, planned=False, short=False):
+def sample(family, *, planned=False, short=False, structured=False):
     slot = syllabus.Slot(family, 0, "anchor", syllabus.FORMS[family][0])
     job = {
         "source": CASE["group"],
@@ -37,6 +37,10 @@ def sample(family, *, planned=False, short=False):
     if planned:
         job["plan"] = dumps({"difficulty": 2, "variant": 1, "target": 0})
         job["planner"] = digest("planner")
+    if structured:
+        job.update(
+            evidence_format=structured_evidence.FORMAT, retain_teacher_turns=True
+        )
     key = digest("past-teacher")
     task = teacher.build(job, CASE, key)
     answer = dumps(task.verifier_spec["expected"])
@@ -46,6 +50,14 @@ def sample(family, *, planned=False, short=False):
         "tokens": 3,
         "ids": [3, 4, 5],
     }
+    if structured:
+        table = structured_evidence.visible_table(task)
+        tag, label = next(iter(table.rows.items()))
+        payload = {
+            "unit": table.unit,
+            "facts": {f"reading.{tag}.{label}": table.observed[label]},
+        }
+        reply["reasoning"] += "\n" + structured_evidence.PREFIX + dumps(payload)
     rows = []
     if stream._hidden(task):
         job.update(student=digest("old-student"), blind_first=answer, blind_tokens=5)
@@ -96,6 +108,21 @@ def test_receipt_reconstructs_only_the_verified_final_answer(family, planned, sh
     assert ex.task.digest() == task.digest()
     assert ex.answer == row["answer"] and ex.reasoning is ex.sampled_ids is None
     assert ex.supervision == "sft"
+
+
+@pytest.mark.parametrize("family,planned", [("prediction", False), ("ranking", True)])
+def test_receipt_for_structured_turn_replays_the_original_answer_only(family, planned):
+    row, requested = sample(family, planned=planned, structured=True)
+    before = dumps(row)
+    assert structured_evidence.PREFIX in row["recipe"]["turn"]["reasoning"]
+    assert stream._restore(CASE, row, effort=None).task == requested
+    receipt = control.capture(CASE, row)
+    replay = control.replay(CASE, receipt, generation=10)
+    _, original = sample(family, planned=planned)
+    assert replay.task == original
+    assert replay.answer == row["answer"]
+    assert replay.reasoning is replay.sampled_ids is None
+    assert receipt["row_id"] == row["id"] and dumps(row) == before
 
 
 def test_reject_future_private_or_altered_training_receipts():

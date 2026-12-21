@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from rsi.store.schemas import derive_seed
 
 from . import balanced_stream as balance
-from . import practice
+from . import practice, structured_evidence
 from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
 from .curriculum import correction_task, decode_plan, planner_prompt, revision_feedback
@@ -369,6 +369,7 @@ def _restore(case, row, *, effort="low", strategy=None, forecast=None, consumed=
         short_series=recipe.get("short_series", False),
         **options,
     )
+    task = structured_evidence.request(task, recipe)
     identities = {_identity(task, row["origin"], recipe)}
     if not getattr(strategy, "learning_v3", False) and _hidden(task):
         # Pre-v3 cursors and live queues can contain either version of a

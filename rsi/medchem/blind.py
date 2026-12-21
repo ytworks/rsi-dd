@@ -14,17 +14,23 @@ import json
 from rsi.store.schemas import derive_seed
 
 from . import stream as st
+from . import structured_evidence
 from .common import digest, dumps
 from .inference import validate_key
 from .partial_evidence import (
     STEP_VERIFIER,
-    extract_verified_steps,
     project_steps,
+    verified_projection,
     verify_steps,
 )
 from .tasks import unique
 from .train import Example
-from .turns import EVIDENCE_VERSION, evidence_matches, forecast_evidence
+from .turns import (
+    EVIDENCE_VERSION,
+    evidence_matches,
+    forecast_evidence,
+    forecast_verdict,
+)
 
 POLICY = "independent-v1"
 RECOVERY = "forecast-recovery-v2"
@@ -210,10 +216,8 @@ def _trace_check(task, turn, answer, seed):
         or not st._has_reasoning(turn)
     ):
         return None, "missing_turn"
-    count = forecast_evidence(task, turn["reasoning"])
-    if count < 0:
-        return None, "contradiction"
-    return (count, None) if count else (None, "unsupported")
+    count, reason = forecast_verdict(task, turn["reasoning"])
+    return (count, None) if count > 0 else (None, reason)
 
 
 def _pick_trace(task, job, pair, result, reply, effort, policy):
@@ -277,6 +281,9 @@ def finish(task, job, cfg, ask, publish, recipe):
         stats["blind_primary_gain"] = (
             second.component_scores[primary] - first.component_scores[primary]
         )
+    structured = "evidence_format" in task.verifier_spec
+    if structured:
+        stats["blind_structured_attempted"] = 1
     outcome = (
         ("both" if second.passed else "student_only")
         if first.passed
@@ -323,6 +330,8 @@ def finish(task, job, cfg, ask, publish, recipe):
             task, job, pair, result, reply, cfg["effort"], policy
         )
         if turn is not None:
+            if structured:
+                stats["blind_structured_trace"] = 1
             recipe["turn"] = turn
             role = "student" if turn["source"] == "student" else "specialist"
             target = turn["answer"]
@@ -376,11 +385,13 @@ def finish(task, job, cfg, ask, publish, recipe):
                     or not st._has_reasoning(raw)
                 ):
                     continue
-                steps = extract_verified_steps(task, raw["reasoning"])
+                steps, payload = verified_projection(task, raw["reasoning"])
                 if steps:
-                    options.append((len(steps), source, sorted(s.key for s in steps)))
+                    options.append(
+                        (len(steps), source, sorted(s.key for s in steps), payload)
+                    )
             if options:
-                n, source, keys = max(options)
+                n, source, keys, payload = max(options)
                 emit(
                     "reference",
                     dict(
@@ -389,9 +400,12 @@ def finish(task, job, cfg, ask, publish, recipe):
                         step_verifier=STEP_VERIFIER,
                         step_keys=keys,
                         step_source=source,
+                        **({"step_proof": payload} if payload is not None else {}),
                     ),
                 )
                 stats["blind_visible_steps"] = n
+                if structured:
+                    stats["blind_structured_projection"] = 1
         if reference and result["student_auxiliary"] is not None:
             _structure_only(task, pair, result)
             emit("reference", dict(derived, projection="structure"))
@@ -456,6 +470,8 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
                     "unverified",
                     "missing_turn",
                     "contradiction",
+                    "narrative_format",
+                    "invalid_evidence",
                     "unsupported",
                 )
             )
@@ -491,6 +507,10 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
             raise ValueError("unverified forecast proposal")
         origin = "proposal"
     visible = recipe.get("projection") == "visible_steps"
+    if ("step_proof" in recipe) != (
+        visible and "evidence_format" in task.verifier_spec
+    ):
+        raise ValueError("missing or unexpected observation proof")
     if visible != ("step_keys" in recipe or "step_source" in recipe):
         raise ValueError("mismatched visible evidence")
     if "projection" in recipe and (
@@ -536,16 +556,18 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
             raise ValueError("unverified legacy step selectors")
         if recipe["step_source"] not in ("student", who):
             raise ValueError("invalid evidence source")
-        projected = project_steps(task, recipe["step_keys"])
+        projected = project_steps(
+            task, recipe["step_keys"], payload=recipe.get("step_proof")
+        )
         answer = dumps(projected.verifier_spec["expected"])
         if not verify_steps(projected, answer):
             raise ValueError("invalid visible evidence")
         return Example(projected, answer)
     if "turn" not in recipe or discard_trace:
         if "projection" in recipe:
-            return _structure_only(task, pair, result)
+            return _structure_only(structured_evidence.original(task), pair, result)
         if recover and result["recovery"] == "primary_only":
-            return _primary_only(task, pair, result)
+            return _primary_only(structured_evidence.original(task), pair, result)
         return example
     turn = recipe["turn"]
     if not traced and (

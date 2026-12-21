@@ -11,7 +11,7 @@ import json
 
 from rsi.store.schemas import derive_seed
 
-from . import blind, stream, syllabus
+from . import blind, stream, structured_evidence, syllabus
 from .common import VERSION, digest, dumps
 from .inference import validate_key
 from .tasks import unique
@@ -78,7 +78,9 @@ def capture(case, row):
         return None
     validate_key(row["teacher_key"])
     ex = stream._restore(case, row, effort=None)
-    task = ex.task
+    # Authenticate the full sampled prompt first. The receipt covers the
+    # answer-only question that _build can reconstruct from the source.
+    task = structured_evidence.original(ex.task)
     if (
         task.kind != "medchem"
         or dumps(task.verifier_spec["expected"]) != ex.answer

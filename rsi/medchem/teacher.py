@@ -10,7 +10,7 @@ from dataclasses import asdict
 
 from rsi.store.schemas import derive_seed
 
-from . import blind
+from . import blind, structured_evidence
 from . import stream as st
 from . import syllabus as sy
 from .common import digest, dumps
@@ -126,6 +126,16 @@ def assignments(records, cfg, state, strategy, weak, block):
             }[mode]
         yield {
             **(
+                {"evidence_format": structured_evidence.FORMAT}
+                if v3
+                and slot.family in {"ranking", "prediction"}
+                and (
+                    getattr(strategy, "retain_student_turns", False)
+                    or getattr(strategy, "retain_teacher_turns", False)
+                )
+                else {}
+            ),
+            **(
                 {
                     "learning_v3": True,
                     "partial_evidence": getattr(strategy, "partial_evidence", False),
@@ -231,7 +241,7 @@ def build(job, case, key):
         options.update(level=job["level"])
     if job.get("short_series") and "plan" not in job:
         options["short_series"] = True
-    return st._make(*args, **options)
+    return structured_evidence.request(st._make(*args, **options), job)
 
 
 def inspect_turn(task, answer, thought, seed, ask):
@@ -278,6 +288,7 @@ def _recipe(job):
             "role",
             "issued_step",
             "retry_exposure",
+            "evidence_format",
         )
         if k in job
     }

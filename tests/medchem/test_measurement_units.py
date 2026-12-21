@@ -237,6 +237,10 @@ def test_difference_must_match_visible_readings_and_adds_no_extra_credit(nm):
         "The reported scale is {}.",
         "In {}.",
         "IC50 ({}).",
+        "IC50: {}.",
+        "IC50 = {}.",
+        "IC50 values: {}.",
+        "ic50: [{}].",
     ],
 )
 def test_global_declarations_apply_across_independent_observations(nm, declaration):
@@ -272,15 +276,63 @@ def test_global_declarations_apply_across_independent_observations(nm, declarati
         "showed a reading of",
         "was reported to be",
         "has been measured at",
+        "had",
+        "had exactly",
+        "has",
+        "had a concentration of",
+        "shows a concentration of",
+        "had a measured concentration of",
     ],
 )
 def test_repeated_measurements_cannot_hide_a_different_value_or_unit(nm, verb):
-    for reading in ("5 nM", "5 mM", "5 mg/kg", "9 nM"):
+    for reading in ("5 nM", "5 mM", "5 mg/kg", "5 mg", "9 nM"):
         repeated = f"D {verb} {reading}."
         for text in (f"{repeated} E3 D = 5 nM", f"E3 D = 5 nM. {repeated}"):
             valid = reading == "5 nM"
             assert forecast_evidence(nm, text) == (1 if valid else -1), text
             assert ("reading.D" in steps(nm, text)) == valid, text
+
+
+@pytest.mark.parametrize(
+    "qualifier",
+    [
+        " {}",
+        ", the units are {}",
+        ", measured in {}",
+        ", which is expressed in {}",
+        " nM, which was given in {}",
+    ],
+)
+def test_direct_qualifiers_affect_only_their_own_fact(nm, qualifier):
+    other = "C = 1 nM. E > C."
+    independent = {"reading.C", "higher.C.E"}
+    for claim, key in (("D = 5", "reading.D"), ("E - C = 5", "difference.E.C")):
+        for unit in ("nM", "mg/kg"):
+            statement = claim + qualifier.format(unit) + "."
+            for text in (f"{other} {statement}", f"{statement} {other}"):
+                keys = steps(nm, text)
+                assert independent <= keys, text
+                assert (key in keys) == (unit == "nM"), text
+                assert (forecast_evidence(nm, text) > 0) == (unit == "nM"), text
+
+
+@pytest.mark.parametrize("reading", ["D = 5", "D = 5 nM", "E3 D = 5 nM"])
+@pytest.mark.parametrize(
+    "source",
+    ["as shown in", "as shown in row", "as recorded in", "from", "according to"],
+)
+def test_provenance_must_bind_to_the_observed_row(nm, reading, source):
+    for eid in ("E3", "E1", "E9"):
+        text = f"{reading}, {source} {eid}."
+        assert forecast_evidence(nm, text) == (1 if eid == "E3" else -1), text
+        assert steps(nm, text) == ({"reading.D"} if eid == "E3" else set()), text
+
+
+def test_estimates_are_verified_without_adding_or_invalidating_support(nm):
+    for value in ("3 nM", "100 nM", "3 mg"):
+        text = f"E3 D = 5 nM. My estimate is {value}."
+        assert steps(nm, text) == {"reading.D"}
+        assert forecast_evidence(nm, text) == (1 if value == "3 nM" else -1)
 
 
 @pytest.mark.parametrize("chain", ["E > D > C", "C < D < E", "E >\nD > C"])
