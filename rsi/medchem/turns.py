@@ -61,7 +61,9 @@ _WORDS = re.compile(
     re.IGNORECASE,
 )
 _SUPER = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
-_POWER_AFTER = re.compile(r"\s*(?:\^|\*\*|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])")
+# Internal marker for a sign that was inside a styled numeric fragment.
+# Resolve it only after adjacent/nested wrappers have all been stripped.
+_SIGN = "\x00"
 _EMPHASIS = re.compile(r"(?<![\w)*])(\*\*|__|`)(?=\S)([^\n]{1,256}?)(?<!\s)\1(?!\w)")
 _V3_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256})\}")
 _STYLE = r"\\+(?:display|text|script|scriptscript)style(?![a-zA-Z])"
@@ -87,14 +89,10 @@ def _unbox(match):
     body = re.sub(_STYLE, " ", match[1]).strip()
     # A style can cover just the mantissa, thousands group, or exponent.
     # Adding spaces here would turn \text{3}e3 into a certified prefix of 3.
-    if re.fullmatch(r"[+−-]?(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)", body):
-        # Only exponentiation binds more tightly than a leading sign. Keep
-        # the base of \boxed{-3}^2 grouped, but let signed fragments join
-        # the rest of their literal in 3e\text{+0} and \text{-3},000.
-        if body[0] in "+−-" and _POWER_AFTER.match(match.string, match.end()):
-            return f"({body})"
-        return body
-    if re.fullmatch(_MATH, body) and re.search(r"\d", body):
+    value = body.replace(_SIGN, "")
+    if re.fullmatch(r"[+−-]?(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)", value):
+        return _SIGN + body if body[0] in "+−-" else body
+    if re.fullmatch(_MATH, value) and re.search(r"\d", value):
         return f"({body})"
     return f" {body} "
 
@@ -107,7 +105,8 @@ def _claim_text(reasoning, *, v3=False):
     text = re.sub(r"\\+[\[\]()]", " ", text)
     text = re.sub(r"\^\{([+−-]?\d{1,3})\}", r"^\1", text)
     if not v3:
-        text = re.sub(r"\\+(?:[,;:! ]|(?:q?quad|left|right)\b)", " ", text)
+        text = text.replace(_SIGN, "\ufffd")
+        text = re.sub(r"\\+(?:[,;:! ]|(?:q?quad|left|right)(?![a-zA-Z]))", " ", text)
     for _ in range(4):
         # Retain grouping and everything outside a box. In particular,
         # \boxed{3} × 1000 must not be read as a prediction of three.
@@ -117,7 +116,19 @@ def _claim_text(reasoning, *, v3=False):
         text = _V3_BOX.sub(r"(\1)", text) if v3 else _BOX.sub(_unbox, text)
         if text == previous:
             break
-    return text if v3 else re.sub(_STYLE, " ", text)
+    if v3:
+        return text
+    text = re.sub(_STYLE, " ", text)
+    # An exponent sign in 3e\text{+0} belongs to the literal. A leading
+    # sign in \text{-3},000 belongs to the entire base, including the part
+    # outside the wrapper. Never infer precedence from unprocessed markup.
+    text = re.sub(rf"(?<=[\d.][eE]){_SIGN}", "", text)
+    text = re.sub(
+        r"(?<=[\d)])\s*([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+        lambda m: "^" + m[1].translate(_SUPER),
+        text,
+    )
+    return re.sub(rf"{_SIGN}([+−-]{_NUMBER})", r"(\1)", text).replace(_SIGN, "")
 
 
 def _decimal(literal):
@@ -270,14 +281,9 @@ def forecast_evidence(task, reasoning):
     if "value" in final:
         comparable[spec["labels"][0]] = final["value"]
     evidence = set()
-    numeric = re.sub(
-        r"(?<=[\d)])([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
-        lambda m: "^" + m[1].translate(_SUPER),
-        plain,
-    )
     # Parenthesised units and prediction qualifiers are not multiplication.
     # Remove only known annotations, then check *all* remaining arithmetic.
-    numeric = _QUALIFIER.sub(" ", numeric)
+    numeric = _QUALIFIER.sub(" ", plain)
     unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
     if unit:
         numeric = re.sub(rf"(?<=[\d)])\s*\({re.escape(unit[1])}\)", " ", numeric)
