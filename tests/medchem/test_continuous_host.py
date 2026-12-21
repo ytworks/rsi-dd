@@ -190,6 +190,65 @@ def test_stop_finishes_current_step_then_tears_down_even_without_scores(
     assert host.read(tmp_path / "supervisor.json")["stopped"]
 
 
+@pytest.mark.parametrize("worker_exited", [False, True])
+def test_stopping_trainer_still_accounts_for_observed_shadow_lifetime(
+    host, tmp_path, monkeypatch, worker_exited
+):
+    host.setup(tmp_path)
+    state = tmp_path / "state"
+    meta = tmp_path / "meta"
+    job = {
+        "generation": 2,
+        "key": "f" * 64,
+        "trial_id": "a" * 32,
+        "slice_id": "b" * 32,
+    }
+    host.write(state / "command.json", {"epoch": "new", "requested": 10})
+    host.write(state / "current.json", {"epoch": "new"})
+    host.write(state / "stop", {"requested": 110})
+    host.write(meta / "request.json", job)
+    host.write(meta / "active.json", {"start": 100, "heartbeat": 110, "prior": 600})
+    host.write(
+        meta / "progress.json",
+        dict(job, gpu_seconds=20, arm="proposed", seed=417, arm_limit_gpu_seconds=7200),
+    )
+    now = 110
+
+    def wait(seconds):
+        nonlocal now
+        assert seconds == 10 and now < 150
+        now += seconds
+        if now == 150:
+            host.write(state / "status.json", {"stage": "stopped", "time": now})
+
+    def services():
+        return {"train"} if worker_exited and now >= 130 else {"train", "shadow"}
+
+    def shutdown(*args, **kwargs):
+        nonlocal now
+        if args[0] == "stop":
+            assert not worker_exited and args[-1] == "shadow" and now == 150
+            assert host.read(meta / "active.json")["heartbeat"] == now
+            now += 22  # time until forced container termination
+        else:
+            assert args[0] == "down"
+            now += 90  # unrelated teardown must not be charged to this trial
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(host, "time", SimpleNamespace(time=lambda: now, sleep=wait))
+    monkeypatch.setattr(host, "running", services)
+    monkeypatch.setattr(host, "compose", shutdown)
+    host.serve(tmp_path, "new")
+    cost = host.read(meta / "cost.json")
+    charged = 2 * ((130 if worker_exited else 172) - 100)
+    assert cost["spent"] == 600 + charged
+    assert cost["trial"]["total_gpu_seconds"] == charged
+    assert cost["trial"]["arm_gpu_seconds"][0]["seconds"] == charged - 20
+    assert not cost["trial"]["arm_cost_complete"]
+    assert host.read(meta / "paused.json") == job
+    assert not (meta / "active.json").exists()
+
+
 def test_shadow_trial_uses_real_cost_and_switches_helpers_only(
     host, tmp_path, monkeypatch
 ):
@@ -440,6 +499,100 @@ def paired_result(job, adopted=True):
         "gpu_seconds": 30,
         "status": "adopted" if adopted else "unchanged",
     }
+
+
+def enhanced_state(host, root):
+    current = teacher_state(host, root)
+    current["recipe"]["enhanced"] = True
+    parent = root / "state/generations/000000007.json"
+    host.write(parent, dict(host.read(parent), recipe=current["recipe"]))
+    host.write(root / "state/current.json", current)
+    return host.read(parent)["key"]
+
+
+@pytest.mark.parametrize("observed", [7199, 7200, 7300])
+def test_killed_slice_cannot_restart_an_exhausted_arm(
+    host, tmp_path, monkeypatch, observed
+):
+    enhanced_state(host, tmp_path)
+    meta = tmp_path / "meta"
+    job = host.trial_request(tmp_path)
+    assert job["role"] == "teaching"
+    active = {"start": 100, "heartbeat": 200, "prior": 7100}
+    host.write(meta / "active.json", active)
+    host.write(meta / "request.json", job)
+    host.write(
+        meta / "progress.json",
+        dict(
+            job,
+            arm="proposed",
+            seed=417,
+            arm_limit_gpu_seconds=7200,
+            arm_gpu_seconds=[
+                {"arm": "proposed", "seed": 417, "seconds": observed - 100}
+            ],
+            gpu_seconds=100,
+        ),
+    )
+    monkeypatch.setattr(host, "time", SimpleNamespace(time=lambda: 200))
+    host.finish_trial(meta, active)
+    receipt = host.read(meta / "cost.json")
+    assert receipt["trial"]["arm_gpu_seconds"][0]["seconds"] == observed
+    assert receipt["spent"] == 7300
+    if observed < 7200:
+        assert receipt["status"] == "paused"
+        assert host.trial_request(tmp_path)["trial_id"] == job["trial_id"]
+        return
+    assert receipt["status"] == "insufficient"
+    result = host.read(meta / "role-decision.json")
+    assert result["reason"] == "arm_budget_exhausted"
+    assert result["status"] == "insufficient"
+    assert not (meta / "paused.json").exists()
+    assert host.trial_request(tmp_path)["role"] == "curriculum"
+    # Old hosts could have left this exact receipt with a stale pause marker.
+    host.write(meta / "paused.json", job)
+    assert host.trial_request(tmp_path)["role"] == "curriculum"
+
+
+@pytest.mark.parametrize("damage", [None, "weight", "key"])
+def test_teacher_winner_from_selection_cache_is_verified_and_pinned(
+    host, tmp_path, damage
+):
+    incumbent = enhanced_state(host, tmp_path)
+    meta = tmp_path / "meta"
+    champions = tmp_path / "incoming/champions"
+    ckpt = tmp_path / "ckpt"
+    key = snapshot(host, tmp_path, 6)["key"]
+    cached = ckpt / ".selection-cache" / key
+    cached.mkdir(parents=True)
+    for part in ("vllm", "binding.json"):
+        (ckpt / key / part).rename(cached / part)
+    (cached / ".export.lock").touch()
+    (ckpt / key).rename(tmp_path / "retired")
+    host.write(champions / "educators.json", {"teaching": incumbent})
+    host.write(champions / "registry.json", {"general": key})
+    job = host.trial_request(tmp_path)
+    assert job["role"] == "teaching" and job["candidate_key"] == key
+    assert not host._available_model(tmp_path, key, teacher=False)
+    if damage == "weight":
+        (cached / "vllm/adapter_model.safetensors").write_bytes(b"bad")
+    elif damage == "key":
+        binding = cached / "binding.json"
+        host.write(binding, dict(host.read(binding), key=incumbent))
+    host.write(meta / "request.json", job)
+    host.write(
+        meta / "slice-result.json",
+        dict(paired_result(job), trial_id=job["trial_id"], slice_id=job["slice_id"]),
+    )
+    host.finish_trial(meta, {"start": host.time.time(), "prior": 0})
+    result = host.read(meta / "role-decision.json")
+    educators = host.read(champions / "educators.json")
+    if damage is None:
+        assert result["status"] == "adopted"
+        assert educators == {"teaching": key, "pins": [key]}
+    else:
+        assert result["status"] == "incomplete"
+        assert educators == {"teaching": incumbent}
 
 
 def test_public_trials_drain_exactly_once_and_swap_only_tested_educator(

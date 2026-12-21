@@ -9,7 +9,7 @@ from rsi.train import _runtime as rt
 from rsi.train.data import CONTENT_TEXT, CONTENT_THINKING, MESSAGE_MODEL
 
 from . import train
-from .turns import verified_turn
+from .turns import forecast_evidence, verified_turn
 
 PROFILE = "m0-opening-and-verified-turns-v1"
 # These are per-example masses, independent of JSON length and number of windows.
@@ -31,6 +31,16 @@ def target(proc, verified):
         else None
     )
     if turn is not None:
+        # A pending reservation bypasses queue replay. Validate at the loss
+        # boundary without changing the reserved example IDs or its checksum.
+        if verified.task.kind == "medchem":
+            from .stream import _hidden
+
+            if (
+                _hidden(verified.task)
+                and forecast_evidence(verified.task, verified.reasoning) < 0
+            ):
+                return replace(verified, reasoning=None, sampled_ids=None), 0
         ids, n = turn
         return replace(verified, sampled_ids=ids), n
     return replace(verified, reasoning=None, sampled_ids=None), 0

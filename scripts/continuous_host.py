@@ -21,10 +21,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import continuous_telemetry as telemetry
-else:
-    from scripts import continuous_telemetry as telemetry
+    # The CLI runs by filename on a host without the training package installed.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rsi.continuous.serving import export_valid, selection_folder
+from scripts import continuous_telemetry as telemetry
 
 
 def read(path):
@@ -220,15 +221,23 @@ ROLES = ("teaching", "curriculum", "strategy")
 
 
 def _available_model(root, key, *, teacher=True):
-    return key == "M0" or (
-        re.fullmatch(r"[0-9a-f]{64}", key)
-        and (
-            (root / "ckpt" / key / "binding.json").is_file()
-            or (
-                teacher
-                and (root / "ckpt/.selection-cache" / key / "binding.json").is_file()
-            )
-        )
+    if key == "M0":
+        return True
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+        return False
+    ckpt = root / "ckpt"
+    if teacher:
+        # Match shadow._run and the rollout pool, including recovered teachers.
+        return export_valid(selection_folder(ckpt, key), key)
+    # The training parent needs the original checkpoint, never a serving copy.
+    path = ckpt / key / "binding.json"
+    return path.resolve() == path and path.is_file() and read(path).get("key") == key
+
+
+def _arm_exhausted(receipt):
+    limit = receipt.get("arm_limit_gpu_seconds")
+    return limit is not None and any(
+        row["seconds"] >= limit for row in receipt.get("arm_gpu_seconds", ())
     )
 
 
@@ -254,7 +263,8 @@ def _next_trial(root, current, cost, done, registry, job):
             )
             candidate = job["key"] if incumbent != job["key"] else general
             if candidate == incumbent or not all(
-                _available_model(root, k) for k in (candidate, incumbent)
+                _available_model(root, k, teacher=k != job["key"])
+                for k in (candidate, incumbent)
             ):
                 continue
             job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
@@ -295,10 +305,25 @@ def trial_request(root):
         return None
     if resumable:
         paused = read(root / "meta/paused.json")
-        if paused:
+        receipt = cost.get("trial", {})
+        if (
+            paused
+            and receipt.get("trial_id") == paused["trial_id"]
+            and _arm_exhausted(receipt)
+        ):
+            # Older hosts could leave an exhausted trial marked paused. Skip
+            # that allocation even when a later slice has earned fresh budget.
+            if e8:
+                return None
+        elif paused:
+            keys = (
+                paused["key"],
+                paused.get("candidate_key", "M0"),
+                paused.get("incumbent_key", "M0"),
+            )
             if not all(
-                _available_model(root, paused.get(field, "M0"), teacher=field != "key")
-                for field in ("key", "candidate_key", "incumbent_key")
+                _available_model(root, key, teacher=key != paused["key"])
+                for key in keys
             ):
                 raise ValueError("missing paused trial checkpoint")
             return dict(paused, budget=budget, slice_id=uuid.uuid4().hex)
@@ -358,7 +383,10 @@ def trial_request(root):
             incumbent = read(champions / "educators.json").get(role, general)
             candidate = parent["key"] if incumbent != parent["key"] else general
             if candidate != incumbent:
-                if not all(_available_model(root, k) for k in (incumbent, candidate)):
+                if not all(
+                    _available_model(root, k, teacher=k != parent["key"])
+                    for k in (incumbent, candidate)
+                ):
                     return None
                 job.update(role=role, incumbent_key=incumbent, candidate_key=candidate)
     plan = telemetry.trial_plan(current, done, job.get("role", "strategy"), policy)
@@ -391,12 +419,8 @@ def _finish_role(root, job, decision):
     winner = job[
         "candidate_key" if decision["status"] == "adopted" else "incumbent_key"
     ]
-    if decision.get("winner_key") != winner or (
-        winner != "M0"
-        and (
-            not re.fullmatch(r"[0-9a-f]{64}", winner)
-            or not (root / "ckpt" / winner / "binding.json").is_file()
-        )
+    if decision.get("winner_key") != winner or not _available_model(
+        root, winner, teacher=winner != job["key"]
     ):
         return False
     path = root / "incoming/champions/educators.json"
@@ -466,7 +490,7 @@ def finish_trial(directory, active):
         # The supervisor may be coming back after the host was powered off.
         # Count only intervals with a running service or a recorded result.
         now = time.time()
-        end = min(now, active.get("heartbeat", now) + 10)
+        end = min(now, active.get("ended", active.get("heartbeat", now) + 10))
         elapsed = max(0, end - active["start"])
         matches = not resumable or (
             all(decision.get(k) == job[k] for k in ("trial_id", "slice_id"))
@@ -506,7 +530,6 @@ def finish_trial(directory, active):
         cost = {
             "generation": job["generation"],
             "last_role": role,
-            "status": decision["status"],
             "by_role": by_role,
         }
         charged = max(2 * elapsed, decision["gpu_seconds"])
@@ -517,11 +540,16 @@ def finish_trial(directory, active):
             cost["trial"] = receipt
             charged = receipt["slice_gpu_seconds"][job["slice_id"]]
             decision.update(receipt, slice_id=job["slice_id"], gpu_seconds=charged)
+            if decision["status"] == "paused" and _arm_exhausted(receipt):
+                # Settlement includes the unfinished phase of a killed worker.
+                # Match Budget.check before allocating GPUs for another slice.
+                decision.update(status="insufficient", reason="arm_budget_exhausted")
             if "strategy_experiment" in job:
                 decision.update(
                     strategy_experiment=job["strategy_experiment"], steps=job["steps"]
                 )
         # Commit global spend and the corresponding trial receipt atomically.
+        cost["status"] = decision["status"]
         write(directory / "cost.json", dict(cost, spent=active["prior"] + charged))
         if resumable:
             prefix = f"{role}-" if role in ("curriculum", "teaching") else ""
@@ -560,13 +588,22 @@ def finish_trial(directory, active):
             shutil.rmtree(folder)
 
 
+def _observe_shadow(root, active, *, ended=False):
+    """Persist the last live observation even while the trainer is draining."""
+    now = time.time()
+    with retention(root):
+        active = dict(active, heartbeat=now)
+        if ended:
+            active["ended"] = now
+        write(root / "meta/active.json", active)
+
+
 def shadow_step(root, services):
     directory = root / "meta"
     active = read(directory / "active.json")
     if active:
         if "shadow" in services:
-            with retention(root):
-                write(directory / "active.json", {**active, "heartbeat": time.time()})
+            _observe_shadow(root, active)
             return True
         finish_trial(directory, active)
         up("vllm4", "generate3", "generate4")
@@ -635,15 +672,18 @@ def serve(root, epoch):
                     "epoch": epoch,
                 },
             )
-            if (
+            finished = (
                 current.get("epoch") == epoch
                 and status.get("stage") == "stopped"
                 and status.get("time", 0) >= command["requested"]
-            ):
-                break
-            if stop and "train" not in services:
-                break
-            if not stop:
+            ) or (stop and "train" not in services)
+            if stop or finished:
+                active = read(root / "meta/active.json")
+                if active and "shadow" in services:
+                    _observe_shadow(root, active)
+                if finished:
+                    break
+            else:
                 try:
                     shadow = shadow_step(root, services)
                 except (OSError, KeyError, ValueError, subprocess.SubprocessError):
@@ -674,6 +714,12 @@ def serve(root, epoch):
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             traceback.print_exc()
         time.sleep(10)
+    # Capture the end of a live allocation before slower, unrelated services
+    # are torn down or archived. Never advance a missing worker's heartbeat.
+    if active and "shadow" in services:
+        stopped = compose("stop", "-t", "30", "shadow", check=False)
+        if not getattr(stopped, "returncode", 0):
+            _observe_shadow(root, active, ended=True)
     # Do not wait for a score. Unfinished requests stay on disk.
     compose("down", "--timeout", "30")
     # A short run may end between two cleaner sweeps, or before first export.
@@ -729,11 +775,6 @@ def saved(root, row, *, training=False):
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError(message)
 
-    # The host CLI runs by filename without the project installed. These
-    # shared integrity checks use only the standard library.
-    repo = str(Path(__file__).resolve().parents[1])
-    if repo not in sys.path:
-        sys.path.insert(0, repo)
     from scripts.continuous_cache import sha, validate
 
     try:
@@ -875,8 +916,6 @@ def drain(root):
         raise ValueError("no trained lineage")
     if (root / "state/branch.json").exists():
         raise ValueError("development branches cannot request private assessments")
-    if not __package__:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.continuous_cache import _forecast
 
     marker = root / "state/assessing.json"

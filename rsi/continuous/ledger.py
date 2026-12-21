@@ -145,7 +145,30 @@ class Ledger:
             for k, n in b.get("counts", {}).items():
                 for group in ("totals", "counts"):
                     s[group][k] = s[group].get(k, 0) + n
+            if "strategy_configured" in b:
+                cfg = b["strategy_configured"]
+                if (
+                    not s.get("strategy_origin")
+                    or b.get("experiment") != s.get("experiment")
+                    or s.get("strategy_configured")
+                    or s.get("strategy_applied")
+                    or cfg["configured_step"] != b["step"]
+                    or cfg["limit"] != b["recipe"][cfg["field"]]
+                ):
+                    raise ValueError("invalid development strategy configuration")
+                s["strategy_configured"] = cfg
             if "strategy_applied" in b:
+                receipt = b["strategy_applied"]
+                if receipt["field"] == "teacher":
+                    config = s.get("strategy_configured")
+                    if (
+                        not config
+                        or config["configured_step"] >= b["step"]
+                        or not all(receipt.get(k) == v for k, v in config.items())
+                        or not receipt.get("row_ids")
+                        or not set(receipt["row_ids"]).issubset(b["used"])
+                    ):
+                        raise ValueError("missing committed teacher material")
                 if (
                     not s.get("strategy_origin")
                     or b.get("experiment") != s.get("experiment")

@@ -23,6 +23,16 @@ def folder(root, n):
     return root / "ckpt" / key(n)
 
 
+def observed(generation):
+    # A complete, gap-aware acknowledgment by the current selector.
+    return {
+        "observed_generation": generation,
+        "boundary_head": generation,
+        "boundary_version": cache.BOUNDARY_VERSION,
+        "boundary_gaps": [],
+    }
+
+
 def checkpoint(root, step, ended=False):
     ckpt = folder(root, step)
     src = ckpt / "adapter"
@@ -80,7 +90,7 @@ def run(tmp_path):
 def _run(root):
     state = {"step": 20, "latest": key(20), "completed": 2, "identity": "test"}
     write(root / "state/current.json", state)
-    write(root / "incoming/champions/registry.json", {"observed_generation": 2})
+    write(root / "incoming/champions/registry.json", observed(2))
     write(root / "serve/latest.json", {"step": 20, "key": key(20)})
     with sqlite3.connect(root / "state/ledger.db") as db:
         db.executescript(
@@ -293,7 +303,7 @@ def test_pending_role_trial_retains_both_evaluated_models(run):
 
 def _archive_era(run):
     """Simulate an old G15 without keeping its working directory."""
-    write(run / "incoming/champions/registry.json", {"observed_generation": 17})
+    write(run / "incoming/champions/registry.json", observed(17))
     checkpoint(run, 120, ended=True)
     checkpoint(run, 128, ended=True)
     checkpoint(run, 129, ended=True)
@@ -458,7 +468,7 @@ def test_retired_candidate_replays_without_optimizer_and_keeps_archive(run):
     assert not (replay / "optimizer.pt").exists() and not folder(run, 8).exists()
     claims = Claims(registry.parent, 4, ckpt, run / "retention.lock")
     with claims({key(8)}):
-        write(registry, {"observed_generation": 2})
+        write(registry, observed(2))
         cache.sweep(run, apply=True)
         pool = object.__new__(AdapterPool)
         pool.root, pool._verified = ckpt, {}
@@ -468,6 +478,91 @@ def test_retired_candidate_replays_without_optimizer_and_keeps_archive(run):
     cache.sweep(run, apply=True)
     assert not replay.exists()
     assert {name: cache.sha(archive / name) for name in cache.ARCHIVE_FILES} == hashes
+
+
+@pytest.mark.parametrize("cursor", [{}, {"boundary_head": 2, "boundary_gaps": []}])
+def test_legacy_high_water_mark_replays_a_reclaimed_gap_once(run, cursor):
+    from rsi.medchem.champion import _boundaries
+
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+    registry = run / "incoming/champions/registry.json"
+    # The pre-gap selector could advance to G2 while G1 was already missing.
+    state = {"observed_generation": 2, "candidate": None, **cursor}
+    write(registry, state)
+    assert cache.sweep(run, apply=True)["selection_restored"] == [1]
+    row = {"key": key(8), "generation": 1, "step": 8}
+    _boundaries(state, {"boundaries": []})
+    assert state["observed_generation"] == 0 and state["boundary_gaps"] == [1]
+    _boundaries(state, {"boundaries": [row]})
+    _boundaries(state, {"boundaries": [row]})
+    assert state["boundaries"] == [row] and state["boundary_gaps"] == []
+    assert state["observed_generation"] == 2
+    assert state["boundary_version"] == cache.BOUNDARY_VERSION
+    write(registry, {**state, "pins": [key(8)]})
+    assert not cache.sweep(run, apply=True)["selection_restored"]
+    assert cache.export_valid(run / "ckpt/.selection-cache" / key(8), key(8))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".export.lock", "binding.json", f"vllm/{cache.CONFIG}", f"vllm/{cache.WEIGHTS}"],
+)
+def test_pinned_teacher_repaired_only_after_active_lease_ends(run, name):
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+    registry = run / "incoming/champions/registry.json"
+    write(registry, {**observed(2), "general": key(8), "pins": [key(8)]})
+    assert cache.sweep(run, apply=True)["selection_restored"] == [1]
+    replay = run / "ckpt/.selection-cache" / key(8)
+    expected = (replay / name).read_bytes()
+    with cache.replay_lease(replay):
+        if name == ".export.lock":
+            (replay / name).unlink()
+        else:
+            (replay / name).write_bytes(b"bad")
+        assert not cache.sweep(run, apply=True)["selection_restored"]
+        assert not cache.export_valid(replay, key(8))
+    result = cache.sweep(run, apply=True)
+    assert result["selection_restored"] == [1] and not result["selection_missing"]
+    assert (replay / name).read_bytes() == expected
+    assert cache.export_valid(replay, key(8))
+    assert not cache.sweep(run, apply=True)["selection_restored"]
+    assert not folder(run, 8).exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["binding.json", f"vllm/{cache.CONFIG}", f"vllm/{cache.WEIGHTS}"]
+)
+def test_damaged_live_bytes_do_not_hide_healthy_archive(run, name):
+    from scripts.continuous_progress import _forecasts
+
+    cache.sweep(run, apply=True)
+    live = folder(run, 8)
+    (live / name).write_bytes(b"bad")
+    assert cache.export_ready(live) and not cache.export_valid(live, key(8))
+    report(run, "gate")
+    baseline(run)
+    state = cache.read(run / "state/current.json")
+    replay = cache._forecast(run, state)
+    assert replay["forecast_replay"] == 1 and not replay["forecast_failed"]
+    assert cache.export_valid(run / "ckpt/.forecast-cache" / key(8), key(8))
+    gates = [
+        {
+            "generation": g,
+            "training": {"key": key(g * 8)},
+            "evaluation": {"status": "scored"},
+        }
+        for g in (0, 1)
+    ]
+    assert _forecasts(run, gates)["missing"] == {"1": "staged"}
+    restored = cache._selection(run, state, observed(2), {key(8)})
+    assert restored["selection_restored"] == [1]
+    assert cache.export_valid(run / "ckpt/.selection-cache" / key(8), key(8))
+    assert (live / name).read_bytes() == b"bad"
+    assert (live / "optimizer.pt").read_bytes() == b"optimizer"
 
 
 @pytest.mark.parametrize(

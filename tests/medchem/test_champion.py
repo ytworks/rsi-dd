@@ -466,3 +466,45 @@ def test_candidate_pool_retains_skill_peak_and_endpoints():
             },
         )
     assert [x["step"] for x in state["waiting"]] == [2, 1, 13]
+
+
+def test_legacy_cursor_preserves_real_queue_and_skips_inherited_history():
+    rows = [{"key": digest(g), "generation": g, "step": 128 * g} for g in range(1, 7)]
+    state = {
+        "observed_generation": 6,
+        "candidate": None,
+        "boundaries": [rows[2]],
+        "waiting": [rows[3]],
+    }
+    c._boundaries(state, {"inherited_generations": 2})
+    assert state["boundary_gaps"] == [5]
+    c._boundaries(state, {"inherited_generations": 2, "boundaries": rows})
+    assert state["observed_generation"] == 6
+    assert state["boundary_gaps"] == []
+    assert state["boundaries"] == [rows[2], rows[4]]
+    assert state["waiting"] == [rows[3]]
+
+
+def test_recovered_decided_key_closes_gap_even_while_idle(pub):
+    state = c._new("test")
+    state.update(
+        family_teachers={},
+        scores={"M0": {}},
+        last_step=16,
+        last_decision={"key": digest(8), "step": 8},
+        boundary_head=2,
+        boundary_gaps=[1],
+        observed_generation=0,
+    )
+    path = pub.path / "registry.json"
+    c._save(path, state)
+    latest = {
+        "step": 16,
+        "key": digest(16),
+        "boundaries": [{"generation": 1, "key": digest(8), "step": 8}],
+    }
+    assert not c._slice(
+        path, state, latest, pub.records, pub.cfg, pub.ask, pub.pin, True
+    )
+    assert pub.reg["boundary_gaps"] == [] and pub.reg["observed_generation"] == 2
+    assert not pub.asked

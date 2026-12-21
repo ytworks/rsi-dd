@@ -7,7 +7,6 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,6 +20,7 @@ else:
     from scripts import continuous_telemetry as telemetry
 
 from rsi.continuous.serving import export_ready
+from scripts.continuous_reader import ledger_reader
 
 
 def _read(path):
@@ -78,10 +78,10 @@ def _forecasts(root, gates):
         key = gate["training"].get("key")
         if gate["evaluation"]["status"] != "scored":
             reason = "gate_pending"
-        elif not g or (key and export_ready(root / "ckpt" / key)):
-            reason = "pending"
         elif key and export_ready(root / "ckpt/.forecast-cache" / key):
             reason = "staged"
+        elif not g or (key and export_ready(root / "ckpt" / key)):
+            reason = "pending"
         elif (root / "archive-lora" / f"G{g:09d}" / "manifest.json").is_file():
             reason = "restore_pending"
         else:
@@ -152,9 +152,8 @@ def _routing(root, current, replicas):
     pending = keys - set(steps) - {None}
     if pending and ledger.is_file():
         try:
-            uri = ledger.resolve().as_uri() + "?mode=ro"
             placeholders = ",".join("?" for _ in pending)
-            with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+            with ledger_reader(ledger, timeout=0.05) as db:
                 rows = db.execute(
                     f"SELECT key, step FROM steps WHERE key IN ({placeholders}) AND step <= ?",
                     (*pending, end),
@@ -245,8 +244,7 @@ def _mix_history(state, current):
     dedicated = Counter()
     last, latest = 0, "M0"
     try:
-        uri = ledger.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+        with ledger_reader(ledger, timeout=0.05) as db:
             rows = db.execute(
                 "SELECT step, key, body FROM steps WHERE step <= ? ORDER BY step",
                 (end,),
@@ -298,8 +296,7 @@ def _generation_reasoning(state, current):
         start = end - within if within else 0
         if not within and generation > 1:
             start = _read(state / "generations" / f"{generation - 1:09d}.json")["step"]
-        uri = ledger.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+        with ledger_reader(ledger, timeout=0.05) as db:
             rows = db.execute(
                 "SELECT step, key, body FROM steps "
                 "WHERE generation = ? AND step > ? AND step <= ? ORDER BY step",
@@ -596,6 +593,7 @@ def snapshot(root, now=None):
         "health": health,
         "assessing": assessing,
         "branch": branch,
+        "strategy_configured": current.get("strategy_configured"),
         "strategy_applied": current.get("strategy_applied"),
         "curriculum_steps": current.get("trial_cursor", {}).get("curriculum_steps"),
         "stage": stage,
@@ -1232,11 +1230,17 @@ def render(s, brief=False):
         )
         if branch["arm"] == "E8":
             receipt = s.get("strategy_applied")
+            if receipt and receipt["field"] == "teacher" and not receipt.get("row_ids"):
+                receipt = None
             if receipt:
                 first = receipt["first_step"]
                 lines.append(
                     f"E8 戦略変更  {receipt['field']}  通算{first}更新から適用  "
                     f"適用後の確定 {s['step'] - first + 1} 更新"
+                )
+            elif s.get("strategy_configured"):
+                lines.append(
+                    "E8 教師の再試行設定を変更済み  変更による教材の実投入なし  効果は未測定"
                 )
             else:
                 lines.append("E8 戦略変更後の確定更新なし  効果は未測定")

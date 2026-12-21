@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import operator
 import re
-from decimal import Decimal, DecimalException
+from decimal import Decimal
+from fractions import Fraction
 
 from rsi.train.data import (
     CONTENT_TEXT,
@@ -17,24 +19,21 @@ from rsi.train.data import (
 
 # Consume complete numeric literals. A comma followed by a digit is part
 # of the number, never punctuation after a shorter claimed measurement.
+EVIDENCE_VERSION = 3
 _NUMBER = (
-    r"[+−-]?(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{1,25})?|\.\d{1,25})"
-    r"(?:[eE][+−-]?\d{1,3})?(?!\w|[.,]\d)"
+    r"(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{0,25})?|\.\d{1,25})"
+    r"(?:[eE][+−-]?\d{1,3})?(?!\w|[.,]\d|,\s+\d|\.[eE][+−-]?\d)"
 )
-_LITERAL = re.compile(_NUMBER)
-_READING = re.compile(
-    r"\b(?:E(\d{1,2})\s+)?([A-H])\s*(?:=|:|\bis\b)\s*(?=[+−-]?(?:\d|\.\d))"
-)
-_CONCLUSION = re.compile(
-    r'(?:"value"|\b(?:predicted value|final (?:value|answer)|prediction))'
-    r"\s*(?:=|:|\bis\b)\s*(?=[+−-]?(?:\d|\.\d))",
-    re.IGNORECASE,
+_LINK = r"(?::|≈|≃|~=|~|\bis\b|\bshould\s+be\b|\bmust\s+be\b)\s*(?=[+−(.-]|\d)"
+_CLAIM = re.compile(
+    rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=\s*|(?i:{_LINK}))"
+    r'|(?i:("value"|\b(?:predicted value|final (?:value|answer)|prediction))'
+    rf"\s*(?:=\s*(?=[+−(.-]|\d)|{_LINK}))"
+    # Also verify stand-alone arithmetic, but never count it as evidence.
+    r"|(?<![\w.,])(?=[+−(-]|\d|\.\d)(?=[\d, .\t*/×÷^()+−eE-]{1,256}=)"
 )
 _ORDER = re.compile(r"(?=\b([A-H])\s*([<>])\s*([A-H])\b)")
 _LIST = re.compile(r'"(order|selected)"\s*:\s*(?=\[)')
-_EQUATION = re.compile(
-    rf"(?<![\w.,])({_NUMBER})\s*([+*/×÷−-])\s*({_NUMBER})\s*=\s*({_NUMBER})"
-)
 _COUNT = re.compile(
     r"\b([A-H])\s+has\s+(\d{1,4})\s+(heavy atoms?|non-hydrogen atoms?|nitrogens?|oxygens?|halogens?)\b"
 )
@@ -47,10 +46,87 @@ _OPS = {
     "/": operator.truediv,
     "÷": operator.truediv,
 }
+_TOKEN = re.compile(rf"{_NUMBER}|\*\*|[=+*/×÷−^()-]")
+_PRIORITY = {"+": 1, "-": 1, "−": 1, "*": 2, "×": 2, "/": 2, "÷": 2, "^": 4, "**": 4}
+_SPACE = re.compile(r"\s*")
+_WORDS = re.compile(
+    r"x(?=\d)|(?:x|plus|minus|times|multiplied|divided|mod|over|to the power)\b"
+    r"|\w+\s*\(",
+    re.IGNORECASE,
+)
+_SUPER = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
 
 
 def _decimal(literal):
     return Decimal(literal.replace(",", "").replace("−", "-"))
+
+
+def _calculation(text, pos, *, standalone):
+    """Bounded arithmetic only. Check every equality, never just the first literal."""
+    end = pos
+    tokens = []
+    while True:
+        start = _SPACE.match(text, end).end()
+        token = _TOKEN.match(text, start)
+        if not token:
+            # Allow punctuation, units and ordinary prose. An unsupported
+            # mathematical continuation must not certify a numeric prefix.
+            if (
+                start < len(text)
+                and text[start] not in ",.;:?]}\"'"
+                and (not text[start].isalpha() or _WORDS.match(text, start))
+            ):
+                raise ValueError("unsupported numeric suffix")
+            break
+        if len(tokens) >= 64:
+            raise ValueError("calculation too long")
+        tokens.append(token[0])
+        end = token.end()
+    tokens.append("")
+    index = 0
+
+    def expression(minimum=1):
+        nonlocal index
+        token = tokens[index]
+        index += 1
+        if token == "(":
+            value = expression()
+            if tokens[index] != ")":
+                raise ValueError("incomplete expression")
+            index += 1
+        elif token in ("+", "-", "−"):
+            value = expression(3) * (1 if token == "+" else -1)
+        elif token and (token[0].isdigit() or token[0] == "."):
+            value = Fraction(_decimal(token))
+        else:
+            raise ValueError("missing operand")
+        while (priority := _PRIORITY.get(tokens[index], 0)) >= minimum:
+            op = tokens[index]
+            index += 1
+            if op in ("^", "**"):
+                power = expression(priority)
+                bits = max(value.numerator.bit_length(), value.denominator.bit_length())
+                if (
+                    power.denominator != 1
+                    or abs(power) * bits > 4096
+                    or value == power == 0
+                ):
+                    raise ValueError("unsupported power")
+                value **= int(power)
+            else:
+                value = _OPS[op](value, expression(priority + 1))
+        return value
+
+    result = expression()
+    while tokens[index] == "=":
+        index += 1
+        other = expression()
+        tolerance = abs(result) / 10000 if standalone else 0
+        if abs(result - other) > tolerance:
+            raise ValueError("inconsistent equality")
+    if tokens[index]:
+        raise ValueError("incomplete calculation")
+    return result, end
 
 
 def _consistent_conclusions(spec, reasoning):
@@ -58,11 +134,6 @@ def _consistent_conclusions(spec, reasoning):
     from .tasks import rank_score
 
     final = spec["expected"]
-    if "value" in final:
-        for claim in _CONCLUSION.finditer(reasoning):
-            number = _LITERAL.match(reasoning, claim.end())
-            if not number or _decimal(number[0]) != Decimal(str(final["value"])):
-                return False
     if "above" in final:
         for claim in re.findall(
             r'\babove\b"?\s*(?:=|:|\bis\b)\s*(true|false)\b', reasoning, re.IGNORECASE
@@ -124,12 +195,35 @@ def forecast_evidence(task, reasoning):
     if "value" in final:
         comparable[spec["labels"][0]] = final["value"]
     evidence = set()
-    for claim in _READING.finditer(reasoning):
-        eid, label = claim.groups()
-        number = _LITERAL.match(reasoning, claim.end())
-        if not number or label not in drawings:
+    numeric = re.sub(
+        r"(?<=[\d)])([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+        lambda m: "^" + m[1].translate(_SUPER),
+        reasoning.replace("$", " ").replace(r"\approx", "≈").replace(r"\times", "×"),
+    )
+    # A parenthesised unit is not implied multiplication. Strip only the
+    # exact assay unit and continue parsing any arithmetic that follows.
+    unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
+    if unit:
+        numeric = re.sub(rf"(?<=\d)\s*\({re.escape(unit[1])}\)", " ", numeric)
+    end = 0
+    for claim in _CLAIM.finditer(numeric):
+        if claim.start() < end:
+            continue  # RHS of an equality already checked as one expression
+        eid, label, conclusion = claim.groups()
+        if conclusion and "value" not in final:
+            continue
+        try:
+            value, end = _calculation(
+                numeric, claim.end(), standalone=not (label or conclusion)
+            )
+        except (ArithmeticError, ValueError):
             return -1
-        value = _decimal(number[0])
+        if conclusion and value != Decimal(str(final["value"])):
+            return -1
+        if label is None:
+            continue
+        if label not in drawings:
+            return -1
         if eid and f"E{eid} {label} = " not in task.prompt:
             return -1
         if label in comparable:
@@ -160,14 +254,6 @@ def forecast_evidence(task, reasoning):
         if label not in drawings or feature_counts(drawings[label])[key] != int(raw):
             return -1
         evidence.add((key, label))
-    for left, op, right, answer in _EQUATION.findall(reasoning):
-        try:
-            value = _OPS[op](_decimal(left), _decimal(right))
-        except DecimalException:
-            return -1
-        if abs(value - _decimal(answer)) > abs(value) * Decimal("1e-4"):
-            return -1
-    unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
     if unit:
         for claim in re.findall(
             r'\bunits?["\x27]?\s*(?:=|:|is\b)\s*["\x27]?([\w/%µμ-]+)',
@@ -177,6 +263,48 @@ def forecast_evidence(task, reasoning):
             if claim != unit[1]:
                 return -1
     return len(evidence)
+
+
+# Both earlier formats omitted the verifier version. Reconstruct their
+# *counts* only after the current verifier has checked the complete trace.
+_OLD_ORDER = re.compile(r"\b([A-H])\s*[<>]\s*([A-H])\b")
+_OLD_READING = re.compile(
+    r"\b(?:E\d{1,2}\s+)?([A-H])\s*(?:=|:|\bis\b)\s*"
+    r"([+-]?(?:\d{1,25}(?:\.\d{1,25})?|\.\d{1,25})(?:[eE][+-]?\d{1,3})?)(?!\w|\.\d)"
+)
+
+
+def evidence_matches(task, turn, count):
+    """Authenticate the stored tally without making older rules authorize a trace."""
+    saved = turn.get("evidence_count")
+    if type(saved) is not int or saved < 1:
+        return False
+    if "evidence_version" in turn:
+        version = turn["evidence_version"]
+        return type(version) is int and version == EVIDENCE_VERSION and saved == count
+    if saved == count:
+        return True
+    spec = task.verifier_spec
+    visible = spec["values"].keys() - set(spec["labels"])
+    text = turn["reasoning"]
+    readings = set()
+    for label, raw in _OLD_READING.findall(text):
+        if label in visible:
+            if not math.isclose(
+                spec["values"][label], float(raw), rel_tol=1e-6, abs_tol=1e-9
+            ):
+                return False
+            readings.add(label)
+    pairs = {
+        tuple(sorted((a, b)))
+        for a, b in _OLD_ORDER.findall(text)
+        if a in visible and b in visible
+    }
+    features = {
+        (label, "heavy_atoms" if "atom" in feature else feature.rstrip("s"))
+        for label, _, feature in _COUNT.findall(text)
+    }
+    return saved == len(readings) + len(pairs) + len(features)
 
 
 def verified_turn(proc, ex) -> tuple[list[int], int] | None:

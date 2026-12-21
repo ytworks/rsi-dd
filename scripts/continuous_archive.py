@@ -16,6 +16,7 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
+from rsi.continuous.serving import export_valid
 from rsi.train._runtime import tensors_sha256
 from rsi.train.adapter_convert import convert
 
@@ -106,7 +107,7 @@ def _check_export(root, row, manifest):
             raise ValueError("archive differs from production export")
 
 
-def verify_archive(root: Path, row: dict) -> dict:
+def verify_archive(root: Path, row: dict, *, replay=False) -> dict:
     """Validate all bytes and bindings against a committed steps.body ledger row.
 
     Return a manifest with format, identity, generation, step, key and sha256
@@ -117,7 +118,12 @@ def verify_archive(root: Path, row: dict) -> dict:
     manifest = read(folder / "manifest.json")
     if manifest != _manifest(folder, row):
         raise ValueError("archive differs from its committed manifest")
-    _check_export(root, row, manifest)
+    # A damaged working binding must not veto repair of a disposable copy.
+    # Reclamation and publication still require the strict production check.
+    if not replay or export_valid(
+        Path(root).resolve() / "ckpt" / row["key"], row["key"]
+    ):
+        _check_export(root, row, manifest)
     return manifest
 
 
@@ -200,7 +206,7 @@ def stage_forecast(root, row, *, selection=False):
     Called by the host retention worker under retention.lock. Never put a
     replay under ckpt/<key>, where it might be mistaken for an AdamW state.
     """
-    manifest = verify_archive(root, row)
+    manifest = verify_archive(root, row, replay=True)
     source = archive_path(root, row["generation"])
     cache = ".selection-cache" if selection else ".forecast-cache"
     target = root / "ckpt" / cache / row["key"]

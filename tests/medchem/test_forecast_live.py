@@ -266,3 +266,32 @@ def test_missing_request_yields_to_replay_even_when_trainer_path_still_exists(as
         service.retry.clear()
         assert service.poll() and not failure.exists()
         assert (directory / "000000001.json").is_file()
+
+
+@pytest.mark.parametrize("damaged", ["live", "replay"])
+def test_complete_but_corrupt_export_uses_the_other_verified_copy(assets, damaged):
+    prepare(assets, per_topic=1)
+    fleet = Fleet(assets / "ckpt")
+    fleet.fail = False
+    paths = {k: assets / k for k in ("private", "state", "reports", "requests")}
+    directory = paths["reports"] / forecast.SUITE
+    root = fleet.root
+    replay = root / ".forecast-cache"
+    key = digest(1)
+    for base in (root, replay):
+        expose(base / key, 1)
+    with closing(forecast.ForecastAssessment(fleet, config(), **paths)) as service:
+        for gen, model in enumerate(("M0", key)):
+            job = {"generation": gen, "role": "gate", "key": model}
+            name = f"continuous/gate-{gen:09d}.json"
+            write(paths["requests"] / name, job)
+            write(
+                paths["reports"] / name,
+                dict(job, suite_id="gate", model_id=service._identity(model, "gate")),
+            )
+        bad = root if damaged == "live" else replay
+        (bad / key / "vllm/adapter_model.safetensors").write_bytes(b"bad")
+        assert service.poll() and service.poll() and not service.poll()
+        assert fleet.root == root
+        assert read(directory / "000000001.json")["stats"]["responses"] == 4
+        assert not (directory / "retries/gate-000000001.json").exists()

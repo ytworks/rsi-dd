@@ -7,11 +7,16 @@ import argparse
 import json
 import math
 import sqlite3
+import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from contextlib import closing
 from pathlib import Path
 from statistics import fmean, median
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.continuous_reader import ledger_reader
 
 _REJECTIONS = ("missing_turn", "unverified", "contradiction", "unsupported", "effort")
 _TURN_SOURCES = (
@@ -484,11 +489,7 @@ def snapshot(root, current, generation=None):
     ):
         return None
     try:
-        with closing(
-            sqlite3.connect(
-                ledger.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05
-            )
-        ) as db:
+        with ledger_reader(ledger, timeout=0.05) as db:
             return _snapshot(root, db, current, generation)
     except (
         sqlite3.Error,

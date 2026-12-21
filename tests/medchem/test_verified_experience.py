@@ -1,6 +1,7 @@
 """Replay verified one-sided, component and context-bound teaching on CPU."""
 
 import json
+from dataclasses import asdict
 
 import pytest
 
@@ -11,12 +12,12 @@ from test_blind import CASE, CFG, job, pair
 from test_stream_mix import CASES, sample
 from test_turns import PROC
 
-from rsi.medchem import blind, reasoning, stream, teacher
+from rsi.medchem import blind, live, reasoning, stream, teacher
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.live import Recipe
 from rsi.medchem.session import _target
 from rsi.medchem.tasks import messages
-from rsi.medchem.turns import forecast_evidence
+from rsi.medchem.turns import EVIDENCE_VERSION, forecast_evidence
 
 
 def reply(answer, thought):
@@ -163,6 +164,145 @@ def test_contradictory_queued_trace_preserves_only_reverified_final():
     ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
     assert n == 0 and ex.reasoning is None and ex.sampled_ids is None
     assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A = 3 × 10^3",
+        "A = 3 × 10³",
+        "A = 3\n × 10³",
+        "A = 3 × 10⁻³",
+        "A = 3/0.01",
+        "A = 3.e3",
+        "A = 3, 000",
+        "A = 3. × 10^3",
+        "A ≈ 999",
+        r"A \approx 999",
+        "final answer should be 999",
+        "A = 3 (log10) × 10",
+        "A = 3 / 0",
+        "A = 2 + 2 = 3",
+        "A = 2 + 1 = 3 * 10",
+        "A = 3 ** (10 ** 99)",
+        "A = 3 + unknown",
+        "A = 3 x 10",
+        "A = 3 x10^3",
+        "A = 3^",
+        "A = 3 (2 + 1)",
+        "A = 3 +" + "1+" * 80 + "1",
+        'A = __import__("sys")',
+        "final answer is 3 ÷ 2",
+        'prediction: {"value":3 × 10^3}',
+        "B = 2 * 10",
+        "2 + 1 = 3/0.01",
+    ],
+)
+def test_entire_calculation_is_required_before_accepting_a_trace(text):
+    _, (row,) = generate("student", thought="B = 2; " + text)
+    assert row["recipe"]["trace_rejection"] == "contradiction"
+    ex = stream._restore(CASE, row)
+    assert not ex.sampled_ids and not ex.reasoning
+    assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
+
+
+def test_single_visible_reading_with_trailing_decimal_and_exponent():
+    _, (row,) = generate("student", thought="B = 2.e3")
+    assert row["recipe"]["trace_rejection"] == "contradiction"
+    assert stream._restore(CASE, row).reasoning is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A = 2 + 1 = 3",
+        "$A = 3$",
+        "A = 3 (log10)",
+        "A ≈ 3",
+        "A = 3.e0",
+        "A = (2 + 1) × 10^0 = 3",
+        "A = 1 + 4 ÷ 2 = 3",
+        "A = 30 × 10⁻¹ = 3",
+        "A = 0.3 * 10 = 3",
+        "A = 4 + -1^2 = 3",
+        "final answer is 2 + 1 = 3",
+        '"value": 1.5 × (1 + 1)',
+        "2 - 1 + 2 = 3",
+    ],
+)
+def test_consistent_calculation_keeps_exact_sampled_tokens(text):
+    _, (row,) = generate("student", thought="B = 2; " + text)
+    turn = row["recipe"]["turn"]
+    assert turn["evidence_version"] == EVIDENCE_VERSION
+    assert turn["evidence_count"] == 1
+    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    assert n == len(turn["reasoning"].encode())
+    assert ex.sampled_ids == turn["ids"]
+
+
+@pytest.mark.parametrize("legacy_count", (2, 3))
+def test_unversioned_order_chain_uses_its_original_evidence_tally(legacy_count):
+    _, (row,) = generate("student", thought="B = 2; E > D > B")
+    turn = row["recipe"]["turn"]
+    assert turn["evidence_count"] == 3
+    turn.pop("evidence_version")
+    turn["evidence_count"] = legacy_count
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    before = dumps(row)
+    restored = stream._restore(CASE, row)
+    assert restored.sampled_ids == turn["ids"]
+    assert dumps(row) == before
+    # Neither a versioned record with the wrong tally nor an arbitrary old
+    # count is permitted to borrow the legacy compatibility rule.
+    for count, version in [(2, EVIDENCE_VERSION), (3, 999), (1, None)]:
+        turn["evidence_count"] = count
+        if version is None:
+            turn.pop("evidence_version")
+        else:
+            turn["evidence_version"] = version
+        row["id"] = digest({k: row[k] for k in stream._FIELDS})
+        with pytest.raises(ValueError, match="unverified forecast reasoning"):
+            stream._restore(CASE, row)
+
+
+@pytest.mark.parametrize(
+    "claim,keep", [("999", False), ("3 × 10^3", False), ("2 + 1 = 3", True)]
+)
+def test_previously_reserved_forecasts_rechecked_before_training(claim, keep):
+    task = teacher.build(job("prediction"), CASE, "M0")
+    answer = dumps(task.verifier_spec["expected"])
+    trace = f"B = 2; therefore A = {claim}"
+    ex = live.Example(
+        task, answer, reasoning=trace, sampled_ids=reply(answer, trace)["ids"]
+    )
+    reservation = {
+        "loss_profile": reasoning.PROFILE,
+        "parent": "M0",
+        "recipe": asdict(Recipe()),
+        "generation": 1,
+        "code": "older",
+        "identity": "test",
+        "ordered_ids": [ex.key()],
+    }
+    reservation["key"] = digest(reservation)
+    reservation["examples"] = [live.dump_example(ex)]
+    before = dumps(reservation)
+
+    class Session:
+        key = "M0"
+
+        def train_step(self, examples, lr, *, key, parent, metadata):
+            assert examples[0].key() == ex.key()
+            target, n = reasoning.target(PROC, _target(examples[0], keep_turn=True))
+            assert target.answer == answer
+            assert target.reasoning == (trace if keep else None)
+            assert target.sampled_ids == (ex.sampled_ids if keep else None)
+            return n
+
+    provider = live.MedChemProvider(None, Session(), None, "new")
+    for _ in range(2):
+        assert provider.update(reservation) == (len(trace.encode()) if keep else 0)
+        assert dumps(reservation) == before
 
 
 @pytest.mark.parametrize(

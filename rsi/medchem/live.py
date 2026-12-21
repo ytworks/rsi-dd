@@ -252,7 +252,12 @@ def recipe_for(state):
 def branch_strategy(state, current):
     """Apply a confirmed E8 winner to the next unreserved batch, once."""
     origin = state.get("strategy_origin")
-    if not origin or state.get("strategy_applied") or state.get("fixed"):
+    if (
+        not origin
+        or state.get("strategy_configured")
+        or state.get("strategy_applied")
+        or state.get("fixed")
+    ):
         return current, None
     try:
         decision = optional(META / "decision.json", {})
@@ -279,6 +284,53 @@ def branch_strategy(state, current):
     except (KeyError, TypeError, ValueError, OSError):
         traceback.print_exc()
     return current, None
+
+
+def _record_strategy(batch, state, change, ready):
+    """Separate publishing the rescue policy from training on its material."""
+    if change:
+        if change["field"] == "teacher":
+            batch["strategy_configured"] = {
+                "decision": change["decision"],
+                "trial_id": change["trial_id"],
+                "field": "teacher",
+                "previous": state["recipe"]["teacher"],
+                "limit": batch["recipe"]["teacher"],
+                "configured_step": batch["step"],
+            }
+        else:
+            batch["strategy_applied"] = change
+        return
+    configured = state.get("strategy_configured")
+    if not configured or state.get("strategy_applied"):
+        return
+    consumed = set(batch["used"])
+    evidence = []
+    for row in ready:
+        if row.get("id") not in consumed or row["origin"] not in ("self", "revision"):
+            continue
+        mark = row["recipe"].get("retry_exposure")
+        if (
+            isinstance(mark, dict)
+            and mark.get("policy") == digest(configured)
+            and type(mark.get("step")) is int
+            and configured["configured_step"] <= mark["step"] <= state["step"]
+            and type(mark.get("retries")) is int
+            and (
+                configured["previous"] < mark["retries"] <= configured["limit"]
+                or (
+                    row["origin"] == "revision"
+                    and mark["retries"] == configured["limit"] < configured["previous"]
+                )
+            )
+        ):
+            evidence.append(row["id"])
+    if evidence:
+        batch["strategy_applied"] = {
+            **configured,
+            "first_step": batch["step"],
+            "row_ids": sorted(set(evidence)),
+        }
 
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
@@ -497,8 +549,7 @@ class MedChemProvider:
         }
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
-        if applied:
-            b["strategy_applied"] = applied
+            _record_strategy(b, state, applied, ready)
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
         return json.loads(dumps(b))

@@ -864,3 +864,41 @@ def test_e8_reports_only_committed_strategy_exposure(tmp_path):
     text = cli(tmp_path)
     assert "effective_lr  通算265更新から適用  適用後の確定 6 更新" in text
     assert "段階教材の適用更新数  数値 16  構造 8" in text
+
+
+@pytest.mark.parametrize("wal_only", [False, True])
+def test_stopped_progress_and_audit_do_not_touch_original_sqlite(tmp_path, wal_only):
+    from scripts.continuous_reader import ledger_reader
+
+    save(tmp_path, "supervisor.json", epoch="old", stopped=True)
+    save(tmp_path, "state/command.json", epoch="old")
+    save(tmp_path, "state/current.json", step=1, completed=0, within=1, latest="k1")
+    save(tmp_path, "state/status.json", stage="stopped", manual=True)
+    ledger = tmp_path / "state/ledger.db"
+    source = tmp_path / "original.db"
+    with closing(sqlite3.connect(source)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db.execute(
+            "CREATE TABLE steps(step INTEGER PRIMARY KEY, key TEXT, generation INTEGER, body TEXT)"
+        )
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute(
+            "INSERT INTO steps VALUES(1,'k1',1,?)",
+            (json.dumps({"step": 1, "metrics": {"step": 1}}),),
+        )
+        db.commit()
+        if wal_only:
+            shutil.copyfile(source, ledger)
+            shutil.copyfile(str(source) + "-wal", str(ledger) + "-wal")
+    if not wal_only:
+        shutil.copyfile(source, ledger)
+
+    def originals():
+        return {f.name: f.read_bytes() for f in ledger.parent.glob("ledger.db*")}
+
+    before = originals()
+    result = json.loads(cli(tmp_path, "--json"))
+    assert result["health"] == "stopped"
+    with ledger_reader(ledger) as db:
+        assert db.execute("SELECT key FROM steps").fetchone() == ("k1",)
+    assert originals() == before

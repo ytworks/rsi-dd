@@ -24,6 +24,17 @@ def _strategy_exposure(root, policy, current):
     if not receipt:
         return {"updates": 0, "decision": decision.get("status", "not_completed")}
     first = receipt["first_step"]
+    if receipt["field"] == "teacher":
+        config = current.get("strategy_configured")
+        if not config or not receipt.get("row_ids"):
+            # Older branches only recorded the switch, not its actual use.
+            return {"updates": 0, "decision": "unverified_teacher_material"}
+        if (
+            not all(receipt.get(k) == v for k, v in config.items())
+            or not policy["start_step"] < config["configured_step"] < first
+            or config["limit"] != current["recipe"]["teacher"]
+        ):
+            raise ValueError("inconsistent committed E8 teacher material")
     if (
         type(first) is not int
         or not policy["start_step"] < first <= current["step"]

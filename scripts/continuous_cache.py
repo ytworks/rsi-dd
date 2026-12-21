@@ -10,10 +10,17 @@ import struct
 import tempfile
 import time
 import traceback
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 
-from rsi.continuous.serving import export_ready, unseen
+from rsi.continuous.serving import (
+    BOUNDARY_VERSION,
+    boundary_cursor,
+    export_ready,
+    export_valid,
+    replay_lease,
+    unseen,
+)
 from scripts.continuous_archive import (
     CONFIG,
     KEY,
@@ -27,6 +34,7 @@ from scripts.continuous_archive import (
     verify_archive,
 )
 from scripts.continuous_archive import FILES as ARCHIVE_FILES
+from scripts.continuous_reader import ledger_reader
 from scripts.continuous_restore_check import boundary_rows, resume_inventory
 
 FILES = {
@@ -64,7 +72,7 @@ def committed(root):
     """Read a consistent ledger snapshot without ever pruning via a directory glob."""
     ledger = root / "state/ledger.db"
     keys = [p.name for p in (root / "ckpt").iterdir() if KEY.fullmatch(p.name)]
-    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+    with ledger_reader(ledger) as db:
         db.execute("BEGIN")
         state = json.loads(db.execute("SELECT body FROM run WHERE id=1").fetchone()[0])
         pending = db.execute("SELECT body FROM pending WHERE id=1").fetchone()
@@ -185,11 +193,13 @@ def evaluated(root, row):
 def shared_export(root, folder, fingerprint):
     # The evaluator caches by content, independently of generation IDs.
     for p in (root / "ckpt").glob("*/binding.json"):
-        if (
-            p.parent != folder
-            and KEY.fullmatch(p.parent.name)
-            and read(p)["served"] == fingerprint
-        ):
+        if p.parent == folder or not KEY.fullmatch(p.parent.name):
+            continue
+        try:
+            if read(p)["served"] == fingerprint:
+                return True
+        except ERRORS:
+            # Never retire a private admission if another owner is uncertain.
             return True
     return False
 
@@ -283,8 +293,7 @@ def _archive(root, rows, state, pins):
         generation = int(number)
         if generation in sources or archive_path(root, generation).exists():
             continue
-        uri = (root / "state/ledger.db").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        with ledger_reader(root / "state/ledger.db") as db:
             entry = db.execute(
                 "SELECT body FROM steps WHERE ended=1 AND generation=?", (generation,)
             ).fetchone()
@@ -335,12 +344,17 @@ def _release_replay(root, folder, row, *, damaged=False, selection=False):
     allowed = {".export.lock", "binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}"}
     inventory(folder, allowed, {"vllm"})
     lease = folder / ".export.lock"
-    with lease.open("rb") if lease.exists() else nullcontext() as lock:
+    with (
+        replay_lease(folder, exclusive=True),
+        lease.open("rb") if lease.exists() else nullcontext() as lock,
+    ):
         if lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Never trust a path or fingerprint supplied by a damaged staging
         # copy. The archive remains authoritative and is never removed.
-        fingerprint = verify_archive(root, row)["sha256"][f"vllm/{WEIGHTS}"]
+        fingerprint = verify_archive(root, row, replay=True)["sha256"][
+            f"vllm/{WEIGHTS}"
+        ]
         admitted = root / "admitted" / fingerprint[:16]
         with tempfile.TemporaryDirectory(dir=root, prefix=".finished-replay-") as tmp:
             if (
@@ -366,10 +380,26 @@ def _selector(root, state):
     path = root / "incoming/champions/registry.json"
     registry = read(path) if path.is_file() else {}
     floor = state.get("inherited_generations", 0)
-    registry["observed_generation"] = max(
-        registry.get("observed_generation") or 0, floor
+    head, gaps = boundary_cursor(registry, floor)
+    registry.update(
+        boundary_version=BOUNDARY_VERSION,
+        boundary_head=head,
+        boundary_gaps=sorted(gaps),
     )
     return registry
+
+
+def _replay_valid(root, folder, row):
+    """Require the exact archived binding plus both files named by it."""
+    if not export_ready(folder):
+        return False
+    manifest = read(archive_path(root, row["generation"]) / "manifest.json")
+    return (
+        manifest["key"] == row["key"]
+        and manifest["identity"] == row["identity"]
+        and sha(folder / "binding.json") == manifest["sha256"]["binding.json"]
+        and export_valid(folder, row["key"])
+    )
 
 
 def _selection(root, state, registry, pins):
@@ -391,12 +421,10 @@ def _selection(root, state, registry, pins):
                 if not required:
                     _release_replay(root, replay, row, selection=True)
                     continue
-                if export_ready(replay):
+                if _replay_valid(root, replay, row) or restored:
                     continue
-                if key in pins:
-                    raise ValueError("incomplete serving copy for an active teacher")
                 _release_replay(root, replay, row, damaged=True, selection=True)
-            if not required or export_ready(ckpt / key) or restored:
+            if not required or restored or export_valid(ckpt / key, key):
                 continue
             if (root / "state/jobs" / f"{row['step']:012}.json").exists():
                 continue
@@ -476,17 +504,16 @@ def _forecast(root, state, *, skip=()):
                 fail(gen, "gate checkpoint differs from ledger")
                 continue
             if folder.is_dir():
-                hashes = read(archive_path(root, gen) / "manifest.json")["sha256"]
-                files = ("binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}")
-                if export_ready(folder) and all(
-                    (folder / f).is_file() and sha(folder / f) == hashes[f]
-                    for f in files
-                ):
+                if _replay_valid(root, folder, row):
                     result["forecast_replay"] = gen
                     continue
                 _release_replay(root, folder, row, damaged=True)
                 result["forecast_errors"] += 1
-            if not export_ready(root / "ckpt" / key) and baseline and gate.is_file():
+            if (
+                baseline
+                and gate.is_file()
+                and not export_valid(root / "ckpt" / key, key)
+            ):
                 ready.append(row)
         except BlockingIOError:
             # Never stage another generation while this slot is still leased.

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from rsi.continuous.serving import export_ready
+from rsi.continuous.serving import export_ready, export_valid, replay_lease
 from rsi.store.schemas import derive_seed
 
 from .assessment import Assessment, _stats, _validate
@@ -227,30 +227,29 @@ class ForecastAssessment(Assessment):
     def _checkpoint(self, job):
         key = job["key"]
         original = self.fleet.root
-        root = original
-        if key != "M0" and not export_ready(root / key):
-            root = original / ".forecast-cache"
-        lock = root / key / ".export.lock"
-        with lock.open("rb") if key != "M0" else nullcontext() as lease:
-            if lease:
+        if key == "M0":
+            yield
+            return
+        # An apparently complete live folder may be exactly why the host
+        # staged a replay. Check the restored copy first, under its real lease.
+        for root in (original / ".forecast-cache", original):
+            folder = root / key
+            if not export_ready(folder):
+                continue
+            with (
+                replay_lease(folder) if root != original else nullcontext(),
+                (folder / ".export.lock").open("rb") as lease,
+            ):
                 fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if key != "M0":
-                folder = root / key
-                binding = read(folder / "binding.json")
-                if (
-                    not export_ready(folder)
-                    or binding["key"] != key
-                    or binding["served"]
-                    != sha(folder / "vllm/adapter_model.safetensors")
-                    or binding["served_config"]
-                    != sha(folder / "vllm/adapter_config.json")
-                ):
-                    raise ValueError("forecast replay integrity failure")
-            try:
-                self.fleet.root = root
-                yield
-            finally:
-                self.fleet.root = original
+                if not export_valid(folder, key):
+                    continue
+                try:
+                    self.fleet.root = root
+                    yield
+                finally:
+                    self.fleet.root = original
+                return
+        raise ValueError("forecast replay integrity failure")
 
     def poll(self):
         return super().poll() or self._poll_forecast()

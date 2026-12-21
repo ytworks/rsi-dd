@@ -16,7 +16,7 @@ from threading import Condition
 
 import httpx
 
-from rsi.continuous.serving import selection_folder
+from rsi.continuous.serving import replay_lease, selection_folder
 
 from .common import BASE, read, sha
 from .inference import Fleet, validate_key
@@ -97,8 +97,9 @@ class AdapterPool:
         for name in sorted(models):
             self._loaded.setdefault(name, None)
 
-    def _identity(self, key):
-        folder = selection_folder(self.root, key)
+    def _identity(self, key, folder=None):
+        if folder is None:
+            folder = selection_folder(self.root, key)
         src = folder / "vllm"
         path = src / "adapter_model.safetensors"
         stat = path.stat()
@@ -120,11 +121,11 @@ class AdapterPool:
             raise ValueError("adapter changed after BUILD")
         return "mc-" + fingerprint[:32], str(src)
 
-    def _activate(self, key):
+    def _activate(self, key, folder):
         """Under the admission lock. Return None only if a slot must drain."""
         if key == "M0":
             return BASE
-        name, location = self._identity(key)
+        name, location = self._identity(key, folder)
         self._models()
         while name not in self._loaded and len(self._loaded) >= 2:
             victim = next(
@@ -180,9 +181,13 @@ class AdapterPool:
                         self._totals["coalesced"] += 1
                     try:
                         with ExitStack() as tentative:
+                            folder = None
                             if key != "M0":
                                 tentative.enter_context(self.pin({key}))
-                            name = self._activate(key)
+                                folder = selection_folder(self.root, key)
+                                if folder.parent != self.root:
+                                    tentative.enter_context(replay_lease(folder))
+                            name = self._activate(key, folder)
                             if name is not None:
                                 lease.enter_context(tentative.pop_all())
                                 self._users[name] += 1

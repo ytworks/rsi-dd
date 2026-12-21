@@ -257,6 +257,11 @@ class Worker:
             else:
                 state = read(live.STATE / "current.json")
                 strategy = live.Recipe(**state["recipe"])
+                configured = state.get("strategy_configured")
+                if op == "rescue" and configured and not state.get("strategy_applied"):
+                    # Bind to the policy actually read by this worker, not the
+                    # one current when the result eventually reaches the queue.
+                    job = dict(job, retry_policy=configured, retry_step=state["step"])
                 stats.update(
                     teacher.assist(op, job, case, self.cfg, ask, publish, strategy)
                 )

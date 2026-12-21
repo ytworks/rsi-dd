@@ -18,7 +18,7 @@ from .common import digest, dumps
 from .inference import validate_key
 from .tasks import unique
 from .train import Example
-from .turns import forecast_evidence
+from .turns import EVIDENCE_VERSION, evidence_matches, forecast_evidence
 
 POLICY = "independent-v1"
 RECOVERY = "forecast-recovery-v2"
@@ -229,7 +229,12 @@ def _pick_trace(task, job, pair, result, reply, effort, policy):
             turn = st._with_turn({}, question, reply, seed)["turn"]
         count, reason = _trace_check(question, turn, answer, seed)
         if count:
-            turn = dict(turn, source=source, evidence_count=count)
+            turn = dict(
+                turn,
+                source=source,
+                evidence_count=count,
+                evidence_version=EVIDENCE_VERSION,
+            )
             eligible.append((count, -turn["tokens"], i, turn))
     return (max(eligible)[-1], None) if eligible else (None, reason)
 
@@ -431,7 +436,10 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
             if (
                 type(turn.get("evidence_count")) is not int
                 or turn["evidence_count"] < 1
-                or (not discard_trace and count != turn["evidence_count"])
+                or (
+                    not discard_trace
+                    and (not count or not evidence_matches(task, turn, count))
+                )
             ):
                 raise ValueError("unverified forecast reasoning")
     origin = "reference" if reference else "self"
@@ -494,6 +502,7 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
         or not isinstance(turn, dict)
         or "source" in turn
         or "evidence_count" in turn
+        or "evidence_version" in turn
         or type(turn.get("version")) is not int
         or turn["version"] != 1
         or turn.get("finish_reason") != "stop"

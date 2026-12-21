@@ -492,3 +492,83 @@ def test_shadow_replays_absolute_freshness_and_curriculum_separately(run, monkey
         {"incumbent": policy, "candidate": policy},
     )
     assert recorded == [(254, 7), (255, 8)] * 2
+
+
+@pytest.mark.parametrize(
+    "previous,limit,success,exposed",
+    [
+        (4, 8, 1, False),
+        (4, 8, 5, True),
+        (8, 4, 5, True),
+    ],
+)
+def test_e8_teacher_requires_verified_material_in_committed_batch(
+    run, tmp_path, previous, limit, success, exposed
+):
+    from rsi.continuous.experiments import spec
+    from rsi.medchem import online, teacher
+    from scripts.medchem_compare import _strategy_exposure
+
+    root = tmp_path / "run"
+    ctrl = run.connect(real_size=True)
+    branch = spec("E8", 0, "M0", 8, 417)
+    state = ctrl.ledger.state()
+    state["recipe"]["teacher"] = previous
+    live.initialize_policy(ctrl.ledger, state, branch)
+    decision = {
+        "status": "adopted",
+        "steps": 128,
+        "role": "strategy",
+        "parent": "M0",
+        "generation": 0,
+        "trial_id": "b" * 32,
+        "strategy_experiment": branch["experiment"],
+        "parent_recipe": digest(state["recipe"]),
+        "winner": dict(state["recipe"], teacher=limit),
+    }
+    write(live.META / "decision.json", decision)
+    write(root / "meta/decision.json", decision)
+    ctrl.tick(active)
+    after = ctrl.ledger.state()
+    assert after["recipe"]["teacher"] == limit
+    assert after["strategy_configured"]["configured_step"] == 1
+    assert "strategy_applied" not in after
+    assert not _strategy_exposure(root, branch, after)["updates"]
+    legacy = dict(after, strategy_applied={"field": "teacher", "first_step": 1})
+    assert not _strategy_exposure(root, branch, legacy)["updates"]
+
+    write(live.STATE / "current.json", after)
+    cfg = config()
+    recipe = live.Recipe(**after["recipe"])
+    jobs = teacher.assignments(run.sources, cfg, after, recipe, live.latest_weak(), 1)
+    job = next(j for j in jobs if j["slot"]["family"] == "rationale")
+    job.update(student="M0", failed="{}")
+    count = 0
+
+    def ask_one(selector, query, *, follow_latest):
+        nonlocal count
+        count += 1
+        answer = (
+            query[0].verifier_spec["expected"] if count == success else {"miss": count}
+        )
+        return "M0", {"answer": dumps(answer), "tokens": 10}
+
+    worker = online.Worker(
+        1, cfg, SimpleNamespace(ask_one=ask_one), None, run.sources, None
+    )
+    assert worker.solve("rescue", job)["recovered"]
+    (row,) = list(live.ingest(ctrl.ledger))
+    assert ("retry_exposure" in row["recipe"]) == exposed
+    pending = ctrl.provider.reserve(after, set())
+    assert row["id"] in pending["used"]
+    ctrl.ledger.reserve(pending)
+    assert not _strategy_exposure(root, branch, ctrl.ledger.state())["updates"]
+    ctrl.ledger.db.close()
+    resumed = run.connect(epoch="resumed", resume=True, real_size=True)
+    resumed.tick(active)
+    current = resumed.ledger.state()
+    exposure = _strategy_exposure(root, branch, current)
+    assert exposure["updates"] == int(exposed)
+    if exposed:
+        assert exposure["first_step"] == 2
+        assert current["strategy_applied"]["row_ids"] == [row["id"]]

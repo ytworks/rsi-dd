@@ -12,7 +12,7 @@ from rsi.store.schemas import derive_seed
 from . import blind
 from . import stream as st
 from . import syllabus as sy
-from .common import dumps
+from .common import digest, dumps
 from .curriculum import (
     correction_task,
     decode_plan,
@@ -236,6 +236,7 @@ def _recipe(job):
             "student",
             "role",
             "issued_step",
+            "retry_exposure",
         )
         if k in job
     }
@@ -394,6 +395,8 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
     stats = {"retries": 0, "revisions": 0}
     # Disjoint seed ranges preserve replay for teacher and student draws.
     offset = cfg["student_samples"] if role != "student" else 0
+    policy = job.get("retry_policy") if role == "teacher" else None
+    stopped_early = False
     for revision, count in (
         (False, draws - 1),
         (
@@ -433,6 +436,28 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
             actual = reply["answer"] if st._complete(reply) else ""
             verdict = st._SCORER.score(task.verifier_spec, actual)
             if verdict.passed:
+                # A correct first draw would have been produced by both arms.
+                # Count only an additional draw or a genuinely earlier repair.
+                if (
+                    policy
+                    and draws - 1 == policy["limit"]
+                    and (
+                        stats["retries"] > policy["previous"]
+                        or (
+                            revision
+                            and not stopped_early
+                            and policy["limit"] < policy["previous"]
+                        )
+                    )
+                ):
+                    job = dict(
+                        job,
+                        retry_exposure={
+                            "policy": digest(policy),
+                            "step": job["retry_step"],
+                            "retries": stats["retries"],
+                        },
+                    )
                 publish_answer(
                     dict(job, role=who),
                     case,
@@ -449,6 +474,7 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
                 stats.update(recovered=1, corrected=int(revision))
                 return stats
             if not revision and actual == answer:
+                stopped_early = True
                 break
             if verdict.credit > best.credit:
                 best, answer = verdict, actual

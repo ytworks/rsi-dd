@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from statistics import mean, stdev
 
+from rsi.continuous.serving import BOUNDARY_VERSION, boundary_cursor
 from rsi.store.schemas import derive_seed
 
 from . import dev_diagnostics as diagnostics
@@ -583,12 +584,10 @@ def _accept_probe(s, model, step, start, rows, started):
 def _boundaries(s, latest):
     # Keep a contiguous watermark plus the holes below the newest queued
     # boundary. A missing generation may still be restored from its archive.
-    head = max(
-        latest.get("inherited_generations", 0),
-        s.get("boundary_head") or s.get("observed_generation") or 0,
-    )
-    gaps = set(s.get("boundary_gaps", ()))
-    known = {x["key"]: x for x in s.get("waiting", [])}
+    head, gaps = boundary_cursor(s, latest.get("inherited_generations", 0))
+    known = {
+        x["key"]: x for queue in ("waiting", "boundaries") for x in s.get(queue, [])
+    }
     for row in latest.get("boundaries", []):
         g = row["generation"]
         if g <= head and g not in gaps:
@@ -602,6 +601,7 @@ def _boundaries(s, latest):
         gaps.update(range(head + 1, g))
         gaps.discard(g)
         head = max(head, g)
+    s["boundary_version"] = BOUNDARY_VERSION
     s["boundary_head"] = head
     s["boundary_gaps"] = sorted(gaps)
     s["observed_generation"] = min(gaps) - 1 if gaps else head
@@ -662,6 +662,9 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
     if type(step) is not int or step < 0 or (key == "M0") != (step == 0):
         raise ValueError("invalid published step")
     bootstrap = not s["scores"]
+    check_cursor = enhanced and (
+        s.get("boundary_version") != BOUNDARY_VERSION or latest.get("boundaries")
+    )
     if enhanced:
         _boundaries(s, latest)
     target = _target(s, latest)
@@ -680,6 +683,10 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
         or s.get("controls")
         or upgrading
     ):
+        # A recovered key may already have a final decision. Persist closure
+        # of its gap even if this idle slice needs no new inference.
+        if check_cursor and read(path) != s:
+            _save(path, s)
         return False
     tasks = task_set(records, "train_dev", cfg["seed"])
     ordered = [tasks[i] for i in ORDER]

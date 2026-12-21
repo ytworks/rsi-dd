@@ -7,20 +7,18 @@ No trainer, serving processes, ledger rows or model files are changed.
 import argparse
 import json
 import pickle
-import sqlite3
 import struct
-from contextlib import closing
 from pathlib import Path
 
 from scripts.continuous_archive import KEY, validate, verify_archive
+from scripts.continuous_reader import ledger_reader
 
 ERRORS = (OSError, ValueError, KeyError, TypeError, struct.error)
 
 
 def boundary_rows(root, identity, minimum, *, exact=False):
     """Include generations whose working checkpoint has already been reclaimed."""
-    uri = (root / "state/ledger.db").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
+    with ledger_reader(root / "state/ledger.db") as db:
         result = {}
         comparison = "=" if exact else ">="
         for step, key, generation, body in db.execute(
@@ -101,8 +99,7 @@ def resume_inventory(root, state, rows, *, inspect=False):
 
 def check(root, generation=None, *, inspect=False):
     root = root.resolve()
-    uri = (root / "state/ledger.db").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
+    with ledger_reader(root / "state/ledger.db") as db:
         db.execute("BEGIN")
         state = json.loads(db.execute("SELECT body FROM run WHERE id=1").fetchone()[0])
         rows = [

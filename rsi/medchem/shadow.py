@@ -14,12 +14,12 @@ import tempfile
 import time
 import traceback
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import mean
 
-from rsi.continuous.serving import selection_folder
+from rsi.continuous.serving import export_valid, replay_lease, selection_folder
 from rsi.store.schemas import derive_seed
 
 from . import contrasts, live, teacher
@@ -642,19 +642,26 @@ def _run(request, cfg, opts, budget, folder, result):
     if budget.journal:
         fleet = ReplayFleet(fleet, budget.journal)
     if teachers:
-        return compare_roles(
-            request,
-            cfg,
-            opts,
-            budget,
-            folder,
-            result,
-            fleet,
-            train,
-            (dev_a, dev_b),
-            teachers,
-            incumbent,
-        )
+        with ExitStack() as leases:
+            for key in set(teachers.values()) - {"M0", parent}:
+                target = (folder / key).readlink()
+                if target.parent != live.CKPT:
+                    leases.enter_context(replay_lease(target))
+                    if not export_valid(target, key):
+                        raise ValueError("invalid cached trial teacher")
+            return compare_roles(
+                request,
+                cfg,
+                opts,
+                budget,
+                folder,
+                result,
+                fleet,
+                train,
+                (dev_a, dev_b),
+                teachers,
+                incumbent,
+            )
     ready = budget.freeze("ready", lambda: list(_ready(train)))
     weak = budget.freeze("weak", live.latest_weak)
     budget.phase("proposal")
