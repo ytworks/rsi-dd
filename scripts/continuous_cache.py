@@ -13,6 +13,7 @@ import traceback
 from contextlib import closing, nullcontext
 from pathlib import Path
 
+from rsi.continuous.serving import export_ready, unseen
 from scripts.continuous_archive import (
     CONFIG,
     KEY,
@@ -159,8 +160,10 @@ def protected(root, pins):
 
 def finished(report, job):
     return bool(
-        report.get("finished_at")
-        and report.get("stats", {}).get("responses")
+        isinstance(report, dict)
+        and report.get("finished_at")
+        and isinstance(report.get("stats"), dict)
+        and report["stats"].get("responses")
         and all(report.get(k) == v for k, v in job.items())
     )
 
@@ -327,19 +330,22 @@ def _archive(root, rows, state, pins):
     }
 
 
-def _release_replay(root, folder, row, *, damaged=False):
+def _release_replay(root, folder, row, *, damaged=False, selection=False):
     """Release only the temporary copy and a private admission unique to it."""
     allowed = {".export.lock", "binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}"}
     inventory(folder, allowed, {"vllm"})
-    with (folder / ".export.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lease = folder / ".export.lock"
+    with lease.open("rb") if lease.exists() else nullcontext() as lock:
+        if lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Never trust a path or fingerprint supplied by a damaged staging
         # copy. The archive remains authoritative and is never removed.
         fingerprint = verify_archive(root, row)["sha256"][f"vllm/{WEIGHTS}"]
         admitted = root / "admitted" / fingerprint[:16]
-        with tempfile.TemporaryDirectory(dir=root, prefix=".finished-forecast-") as tmp:
+        with tempfile.TemporaryDirectory(dir=root, prefix=".finished-replay-") as tmp:
             if (
-                not damaged
+                not selection
+                and not damaged
                 and admitted.is_dir()
                 and not shared_export(root, folder, fingerprint)
             ):
@@ -350,30 +356,96 @@ def _release_replay(root, folder, row, *, damaged=False):
             folder.rename(Path(tmp) / "snapshot")
 
 
-def _forecast(root, state):
+def _selector(root, state):
+    """An uninitialized registry owns every unobserved generation by default."""
+    marker = root / "state/branch.json"
+    if state.get("fixed") or (
+        marker.is_file() and not read(marker)["teacher_selection"]
+    ):
+        return None
+    path = root / "incoming/champions/registry.json"
+    registry = read(path) if path.is_file() else {}
+    floor = state.get("inherited_generations", 0)
+    registry["observed_generation"] = max(
+        registry.get("observed_generation") or 0, floor
+    )
+    return registry
+
+
+def _selection(root, state, registry, pins):
+    """Stage missing teachers separately from optimizer and private replay files.
+
+    Restore at most one new candidate per sweep. Already claimed candidates
+    stay available while the registry, a worker or an active trial owns them.
+    """
+    ckpt = root / "ckpt"
+    restored, missing = [], []
+    for gen, row in boundary_rows(
+        root, state["identity"], state.get("inherited_generations", 0) + 1
+    ).items():
+        key = row["key"]
+        replay = ckpt / ".selection-cache" / key
+        required = unseen(registry, gen) or key in pins
+        try:
+            if replay.is_dir():
+                if not required:
+                    _release_replay(root, replay, row, selection=True)
+                    continue
+                if export_ready(replay):
+                    continue
+                if key in pins:
+                    raise ValueError("incomplete serving copy for an active teacher")
+                _release_replay(root, replay, row, damaged=True, selection=True)
+            if not required or export_ready(ckpt / key) or restored:
+                continue
+            if (root / "state/jobs" / f"{row['step']:012}.json").exists():
+                continue
+            stage_forecast(root, row, selection=True)
+            restored.append(gen)
+        except BlockingIOError:
+            continue
+        except ERRORS:
+            missing.append(gen)
+            traceback.print_exc()
+    return {"selection_restored": restored, "selection_missing": missing}
+
+
+def _forecast(root, state, *, skip=()):
     """Use a single disposable replay slot, never a permanent second archive."""
-    waiting, ready = [], []
+    waiting, ready, failed = [], [], {}
     result = {
         "forecast_pending": waiting,
         "forecast_replay": None,
         "forecast_errors": 0,
+        "forecast_failed": failed,
     }
     if (root / "state/branch.json").exists():
         return result  # development trials never open either private cohort
+
+    def fail(gen, reason):
+        failed[gen] = reason
+        result["forecast_errors"] += 1
+
     try:
         base = root / "reports/forecast-v1/000000000.json"
         baseline = read(base) if base.is_file() else {}
-        if baseline and (
+        if base.exists() and (
             not finished(
                 baseline, {"role": "forecast-v1", "generation": 0, "key": "M0"}
             )
             or not baseline.get("suite_id")
         ):
-            result["forecast_errors"] += 1
+            fail(0, "invalid baseline")
             baseline = {}
         if not baseline:
             waiting.append(0)
-        for gen, row in boundary_rows(root, state["identity"], 1).items():
+        rows = boundary_rows(root, state["identity"], 1)
+    except ERRORS:
+        fail(0, "invalid baseline or ledger")
+        traceback.print_exc()
+        return result
+    for gen, row in rows.items():
+        try:
             key = row["key"]
             folder = root / "ckpt/.forecast-cache" / key
             report = root / "reports/forecast-v1" / f"{gen:09d}.json"
@@ -392,13 +464,21 @@ def _forecast(root, state):
                     # The evaluator publishes atomically. Keep malformed
                     # reports intact for diagnosis and flag the missing job.
                     waiting.append(gen)
-                    result["forecast_errors"] += 1
+                    fail(gen, "invalid supplemental report")
                 continue
             waiting.append(gen)
+            if gen in skip:
+                if folder.is_dir():
+                    _release_replay(root, folder, row, damaged=True)
+                continue
+            gate = root / "reports/continuous" / f"gate-{gen:09d}.json"
+            if gate.is_file() and read(gate)["key"] != key:
+                fail(gen, "gate checkpoint differs from ledger")
+                continue
             if folder.is_dir():
                 hashes = read(archive_path(root, gen) / "manifest.json")["sha256"]
                 files = ("binding.json", f"vllm/{CONFIG}", f"vllm/{WEIGHTS}")
-                if all(
+                if export_ready(folder) and all(
                     (folder / f).is_file() and sha(folder / f) == hashes[f]
                     for f in files
                 ):
@@ -406,26 +486,23 @@ def _forecast(root, state):
                     continue
                 _release_replay(root, folder, row, damaged=True)
                 result["forecast_errors"] += 1
-            if (
-                not (root / "ckpt" / key).exists()
-                and baseline
-                and (root / "reports/continuous" / f"gate-{gen:09d}.json").is_file()
-            ):
+            if not export_ready(root / "ckpt" / key) and baseline and gate.is_file():
                 ready.append(row)
-        if result["forecast_replay"] is None:
-            for row in ready:
-                try:
-                    stage_forecast(root, row)
-                    result["forecast_replay"] = row["generation"]
-                    break
-                except ERRORS:
-                    result["forecast_errors"] += 1
-                    traceback.print_exc()
-    except BlockingIOError:
-        pass  # Evaluator is just finishing a batch. Retry at the next sweep.
-    except ERRORS:
-        result["forecast_errors"] += 1
-        traceback.print_exc()
+        except BlockingIOError:
+            # Never stage another generation while this slot is still leased.
+            result["forecast_replay"] = gen
+        except ERRORS:
+            fail(gen, "invalid report or replay")
+            traceback.print_exc()
+    if result["forecast_replay"] is None:
+        for row in ready:
+            try:
+                stage_forecast(root, row)
+                result["forecast_replay"] = row["generation"]
+                break
+            except ERRORS:
+                fail(row["generation"], "unavailable or invalid archive")
+                traceback.print_exc()
     return result
 
 
@@ -438,11 +515,10 @@ def sweep(root, *, apply=False, archive_only=False):
         archive = _archive(root, rows, state, pins) if apply else {}
         if archive_only:
             return archive
+        # Read the observation watermark before claims, so a concurrent
+        # handoff cannot make an old queue look like a completed diagnosis.
+        registry = _selector(root, state)
         cutoff = protected(root, pins)
-        registry = root / "incoming/champions/registry.json"
-        observed = (
-            read(registry).get("observed_generation") if registry.is_file() else None
-        )
         errors, removed_bytes, removed = archive.get("archive_errors", 0), 0, []
         for row in rows:
             step, key = row["step"], row["key"]
@@ -450,7 +526,7 @@ def sweep(root, *, apply=False, archive_only=False):
                 continue
             if row["ended"] and (
                 row["generation"] >= state["completed"]
-                or (observed is not None and row["generation"] > observed)
+                or (registry is not None and unseen(registry, row["generation"]))
             ):
                 continue
             try:
@@ -467,6 +543,9 @@ def sweep(root, *, apply=False, archive_only=False):
                 errors += 1
                 traceback.print_exc()
         if apply:
+            if registry is not None:
+                archive.update(_selection(root, state, registry, pins))
+                errors += len(archive["selection_missing"])
             forecast = _forecast(root, state)
             archive.update(forecast)
             errors += forecast["forecast_errors"]

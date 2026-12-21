@@ -372,3 +372,123 @@ def test_development_budget_is_independent_of_generation_and_survives_resume(
     live.mainline()
     assert len(run.trainer.updates) == 8
     assert not list(live.REQUESTS.glob("*.json"))
+
+
+@pytest.mark.parametrize("start,completed,within", [(254, 5, 6), (0, 0, 0)])
+def test_e8_follows_confirmed_strategy_before_next_generation(
+    run, tmp_path, monkeypatch, start, completed, within
+):
+    from rsi.continuous.experiments import spec
+    from scripts import continuous_host as host
+    from scripts.medchem_compare import _strategy_exposure
+
+    root = tmp_path / "branch"
+    host.setup(root)
+    for key in ("META", "STATE", "CKPT"):
+        monkeypatch.setattr(live, key, root / key.lower())
+    ctrl = run.connect(real_size=True)
+    parent = digest("tip") if start else "M0"
+    if start:
+        folder = live.CKPT / parent
+        write(folder / "binding.json", {"key": parent})
+        write(folder / "snapshot.json", {"metrics": {"step": start}})
+    state = ctrl.ledger.state()
+    state.update(
+        latest=parent,
+        step=start,
+        completed=completed,
+        within=within,
+        cursor={"curriculum_steps": {"numeric_curriculum": 7}} if start else {},
+    )
+    branch = spec("E8", start, parent, 512, 417)
+    live.initialize_policy(ctrl.ledger, state, branch)
+    write(live.STATE / "branch.json", branch)
+    write(live.STATE / "policy.json", ctrl.cfg)
+    current = dict(state, cursor=None, trial_cursor=live._trial_cursor(state))
+    write(live.STATE / "current.json", current)
+    assert host.trial_request(root) is None  # no budget earned yet
+    write(root / "incoming/1/counter.json", {"gpu_seconds": 20000})
+    recipe = state["recipe"]
+    winner = dict(recipe, effective_lr="low")
+    previous = set()
+    # Reserve one batch before the decision. An in-flight batch must never change.
+    pending = ctrl.provider.reserve(state, set())
+    ctrl.ledger.reserve(pending)
+    for horizon in (16, 32, 128):
+        job = host.trial_request(root)
+        assert job["steps"] == horizon and "control" not in job
+        assert job["key"] == parent and job["generation"] == completed
+        assert job["trial_id"] not in previous
+        previous.add(job["trial_id"])
+        assert job["applied_steps"] == start
+        assert job["curriculum_steps"] == state["cursor"].get("curriculum_steps", {})
+        if horizon > 16:
+            assert job["shortlist"] == winner
+        write(live.META / "request.json", job)
+        decision = {
+            "parent": parent,
+            "parent_recipe": digest(recipe),
+            "generation": completed,
+            "strategy_experiment": branch["experiment"],
+            "role": "strategy",
+            "trial_id": job["trial_id"],
+            "slice_id": job["slice_id"],
+            "steps": horizon,
+            "gpu_seconds": 50,
+            "arms": {"incumbent": recipe, "proposed": winner},
+            "winner": winner if horizon == 128 else recipe,
+            "status": "adopted" if horizon == 128 else "shortlisted",
+            "shortlist": winner,
+        }
+        write(live.META / "slice-result.json", decision)
+        active_slice = {
+            "start": host.time.time(),
+            "prior": host.read(live.META / "cost.json").get("spent", 0),
+        }
+        write(live.META / "active.json", active_slice)
+        host.finish_trial(live.META, active_slice)
+        assert (live.META / f"trial-e8-{horizon}-{completed:09}.json").is_file()
+        assert not ctrl.ledger.state().get("strategy_applied")
+    assert host.trial_request(root) is None
+    assert ctrl.tick(active)["recipe"] == recipe
+    assert not ctrl.ledger.state().get("strategy_applied")
+    changed = ctrl.tick(active)
+    assert changed["recipe"] == winner
+    assert changed["strategy_applied"]["first_step"] == start + 2
+    assert not changed["ended"]
+    # The committed change survives restart and isn't double counted.
+    ctrl.ledger.db.close()
+    resumed = run.connect(epoch="resumed", resume=True, real_size=True)
+    again = resumed.tick(active)
+    assert again["recipe"] == winner and "strategy_applied" not in again
+    assert _strategy_exposure(root, branch, resumed.ledger.state())["updates"] == 2
+
+
+def test_shadow_replays_absolute_freshness_and_curriculum_separately(run, monkeypatch):
+    from rsi.medchem import shadow
+
+    recorded = []
+    original = TrainStream.reserve_batch
+
+    def observe(self, gen, step, cursor, *args, **kwargs):
+        recorded.append(
+            (cursor["applied_steps"], cursor["curriculum_steps"]["numeric_curriculum"])
+        )
+        return original(self, gen, step, cursor, *args, **kwargs)
+
+    monkeypatch.setattr(TrainStream, "reserve_batch", observe)
+    policy = live.Recipe().upgraded()
+    shadow.training_sets(
+        {
+            "generation": 5,
+            "applied_steps": 254,
+            "curriculum_steps": {"numeric_curriculum": 7},
+        },
+        run.trainer.cfg,
+        {"train_seeds": [417], "steps": 2},
+        run.sources,
+        [],
+        {},
+        {"incumbent": policy, "candidate": policy},
+    )
+    assert recorded == [(254, 7), (255, 8)] * 2

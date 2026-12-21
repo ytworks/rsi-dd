@@ -1,5 +1,6 @@
 """CPU checks from measured training exercises to the final loss inputs."""
 
+import json
 from dataclasses import asdict, replace
 
 import pytest
@@ -173,6 +174,55 @@ def test_stream_reservation_reaches_both_curricula_with_real_examples():
     for step in range(1, 5):
         examples, cursor, _ = provider.reserve_batch(2, step, cursor, [], disabled)
         assert all(not e.task.verifier_spec.get("stage_aux") for e in examples)
+
+
+def test_new_curricula_on_mature_parent_have_independent_durable_clocks():
+    provider = stream.TrainStream(config(), records())
+    policy = live.Recipe().upgraded()
+    parent = {"applied_steps": 254}
+    cursor = parent
+    observed = set()
+    for step in range(8):
+        batch, cursor, _ = provider.reserve_batch(6, step, cursor, [], policy)
+        for ex in batch:
+            spec = ex.task.verifier_spec
+            if spec.get("stage_aux"):
+                assert spec["stage"] == 0
+                observed.add(spec["family"])
+        cursor = json.loads(dumps(cursor))
+    assert observed == {"prediction", "structure"}
+    assert parent == {"applied_steps": 254}
+    assert cursor["applied_steps"] == 262
+    assert cursor["curriculum_steps"] == {
+        "numeric_curriculum": 8,
+        "structure_curriculum": 8,
+    }
+
+    held = replace(policy, numeric_curriculum=False)
+    for step in range(8):
+        _, cursor, _ = provider.reserve_batch(7, step, cursor, [], held)
+    assert cursor["curriculum_steps"] == {
+        "numeric_curriculum": 8,
+        "structure_curriculum": 16,
+    }
+    committed = json.loads(dumps(cursor))
+    _, cursor, _ = provider.reserve_batch(8, 0, committed, [], policy)
+    # A repeated reservation before commit cannot advance either clock twice.
+    _, replayed, _ = provider.reserve_batch(8, 0, committed, [], policy)
+    assert replayed == cursor
+    assert cursor["applied_steps"] == 271
+    assert cursor["curriculum_steps"] == {
+        "numeric_curriculum": 9,
+        "structure_curriculum": 17,
+    }
+
+
+@pytest.mark.parametrize("invalid", [-1, 1.0, True])
+def test_invalid_clock_is_rejected_before_attempting_to_draw_examples(invalid):
+    provider = stream.TrainStream(config(), records())
+    parent = {"curriculum_steps": {"numeric_curriculum": invalid}}
+    with pytest.raises(ValueError, match="curriculum progress"):
+        provider.reserve_batch(6, 0, parent, [], live.Recipe().upgraded())
 
 
 @pytest.mark.parametrize("aux", ["calculation", "magnitude"])

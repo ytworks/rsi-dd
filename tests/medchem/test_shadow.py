@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -164,6 +165,164 @@ def test_budget_is_local_to_trial(sandbox):
     assert result["status"] == "incomplete" and result["reason"] == "TimeoutError"
     assert result["winner"] == sandbox["recipe"]
     assert not list(live.STATE.iterdir())
+
+
+@pytest.mark.parametrize("source", ["check", "client"])
+def test_arm_budget_is_lifetime_not_per_slice(sandbox, monkeypatch, source):
+    from scripts import continuous_host as host
+
+    request = dict(
+        sandbox,
+        recipe=asdict(live.Recipe().upgraded()),
+        steps=16,
+        trial_id="a" * 32,
+        slice_id="b" * 32,
+        budget=6000,
+    )
+    now = [100]
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0])
+    monkeypatch.setattr(shadow, "time", clock)
+    monkeypatch.setattr(host, "time", clock)
+
+    def run(job, cfg, opts, budget, folder, decision):
+        budget.phase("training", arm="proposed", seed=417)
+        if job["slice_id"] == "b" * 32:
+            now[0] += 2450
+            raise TimeoutError()
+        # The next slice is larger. The original cap still applies to this pair.
+        assert budget.check() - now[0] == (7200 - 4900) / 2
+        now[0] += 1150
+        if source == "client":
+            raise TimeoutError()
+        budget.check()
+
+    monkeypatch.setattr(shadow, "_run", run)
+    for job, prior in [
+        (request, 0),
+        (dict(request, budget=36000, slice_id="c" * 32), 4900),
+    ]:
+        active = {"start": now[0], "prior": prior}
+        write(live.META / "active.json", active)
+        write(live.META / "request.json", job)
+        result = shadow.compare()
+        host.finish_trial(live.META, active)
+        if not prior:
+            assert result["status"] == "paused"
+            assert read(live.META / "paused.json") == job
+    assert result["arm_limit_gpu_seconds"] == 7200
+    assert result["arm_gpu_seconds"] == [
+        {"arm": "proposed", "seed": 417, "seconds": 7200}
+    ]
+    assert result["status"] == "insufficient"
+    assert result["reason"] == "arm_budget_exhausted"
+    assert result["winner"] == request["recipe"]
+    assert not (live.META / "paused.json").exists()
+    assert read(live.META / "cost.json")["spent"] == 7200
+
+
+def test_crash_and_restarted_host_settle_slice_once(sandbox, monkeypatch):
+    from scripts import continuous_host as host
+
+    job = dict(
+        sandbox,
+        recipe=asdict(live.Recipe().upgraded()),
+        steps=16,
+        trial_id="a" * 32,
+        slice_id="b" * 32,
+        budget=6000,
+        strategy_experiment="c" * 64,
+    )
+    now = [110]
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0])
+    monkeypatch.setattr(shadow, "time", clock)
+    monkeypatch.setattr(host, "time", clock)
+    active = {"start": 100, "heartbeat": 480, "prior": 1000}
+    write(live.META / "active.json", active)
+    write(live.META / "request.json", job)
+
+    def crash(job, cfg, opts, budget, folder, decision):
+        budget.phase("training", arm="incumbent", seed=417)
+        now[0] += 10
+        budget.phase("training", arm="proposed", seed=417)
+        now[0] += 360
+        raise SystemExit()  # no worker receipt
+
+    monkeypatch.setattr(shadow, "_run", crash)
+    with pytest.raises(SystemExit):
+        shadow.compare()
+    assert not (live.META / "slice-result.json").exists()
+    archive = live.META / "trial-e8-16-000000001.json"
+
+    def host_crash(path, obj):
+        if path == archive:
+            raise SystemExit()
+        write(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(host, "write", host_crash)
+        with pytest.raises(SystemExit):
+            host.finish_trial(live.META, active)
+    assert read(live.META / "cost.json")["spent"] == 1760
+    now[0] += 40
+    host.finish_trial(live.META, active)
+    assert read(live.META / "cost.json")["spent"] == 1760
+    assert read(archive)["total_gpu_seconds"] == 760
+    assert read(archive)["status"] == "paused"
+    assert read(archive)["strategy_experiment"] == job["strategy_experiment"]
+
+    def resume(job, cfg, opts, budget, folder, decision):
+        assert budget.spent == {("incumbent", 417): 20, ("proposed", 417): 720}
+        assert budget.stage_seconds["incumbent", "training"] == 10
+        budget.phase("training", arm="proposed", seed=733)
+        now[0] += 10
+        decision.update(
+            status="diagnostic",
+            credit_gain={"proposed": 0.2},
+            teaching_effect={"proposed": {"gain_per_gpu_hour": 2}},
+        )
+
+    now[0] = 610
+    second = {"start": 600, "prior": 1760}
+    write(live.META / "active.json", second)
+    write(live.META / "request.json", dict(job, slice_id="d" * 32))
+    monkeypatch.setattr(shadow, "_run", resume)
+    result = shadow.compare()
+    assert result["gpu_seconds"] == 40  # startup plus worker
+    assert result["total_gpu_seconds"] == 800
+    now[0] += 5  # host observes teardown as well
+    host.finish_trial(live.META, second)
+    final = read(live.META / "decision.json")
+    assert final == read(archive)
+    assert final["slice_gpu_seconds"] == {"b" * 32: 760, "d" * 32: 50}
+    assert final["total_gpu_seconds"] == 810
+    assert read(live.META / "cost.json")["spent"] == 1810
+    assert not final["arm_cost_complete"]
+    assert final["gain_per_gpu_hour"]["proposed"] is None
+    assert final["teaching_effect"]["proposed"]["gain_per_gpu_hour"] is None
+
+
+def test_later_horizon_remains_visible_within_the_same_generation():
+    from scripts.continuous_progress import _meta
+
+    prior = {
+        "generation": 5,
+        "trial_id": "a" * 32,
+        "status": "shortlisted",
+        "steps": 16,
+    }
+    current = {"generation": 5, "trial_id": "b" * 32, "steps": 32}
+    report = "\n".join(
+        _meta(
+            {
+                "request": current,
+                "progress": dict(current, stage="training", arm_cost_complete=False),
+                "decision": prior,
+            }
+        )
+    )
+    assert "戦略比較・試験  G5  試験学習  各群各シード32更新" in report
+    assert "GPU時あたりの改善量は未算出" in report
+    assert "戦略比較・判定  G5  長期比較へ（本線保留）" in report
 
 
 def test_pooling_cannot_hide_one_negative_learning_seed():
@@ -433,7 +592,8 @@ def test_primary_admission_guard():
     assert shadow.admission_reason(comparison) == "insufficient_coverage"
 
 
-def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch):
+@pytest.mark.parametrize("e8", [False, True])
+def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch, e8):
     request = dict(
         sandbox,
         recipe=asdict(live.Recipe().upgraded()),
@@ -441,6 +601,8 @@ def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch)
         slice_id="a" * 32,
         steps=16,
     )
+    if e8:
+        request.update(strategy_experiment=digest("E8"), applied_steps=254)
     write(live.META / "request.json", request)
     updates, cells = {}, set()
     interruption = ["reply", "step"]
@@ -455,7 +617,7 @@ def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch)
                 assert cell not in cells
                 cells.add(cell)
                 if task.kind == "medchem_plan":
-                    answer = '{"field_loss":false}'
+                    answer = '{"effective_lr":"low"}' if e8 else '{"field_loss":false}'
                 elif updates.get(key) == "proposed":
                     answer = dumps(task.verifier_spec["expected"])
                 else:
@@ -510,6 +672,10 @@ def test_resume_across_interrupted_evaluation_and_training(sandbox, monkeypatch)
     assert result["status"] == "shortlisted"
     assert result["winner"] == request["recipe"]
     assert len(updates) == 64
+    if e8:
+        assert result["shortlist"]["effective_lr"] == "low"
+        assert set(result["fields"]) <= set(live.ONLINE_FIELDS)
+        assert read(live.META / "trial-e8-16-000000001.json") == result
     assert result["total_gpu_seconds"] >= result["gpu_seconds"]
     assert read(live.META / "slice-result.json") == result
     assert not (live.META / "decision.json").exists()

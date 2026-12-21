@@ -16,6 +16,8 @@ from threading import Condition
 
 import httpx
 
+from rsi.continuous.serving import selection_folder
+
 from .common import BASE, read, sha
 from .inference import Fleet, validate_key
 
@@ -96,7 +98,7 @@ class AdapterPool:
             self._loaded.setdefault(name, None)
 
     def _identity(self, key):
-        folder = self.root / key
+        folder = selection_folder(self.root, key)
         src = folder / "vllm"
         path = src / "adapter_model.safetensors"
         stat = path.stat()
@@ -107,7 +109,14 @@ class AdapterPool:
             if len(self._verified) >= 2:
                 del self._verified[next(iter(self._verified))]
             self._verified[signature] = fingerprint
-        if fingerprint != read(folder / "binding.json")["served"]:
+        binding = read(folder / "binding.json")
+        if fingerprint != binding["served"] or (
+            folder.parent != self.root
+            and (
+                binding["key"] != key
+                or sha(src / "adapter_config.json") != binding["served_config"]
+            )
+        ):
             raise ValueError("adapter changed after BUILD")
         return "mc-" + fingerprint[:32], str(src)
 

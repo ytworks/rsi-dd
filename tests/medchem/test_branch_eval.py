@@ -139,10 +139,26 @@ def test_only_unscored_cells_resume_and_arms_share_questions_and_draws(run):
     assert not any(s in dumps(rows) for s in ("mock-failure", "raw-thought"))
     cell = output / "cells/latest-000.json"
     damaged = read(cell)
+    assert damaged["scorer"] == report["scorer"] == be._scorer()
     damaged["row"]["score"] = 0
     write(cell, damaged)
     with pytest.raises(ValueError, match="cell provenance"):
         be.evaluate()
+
+
+def test_scoring_code_change_refuses_to_mix_partial_cells(run, monkeypatch):
+    _, draws, _ = run
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        be.evaluate()
+    original = be.sha
+    monkeypatch.setattr(
+        be,
+        "sha",
+        lambda path: digest("changed") if path == be.__file__ else original(path),
+    )
+    with pytest.raises(ValueError, match="scorer changed"):
+        be.evaluate()
+    assert sum(map(len, draws.values())) == 135
 
 
 @pytest.mark.parametrize("case", ["step", "experiment", "split", "binding"])
@@ -250,3 +266,44 @@ def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
         compare(controls, [arms[0], branch("E10", 417, 24)])
     with pytest.raises(ValueError):
         compare(controls, [arms[0], arms[0]])
+    report_path = arms[0] / "incoming/branch-eval/summary.json"
+    write(report_path, dict(read(report_path), scorer=digest("different scorer")))
+    with pytest.raises(ValueError, match="scorer"):
+        compare(controls, arms)
+
+    strategies = [branch("E8", s) for s in (417, 733)]
+    result = compare(controls, strategies)
+    assert result["status"] == "strategy_not_applied"
+    assert result["both_positive"] is result["mean_delta"] is None
+    assert all(x["paired"] is None for x in result["seeds"].values())
+    for path in strategies:
+        p = path / "state/current.json"
+        state = read(p)
+        winner = {"field_loss": False}
+        decision = {
+            "trial_id": "a" * 32,
+            "steps": 128,
+            "status": "adopted",
+            "strategy_experiment": state["experiment"],
+            "winner": winner,
+            "parent": "M0",
+        }
+        write(path / "meta/decision.json", decision)
+        state.update(
+            recipe=winner,
+            strategy_applied={
+                "trial_id": decision["trial_id"],
+                "decision": digest(decision),
+                "field": "field_loss",
+                "first_step": 4,
+            },
+        )
+        write(p, state)
+        result = compare(controls, strategies)
+        if path == strategies[0]:
+            assert result["mean_delta"] is None
+    assert result["status"] == "measured" and result["both_positive"]
+    assert result["seeds"]["417"]["candidate_cost"]["strategy"]["updates"] == 5
+    write(path / "meta/decision.json", dict(decision, winner={}))
+    with pytest.raises(ValueError, match="committed E8"):
+        compare(controls, strategies)

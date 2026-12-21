@@ -83,7 +83,7 @@ def trial_plan(current, decision, role, policy):
             "shortlist": decision["shortlist"],
             "prior_trial": decision["generation"],
         }
-    elif role == "strategy":
+    elif role == "strategy" and not current.get("strategy_origin"):
         # Interleave non-promoting factorial and replay checks with regular proposals.
         index = decision.get("control_cycle", -1) + 1
         proposal["control_cycle"] = index

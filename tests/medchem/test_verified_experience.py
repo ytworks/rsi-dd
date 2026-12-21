@@ -95,6 +95,11 @@ def test_single_success_uses_verified_original_context_and_selected_tokens(winne
         ("CLAIM; 2 + 2 = 8", "contradiction"),
         ("CLAIM; unit: kg", "contradiction"),
         ("CLAIM; A has 999 heavy atoms", "contradiction"),
+        ("CLAIM; therefore A = 999", "contradiction"),
+        ('CLAIM; {"value": 999}', "contradiction"),
+        ("CLAIM; final answer is 999", "contradiction"),
+        ("CLAIM; 1e-11 + 1e-11 = 0", "contradiction"),
+        ("CLAIM; 0 / 0 = 0", "contradiction"),
     ],
 )
 def test_missing_support_or_contradiction_keeps_only_final(text, reason):
@@ -110,6 +115,54 @@ def test_hidden_answer_is_not_itself_support():
     assert forecast_evidence(task, f"{target} = {spec['values'][target]}") == 0
     visible = next(k for k in spec["values"] if k != target)
     assert forecast_evidence(task, f"{visible} = 900") == -1
+
+
+@pytest.mark.parametrize(
+    "observed,claim,count",
+    [
+        (1e-11, "0", -1),
+        (1e-11, "1.0E-11", 1),
+        (1e-11, "0.00000000001", 1),
+        (3, "3,000", -1),
+        (3, "3,00", -1),
+        (3000, "3,000.0", 1),
+        (3000, "3e+3", 1),
+        (3, "3, as recorded", 1),
+    ],
+)
+def test_forecast_evidence_uses_complete_decimal_literal(observed, claim, count):
+    case = dict(CASE, compounds=[dict(c, value=observed) for c in CASE["compounds"]])
+    task = teacher.build(job("prediction"), case, "M0")
+    visible = task.prompt.partition("E1 ")[2][0]
+    assert forecast_evidence(task, f"E1 {visible} = {claim}") == count
+
+
+def test_implicit_hidden_predicates_may_contradict_but_never_support_a_turn():
+    task = teacher.build(job("prediction"), CASE, "M0")
+    assert forecast_evidence(task, "A > B") == 0
+    assert forecast_evidence(task, "B = 2; A < B") == -1
+    task = teacher.build(job("prediction", form=3, level=2), CASE, "M0")
+    assert forecast_evidence(task, 'B = 2; "above": true') == -1
+    assert forecast_evidence(task, "B = 2; A = 6") == -1
+    assert forecast_evidence(task, "B = 2; A = 4") == 1
+    task = teacher.build(job("ranking", form=2, level=2), CASE, "M0")
+    assert forecast_evidence(task, "D > F > A") == 0
+    assert forecast_evidence(task, "B = 2; D > A > F") == -1
+    assert forecast_evidence(task, 'B = 2; {"order": ["D", "F", "A"]}') == 1
+    assert forecast_evidence(task, 'B = 2; {"order": ["D", "A", "F"]}') == -1
+    task = teacher.build(job("ranking", form=3, level=2), CASE, "M0")
+    assert forecast_evidence(task, 'B = 2; {"selected": []}') == 1
+    assert forecast_evidence(task, 'B = 2; {"selected": ["A"]}') == -1
+
+
+def test_contradictory_queued_trace_preserves_only_reverified_final():
+    _, (row,) = generate("student")
+    turn = row["recipe"]["turn"]
+    turn.update(reply(turn["answer"], "B = 2; therefore A = 999"))
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    assert n == 0 and ex.reasoning is None and ex.sampled_ids is None
+    assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
 
 
 @pytest.mark.parametrize(
@@ -154,6 +207,60 @@ def test_incomplete_composite_yields_two_separate_reverified_tasks(family, form)
     assert used == [aux["id"]]
     assert cursor["last"]["structure_recoveries"] == 1
     assert cursor["last"]["blind_examples"] == cursor["last"]["blind_references"] == 0
+
+
+@pytest.mark.parametrize("family", ["ranking", "prediction"])
+@pytest.mark.parametrize("producer", [True, False])
+def test_frozen_pair_uses_consumers_component_policy_after_authentication(
+    family, producer
+):
+    spec = dict(
+        job(family, form=2, level=2),
+        component_recovery=producer,
+        recover_forecasts=True,
+    )
+    task = teacher.build(spec, CASE, "M0")
+    primary = dict(task.verifier_spec["expected"])
+    auxiliary = {"smiles": primary.pop("smiles")}
+    _, rows, _ = pair(spec, dumps(primary), dumps(auxiliary))
+    before = dumps(rows)
+    provider = stream.TrainStream(
+        CFG, [dict(CASE, group=f"train-{i}") for i in range(32)]
+    )
+
+    def reserve(enabled, block):
+        policy = Recipe(
+            learning_v2=True, recover_forecasts=True, component_recovery=enabled
+        )
+        batch, cursor, used = provider.reserve_batch(
+            9, block, {"offset": 1, "gen": 9, "block": block}, rows, policy
+        )
+        return [
+            (ex, info)
+            for ex, info in zip(batch, cursor["last"]["admissions"], strict=True)
+            if info["row_id"] in used
+        ]
+
+    # At the single-component anchor only the treatment can project the primary.
+    assert not reserve(False, 0)
+    (projected,) = reserve(True, 0)
+    assert json.loads(projected[0].answer) == primary
+    assert projected[1]["recovery"] == "primary_only"
+    assert projected[1]["student_primary"]
+    # At the multi-component anchor the control replays the original full target.
+    (full,) = reserve(False, 2)
+    assert json.loads(full[0].answer) == task.verifier_spec["expected"]
+    assert full[1]["recovery"] == "reference_after_primary_miss"
+    assert not full[1]["student_primary"]
+    assert dumps(rows) == before
+
+    rows[0]["recipe"]["forecast_result"]["student_primary"] = not producer
+    with pytest.raises(ValueError, match="inconsistent forecast outcome"):
+        stream._restore(
+            CASE,
+            rows[0],
+            strategy=Recipe(learning_v2=True, component_recovery=not producer),
+        )
 
 
 def test_planner_learns_only_verified_frontier_not_answers():

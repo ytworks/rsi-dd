@@ -219,10 +219,16 @@ def required(root, services, shadow):
 ROLES = ("teaching", "curriculum", "strategy")
 
 
-def _available_model(root, key):
+def _available_model(root, key, *, teacher=True):
     return key == "M0" or (
         re.fullmatch(r"[0-9a-f]{64}", key)
-        and (root / "ckpt" / key / "binding.json").is_file()
+        and (
+            (root / "ckpt" / key / "binding.json").is_file()
+            or (
+                teacher
+                and (root / "ckpt/.selection-cache" / key / "binding.json").is_file()
+            )
+        )
     )
 
 
@@ -258,11 +264,20 @@ def _next_trial(root, current, cost, done, registry, job):
 
 
 def trial_request(root):
-    if not read(root / "state/branch.json").get("meta_trials", True):
+    branch = read(root / "state/branch.json")
+    if not branch.get("meta_trials", True):
         return None
     current = read(root / "state/current.json")
     policy = read(root / "state/policy.json").get("meta")
-    if not policy or current.get("fixed") or not current.get("completed"):
+    e8 = branch.get("arm") == "E8"
+    if not policy or current.get("fixed") or (not e8 and not current.get("completed")):
+        return None
+    if e8 and (
+        not current.get("strategy_origin")
+        or current.get("strategy_applied")
+        or current.get("experiment") != branch["experiment"]
+        or current["strategy_origin"]["key"] != branch["parent"]
+    ):
         return None
     done = read(root / "meta/decision.json")
     cost = read(root / "meta/cost.json")
@@ -282,7 +297,7 @@ def trial_request(root):
         paused = read(root / "meta/paused.json")
         if paused:
             if not all(
-                _available_model(root, paused.get(field, "M0"))
+                _available_model(root, paused.get(field, "M0"), teacher=field != "key")
                 for field in ("key", "candidate_key", "incumbent_key")
             ):
                 raise ValueError("missing paused trial checkpoint")
@@ -290,13 +305,29 @@ def trial_request(root):
     last = max(done.get("generation", 0), cost.get("generation", 0))
     if not resumable and last and current["completed"] < last + policy["interval"]:
         return None
-    generation = current["completed"]
-    parent = read(root / "state/generations" / f"{generation:09}.json")
-    if (
-        not parent
-        or parent["recipe"] != current["recipe"]
-        or not (root / "ckpt" / parent["key"] / "binding.json").is_file()
-    ):
+    if e8:
+        # One comparison from a fixed parent. No generation boundary is
+        # needed between horizons, but the same GPU budget still applies.
+        parent = current["strategy_origin"]
+        generation = parent["generation"]
+        if not resumable or (
+            done
+            and (
+                done.get("strategy_experiment") != branch["experiment"]
+                or done.get("parent") != parent["key"]
+                or done.get("generation") != generation
+                or done.get("status") != "shortlisted"
+                or done.get("steps") not in (16, 32)
+                or done.get("arms", {}).get("incumbent") != current["recipe"]
+            )
+        ):
+            return None
+    else:
+        generation = current["completed"]
+        parent = read(root / "state/generations" / f"{generation:09}.json")
+        if not parent or parent["recipe"] != current["recipe"]:
+            return None
+    if not _available_model(root, parent["key"], teacher=False):
         return None
     job = {
         "generation": generation,
@@ -304,10 +335,19 @@ def trial_request(root):
         "recipe": current["recipe"],
         "history": current["history"],
         "budget": budget,
+        "applied_steps": current.get("step", 0),
+        "curriculum_steps": parent.get("trial_cursor", {}).get("curriculum_steps", {}),
+        "recent_drawings": current.get("trial_cursor", {}).get("recent_drawings", []),
     }
     champions = root / "incoming/champions"
     registry = read(champions / "registry.json")
-    if resumable:
+    if e8:
+        job.update(
+            strategy_experiment=branch["experiment"],
+            trial_id=uuid.uuid4().hex,
+            slice_id=uuid.uuid4().hex,
+        )
+    elif resumable:
         if not _next_trial(root, current, cost, done, registry, job):
             return None
     elif registry:
@@ -372,6 +412,48 @@ def _finish_role(root, job, decision):
     return True
 
 
+def _settle_slice(directory, job, decision, previous, elapsed, valid):
+    """Settle each two-card allocation once, including a lost worker result."""
+    trial_id, slice_id = job["trial_id"], job["slice_id"]
+    if previous.get("trial_id") != trial_id:
+        previous = {}
+    charges = previous.get("slice_gpu_seconds", {})
+    if slice_id in charges:
+        return previous  # host restart after cost.json, before clearing active.json
+
+    record = decision if valid else read(directory / "progress.json")
+    if record.get("trial_id") != trial_id or record.get("slice_id") != slice_id:
+        record = {}
+    measured = record.get("gpu_seconds", 0)
+    charged = max(2 * elapsed, measured)
+    receipt = dict(
+        previous,
+        trial_id=trial_id,
+        slice_gpu_seconds={**charges, slice_id: charged},
+        total_gpu_seconds=previous.get("total_gpu_seconds", 0) + charged,
+    )
+    for key in ("arm_limit_gpu_seconds", "arm_gpu_seconds", "stage_seconds"):
+        if key in record:
+            receipt[key] = record[key]
+    receipt["arm_cost_complete"] = (
+        valid
+        and previous.get("arm_cost_complete", True)
+        and record.get("arm_cost_complete", True)
+    )
+    if not valid and record.get("arm"):
+        # The last phase was still in flight. Debit the active arm through the
+        # observed end of the allocation, but never present that as exact timing.
+        rows = receipt.setdefault("arm_gpu_seconds", [])
+        for row in rows:
+            if row["arm"] == record["arm"] and row["seed"] == record["seed"]:
+                break
+        else:
+            row = {"arm": record["arm"], "seed": record["seed"], "seconds": 0}
+            rows.append(row)
+        row["seconds"] += charged - measured
+    return receipt
+
+
 def finish_trial(directory, active):
     with retention(directory.parent):
         job = read(directory / "request.json")
@@ -398,6 +480,12 @@ def finish_trial(directory, active):
             and math.isfinite(seconds)
             and seconds >= 0
             and (
+                "strategy_experiment" not in job
+                or all(
+                    decision.get(k) == job[k] for k in ("strategy_experiment", "steps")
+                )
+            )
+            and (
                 decision.get("generation") == job["generation"]
                 if role == "strategy"
                 else _finish_role(directory.parent, job, decision)
@@ -412,26 +500,56 @@ def finish_trial(directory, active):
                 "reason": "shadow ended without a matching result",
                 "gpu_seconds": 2 * elapsed,
             }
+        book = read(directory / "cost.json")
+        by_role = book.get("by_role", {})
+        by_role[role] = job["generation"]
+        cost = {
+            "generation": job["generation"],
+            "last_role": role,
+            "status": decision["status"],
+            "by_role": by_role,
+        }
+        charged = max(2 * elapsed, decision["gpu_seconds"])
+        if resumable:
+            receipt = _settle_slice(
+                directory, job, decision, book.get("trial", {}), elapsed, valid
+            )
+            cost["trial"] = receipt
+            charged = receipt["slice_gpu_seconds"][job["slice_id"]]
+            decision.update(receipt, slice_id=job["slice_id"], gpu_seconds=charged)
+            if "strategy_experiment" in job:
+                decision.update(
+                    strategy_experiment=job["strategy_experiment"], steps=job["steps"]
+                )
+        # Commit global spend and the corresponding trial receipt atomically.
+        write(directory / "cost.json", dict(cost, spent=active["prior"] + charged))
+        if resumable:
+            prefix = f"{role}-" if role in ("curriculum", "teaching") else ""
+            if "strategy_experiment" in job:
+                prefix = f"e8-{int(job['steps'])}-"
+            write(directory / f"trial-{prefix}{job['generation']:09}.json", decision)
+            write(
+                directory / "progress.json",
+                {
+                    "time": now,
+                    "trial_id": job["trial_id"],
+                    "slice_id": job["slice_id"],
+                    "role": role,
+                    "generation": job["generation"],
+                    "status": decision["status"],
+                    "gpu_seconds": charged,
+                    "total_gpu_seconds": receipt["total_gpu_seconds"],
+                    "arm_cost_complete": receipt["arm_cost_complete"],
+                },
+            )
         if decision["status"] == "paused":
             write(directory / "paused.json", job)
         else:
             if resumable or not valid:
                 write(path, decision)
             (directory / "paused.json").unlink(missing_ok=True)
-        by_role = read(directory / "cost.json").get("by_role", {})
-        by_role[role] = job["generation"]
-        write(
-            directory / "cost.json",
-            {
-                "spent": active["prior"] + max(2 * elapsed, decision["gpu_seconds"]),
-                "generation": job["generation"],
-                "last_role": role,
-                "status": decision["status"],
-                "by_role": by_role,
-            },
-        )
         (directory / "drain.json").unlink(missing_ok=True)
-        (directory / "active.json").unlink()
+        (directory / "active.json").unlink(missing_ok=True)
     if (
         resumable
         and decision["status"] != "paused"
@@ -471,6 +589,8 @@ def shadow_step(root, services):
             job = trial_request(root)
             if not job:
                 return False
+            if "trial_id" in job:
+                job.setdefault("initial_budget", job["budget"])
             write(directory / "request.json", job)
             # An initial M0 contest can be in flight before the registry is
             # first published. The selection owner already knows how to drain.
@@ -762,6 +882,8 @@ def drain(root):
     marker = root / "state/assessing.json"
     extra = (root.parent.parent / "private/forecast-v1").is_dir()
     current = read(root / "state/current.json")
+    started = time.time()
+    skipped = {}
     try:
         up("dispatcher", "vllm5", "vllm6", "assessment", check=True)
         while True:
@@ -770,30 +892,52 @@ def drain(root):
             for path in (root / "requests/continuous").glob("*.json"):
                 if not (root / "reports/continuous" / path.name).exists():
                     pending.append(path)
-            if (
+            regular_done = (
                 not pending
-                and (root / "reports/continuous/gate-000000000.json").exists()
-            ):
+                and (root / "reports/continuous/gate-000000000.json").is_file()
+            )
+            if extra:
+                # A new assess invocation retries every unfinished generation.
+                # Limit repeated errors here only, never in the training loop.
+                for path in (root / "reports/forecast-v1/retries").glob("gate-*.json"):
+                    failure = read(path)
+                    if (
+                        failure.get("updated_at", 0) >= started
+                        and failure.get("attempts", 0) >= 3
+                    ):
+                        skipped[failure["generation"]] = "repeated evaluator failures"
+                with retention(root):
+                    replay = (
+                        _forecast(root, current, skip=skipped)
+                        if skipped
+                        else _forecast(root, current)
+                    )
+            if regular_done:
                 if not extra:
                     return
-                with retention(root):
-                    replay = _forecast(root, current)
-                if replay["forecast_errors"]:
-                    raise ValueError("cannot validate supplemental reports or LoRA")
-                if not replay["forecast_pending"]:
-                    return
-                for g in replay["forecast_pending"]:
-                    name = f"gate-{g:09d}.json"
-                    if (
-                        not (root / "reports/continuous" / name).is_file()
-                        or not (root / "requests/continuous" / name).is_file()
+                waiting = set(replay["forecast_pending"])
+                for generation in waiting:
+                    name = f"gate-{generation:09d}.json"
+                    if not all(
+                        (root / p / "continuous" / name).is_file()
+                        for p in ("reports", "requests")
                     ):
-                        raise ValueError(
-                            f"missing immutable gate job for generation {g}"
+                        skipped[generation] = "missing immutable gate job"
+                failures = {
+                    **replay.get("forecast_failed", {}),
+                    **{g: skipped[g] for g in waiting & skipped.keys()},
+                }
+                # M0 is the reference for every comparison. Otherwise finish
+                # all healthy generations before reporting any residual gaps.
+                if 0 in failures or not waiting.difference(failures):
+                    if failures:
+                        detail = ", ".join(
+                            f"G{g} ({failures[g]})" for g in sorted(failures)
                         )
-            elif extra:
-                with retention(root):
-                    _forecast(root, current)
+                        raise ValueError(
+                            f"incomplete supplemental assessment: {detail}"
+                        )
+                    return
             time.sleep(5)
     finally:
         marker.unlink(missing_ok=True)

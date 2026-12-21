@@ -74,9 +74,13 @@ def checkpoint(root, step, ended=False):
 
 @pytest.fixture
 def run(tmp_path):
-    root = tmp_path.resolve()
+    return _run(tmp_path.resolve())
+
+
+def _run(root):
     state = {"step": 20, "latest": key(20), "completed": 2, "identity": "test"}
     write(root / "state/current.json", state)
+    write(root / "incoming/champions/registry.json", {"observed_generation": 2})
     write(root / "serve/latest.json", {"step": 20, "key": key(20)})
     with sqlite3.connect(root / "state/ledger.db") as db:
         db.executescript(
@@ -289,6 +293,7 @@ def test_pending_role_trial_retains_both_evaluated_models(run):
 
 def _archive_era(run):
     """Simulate an old G15 without keeping its working directory."""
+    write(run / "incoming/champions/registry.json", {"observed_generation": 17})
     checkpoint(run, 120, ended=True)
     checkpoint(run, 128, ended=True)
     checkpoint(run, 129, ended=True)
@@ -304,6 +309,10 @@ def _archive_era(run):
     for gen in (15, 16):
         report(run, "gate", gen, 8 * gen)
         report(run, "steer", gen, 8 * gen)
+    baseline(run)
+
+
+def baseline(run):
     write(
         run / "reports/forecast-v1/000000000.json",
         {
@@ -397,3 +406,139 @@ def test_paused_trial_and_unobserved_boundary_are_independently_protected(run):
     assert cache.sweep(run)["steps"] == [8]
     (run / "meta/paused.json").unlink()
     assert cache.sweep(run)["steps"] == [1, 6, 8]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_selection_owns_unseen_boundaries_even_before_registry_initialization(
+    run, legacy
+):
+    registry = run / "incoming/champions/registry.json"
+    if legacy:
+        write(registry, {"general": "M0"})
+    else:
+        registry.unlink()
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1]
+    assert folder(run, 8).exists()
+    write(registry, {"observed_generation": 1, "pins": [key(8)]})
+    assert cache.sweep(run, apply=True)["steps"] == []
+    write(registry, {"observed_generation": 1})
+    assert cache.sweep(run, apply=True)["steps"] == [8]
+
+
+def test_fixed_control_does_not_wait_for_a_nonexistent_selector(run):
+    (run / "incoming/champions/registry.json").unlink()
+    with sqlite3.connect(run / "state/ledger.db") as db:
+        state = dict(cache.read(run / "state/current.json"), fixed=True)
+        db.execute("UPDATE run SET body=?", (json.dumps(state),))
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+
+
+def test_retired_candidate_replays_without_optimizer_and_keeps_archive(run):
+    from rsi.continuous.serving import selection_folder
+    from rsi.medchem.adapter_pool import AdapterPool
+    from rsi.medchem.online import Claims
+
+    report(run, "gate")
+    report(run, "steer")
+    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+    archive = cache.archive_path(run, 1)
+    hashes = {name: cache.sha(archive / name) for name in cache.ARCHIVE_FILES}
+    registry = run / "incoming/champions/registry.json"
+    write(
+        registry, {"observed_generation": 0, "boundary_head": 2, "boundary_gaps": [1]}
+    )
+    assert cache.sweep(run, apply=True)["selection_restored"] == [1]
+    ckpt = run / "ckpt"
+    replay = selection_folder(ckpt, key(8))
+    assert replay == ckpt / ".selection-cache" / key(8)
+    assert not (replay / "optimizer.pt").exists() and not folder(run, 8).exists()
+    claims = Claims(registry.parent, 4, ckpt, run / "retention.lock")
+    with claims({key(8)}):
+        write(registry, {"observed_generation": 2})
+        cache.sweep(run, apply=True)
+        pool = object.__new__(AdapterPool)
+        pool.root, pool._verified = ckpt, {}
+        name, path = pool._identity(key(8))
+        assert name == "mc-" + hashes[f"vllm/{cache.WEIGHTS}"][:32]
+        assert path == str(replay / "vllm")
+    cache.sweep(run, apply=True)
+    assert not replay.exists()
+    assert {name: cache.sha(archive / name) for name in cache.ARCHIVE_FILES} == hashes
+
+
+@pytest.mark.parametrize(
+    "missing", [".export.lock", "binding.json", "vllm/adapter_config.json"]
+)
+def test_trainer_only_generation_uses_archived_serving_copy(run, missing):
+    cache.sweep(run, apply=True)
+    (folder(run, 8) / missing).unlink()
+    report(run, "gate")
+    baseline(run)
+    state = cache.read(run / "state/current.json")
+    replay = cache._forecast(run, state)
+    assert not replay["forecast_failed"]
+    assert replay["forecast_replay"] == 1
+    assert cache.export_ready(run / "ckpt/.forecast-cache" / key(8))
+    assert not cache.export_ready(folder(run, 8))
+    assert (folder(run, 8) / "optimizer.pt").read_bytes() == b"optimizer"
+    assert not (folder(run, 8) / missing).exists()
+
+
+@pytest.mark.parametrize(
+    "reason", ["missing_archive", "missing_gate_job", "repeated_error"]
+)
+def test_assess_finishes_other_generations_before_reporting_failure(
+    tmp_path, monkeypatch, reason
+):
+    from scripts import continuous_host as host
+
+    root = _run(tmp_path.resolve() / "continuous/main")
+    host.setup(root)
+    (tmp_path / "private/forecast-v1").mkdir(parents=True)
+    for generation in range(3):
+        job = report(root, "gate", generation, generation * 8)
+        write(root / "requests/continuous" / job.name, {"generation": generation})
+    report(root, "steer")
+    cache.sweep(root, apply=True)
+    baseline(root)
+    # Both generations require the single replay slot.
+    (folder(root, 16) / ".export.lock").unlink()
+    if reason == "missing_archive":
+        cache.archive_path(root, 1).rename(root / "unavailable")
+    elif reason == "missing_gate_job":
+        (root / "requests/continuous/gate-000000001.json").unlink()
+    events = []
+    monkeypatch.setattr(host, "up", lambda *services, **kw: events.extend(services))
+    monkeypatch.setattr(host, "compose", lambda *args: events.append(args[0]))
+
+    def advance(_):
+        assert len(events) < 8, "drain failed to make progress"
+        if (root / "ckpt/.forecast-cache" / key(8)).is_dir():
+            events.append("skipping G1")
+            if reason == "repeated_error":
+                write(
+                    root / "reports/forecast-v1/retries/gate-000000001.json",
+                    {"generation": 1, "attempts": 3, "updated_at": host.time.time()},
+                )
+            return
+        assert cache.export_ready(root / "ckpt/.forecast-cache" / key(16))
+        events.append("evaluating G2")
+        write(
+            root / "reports/forecast-v1/000000002.json",
+            dict(
+                cache.read(root / "reports/forecast-v1/000000000.json"),
+                generation=2,
+                key=key(16),
+            ),
+        )
+
+    monkeypatch.setattr(host.time, "sleep", advance)
+    with pytest.raises(ValueError, match="incomplete supplemental assessment: G1"):
+        host.drain(root)
+    assert events[-2:] == ["evaluating G2", "down"]
+    assert not (root / "state/assessing.json").exists()
+    assert "train" not in events

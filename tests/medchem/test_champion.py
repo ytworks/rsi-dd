@@ -406,6 +406,49 @@ def test_broad_solver_published_before_family_confirmation(pub):
     assert set(pub.reg["family_teachers"].values()) == {"M0"}
 
 
+def test_selector_enqueues_healthy_later_generation_then_fills_gap(pub, monkeypatch):
+    from rsi.medchem import live, online
+
+    for name in ("CKPT", "STATE", "META", "SERVE"):
+        monkeypatch.setattr(live, name, pub.path / name)
+    write(live.STATE / "current.json", {"inherited_generations": 5})
+    for gen in (6, 7):
+        row = {"generation": gen, "key": digest(gen), "step": gen * 128}
+        write(live.STATE / "generations" / f"{gen:09d}.json", row)
+    write(live.SERVE / "latest.json", row)
+
+    def expose(folder):
+        write(folder / "binding.json", {})
+        write(folder / "vllm/adapter_config.json", {})
+        write(folder / "vllm/adapter_model.safetensors", {})
+        (folder / ".export.lock").touch()
+
+    expose(live.CKPT / digest(7))
+    worker = object.__new__(online.Worker)
+    worker.teacher_selection, worker.registry, worker.replica = True, pub.path, 4
+    worker.cfg, worker.dev, worker.claims = pub.cfg, pub.records, pub.pin
+
+    def receive(directory, latest, *args, **kwargs):
+        path = directory / "registry.json"
+        state = read(path) if path.exists() else c._new("test")
+        c._boundaries(state, latest)
+        c._save(path, state)
+        return True
+
+    monkeypatch.setattr(c, "run_once", receive)
+    assert worker.select()[1]["selection_missing_boundary"] == 1
+    assert pub.reg["observed_generation"] == 5
+    assert pub.reg["boundary_gaps"] == [6]
+    assert [r["generation"] for r in pub.reg["boundaries"]] == [7]
+    expose(live.CKPT / ".selection-cache" / digest(6))
+    assert not worker.select()[1]["selection_missing_boundary"]
+    worker.select()
+    assert pub.reg["observed_generation"] == 7
+    assert pub.reg["boundary_gaps"] == []
+    assert [r["generation"] for r in pub.reg["boundaries"]] == [7, 6]
+    assert {digest(6), digest(7)} <= set(pub.reg["pins"])
+
+
 def test_candidate_pool_retains_skill_peak_and_endpoints():
     state = {}
     for step in range(1, 14):

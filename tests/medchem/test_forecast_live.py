@@ -115,6 +115,20 @@ class Fleet:
             on_reply(i, query, reply)
 
 
+def expose(folder, gen):
+    write(folder / "vllm/adapter_config.json", {})
+    write(folder / "vllm/adapter_model.safetensors", {"test": gen})
+    write(
+        folder / "binding.json",
+        {
+            "key": folder.name,
+            "served": sha(folder / "vllm/adapter_model.safetensors"),
+            "served_config": sha(folder / "vllm/adapter_config.json"),
+        },
+    )
+    (folder / ".export.lock").touch()
+
+
 def test_preserves_gate_resumes_private_cells_and_reports_separately(
     assets, monkeypatch
 ):
@@ -123,8 +137,7 @@ def test_preserves_gate_resumes_private_cells_and_reports_separately(
     fleet = Fleet(assets / "ckpt")
     paths = {k: assets / k for k in ("private", "state", "reports", "requests")}
     key = "a" * 64
-    write(fleet.root / key / "binding.json", {"served": digest(key)})
-    (fleet.root / key / ".export.lock").touch()
+    expose(fleet.root / key, 1)
     write(paths["state"] / "current.json", {"completed": 1, "latest": key})
     write(paths["state"] / "generations/000000001.json", {"key": key, "step": 8})
     directory = paths["reports"] / forecast.SUITE
@@ -192,18 +205,7 @@ def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet
             key = digest(g) if g else "M0"
             root = main / ".forecast-cache" if g == 1 else main
             if g:
-                folder = root / key
-                write(folder / "vllm/adapter_config.json", {})
-                write(folder / "vllm/adapter_model.safetensors", {"test": g})
-                write(
-                    folder / "binding.json",
-                    {
-                        "key": key,
-                        "served": sha(folder / "vllm/adapter_model.safetensors"),
-                        "served_config": sha(folder / "vllm/adapter_config.json"),
-                    },
-                )
-                (folder / ".export.lock").touch()
+                expose(root / key, g)
             name = f"continuous/gate-{g:09d}.json"
             job = {"generation": g, "role": "gate", "key": key}
             write(paths["requests"] / name, job)
@@ -222,3 +224,45 @@ def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet
         assert [k for k, _, _ in fleet.calls] == ["M0"] * 4 + [
             digest(g) for g in (1, 2, 3) for _ in range(4)
         ]
+
+
+def test_missing_request_yields_to_replay_even_when_trainer_path_still_exists(assets):
+    prepare(assets, per_topic=1)
+    fleet = Fleet(assets / "ckpt")
+    fleet.fail = False
+    paths = {k: assets / k for k in ("private", "state", "reports", "requests")}
+    directory = paths["reports"] / forecast.SUITE
+    root = fleet.root
+    with closing(forecast.ForecastAssessment(fleet, config(), **paths)) as service:
+        for gen in range(3):
+            key = digest(gen) if gen else "M0"
+            if gen:
+                # Trainer directory and even a lock do not prove the vLLM
+                # export was published. The restored copy has complete bytes.
+                (root / key).mkdir(parents=True)
+                (root / key / ".export.lock").touch()
+                fleet.root = root / ".forecast-cache"
+                expose(fleet.root / key, gen)
+            job = {"generation": gen, "role": "gate", "key": key}
+            name = f"continuous/gate-{gen:09d}.json"
+            if gen != 1:
+                write(paths["requests"] / name, job)
+            write(
+                paths["reports"] / name,
+                dict(job, suite_id="gate", model_id=service._identity(key, "gate")),
+            )
+            fleet.root = root
+        assert service.poll() and service.poll()
+        failure = directory / "retries/gate-000000001.json"
+        assert read(failure)["attempts"] == 1
+        assert service.poll()
+        assert not (directory / "000000001.json").exists()
+        assert (directory / "000000002.json").is_file()
+        assert fleet.root == root
+        write(
+            paths["requests"] / "continuous/gate-000000001.json",
+            {"generation": 1, "role": "gate", "key": digest(1)},
+        )
+        service.retry.clear()
+        assert service.poll() and not failure.exists()
+        assert (directory / "000000001.json").is_file()

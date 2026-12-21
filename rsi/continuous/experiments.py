@@ -37,8 +37,15 @@ def spec(arm, start_step, parent, updates, seed, *, state_digest=None):
         or start_step < 0
     ):
         raise ValueError("unsupported development arm or seed")
-    if (parent == "M0") != (start_step == 0) or updates not in (
-        STEPS if start_step else BASE_STEPS
+    # A strategy can take several asynchronous slices to qualify. Allow a
+    # longer, predeclared observation window with exactly the same E0 horizon.
+    if (
+        (parent == "M0") != (start_step == 0)
+        or type(updates) is not int
+        or (
+            updates not in (STEPS if start_step else BASE_STEPS)
+            and not (arm in {"E0", "E8"} and updates >= 128)
+        )
     ):
         raise ValueError("wrong parent or development horizon")
     policy = {

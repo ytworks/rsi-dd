@@ -194,7 +194,7 @@ def archive_boundary(root, row, source):
     return True
 
 
-def stage_forecast(root, row):
+def stage_forecast(root, row, *, selection=False):
     """Expose only a verified serving copy to the existing read-only evaluator mount.
 
     Called by the host retention worker under retention.lock. Never put a
@@ -202,7 +202,8 @@ def stage_forecast(root, row):
     """
     manifest = verify_archive(root, row)
     source = archive_path(root, row["generation"])
-    target = root / "ckpt/.forecast-cache" / row["key"]
+    cache = ".selection-cache" if selection else ".forecast-cache"
+    target = root / "ckpt" / cache / row["key"]
     if target.resolve() != target or target.exists():
         raise ValueError("unexpected forecast replay path")
     target.parent.mkdir(mode=0o700, exist_ok=True)

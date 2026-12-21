@@ -12,12 +12,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import continuous_audit
     import continuous_telemetry as telemetry
 else:
     from scripts import continuous_audit
     from scripts import continuous_telemetry as telemetry
+
+from rsi.continuous.serving import export_ready
 
 
 def _read(path):
@@ -75,9 +78,9 @@ def _forecasts(root, gates):
         key = gate["training"].get("key")
         if gate["evaluation"]["status"] != "scored":
             reason = "gate_pending"
-        elif not g or (key and (root / "ckpt" / key / ".export.lock").is_file()):
+        elif not g or (key and export_ready(root / "ckpt" / key)):
             reason = "pending"
-        elif key and (root / "ckpt/.forecast-cache" / key / ".export.lock").is_file():
+        elif key and export_ready(root / "ckpt/.forecast-cache" / key):
             reason = "staged"
         elif (root / "archive-lora" / f"G{g:09d}" / "manifest.json").is_file():
             reason = "restore_pending"
@@ -408,6 +411,8 @@ def _trial_budget(root, current, rollout):
         roles = ("teaching", "curriculum", "strategy")
         last = _read(root / "meta/cost.json").get("last_role", "strategy")
         role = roles[(roles.index(last) + 1) % 3] if last in roles else "strategy"
+        if current.get("strategy_origin"):
+            role = "strategy"
         plan = telemetry.trial_plan(
             current, _read(root / "meta/decision.json"), role, policy
         )
@@ -436,6 +441,14 @@ def _trial_budget(root, current, rollout):
         )
     else:
         result["status"] = "idle"
+    if result["status"] in ("active", "drain"):
+        request = _read(root / "meta/request.json")
+        if request.get("trial_id"):
+            result.update(
+                role=request.get("role", "strategy"),
+                steps=request.get("steps", result.get("steps")),
+                estimate_hours=request.get("estimate_hours"),
+            )
     return result
 
 
@@ -583,6 +596,8 @@ def snapshot(root, now=None):
         "health": health,
         "assessing": assessing,
         "branch": branch,
+        "strategy_applied": current.get("strategy_applied"),
+        "curriculum_steps": current.get("trial_cursor", {}).get("curriculum_steps"),
         "stage": stage,
         "heartbeat_age_s": age,
         "stop_requested": stopped,
@@ -945,6 +960,8 @@ def _champion_lines(routing):
             for skill, label in SKILLS.items()
         ),
     ]
+    if gaps := registry.get("boundary_gaps"):
+        lines.append("  選考への引き渡し待ち  " + "・".join(map(_name, gaps)))
     if parallel := routing.get("parallel"):
         lines.append(
             f"  GPU 2 並行診断  通算{parallel.get('step', '—')}  記録済み{routing['parallel_cells']}/16"
@@ -1102,6 +1119,7 @@ def _meta(meta):
         "material": "比較教材の生成",
         "random": "無作為",
         "proposal_has_no_effect": "訓練例と学習率に差がない",
+        "arm_budget_exhausted": "比較条件・シード別の累積予算に到達",
     }
     lines = []
     for k, title in (
@@ -1119,6 +1137,11 @@ def _meta(meta):
             k in ("request", "progress")
             and role == final.get("role", "strategy")
             and item.get("generation", 0) <= final.get("generation", -1)
+            and (
+                item.get("generation") != final.get("generation")
+                or not item.get("trial_id")
+                or item["trial_id"] == final.get("trial_id")
+            )
         ):
             continue
         label = {"teaching": "解説教師比較", "curriculum": "出題教師比較"}.get(
@@ -1143,6 +1166,8 @@ def _meta(meta):
             parts.append(f"試験累計 {item['total_gpu_seconds'] / 3600:.3f} GPU時")
         if "budget" in item:
             parts.append(f"予算 {item['budget'] / 3600:.3f} GPU時")
+        if item.get("arm_cost_complete") is False:
+            parts.append("中断で条件別の時間が一部欠測、GPU時あたりの改善量は未算出")
         lines.append("  ".join(parts))
         for arm, effect in item.get("teaching_effect", {}).items():
             measures = "  ".join(
@@ -1205,6 +1230,21 @@ def render(s, brief=False):
         lines.append(
             f"開発比較 {branch['arm']}  更新 {s['step'] - branch['start_step']}/{branch['updates']}  独立評価対象外"
         )
+        if branch["arm"] == "E8":
+            receipt = s.get("strategy_applied")
+            if receipt:
+                first = receipt["first_step"]
+                lines.append(
+                    f"E8 戦略変更  {receipt['field']}  通算{first}更新から適用  "
+                    f"適用後の確定 {s['step'] - first + 1} 更新"
+                )
+            else:
+                lines.append("E8 戦略変更後の確定更新なし  効果は未測定")
+    if clocks := s.get("curriculum_steps"):
+        lines.append(
+            f"段階教材の適用更新数  数値 {clocks.get('numeric_curriculum', 0)}  "
+            f"構造 {clocks.get('structure_curriculum', 0)}"
+        )
     if s.get("assessing"):
         lines.append("独立評価のみ稼働中")
     if inactive:
@@ -1246,6 +1286,14 @@ def render(s, brief=False):
         ):
             lines.append("GPU使用率の記録に遅延またはエラー")
     retention = s["retention"]
+    if restored := retention.get("selection_restored"):
+        lines.append("教師候補を保管用LoRAから復元  " + "・".join(map(_name, restored)))
+    if missing := retention.get("selection_missing"):
+        lines.append("教師候補の復元エラー  " + "・".join(map(_name, missing)))
+    if failed := retention.get("forecast_failed"):
+        lines.append(
+            "追加評価の復元・検証エラー  " + "・".join(_name(int(g)) for g in failed)
+        )
     if inventory := retention.get("resume_inventory"):
         lines.append(
             "再開用状態の整合性  "

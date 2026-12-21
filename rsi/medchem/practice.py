@@ -286,13 +286,13 @@ def verify_numeric(task, answer):
         return False
 
 
-def admission(ex, row, slot, origin, category, hidden):
+def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
     """Minimal exposure description, without any prompt, target or trace."""
     task = ex.task
     spec = task.verifier_spec
     row = row or {}
     recipe = row.get("recipe", {})
-    result = recipe.get("forecast_result", {})
+    result = forecast or recipe.get("forecast_result", {})
     pair = recipe.get("blind", {})
     labels = spec.get("labels", []) if hidden else []
     values = [spec["values"][k] for k in labels]

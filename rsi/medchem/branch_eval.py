@@ -51,7 +51,12 @@ def _adapter(key, step):
     return digest([binding["served"], binding["served_config"]])
 
 
-def _cohort(cfg, seeds):
+def _scorer():
+    """Bind the installed development entry point, separately from training."""
+    return digest([assessment._protocol_hash(), sha(__file__), sha(champion.__file__)])
+
+
+def _cohort(cfg, seeds, scorer):
     records = load(live.INPUT, "train_dev", cfg)
     if (
         len(records) != champion.SIZE
@@ -70,10 +75,10 @@ def _cohort(cfg, seeds):
         raise ValueError("duplicate development cell")
     suite = digest(
         [
-            "branch-train-dev-v1",
+            "branch-train-dev-v2",
             VERSION,
             MODEL_REV,
-            assessment._protocol_hash(),
+            scorer,
             cfg["seed"],
             cfg["effort"],
             cfg["concurrency"],
@@ -85,7 +90,7 @@ def _cohort(cfg, seeds):
     return suite, cells
 
 
-def _measure(directory, fleet, role, model, identity, cells):
+def _measure(directory, fleet, role, model, identity, cells, scorer):
     """Persist scored cells in completion order, return them in fixed panel order."""
     rows = [None] * len(cells)
     pending = []
@@ -94,6 +99,8 @@ def _measure(directory, fleet, role, model, identity, cells):
         token = digest([identity, role, model, task.task_id, seed])
         if path.exists():
             cached = read(path)
+            if cached.get("scorer") != scorer:
+                raise ValueError("development scorer changed during resume")
             row = cached["row"]
             if cached["checksum"] != digest([token, row]) or (
                 row["t"],
@@ -121,7 +128,7 @@ def _measure(directory, fleet, role, model, identity, cells):
         task, seed = cells[i]
         row = score_reply(task, seed, reply)
         assessment._prediction_details(task, reply, row)
-        write(path, {"checksum": digest([token, row]), "row": row})
+        write(path, {"scorer": scorer, "checksum": digest([token, row]), "row": row})
         rows[i] = row
 
     if queries:
@@ -139,7 +146,13 @@ def evaluate():
     with (directory / "evaluate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cfg = config()
-        suite, cells = _cohort(cfg, branch["eval_seeds"])
+        scorer = _scorer()
+        protocol = directory / "scorer.json"
+        if not protocol.exists() and not (directory / "cells").exists():
+            write(protocol, {"scorer": scorer})
+        if not protocol.exists() or read(protocol) != {"scorer": scorer}:
+            raise ValueError("development scorer changed during resume")
+        suite, cells = _cohort(cfg, branch["eval_seeds"], scorer)
         parent = branch["parent"]
         identity = digest(
             [
@@ -155,7 +168,7 @@ def evaluate():
         fleet.urls = ["http://vllm2:8000/v1"]
         fleet.limit = cfg["concurrency"]
         rows = {
-            role: _measure(directory, fleet, role, key, identity, cells)
+            role: _measure(directory, fleet, role, key, identity, cells, scorer)
             for role, key in (("parent", parent), ("latest", latest))
         }
         if _tip() != (branch, latest, step):
@@ -164,6 +177,7 @@ def evaluate():
             "branch": branch,
             "experiment": branch["experiment"],
             "suite": suite,
+            "scorer": scorer,
             "split": "train_dev",
             "parent": parent,
             "latest": latest,

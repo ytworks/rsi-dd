@@ -145,6 +145,15 @@ class Ledger:
             for k, n in b.get("counts", {}).items():
                 for group in ("totals", "counts"):
                     s[group][k] = s[group].get(k, 0) + n
+            if "strategy_applied" in b:
+                if (
+                    not s.get("strategy_origin")
+                    or b.get("experiment") != s.get("experiment")
+                    or s.get("strategy_applied")
+                    or b["strategy_applied"]["first_step"] != b["step"]
+                ):
+                    raise ValueError("invalid development strategy receipt")
+                s["strategy_applied"] = b["strategy_applied"]
             s["history"] = b.get("history", s["history"])
             row = {
                 k: v for k, v in b.items() if k not in ("examples", "cursor", "history")

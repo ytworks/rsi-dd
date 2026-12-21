@@ -354,7 +354,7 @@ def finish(task, job, cfg, ask, publish, recipe):
     return stats
 
 
-def restore(task, row, example, effort):
+def restore(task, row, example, effort, *, components_enabled=None, forecast=None):
     """Re-score both answers from the training source before accepting a turn."""
     recipe = row["recipe"]
     pair = recipe["blind"]
@@ -390,6 +390,7 @@ def restore(task, row, example, effort):
     validate_key(pair["specialist"])
     validate_key(recipe["student"])
     traced = "trace_policy" in recipe
+    discard_trace = False
     if traced:
         policy = recipe["trace_policy"]
         if (
@@ -421,13 +422,16 @@ def restore(task, row, example, effort):
                 role, target = "specialist", pair["specialist_answer"]
             else:
                 raise ValueError("invalid forecast trace source")
-            count, _ = _trace_check(
+            count, reason = _trace_check(
                 task, turn, target, pair["seeds"][int(source != "student")]
             )
+            # A pending record can predate stricter numeric checks. The
+            # regraded, exact final remains usable without its rejected turn.
+            discard_trace = reason == "contradiction"
             if (
-                not count
-                or type(turn.get("evidence_count")) is not int
-                or count != turn["evidence_count"]
+                type(turn.get("evidence_count")) is not int
+                or turn["evidence_count"] < 1
+                or (not discard_trace and count != turn["evidence_count"])
             ):
                 raise ValueError("unverified forecast reasoning")
     origin = "reference" if reference else "self"
@@ -462,7 +466,22 @@ def restore(task, row, example, effort):
         or st._verified(task, target).answer != example.answer
     ):
         raise ValueError("forecast provenance mismatch")
-    if "turn" not in recipe:
+    # First authenticate the frozen pair under its original scoring policy.
+    # Only then apply the consuming arm's policy, including to the unmarked
+    # main row of a split challenge. Never rewrite the queue or its digest.
+    if components_enabled is not None:
+        if not components_enabled and (
+            "projection" in recipe or row["origin"] == "proposal"
+        ):
+            raise ValueError("forecast component recovery disabled")
+        if reference and recover and components_enabled != components:
+            answers = (pair["student_answer"], pair["specialist_answer"])
+            result = _assessment(
+                task, first, second, answers if components_enabled else None
+            )
+    if forecast is not None and recover:
+        forecast.update(result)
+    if "turn" not in recipe or discard_trace:
         if "projection" in recipe:
             return _structure_only(task, pair, result)
         if recover and result["recovery"] == "primary_only":
@@ -485,6 +504,8 @@ def restore(task, row, example, effort):
         or not st._has_reasoning(turn)
     ):
         raise ValueError("invalid blind turn")
+    if not traced and forecast_evidence(task, turn["reasoning"]) < 0:
+        return example
     if row["effort"] == effort == "low":
         return Example(
             task, target, reasoning=turn["reasoning"], sampled_ids=turn["ids"]

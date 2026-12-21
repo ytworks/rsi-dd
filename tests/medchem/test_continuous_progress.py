@@ -524,6 +524,26 @@ def test_unavailable_or_inconsistent_ledger_never_contributes_partial_totals(
         assert "累積 147 更新" in text and "推論学習累計" not in text
 
 
+def test_progress_distinguishes_teacher_and_private_evaluation_recovery(tmp_path):
+    save(tmp_path, "state/current.json", latest="a", step=26, completed=2)
+    save(tmp_path, "incoming/champions/registry.json", general="M0", boundary_gaps=[1])
+    save(
+        tmp_path,
+        "retention.json",
+        selection_restored=[2],
+        selection_missing=[1],
+        forecast_failed={
+            "0": "invalid baseline",
+            "2": "unavailable or invalid archive",
+        },
+    )
+    output = cli(tmp_path)
+    assert "選考への引き渡し待ち  G1" in output
+    assert "教師候補を保管用LoRAから復元  G2" in output
+    assert "教師候補の復元エラー  G1" in output
+    assert "追加評価の復元・検証エラー  M0・G2" in output
+
+
 def test_routing_tracks_admissions_and_teacher_roles_without_leaking_scores(tmp_path):
     ledger = _ledger(tmp_path)
     before = ledger.read_bytes()
@@ -824,3 +844,23 @@ def test_mixed_training_totals_are_incremental_and_separate_from_rollouts(tmp_pa
     assert missing["mix_history"] is None
     assert missing["generation_reasoning"] == generation
     assert "新方式の全世代累計  台帳の確認待ち" in cli(tmp_path, "--brief")
+
+
+def test_e8_reports_only_committed_strategy_exposure(tmp_path):
+    save(tmp_path, "state/branch.json", arm="E8", start_step=254, updates=128)
+    current = {"step": 270, "completed": 5, "within": 22, "limit": 128}
+    save(tmp_path, "state/current.json", **current)
+    save(tmp_path, "meta/decision.json", status="adopted", generation=5)
+    assert "戦略変更後の確定更新なし  効果は未測定" in cli(tmp_path)
+    save(
+        tmp_path,
+        "state/current.json",
+        **current,
+        strategy_applied={"first_step": 265, "field": "effective_lr"},
+        trial_cursor={
+            "curriculum_steps": {"numeric_curriculum": 16, "structure_curriculum": 8}
+        },
+    )
+    text = cli(tmp_path)
+    assert "effective_lr  通算265更新から適用  適用後の確定 6 更新" in text
+    assert "段階教材の適用更新数  数値 16  構造 8" in text

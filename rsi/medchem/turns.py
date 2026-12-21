@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import math
+import json
 import operator
 import re
+from decimal import Decimal, DecimalException
 
 from rsi.train.data import (
     CONTENT_TEXT,
@@ -14,13 +15,25 @@ from rsi.train.data import (
     MESSAGE_MODEL,
 )
 
-_NUMBER = r"[+-]?(?:\d{1,25}(?:\.\d{1,25})?|\.\d{1,25})(?:[eE][+-]?\d{1,3})?"
-_READING = re.compile(
-    rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=|:|\bis\b)\s*({_NUMBER})(?![\w]|\.\d)"
+# Consume complete numeric literals. A comma followed by a digit is part
+# of the number, never punctuation after a shorter claimed measurement.
+_NUMBER = (
+    r"[+−-]?(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{1,25})?|\.\d{1,25})"
+    r"(?:[eE][+−-]?\d{1,3})?(?!\w|[.,]\d)"
 )
-_ORDER = re.compile(r"\b([A-H])\s*([<>])\s*([A-H])\b")
+_LITERAL = re.compile(_NUMBER)
+_READING = re.compile(
+    r"\b(?:E(\d{1,2})\s+)?([A-H])\s*(?:=|:|\bis\b)\s*(?=[+−-]?(?:\d|\.\d))"
+)
+_CONCLUSION = re.compile(
+    r'(?:"value"|\b(?:predicted value|final (?:value|answer)|prediction))'
+    r"\s*(?:=|:|\bis\b)\s*(?=[+−-]?(?:\d|\.\d))",
+    re.IGNORECASE,
+)
+_ORDER = re.compile(r"(?=\b([A-H])\s*([<>])\s*([A-H])\b)")
+_LIST = re.compile(r'"(order|selected)"\s*:\s*(?=\[)')
 _EQUATION = re.compile(
-    rf"(?<![\w.])({_NUMBER})\s*([+*/×÷−-])\s*({_NUMBER})\s*=\s*({_NUMBER})(?![\w]|\.\d)"
+    rf"(?<![\w.,])({_NUMBER})\s*([+*/×÷−-])\s*({_NUMBER})\s*=\s*({_NUMBER})"
 )
 _COUNT = re.compile(
     r"\b([A-H])\s+has\s+(\d{1,4})\s+(heavy atoms?|non-hydrogen atoms?|nitrogens?|oxygens?|halogens?)\b"
@@ -34,6 +47,37 @@ _OPS = {
     "/": operator.truediv,
     "÷": operator.truediv,
 }
+
+
+def _decimal(literal):
+    return Decimal(literal.replace(",", "").replace("−", "-"))
+
+
+def _consistent_conclusions(spec, reasoning):
+    """Validate explicit answer fields separately from supporting observations."""
+    from .tasks import rank_score
+
+    final = spec["expected"]
+    if "value" in final:
+        for claim in _CONCLUSION.finditer(reasoning):
+            number = _LITERAL.match(reasoning, claim.end())
+            if not number or _decimal(number[0]) != Decimal(str(final["value"])):
+                return False
+    if "above" in final:
+        for claim in re.findall(
+            r'\babove\b"?\s*(?:=|:|\bis\b)\s*(true|false)\b', reasoning, re.IGNORECASE
+        ):
+            if (claim.lower() == "true") != final["above"]:
+                return False
+    if "order" in final or "selected" in final:
+        for claim in _LIST.finditer(reasoning):
+            try:
+                items, _ = json.JSONDecoder().raw_decode(reasoning, claim.end())
+                if rank_score({claim[1]: items}, spec) != 1:
+                    return False
+            except (KeyError, TypeError, ValueError, RecursionError):
+                return False
+    return True
 
 
 def forecast_drawings(task):
@@ -66,20 +110,51 @@ def forecast_evidence(task, reasoning):
         drawings = forecast_drawings(task)
     except (ValueError, KeyError, TypeError):
         return -1
+    # Only visible observations supply evidence. Conclusions about hidden
+    # targets must agree with the verified final answer, but earn no credit.
+    if not _consistent_conclusions(spec, reasoning):
+        return -1
+    final = spec["expected"]
+    ranks = {
+        k: i
+        for i, group in enumerate(final.get("order", []))
+        for k in (group if isinstance(group, list) else [group])
+    }
+    comparable = values.copy()
+    if "value" in final:
+        comparable[spec["labels"][0]] = final["value"]
     evidence = set()
-    for eid, label, raw in _READING.findall(reasoning):
+    for claim in _READING.finditer(reasoning):
+        eid, label = claim.groups()
+        number = _LITERAL.match(reasoning, claim.end())
+        if not number or label not in drawings:
+            return -1
+        value = _decimal(number[0])
         if eid and f"E{eid} {label} = " not in task.prompt:
             return -1
-        if label in values:
-            if not math.isclose(values[label], float(raw), rel_tol=1e-6, abs_tol=1e-9):
+        if label in comparable:
+            # The prompt renders the same decimal as str(values[label]).
+            # A fixed absolute tolerance can silently turn tiny readings into zero.
+            if value != Decimal(str(comparable[label])):
                 return -1
-            evidence.add(("measurement", label))
+            if label in values:
+                evidence.add(("measurement", label))
+        elif (
+            "above" in final
+            and (value >= Decimal(str(spec["threshold"]))) != final["above"]
+        ):
+            return -1
     for left, sign, right in _ORDER.findall(reasoning):
-        if left in values and right in values:
-            a, b = values[left], values[right]
+        if left in ranks and right in ranks:
+            higher, lower = (left, right) if sign == ">" else (right, left)
+            if ranks[higher] >= ranks[lower]:
+                return -1
+        if left in comparable and right in comparable:
+            a, b = comparable[left], comparable[right]
             if not (a > b if sign == ">" else a < b):
                 return -1
-            evidence.add(("order", *sorted((left, right))))
+            if left in values and right in values:
+                evidence.add(("order", *sorted((left, right))))
     for label, raw, feature in _COUNT.findall(reasoning):
         key = "heavy_atoms" if "atom" in feature else feature.rstrip("s") + "s"
         if label not in drawings or feature_counts(drawings[label])[key] != int(raw):
@@ -87,12 +162,10 @@ def forecast_evidence(task, reasoning):
         evidence.add((key, label))
     for left, op, right, answer in _EQUATION.findall(reasoning):
         try:
-            value = _OPS[op](float(left), float(right))
-        except ZeroDivisionError:
+            value = _OPS[op](_decimal(left), _decimal(right))
+        except DecimalException:
             return -1
-        if not math.isfinite(value) or not math.isclose(
-            value, float(answer), rel_tol=1e-4, abs_tol=1e-8
-        ):
+        if abs(value - _decimal(answer)) > abs(value) * Decimal("1e-4"):
             return -1
     unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
     if unit:

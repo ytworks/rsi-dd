@@ -239,7 +239,7 @@ def _keep_context(strategy, recipe):
     return True
 
 
-def _restore(case, row, *, effort="low", strategy=None):
+def _restore(case, row, *, effort="low", strategy=None, forecast=None):
     """Rebuild each prompt, image and verifier from the local training source.
 
     Queued items never supply a verifier, free-form prompt or image. Even a
@@ -299,7 +299,16 @@ def _restore(case, row, *, effort="low", strategy=None):
     if "blind" in recipe:
         from .blind import restore
 
-        restored = restore(task, row, example, effort)
+        restored = restore(
+            task,
+            row,
+            example,
+            effort,
+            components_enabled=strategy.component_recovery
+            if getattr(strategy, "learning_v2", False)
+            else None,
+            forecast=forecast,
+        )
         if row["origin"] == "proposal":
             if proposal is None:
                 raise ValueError("missing verified forecast proposal")
@@ -475,6 +484,14 @@ class TrainStream:
             strategy, "component_recovery", False
         )
         sequence = cursor.get("applied_steps", step)
+        # Absolute update numbers measure queue age. The curricula can start
+        # independently on a mature parent and pause while their switch is off.
+        clocks = cursor.get("curriculum_steps", {})
+        features = ("numeric_curriculum", "structure_curriculum")
+        if not isinstance(clocks, dict) or any(
+            type(clocks.get(k, 0)) is not int or clocks.get(k, 0) < 0 for k in features
+        ):
+            raise ValueError("invalid curriculum progress")
         diversity = getattr(strategy, "freshness_weighting", False)
         drawings = list(cursor.get("recent_drawings", [])) if diversity else []
         seen_drawings = set(drawings)
@@ -530,7 +547,7 @@ class TrainStream:
                     }
                 )
 
-        def remember(ex, row, slot, origin, category):
+        def remember(ex, row, slot, origin, category, *, forecast=None):
             admissions[ex.task.group_id] = practice.admission(
                 ex,
                 row,
@@ -538,6 +555,7 @@ class TrainStream:
                 origin,
                 category,
                 ex.task.kind == "medchem" and _hidden(ex.task),
+                forecast=forecast,
             )
             if diversity:
                 drawing = admissions[ex.task.group_id]["drawing_id"]
@@ -789,11 +807,13 @@ class TrainStream:
                     event(row, "source_collision")
                     continue
                 try:
+                    forecast = {}
                     ex = _restore(
                         self.by_id[group],
                         row,
                         effort=self.cfg.get("effort"),
                         strategy=strategy,
+                        forecast=forecast,
                     )
                     if blocked(ex) or row["task_id"] in excluded:
                         event(row, "excluded")
@@ -824,6 +844,7 @@ class TrainStream:
                     "structure_recovery"
                     if family == "structure"
                     else "blind_reference",
+                    forecast=forecast,
                 )
 
         # A self-generated example may occupy a source near the reference
@@ -885,7 +906,12 @@ class TrainStream:
                         short_series=short,
                     )
                     if practice.use_stages(task, strategy):
-                        task = practice.staged(task, sequence, strategy)
+                        feature = (
+                            "structure_curriculum"
+                            if task.verifier_spec["family"] == "structure"
+                            else "numeric_curriculum"
+                        )
+                        task = practice.staged(task, clocks.get(feature, 0), strategy)
                     elif (
                         structure
                         and task.verifier_spec["family"] == "structure"
@@ -974,6 +1000,14 @@ class TrainStream:
             new_cursor.update(
                 applied_steps=sequence + 1, recent_drawings=drawings[-128:]
             )
+        if (
+            clocks
+            or getattr(strategy, "learning_v2", False)
+            or any(getattr(strategy, k, False) for k in features)
+        ):
+            new_cursor["curriculum_steps"] = {
+                k: clocks.get(k, 0) + int(getattr(strategy, k, False)) for k in features
+            }
         if reshuffle_from is not None:
             new_cursor["reshuffle_from"] = reshuffle_from
         return selected, new_cursor, used

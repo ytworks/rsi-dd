@@ -581,10 +581,17 @@ def _accept_probe(s, model, step, start, rows, started):
 
 
 def _boundaries(s, latest):
+    # Keep a contiguous watermark plus the holes below the newest queued
+    # boundary. A missing generation may still be restored from its archive.
+    head = max(
+        latest.get("inherited_generations", 0),
+        s.get("boundary_head") or s.get("observed_generation") or 0,
+    )
+    gaps = set(s.get("boundary_gaps", ()))
     known = {x["key"]: x for x in s.get("waiting", [])}
     for row in latest.get("boundaries", []):
         g = row["generation"]
-        if g <= s.get("observed_generation", 0):
+        if g <= head and g not in gaps:
             continue
         key = row["key"]
         validate_key(key)
@@ -592,7 +599,12 @@ def _boundaries(s, latest):
             known[key]["generation"] = g
         elif key != s["candidate"] and key != (s.get("last_decision") or {}).get("key"):
             s.setdefault("boundaries", []).append(row)
-        s["observed_generation"] = g
+        gaps.update(range(head + 1, g))
+        gaps.discard(g)
+        head = max(head, g)
+    s["boundary_head"] = head
+    s["boundary_gaps"] = sorted(gaps)
+    s["observed_generation"] = min(gaps) - 1 if gaps else head
 
 
 def _target(s, latest):

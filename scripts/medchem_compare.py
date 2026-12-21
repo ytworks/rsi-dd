@@ -16,6 +16,34 @@ from rsi.medchem.common import digest, read
 from rsi.medchem.evaluation import paired, summary
 
 
+def _strategy_exposure(root, policy, current):
+    """A shortlist or even a published winner alone is not a trained update."""
+    path = root / "meta/decision.json"
+    decision = read(path) if path.is_file() else {}
+    receipt = current.get("strategy_applied")
+    if not receipt:
+        return {"updates": 0, "decision": decision.get("status", "not_completed")}
+    first = receipt["first_step"]
+    if (
+        type(first) is not int
+        or not policy["start_step"] < first <= current["step"]
+        or receipt.get("decision") != digest(decision)
+        or decision.get("strategy_experiment") != policy["experiment"]
+        or decision.get("parent") != policy["parent"]
+        or decision.get("trial_id") != receipt["trial_id"]
+        or decision.get("status") != "adopted"
+        or decision.get("steps") != 128
+        or decision.get("winner") != current["recipe"]
+    ):
+        raise ValueError("inconsistent committed E8 strategy")
+    return {
+        "decision": "adopted",
+        "field": receipt["field"],
+        "first_step": first,
+        "updates": current["step"] - first + 1,
+    }
+
+
 def _load(root):
     folder = root / "incoming/branch-eval"
     report = read(folder / "summary.json")
@@ -24,6 +52,7 @@ def _load(root):
     current = read(root / "state/current.json")
     if (
         report["branch"] != policy
+        or not report.get("scorer")
         or report["split"] != "train_dev"
         or report["experiment"] != policy["experiment"]
         or current["experiment"] != policy["experiment"]
@@ -53,7 +82,10 @@ def _load(root):
         "trial_gpu_s": read(meta)["spent"] if meta.is_file() else None,
         "rollout_workers_reporting": len(proxies),
     }
-    return policy, (report["suite"], current["experiment_code"]), rows["latest"], cost
+    if policy["arm"] == "E8":
+        cost["strategy"] = _strategy_exposure(root, policy, current)
+    protocol = (report["suite"], report["scorer"], current["experiment_code"])
+    return policy, protocol, rows["latest"], cost
 
 
 def _contrast(a, b):
@@ -110,20 +142,27 @@ def compare(controls, candidates):
         or len({v[0]["arm"] for v in loaded.values()}) != 2
     ):
         raise ValueError(
-            "match parent, seeds, update count, arms and suite before comparing"
+            "match parent, seeds, update count, arms, suite and scorer before comparing"
         )
     by_seed = {}
     for seed in SEEDS:
         _, _, control, cost0 = loaded["control", seed]
         branch, _, candidate, cost1 = loaded["candidate", seed]
         by_seed[str(seed)] = {
-            "paired": _contrast(candidate, control),
+            "paired": _contrast(candidate, control)
+            if branch["arm"] != "E8" or cost1["strategy"]["updates"]
+            else None,
             "control": summary(control),
             "candidate": summary(candidate),
             "control_cost": cost0,
             "candidate_cost": cost1,
         }
-    changes = [item["paired"]["overall"]["delta"] for item in by_seed.values()]
+    changes = [
+        item["paired"]["overall"]["delta"]
+        for item in by_seed.values()
+        if item["paired"] is not None
+    ]
+    measured = len(changes) == len(SEEDS)
     return {
         "split": "train_dev",
         "descriptive_only": True,
@@ -132,8 +171,9 @@ def compare(controls, candidates):
         "updates": branch["updates"],
         "parent": branch["parent"],
         "seeds": by_seed,
-        "mean_delta": mean(changes),
-        "both_positive": min(changes) > 0,
+        "status": "measured" if measured else "strategy_not_applied",
+        "mean_delta": mean(changes) if measured else None,
+        "both_positive": min(changes) > 0 if measured else None,
     }
 
 

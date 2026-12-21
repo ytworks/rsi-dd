@@ -218,10 +218,18 @@ def latest_weak():
 def recipe_for(state):
     current = Recipe.parse(dumps(state["recipe"]))
     seen = state["last_trial"]
+    if state.get("strategy_origin"):
+        # E8 is one experiment on a fixed parent. Its receipt is handled by
+        # the reservation and is published only with the committed update.
+        return current, seen
     if state["within"] == 0 and not state.get("fixed"):
         try:
             decision = optional(META / "decision.json")
-            if decision and seen < decision["generation"] <= state["completed"]:
+            if (
+                decision
+                and "strategy_experiment" not in decision
+                and seen < decision["generation"] <= state["completed"]
+            ):
                 seen = decision["generation"]
                 if (
                     decision["parent_recipe"]
@@ -239,6 +247,38 @@ def recipe_for(state):
         except (KeyError, TypeError, ValueError, OSError):
             traceback.print_exc()
     return current, seen
+
+
+def branch_strategy(state, current):
+    """Apply a confirmed E8 winner to the next unreserved batch, once."""
+    origin = state.get("strategy_origin")
+    if not origin or state.get("strategy_applied") or state.get("fixed"):
+        return current, None
+    try:
+        decision = optional(META / "decision.json", {})
+        if (
+            decision.get("status") != "adopted"
+            or decision.get("role") != "strategy"
+            or decision.get("strategy_experiment") != state["experiment"]
+            or decision.get("parent") != origin["key"]
+            or decision.get("generation") != origin["generation"]
+            or decision.get("steps") != 128
+            or decision.get("parent_recipe") != digest(asdict(current))
+            or not decision.get("trial_id")
+        ):
+            return current, None
+        candidate = Recipe.parse(dumps(decision["winner"]))
+        changes = {k for k, v in asdict(candidate).items() if getattr(current, k) != v}
+        if len(changes) == 1 and changes <= set(ONLINE_FIELDS):
+            return candidate, {
+                "trial_id": decision["trial_id"],
+                "decision": digest(decision),
+                "field": changes.pop(),
+                "first_step": state["step"] + 1,
+            }
+    except (KeyError, TypeError, ValueError, OSError):
+        traceback.print_exc()
+    return current, None
 
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
@@ -381,6 +421,7 @@ class MedChemProvider:
         recipe, trial = recipe_for(state)
         if self.enhanced and not state.get("fixed"):
             recipe = recipe.upgraded()
+        recipe, applied = branch_strategy(state, recipe)
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
         history = state["history"]
@@ -456,6 +497,8 @@ class MedChemProvider:
         }
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
+        if applied:
+            b["strategy_applied"] = applied
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
         return json.loads(dumps(b))
@@ -519,6 +562,14 @@ class MedChemProvider:
         )
 
 
+def _trial_cursor(state):
+    """Only training progression, never examples or sealed evaluation data."""
+    cursor = state.get("cursor") or {}
+    return {
+        k: cursor[k] for k in ("curriculum_steps", "recent_drawings") if k in cursor
+    }
+
+
 def publish_step(row):
     key = row["key"]
     out = {
@@ -538,7 +589,10 @@ def publish_step(row):
     }
     write(STATE / "jobs" / f"{row['step']:012}.json", out)
     if row["ended"]:
-        write(STATE / "generations" / f"{row['generation']:09}.json", out)
+        write(
+            STATE / "generations" / f"{row['generation']:09}.json",
+            dict(out, trial_cursor=_trial_cursor(row.get("state", {}))),
+        )
     # Job file is the durable notification, never the authority for resuming.
     write(STATE / "published.json", {"step": row["step"], "key": key})
 
@@ -579,7 +633,7 @@ def restore(provider, state):
     return session.start(key)
 
 
-def retire_optimizer(ledger, step):
+def retire_optimizer(ledger, step, *, keep=None):
     # Only disposable intermediate optimizer states. Keep all weights, all
     # generation boundaries and the last two complete recoverable updates.
     row = ledger.db.execute(
@@ -587,7 +641,7 @@ def retire_optimizer(ledger, step):
     ).fetchone()
     if row:
         key = row[0]
-        if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+        if key != keep and len(key) == 64 and all(c in "0123456789abcdef" for c in key):
             folder = CKPT / key
             if not folder.is_symlink():
                 (folder / "optimizer.pt").unlink(missing_ok=True)
@@ -619,6 +673,12 @@ def initialize_policy(ledger, state, branch):
             state["experiment"] = branch["experiment"]
             state["experiment_seed"] = branch["seed"]
             state["inherited_generations"] = state["completed"]
+            if branch["arm"] == "E8":
+                state["strategy_origin"] = {
+                    "key": branch["parent"],
+                    "generation": state["completed"],
+                    "trial_cursor": _trial_cursor(state),
+                }
         if (
             state.get("experiment") != branch["experiment"]
             or state["step"] < branch["start_step"]
@@ -678,6 +738,7 @@ def mainline():
                 s,
                 history=s["history"][-6:],
                 cursor=None,
+                trial_cursor=_trial_cursor(s),
                 limit=steps_for(s["completed"] + 1, opts),
                 code=code,
             ),
@@ -737,7 +798,9 @@ def mainline():
         publish_step(row)
         announce(s)
         try:
-            retire_optimizer(ledger, s["step"])
+            retire_optimizer(
+                ledger, s["step"], keep=s.get("strategy_origin", {}).get("key")
+            )
         except OSError:
             traceback.print_exc()
         status(

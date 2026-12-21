@@ -32,12 +32,19 @@ def _copy_tip(source, staging, expected):
     ):
         raise ValueError("source is not stopped")
     destination = staging / "state/ledger.db"
-    uri = (state / "ledger.db").as_uri() + "?mode=ro"
-    with (
-        closing(sqlite3.connect(uri, uri=True)) as src,
-        closing(sqlite3.connect(destination)) as db,
-    ):
-        src.backup(db)
+    # SQLite may create -shm and -wal even on a mode=ro open. The host lease
+    # excludes writers, so copy the committed WAL too and recover only here.
+    # A byte copy also leaves uncheckpointed commits visible to quick_check.
+    for suffix in ("", "-wal"):
+        file = state / ("ledger.db" + suffix)
+        if file.is_symlink() or file.resolve() != file:
+            raise ValueError("unsafe ledger path")
+        if suffix and not file.exists():
+            continue
+        if not file.is_file():
+            raise ValueError("missing or invalid ledger file")
+        shutil.copyfile(file, staging / "state" / file.name)
+    with closing(sqlite3.connect(destination)) as db:
         if (
             db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
             or db.execute("SELECT 1 FROM pending").fetchone()

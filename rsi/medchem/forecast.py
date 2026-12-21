@@ -18,6 +18,7 @@ from pathlib import Path
 
 import yaml
 
+from rsi.continuous.serving import export_ready
 from rsi.store.schemas import derive_seed
 
 from .assessment import Assessment, _stats, _validate
@@ -194,20 +195,30 @@ class ForecastAssessment(Assessment):
 
     def _pending_gate(self, directory):
         gates = sorted(self.reports.glob("gate-*.json"))
-        if not gates:
-            return None
-        if not (directory / "000000000.json").exists():
-            gate = self.reports / "gate-000000000.json"
-            return gate if gate.is_file() else None
+        base = (directory / "000000000.json").exists()
         # No generation cutoff. A reclaimed adapter may still be staging.
         for gate in gates:
-            generation = int(gate.stem.split("-")[1])
-            if (directory / f"{generation:09d}.json").exists():
+            if not gate.stem.removeprefix("gate-").isdecimal():
                 continue
-            key = _validate(self.requests / gate.name)["key"]
+            generation = int(gate.stem.split("-")[1])
+            if (generation and not base) or (
+                directory / f"{generation:09d}.json"
+            ).exists():
+                continue
+            if self.retry.get((SUITE, generation), (0, 0))[0] > time.monotonic():
+                continue
+            try:
+                key = _validate(self.requests / gate.name)["key"]
+                if read(gate)["key"] != key:
+                    return gate
+            except (ValueError, OSError, TypeError, KeyError):
+                # Record a retry for this generation only in _poll_forecast.
+                return gate
             root = self.fleet.root
-            if (root / key / ".export.lock").is_file() or (
-                (root / ".forecast-cache" / key / ".export.lock").is_file()
+            if (
+                key == "M0"
+                or export_ready(root / key)
+                or export_ready(root / ".forecast-cache" / key)
             ):
                 return gate
         return None
@@ -217,17 +228,17 @@ class ForecastAssessment(Assessment):
         key = job["key"]
         original = self.fleet.root
         root = original
-        if key != "M0" and not (root / key / ".export.lock").is_file():
+        if key != "M0" and not export_ready(root / key):
             root = original / ".forecast-cache"
         lock = root / key / ".export.lock"
         with lock.open("rb") if key != "M0" else nullcontext() as lease:
             if lease:
                 fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if root != original:
+            if key != "M0":
                 folder = root / key
                 binding = read(folder / "binding.json")
                 if (
-                    folder.resolve() != folder
+                    not export_ready(folder)
                     or binding["key"] != key
                     or binding["served"]
                     != sha(folder / "vllm/adapter_model.safetensors")
@@ -259,6 +270,7 @@ class ForecastAssessment(Assessment):
             gate = self._pending_gate(directory)
             if gate is None:
                 return False
+            job["generation"] = int(gate.stem.split("-")[1])
             original = _validate(self.requests / gate.name)
             job.update(generation=original["generation"], key=original["key"])
             target = directory / f"{job['generation']:09d}.json"
@@ -272,14 +284,24 @@ class ForecastAssessment(Assessment):
                 ] != self._identity(key, scored["suite_id"]):
                     raise ValueError("forecast model does not match gate")
                 self._sample(job, directory, progress)
+            self.retry.pop((SUITE, job["generation"]), None)
+            (directory / "retries" / gate.name).unlink(missing_ok=True)
             self._next_check = 0
         except Exception:  # noqa: BLE001 - never disrupt the main assessment queue
             write(
                 self.work / "errors" / (SUITE + ".json"),
                 {"traceback": traceback.format_exc()},
             )
-            self._next_check = time.monotonic() + 60
-            write(progress, dict(job, status="retry", updated_at=time.time()))
+            generation = job.get("generation")
+            token = (SUITE, generation)
+            count = self.retry.get(token, (0, 0))[1] + 1
+            self.retry[token] = time.monotonic() + 60, count
+            # Let the next available generation use the GPU during backoff.
+            self._next_check = 0 if generation is not None else time.monotonic() + 60
+            status = dict(job, status="retry", attempts=count, updated_at=time.time())
+            if generation is not None:
+                write(directory / "retries" / gate.name, status)
+            write(progress, status)
         return True
 
 

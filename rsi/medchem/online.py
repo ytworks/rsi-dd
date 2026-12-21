@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from rsi.continuous.serving import export_ready, selection_folder, unseen
 from rsi.serve.client import RequestRejected
 
 from . import champion, live, teacher
@@ -42,7 +43,9 @@ class Claims:
             if delta > 0:
                 for key in keys:
                     validate_key(key)
-                    if not (self.root / key / "binding.json").is_file():
+                    if not (
+                        selection_folder(self.root, key) / "binding.json"
+                    ).is_file():
                         raise FileNotFoundError(key)
             refs = self.refs.copy()
             for key in keys:
@@ -330,26 +333,31 @@ class Worker:
         latest = self.latest()
         state = read_registry(self.registry)
         boundaries = []
-        generation = state.get("observed_generation", 0)
-        if not generation:
-            generation = live.optional(live.STATE / "current.json", {}).get(
-                "inherited_generations", 0
-            )
+        inherited = live.optional(live.STATE / "current.json", {}).get(
+            "inherited_generations", 0
+        )
         for path in sorted((live.STATE / "generations").glob("*.json")):
-            if int(path.stem) <= generation:
+            generation = int(path.stem)
+            if generation <= inherited or not unseen(state, generation):
                 continue
             row = read(path)
+            if row["generation"] != generation:
+                raise ValueError("inconsistent generation boundary")
+            validate_key(row["key"])
             if row["step"] > latest["step"]:
                 break
-            if (live.CKPT / row["key"] / "binding.json").exists():
+            if export_ready(selection_folder(live.CKPT, row["key"])):
                 boundaries.append({k: row[k] for k in ("key", "step", "generation")})
             elif (live.STATE / "jobs" / f"{row['step']:012}.json").exists():
                 break  # This endpoint has not yet finished exporting.
+            else:
+                stats["selection_missing_boundary"] += 1
         draining = (live.META / "drain.json").exists()
         latest.update(
             assist=self.replica == 2 and not draining,
             parallel=not draining,
             boundaries=boundaries,
+            inherited_generations=inherited,
         )
         ran = champion.run_once(
             self.registry,

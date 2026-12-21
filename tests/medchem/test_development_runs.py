@@ -75,6 +75,7 @@ def committed_run(assets):
 def test_isolated_copy_keeps_real_cursor_and_optimizer(tmp_path, monkeypatch):
     source, run = committed_run(tmp_path)
     origin = source / "state/ledger.db"
+    entries = {p.name for p in origin.parent.iterdir()}
     before = cache.sha(origin)
     branch = create(tmp_path, "trial", "E10", 417, 16, from_step=3)
     root = source.parent / "trial"
@@ -98,6 +99,7 @@ def test_isolated_copy_keeps_real_cursor_and_optimizer(tmp_path, monkeypatch):
     assert len(list((root / "ckpt").iterdir())) == 2
     assert len(list((root / "state/jobs").glob("*.json"))) == 1
     assert cache.sha(origin) == before
+    assert {p.name for p in origin.parent.iterdir()} == entries
     assert cache._forecast(root, state)["forecast_pending"] == []
     ledger.db.close()
     for f in (root / "ckpt").glob("*/optimizer.pt"):
@@ -109,6 +111,35 @@ def test_isolated_copy_keeps_real_cursor_and_optimizer(tmp_path, monkeypatch):
     assert "train" in started and not set(started) & {"vllm5", "vllm6", "assessment"}
     with pytest.raises(ValueError):
         create(tmp_path, "trial", "E0", 417, 16, from_step=3)
+
+
+def test_branch_preserves_committed_wal_without_opening_original(tmp_path):
+    source, _ = committed_run(tmp_path)
+    state = source / "state"
+    db = sqlite3.connect(state / "ledger.db")
+    try:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        with db:
+            db.execute("INSERT INTO consumed VALUES('wal-only',3)")
+        before = {p.name: cache.sha(p) for p in state.glob("ledger.db*")}
+        assert "ledger.db-wal" in before
+        create(tmp_path, "wal-test", "E8", 417, 512, from_step=3)
+        assert before == {p.name: cache.sha(p) for p in state.glob("ledger.db*")}
+        copied = Ledger(
+            source.parent / "wal-test/state/ledger.db", "fixed-identity", {}
+        )
+        assert copied.used("wal-only")
+        copied.db.close()
+    finally:
+        db.close()
+
+
+def test_branch_never_follows_a_ledger_link(tmp_path):
+    source, _ = committed_run(tmp_path)
+    state = source / "state"
+    (state / "ledger.db-wal").symlink_to(state / "ledger.db")
+    with pytest.raises(ValueError, match="unsafe ledger"):
+        create(tmp_path, "linked", "E8", 417, 16, from_step=3)
 
 
 @pytest.mark.parametrize("mode", ["active", "pending", "damaged", "stale", "cursor"])

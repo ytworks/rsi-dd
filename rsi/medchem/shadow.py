@@ -19,6 +19,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import mean
 
+from rsi.continuous.serving import selection_folder
 from rsi.store.schemas import derive_seed
 
 from . import contrasts, live, teacher
@@ -38,6 +39,10 @@ from .trial_resume import Journal, ReplayFleet
 TRIALS = Path("/trials")
 
 
+class ArmBudgetExhausted(Exception):
+    """A fresh slice cannot replenish the lifetime limit of an arm and seed."""
+
+
 class Budget:
     """Charge both dedicated cards for the entire time, including setup and errors."""
 
@@ -47,10 +52,15 @@ class Budget:
         self.start = time.monotonic()
         self.limit = float(request["budget"])
         self.journal = None
+        self.previous = 0
+        self.startup = 0
+        self.arm_cost_complete = True
+        self.ids = {}
         if request.get("trial_id"):
-            # Startup and draining draw on the same two-card allocation.
+            self.ids = {k: request[k] for k in ("trial_id", "slice_id")}
             active = live.optional(live.META / "active.json", {})
-            self.limit -= 2 * max(0, time.time() - active.get("start", time.time()))
+            now = time.time()
+            self.startup = 2 * max(0, now - active.get("start", now))
         self.per_arm = opts["max_gpu_hours_per_seed"] * 3600
         self.spent = defaultdict(float)
         self.stage_seconds = defaultdict(float)
@@ -58,7 +68,39 @@ class Budget:
         self.since = self.start
 
     def cost(self):
-        return 2 * (time.monotonic() - self.start)
+        return self.startup + 2 * (time.monotonic() - self.start)
+
+    def resume(self, journal):
+        # The host settles a slice after the worker exits. Its receipt includes
+        # setup, teardown and slices that never returned a worker result.
+        previous = live.optional(live.META / "cost.json", {}).get("trial", {})
+        if previous.get("trial_id") != self.ids["trial_id"]:
+            previous = live.optional(journal.path / "cost.json", {})
+        self.previous = previous.get("total_gpu_seconds", 0)
+        self.arm_cost_complete = previous.get("arm_cost_complete", True)
+        self.per_arm = journal.once(
+            "arm_limit_gpu_seconds",
+            lambda: previous.get("arm_limit_gpu_seconds", self.per_arm),
+        )
+        for row in previous.get("arm_gpu_seconds", []):
+            self.spent[row["arm"], row["seed"]] += row["seconds"]
+        for row in previous.get("stage_seconds", []):
+            self.stage_seconds[row["arm"], row["stage"]] += row["seconds"]
+        self.journal = journal
+
+    def snapshot(self):
+        return {
+            "arm_limit_gpu_seconds": self.per_arm,
+            "arm_cost_complete": self.arm_cost_complete,
+            "arm_gpu_seconds": [
+                {"arm": arm, "seed": seed, "seconds": cost}
+                for (arm, seed), cost in self.spent.items()
+            ],
+            "stage_seconds": [
+                {"arm": arm, "stage": stage, "seconds": cost}
+                for (arm, stage), cost in self.stage_seconds.items()
+            ],
+        }
 
     def freeze(self, field, producer):
         return self.journal.once(field, producer) if self.journal else producer()
@@ -75,11 +117,19 @@ class Budget:
             self.stage_seconds[self.current[0], self.stage] += elapsed
             self.current = None
 
+    def arm_exhausted(self):
+        return any(value >= self.per_arm for value in self.spent.values())
+
     def check(self):
+        if self.arm_exhausted():
+            raise ArmBudgetExhausted
         remaining = self.limit - self.cost()
         if self.current:
             left = self.per_arm - self.spent[self.current]
-            remaining = min(remaining, left - 2 * (time.monotonic() - self.since))
+            left -= 2 * (time.monotonic() - self.since)
+            if left <= 0:
+                raise ArmBudgetExhausted
+            remaining = min(remaining, left)
         if (
             not math.isfinite(remaining)
             or remaining <= 0
@@ -106,6 +156,8 @@ class Budget:
                 gpu_seconds=self.cost(),
                 budget=self.limit,
                 time=time.time(),
+                **self.ids,
+                **(self.snapshot() if self.journal else {}),
                 **detail,
             ),
         )
@@ -236,7 +288,16 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
     previous = budget.freeze(
         "previous", lambda: live.optional(live.META / "decision.json", {})
     )
-    if "trace_mass" in request["recipe"]:
+    if "strategy_experiment" in request:
+        # A single E8 campaign cannot cycle through the mainline rotation.
+        # Let the parent choose one deployable change, not always field_loss.
+        options = {
+            k: values
+            for k, values in alternatives(incumbent, ready).items()
+            if k in live.ONLINE_FIELDS and values
+        }
+        result.update(experiment_index=0, fields=sorted(options))
+    elif "trace_mass" in request["recipe"]:
         index, options = experiment_options(incumbent, ready, previous)
         result.update(experiment_index=index, fields=list(options))
     else:
@@ -319,6 +380,7 @@ def retry_material(
     parent = request["key"]
     state = {
         "completed": request["generation"],
+        "step": request.get("applied_steps", 0) + block,
         "experiment_seed": seed,
         "history": request.get("history", []),
     }
@@ -366,6 +428,12 @@ def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None)
         for name, recipe in arms.items():
             steps = []
             cursor = {}
+            if "applied_steps" in request:
+                cursor = {
+                    "applied_steps": request["applied_steps"],
+                    "curriculum_steps": dict(request.get("curriculum_steps", {})),
+                    "recent_drawings": list(request.get("recent_drawings", [])),
+                }
             for i, (records, items) in enumerate(batches):
                 stream = TrainStream(dict(cfg, seed=seed), records)
                 if rollout and i % 4 == 0:
@@ -561,11 +629,12 @@ def _run(request, cfg, opts, budget, folder, result):
     teachers = role_keys(request) if role in ROLES else {}
     for key in {parent, *teachers.values()} - {"M0"}:
         link = folder / key
+        target = live.CKPT / key if key == parent else selection_folder(live.CKPT, key)
         if link.is_symlink():
-            if link.readlink() != live.CKPT / key:
+            if link.readlink() != target:
                 raise ValueError("wrong trial parent")
         else:
-            link.symlink_to(live.CKPT / key, target_is_directory=True)
+            link.symlink_to(target, target_is_directory=True)
     fleet = Fleet(cfg, folder, Path("/tmp/shadow"))
     fleet.urls = ["http://vllm3:8000/v1"]
     fleet.limit = cfg["eval_concurrency"]
@@ -886,7 +955,8 @@ def compare():
             opts,
             steps=steps,
             max_gpu_hours_per_seed=max(
-                opts["max_gpu_hours_per_seed"], request["budget"] / 3600 * 0.35
+                opts["max_gpu_hours_per_seed"],
+                request.get("initial_budget", request["budget"]) / 3600 * 0.35,
             ),
         )
     budget = Budget(request, opts)
@@ -909,25 +979,30 @@ def compare():
             incumbent_key=request.get("incumbent_key"),
             winner_key=request.get("incumbent_key"),
         )
-    if request.get("trial_id"):
-        decision.update(trial_id=request["trial_id"], slice_id=request["slice_id"])
+    if "strategy_experiment" in request:
+        decision.update(
+            strategy_experiment=request["strategy_experiment"], steps=request["steps"]
+        )
+    decision.update(budget.ids)
     try:
         if request.get("trial_id"):
-            budget.journal = Journal(TRIALS, request, opts)
-            account = budget.journal.path / "cost.json"
-            previous = live.optional(account, {})
-            for item in previous.get("stage_seconds", []):
-                budget.stage_seconds[item["arm"], item["stage"]] += item["seconds"]
+            budget.resume(Journal(TRIALS, request, opts))
             workspace = nullcontext(budget.journal.folder)
         else:
             workspace = tempfile.TemporaryDirectory(dir=TRIALS, prefix="trial-")
         with workspace as tmp:
+            budget.check()
             _run(request, config(), opts, budget, Path(tmp), decision)
+        budget.charge()
         budget.check()
     except Exception as exc:  # noqa: BLE001 - record every failed trial, including GPU errors
         traceback.print_exc()
+        budget.charge()
         decision.update(status="incomplete", reason=type(exc).__name__)
-        if budget.journal and (
+        # An in-flight call may report its own timeout before check() runs.
+        if isinstance(exc, ArmBudgetExhausted) or budget.arm_exhausted():
+            decision.update(status="insufficient", reason="arm_budget_exhausted")
+        elif budget.journal and (
             isinstance(exc, TimeoutError)
             or budget.cost() >= budget.limit
             or (live.STATE / "stop").exists()
@@ -937,48 +1012,28 @@ def compare():
             decision["winner"] = request["recipe"]
         else:
             decision["winner_key"] = request.get("incumbent_key")
-    budget.charge()
-    total = budget.cost()
-    if budget.journal:
-        total += previous.get("total_gpu_seconds", 0)
-        for row in previous.get("arm_gpu_seconds", []):
-            budget.spent[row["arm"], row["seed"]] += row["seconds"]
+    cost = budget.cost()
+    receipt = dict(budget.snapshot(), total_gpu_seconds=budget.previous + cost)
     decision.update(
-        gpu_seconds=budget.cost(),
-        total_gpu_seconds=total,
-        stage_seconds=[
-            {"arm": arm, "stage": stage, "seconds": cost}
-            for (arm, stage), cost in budget.stage_seconds.items()
-        ],
-        arm_gpu_seconds=[
-            {"arm": arm, "seed": seed, "seconds": cost}
-            for (arm, seed), cost in budget.spent.items()
-        ],
+        gpu_seconds=cost,
+        **receipt,
         time=time.time(),
     )
     if budget.journal:
-        write(
-            account,
-            {
-                k: decision[k]
-                for k in ("total_gpu_seconds", "arm_gpu_seconds", "stage_seconds")
-            },
-        )
+        write(budget.journal.path / "cost.json", receipt)
+    if not budget.arm_cost_complete:
+        for effect in decision.get("teaching_effect", {}).values():
+            effect["gain_per_gpu_hour"] = None
     if decision.get("credit_gain"):
-        decision["gain_per_gpu_hour"] = {
-            arm: gain
-            * 3600
-            / max(
-                1,
-                sum(
-                    seconds
-                    for (name, _), seconds in budget.spent.items()
-                    if name == arm
-                ),
+        decision["gain_per_gpu_hour"] = {}
+        for arm, gain in decision["credit_gain"].items():
+            seconds = sum(t for (name, _), t in budget.spent.items() if name == arm)
+            decision["gain_per_gpu_hour"][arm] = (
+                gain * 3600 / seconds if budget.arm_cost_complete and seconds else None
             )
-            for arm, gain in decision["credit_gain"].items()
-        }
     prefix = "" if is_strategy else f"{role}-" if role in ROLES else "invalid-"
+    if "strategy_experiment" in request:
+        prefix = f"e8-{request['steps']}-"
     write(live.META / f"trial-{prefix}{generation:09}.json", decision)
     if read(live.META / "request.json") == request:
         name = "decision.json" if is_strategy else "role-decision.json"
@@ -992,6 +1047,9 @@ def compare():
                 "role": role,
                 "stage": decision["status"],
                 "gpu_seconds": decision["gpu_seconds"],
+                "total_gpu_seconds": decision["total_gpu_seconds"],
+                "arm_cost_complete": decision["arm_cost_complete"],
+                **budget.ids,
                 "time": time.time(),
             },
         )
