@@ -18,12 +18,13 @@ from statistics import mean
 from rsi.store.schemas import derive_seed
 from rsi.train.data import render_target
 
-from . import live, reasoning, stream, syllabus
+from . import blind, live, reasoning, stream, syllabus
 from .common import digest, dumps
 from .curriculum import decode_plan, planner_prompt
 from .inference import validate_key
+from .partial_evidence import extract_verified_steps, project_steps, verify_steps
 from .tasks import unique
-from .turns import verified_turn
+from .turns import forecast_evidence, verified_turn
 
 ROLES = ("teaching", "curriculum")
 ARMS = ("incumbent", "candidate")
@@ -72,12 +73,20 @@ def matched_drafts(records, request, seed, block, recipe, weak):
                     level=recipe.difficulty,
                     variant=0,
                 )
+                if recipe.learning_v3 and slot.family == "structure":
+                    from .teacher import planning_panel
+
+                    draft = planning_panel(draft, case)
                 query = planner_prompt(draft, slot, weak[slot.skill], recipe.difficulty)
+                if recipe.learning_v3:
+                    query = blind.view(query)
             else:
                 draft = query = None
         else:
             draft = task
             query = None if stream._hidden(task) else task
+            if recipe.learning_v3 and stream._hidden(task):
+                query = blind.view(task)
         drafts.append((reference, case, slot, sub, draft, query))
     return drafts
 
@@ -89,11 +98,22 @@ def _reference_tokens(proc, ex):
 
 
 def materialize(
-    drafts, key, role, fleet, budget, proc, allowance, cost, *, reorder=False
+    drafts,
+    key,
+    role,
+    fleet,
+    budget,
+    proc,
+    allowance,
+    cost,
+    *,
+    reorder=False,
+    recipe=None,
 ):
     """Fixed steps, examples and supervised-token ceiling. Never truncate a turn."""
     selected = [i for i, row in enumerate(drafts) if row[-1] is not None]
-    if role == "teaching":
+    v3 = getattr(recipe, "learning_v3", False)
+    if role == "teaching" and not v3:
         selected = selected[:8]  # Same source order and attempt count for each arm.
     queries = [(drafts[i][-1], drafts[i][3], "") for i in selected]
     budget.check()
@@ -103,6 +123,11 @@ def materialize(
     budget.check()
     examples = [row[0] for row in drafts]
     from .field_loss import primary_first
+
+    # Any prediction slot can become an estimate after planning. Reserve
+    # its one possible ordinal token before fitting turns to the budget.
+    if v3 and recipe.numeric_distance:
+        allowance -= sum(draft[2].family == "prediction" for draft in drafts)
 
     def tokens(ex):
         return _reference_tokens(proc, primary_first(ex) if reorder else ex)
@@ -134,10 +159,39 @@ def materialize(
                 )
                 proposed = stream._verified(task, dumps(task.verifier_spec["expected"]))
                 length = tokens(proposed)
+            elif (
+                v3
+                and stream._hidden(ref.task)
+                and not stream._SCORER.score(
+                    ref.task.verifier_spec, reply["answer"]
+                ).passed
+            ):
+                if not (
+                    recipe.component_recovery
+                    and recipe.partial_evidence
+                    and stream._has_reasoning(reply)
+                ):
+                    continue
+                steps = extract_verified_steps(ref.task, reply["reasoning"])
+                if not steps:
+                    continue
+                task = project_steps(ref.task, sorted(x.key for x in steps))
+                target = dumps(task.verifier_spec["expected"])
+                if not verify_steps(task, target):
+                    continue
+                proposed = stream.Example(task, target)
+                length = tokens(proposed)
             else:
-                if turns >= 2 or not stream._has_reasoning(reply):
+                if turns >= (
+                    recipe.thought_slots if v3 else 2
+                ) or not stream._has_reasoning(reply):
                     continue
                 stream._verified(ref.task, reply["answer"])
+                if (
+                    stream._hidden(ref.task)
+                    and forecast_evidence(ref.task, reply["reasoning"]) <= 0
+                ):
+                    continue
                 proposed = replace(
                     ref,
                     answer=reply["answer"],
@@ -165,8 +219,31 @@ def materialize(
             total += length - lengths[i]
             examples[i] = proposed
             cost["applied"] += 1
-            turns += int(role == "teaching")
+            turns += int(proposed.reasoning is not None)
+            if v3 and stream._hidden(ref.task) and role == "teaching":
+                cost[
+                    "independent_turns" if proposed.reasoning else "visible_exercises"
+                ] += 1
     return examples, total
+
+
+def _check_tokens(metrics, examples, target_tokens, allowance):
+    # Numeric labels may be unavailable for sparse endpoints or tokenizer
+    # incompatibilities. Only actually applied auxiliary targets are charged.
+    extra = metrics.get("numeric_distance_examples", 0)
+    eligible = sum(
+        ex.task.verifier_spec.get("topic") == "estimation"
+        and "value" in ex.task.verifier_spec["expected"]
+        for ex in examples
+    )
+    if (
+        type(extra) is not int
+        or not 0 <= extra <= eligible
+        or metrics["tokens"] > allowance
+        or metrics["tokens"] - extra != target_tokens
+        or metrics["examples"] != len(examples)
+    ):
+        raise ValueError("trial supervision accounting mismatch")
 
 
 def summarize(cost, before, after):
@@ -189,7 +266,7 @@ def summarize(cost, before, after):
 def compare_roles(
     request, cfg, opts, budget, folder, result, fleet, train, dev, teachers, recipe
 ):
-    """One paired student seed per inference seed on a balanced meta_dev half."""
+    """Cross both inference seeds with both training seeds on v3."""
     from . import shadow
 
     role, parent = request["role"], request["key"]
@@ -243,6 +320,7 @@ def compare_roles(
                     allowance,
                     cost,
                     reorder=recipe.primary_first,
+                    recipe=recipe,
                 )
                 for drafts in batches
             ]
@@ -283,10 +361,7 @@ def compare_roles(
                     },
                 )
                 cost["training_gpu_seconds"] += time.monotonic() - started
-                if metrics["tokens"] != target_tokens or metrics["examples"] != len(
-                    examples
-                ):
-                    raise ValueError("trial supervision accounting mismatch")
+                _check_tokens(metrics, examples, target_tokens, allowance)
                 cost["training_tokens"] += metrics["tokens"]
                 cost["examples"] += metrics["examples"]
                 shadow.retire_intermediate(folder, parent, key)
@@ -295,14 +370,22 @@ def compare_roles(
             shadow.export_adapter(folder, key, cfg)
             budget.phase("confirmation", arm=arm, seed=seed)
             rows = shadow.score(
-                fleet, key, tasks, dict(opts, eval_seeds=[eval_seed]), budget
+                fleet,
+                key,
+                tasks,
+                opts if recipe.learning_v3 else dict(opts, eval_seeds=[eval_seed]),
+                budget,
             )
             scores[arm][seed] = rows
             result["trials"].append(
                 {
                     "arm": arm,
                     "seed": seed,
-                    "eval_seed": eval_seed,
+                    **(
+                        {"eval_seeds": opts["eval_seeds"]}
+                        if recipe.learning_v3
+                        else {"eval_seed": eval_seed}
+                    ),
                     "stage": "B",
                     "score": mean(r["score"] for r in rows),
                     "cells": len(rows),
@@ -333,6 +416,27 @@ def compare_roles(
         if reason:
             result["reason"] = reason
         result["credit_gain"] = {arm: m["credit_gain"] for arm, m in effect.items()}
+    if recipe.learning_v3:
+        from .strategy_experiment import PairedTrial, compare_strategies, objectives
+
+        trial = PairedTrial(tuple(seeds), tuple(opts["eval_seeds"]))
+        joint = compare_strategies(scores["incumbent"], scores["candidate"], trial)
+        comparison["joint_objectives"] = joint
+        base = objectives(before_rows)["joint"]
+        result["joint_gain"] = {arm: joint[arm]["joint"] - base for arm in ARMS}
+        result.pop("reason", None)
+        reason = None
+        if not joint["pareto_gain"]:
+            reason = "tradeoff_or_no_joint_gain"
+        elif not joint["replicated"]:
+            reason = "seed_disagreement"
+        elif joint["changes"]["joint"] + min(0, joint["changes"]["other"]) <= 0:
+            reason = "other_skills_regressed"
+        elif joint["paired"]["lower"] <= 0:
+            reason = "insufficient_evidence"
+        if reason:
+            result["reason"] = reason
+        accept = result["joint_gain"]["candidate"] > 0
     changed = all(
         fingerprints["incumbent", seed] != fingerprints["candidate", seed]
         for seed in seeds
@@ -341,7 +445,7 @@ def compare_roles(
         accept
         and not reason
         and changed
-        and effect["candidate"]["credit_gain"] > 0
+        and (recipe.learning_v3 or effect["candidate"]["credit_gain"] > 0)
         and costs["candidate"]["applied"] > 0
     )
     budget.check()

@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 
 from rsi.store.schemas import derive_seed
 
+from . import balanced_stream as balance
 from . import practice
 from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
@@ -29,7 +30,11 @@ _PROTECTED = ("historical", "blind")
 def _train_only(records):
     if len(records) < 16 or len({r["group"] for r in records}) != len(records):
         raise ValueError("need at least 16 distinct training sources")
-    if any(r.get(k, "train") != "train" for r in records for k in ("split", "role")):
+    if any(
+        "max_public_similarity" in r
+        or any(r.get(k, "train") != "train" for k in ("split", "role"))
+        for r in records
+    ):
         raise ValueError("cannot use a held-out source for training")
 
 
@@ -98,6 +103,67 @@ def _reference(case, slot, seed, gen, *, short_series=False):
     return task
 
 
+def _v3_reference(
+    case, slot, seed, gen, ledger, estimates, strategy, *, start_pair=False
+):
+    """Only derive auxiliary labels from a freshly reconstructed train item."""
+    short = False
+    if strategy.balanced_mix and slot.family in ("prediction", "ranking"):
+        hard = slot.form // 2
+        short = (
+            strategy.short_series
+            and ledger.views[f"{slot.topic}/{hard}/1"]
+            < ledger.views[f"{slot.topic}/{hard}/0"]
+        )
+        if short:
+            case = practice.short_case(case, seed, None, force=True)
+    task = _reference(
+        case,
+        slot,
+        seed,
+        gen,
+        short_series=strategy.short_series and not strategy.balanced_mix,
+    )
+    if short and task.verifier_spec["topic"] == "subset":
+        task = practice.active_constraint(task)
+    spec = task.verifier_spec
+    if spec["family"] == "structure" and strategy.structure_graph:
+        from .structure_curriculum import project
+    elif spec["family"] in ("ranking", "prediction") and strategy.forecast_steps:
+        from .forecast_curriculum import project
+    else:
+        return task, None
+    if start_pair and spec["topic"] == "estimation" and "smiles" in spec["expected"]:
+        return balance.paired_view(task, "full"), {
+            "source": case["group"],
+            "seed": seed,
+            "gen": gen,
+            "short": short,
+            "next": "prediction",
+        }
+    stage = ledger.stage(spec["topic"], estimates)
+    if stage is not None:
+        if stage == 4 and spec["family"] == "structure" and seed % 4:
+            # Otherwise the rare stereo exercise can collapse to empty
+            # labels. Keep some unmarked drawings as true negatives.
+            for compound in case["compounds"]:
+                s = compound["smiles"]
+                if not any(mark in s for mark in ("@", "/", "\\", "[")):
+                    continue
+                candidate = _make(case, slot, seed, gen, "M0", target=s)
+                if candidate.verifier_spec["topic"] == spec["topic"]:
+                    task = candidate
+                    break
+        try:
+            return project(task, stage, practice.CAUSAL), None
+        except (RuntimeError, ValueError):
+            # A renderer incapable of resolving a training site can still
+            # supply the original, fully verified SMILES problem.
+            if spec["family"] != "structure":
+                raise
+    return task, None
+
+
 def _verified(task, answer):
     """Return just a complete verified final answer, without a thought transcript."""
     if task.verifier_spec.get("stage_aux"):
@@ -161,7 +227,7 @@ def _with_turn(recipe, task, reply, seed):
     return dict(recipe, turn=turn)
 
 
-def _identity(task, origin, recipe=None):
+def _identity(task, origin, recipe=None, *, legacy=False):
     # Dedupe cosmetic whitespace, drawing style, answer order and generation ID.
     spec = task.verifier_spec
     base = digest(
@@ -173,9 +239,13 @@ def _identity(task, origin, recipe=None):
             spec["expected"],
         ]
     )
+    if not legacy and _hidden(task):
+        base = digest([practice.forecast_id(task), origin == "proposal"])
     if recipe and "revision_context" in recipe:
         return digest([base, "correction"])
     if recipe and "projection" in recipe:
+        if recipe["projection"] == "visible_steps":
+            return digest([base, "visible_steps", recipe["step_keys"]])
         return digest([base, recipe["projection"]])
     return base
 
@@ -247,7 +317,8 @@ def _restore(case, row, *, effort="low", strategy=None, forecast=None):
     """
     recipe = row["recipe"]
     if (
-        any(case.get(k, "train") != "train" for k in ("split", "role"))
+        "max_public_similarity" in case
+        or any(case.get(k, "train") != "train" for k in ("split", "role"))
         or row["split"] != "train"
         or case["group"] != row["source_id"]
         or type(recipe.get("short_series", False)) is not bool
@@ -269,6 +340,10 @@ def _restore(case, row, *, effort="low", strategy=None, forecast=None):
     proposal = None
     if "plan" in recipe:
         draft = _make(case, slot, seed, gen, parent, level=recipe["level"], variant=0)
+        if recipe.get("panel_plan"):
+            from .teacher import planning_panel
+
+            draft = planning_panel(draft, case)
         plan, target, level, variant = decode_plan(draft, {"answer": recipe["plan"]})
         options = {"level": level, "target": target, "variant": variant}
         if recipe["level"] not in (0, 1, 2) or not 0 <= recipe["score"] <= 1:
@@ -292,7 +367,14 @@ def _restore(case, row, *, effort="low", strategy=None, forecast=None):
     if (
         task.task_id != row["task_id"]
         or task.verifier_spec["topic"] != row["topic"]
-        or _identity(task, row["origin"], recipe) != row["semantic_id"]
+        or (
+            _identity(task, row["origin"], recipe) != row["semantic_id"]
+            and (
+                getattr(strategy, "learning_v3", False)
+                or _identity(task, row["origin"], recipe, legacy=True)
+                != row["semantic_id"]
+            )
+        )
     ):
         raise ValueError("training source mismatch")
     example = _verified(task, row["answer"])
@@ -408,7 +490,7 @@ def _category(row):
     return "self"
 
 
-def _prioritize(candidates, adaptive, admitted, topics):
+def _prioritize(candidates, adaptive, admitted, topics, ledger=None):
     """Re-rank after each admission, never after a failed validation."""
     if not adaptive:
         yield from sorted(candidates, key=lambda pair: pair[0], reverse=True)
@@ -417,12 +499,20 @@ def _prioritize(candidates, adaptive, admitted, topics):
     def priority(pair):
         (turn, value, generation, cost), row = pair
         kind = _category(row)
+        need = ()
+        if ledger is not None:
+            b = balance.bucket(row["topic"])
+            need = (
+                ledger.batch[b] < balance.TARGET[b],
+                -ledger.batch[b] / balance.TARGET[b],
+            )
         # Spend the first two opportunities on a verified past teacher and
         # an independent forecast before repair, planning or ordinary draws.
         # Re-rank only after successful admission, never on a stale/bad row.
         return (
             kind in _PROTECTED and not admitted[kind],
             kind in ("revision", "proposal") and not admitted[kind],
+            *need,
             turn,
             -families[row["family"]],
             -topics[row["topic"]],
@@ -455,6 +545,7 @@ class TrainStream:
         _train_only(records)
         self.cfg = cfg
         self.by_id = {r["group"]: r for r in records}
+        self.frequencies = Counter(r["endpoint"] for r in records)
         self.order = _order(records, derive_seed(cfg["seed"], "reference-order"))
         self._epoch = None
         self._permutation = None
@@ -473,6 +564,9 @@ class TrainStream:
         self, gen, step, cursor, ready, strategy, *, weak=None, history=(), exclude=()
     ):
         first = not cursor and gen == 1
+        v3 = getattr(strategy, "learning_v3", False)
+        ledger = balance.ExposureLedger(cursor.get("exposure", {})) if v3 else None
+        balanced = v3 and strategy.balanced_mix
         block = cursor.get("block", 0) if cursor.get("gen") == gen else 0
         offset = cursor.get("offset", 0)
         reshuffle_from = cursor.get("reshuffle_from")
@@ -559,7 +653,14 @@ class TrainStream:
             )
             if diversity:
                 drawing = admissions[ex.task.group_id]["drawing_id"]
-                key = digest([drawing, ex.task.verifier_spec["topic"]])
+                key = (
+                    _identity(ex.task, origin)
+                    if v3
+                    and ex.task.kind == "medchem"
+                    and not ex.task.verifier_spec.get("stage_aux")
+                    and not ex.task.verifier_spec.get("visible_steps")
+                    else digest([drawing, ex.task.verifier_spec["topic"]])
+                )
                 seen_drawings.add(key)
                 drawings.append(key)
             source = self.by_id[ex.task.group_id]
@@ -567,6 +668,11 @@ class TrainStream:
                 endpoint=source["endpoint"],
                 unit_id=digest(source["unit"]),
             )
+            if v3:
+                admissions[ex.task.group_id]["composite"] = (
+                    len(ex.task.verifier_spec["skills"]) > 1
+                )
+                ledger.spend(admissions[ex.task.group_id], strategy)
             if row:
                 event(row, "admitted")
                 if getattr(strategy, "enhanced", False) and origin in (
@@ -646,6 +752,12 @@ class TrainStream:
                     or sy.FAMILY[row["topic"]] != row["family"]
                 ):
                     raise ValueError("invalid queued item")
+                if row["recipe"].get("projection") == "visible_steps" and not (
+                    v3 and strategy.partial_evidence
+                ):
+                    event(row, "component_disabled")
+                    retired.append(row["id"])
+                    continue
                 if (
                     getattr(strategy, "learning_v2", False)
                     and not strategy.component_recovery
@@ -687,7 +799,9 @@ class TrainStream:
         disabled = {k for k, quota in slots_left.items() if not quota}
         admitted, trained = Counter(), Counter()
         historical_blind = 0
-        for priority, row in _prioritize(candidates, live_mix, admitted, trained):
+        for priority, row in _prioritize(
+            candidates, live_mix, admitted, trained, ledger if balanced else None
+        ):
             group, origin = row["source_id"], row["origin"]
             kind = _category(row)
             bucket = "self" if origin == "proposal" and not live_mix else origin
@@ -740,10 +854,15 @@ class TrainStream:
                 )
                 if diversity and kind not in _PROTECTED and origin == "self":
                     spec = ex.task.verifier_spec
-                    if (
-                        digest([digest(sorted(spec["draw"])), spec["topic"]])
-                        in seen_drawings
-                    ):
+                    # A repeated panel can ask a different question. In v3
+                    # require the same visible evidence and target before
+                    # discarding a reverified turn for lack of novelty.
+                    key = (
+                        _identity(ex.task, origin)
+                        if v3
+                        else digest([digest(sorted(spec["draw"])), spec["topic"]])
+                    )
+                    if key in seen_drawings:
                         event(row, "recent_drawing")
                         retired.append(row["id"])
                         continue
@@ -777,6 +896,7 @@ class TrainStream:
         # other families. A pending item never acquires independent credit.
         disabled_count = len(retired)
         replacements = set()
+        visible_steps = 0
         batches = defaultdict(list)
         for row in measured:
             topic = (
@@ -799,7 +919,9 @@ class TrainStream:
                 if not recover and "forecast_result" in row["recipe"]:
                     event(row, "recovery_disabled")
                     continue
-                if topic != sy.FORMS[family][form] or family in replacements:
+                if (
+                    not balanced and topic != sy.FORMS[family][form]
+                ) or family in replacements:
                     event(row, "rotation")
                     continue
                 group = row["source_id"]
@@ -822,7 +944,11 @@ class TrainStream:
                     # A projected task no longer teaches SMILES. Reserve hard
                     # anchors for intact multi-component training examples.
                     level = 2 if "structure" in ex.task.verifier_spec["skills"] else 1
-                    if family != "structure" and level != 1 + form // 2:
+                    if (
+                        not balanced
+                        and family != "structure"
+                        and level != 1 + form // 2
+                    ):
                         event(row, "difficulty")
                         continue
                 except _INVALID:
@@ -836,16 +962,56 @@ class TrainStream:
                 recent.append(row["semantic_id"])
                 origins["reference"] += 1
                 replacements.add(family)
+                visible_steps += int(row["recipe"].get("projection") == "visible_steps")
                 remember(
                     ex,
                     row,
-                    sy.Slot(family, form, "anchor", topic),
+                    sy.Slot(
+                        family,
+                        sy.FORMS[family].index(topic) if balanced else form,
+                        "anchor",
+                        topic,
+                    ),
                     "reference",
-                    "structure_recovery"
+                    "visible_steps"
+                    if row["recipe"].get("projection") == "visible_steps"
+                    else "structure_recovery"
                     if family == "structure"
                     else "blind_reference",
                     forecast=forecast,
                 )
+
+        # Replay the exact training panel once per view, never twice in one
+        # batch. The cursor retains only a recipe; no answer is trusted on replay.
+        pairing = balanced and strategy.forecast_steps and len(self.order) > 16
+        pair = cursor.get("paired_panel") if pairing else None
+        if pair and pair["source"] not in sources and pair["source"] in self.by_id:
+            case = self.by_id[pair["source"]]
+            if pair["short"]:
+                case = practice.short_case(case, pair["seed"], None, force=True)
+            full = _FAMILY.make(
+                case, "prediction", pair["seed"], gen=pair["gen"], difficulty=2
+            )
+            view = pair["next"]
+            task = balance.paired_view(full, view)
+            ex = _verified(task, dumps(task.verifier_spec["expected"]))
+            if not blocked(ex):
+                slot = sy.Slot(
+                    task.verifier_spec["family"],
+                    2 if view == "reverse" else 0,
+                    "paired",
+                    task.verifier_spec["topic"],
+                )
+                sources.add(case["group"])
+                selected.append(ex)
+                origins["reference"] += 1
+                remember(ex, None, slot, "reference", "paired")
+            following = {
+                "prediction": "structure",
+                "structure": "reverse",
+                "reverse": None,
+            }[view]
+            pair = dict(pair, next=following) if following else None
 
         # A self-generated example may occupy a source near the reference
         # cursor. Defer it rather than silently removing it from the rotation.
@@ -881,7 +1047,11 @@ class TrainStream:
             prior_counts=counts + trained,
             **({"stagger": True} if stagger else {}),
         )
-        if first:
+        if balanced:
+            slots = balance.allocate_batch(
+                len(cases), ledger, slots, estimates, strategy.schedule == "adaptive"
+            )
+        elif first:
             # Start from two train labels per family, including the eight anchors.
             for i, family in enumerate(sy.FAMILIES):
                 slots[8 + i] = sy.Slot(family, 1, "practice", sy.FORMS[family][1])
@@ -890,22 +1060,36 @@ class TrainStream:
             # At 8/9 retain all anchors, then the application if space permits.
             slots = sy.reference_slots(slots, size, estimates, trained)
         reference_slots = Counter(slot.purpose for slot in slots)
-        slots = [
-            s for s in slots if s.purpose != "anchor" or s.family not in replacements
-        ]
+        if not balanced:
+            slots = [
+                s
+                for s in slots
+                if s.purpose != "anchor" or s.family not in replacements
+            ]
         cases = sy.assign(cases, slots, gen, appearances=appearances)
+        if balanced:
+            cases = balance.balance_properties(cases, slots, ledger, self.frequencies)
         applications = []
         for i, (case, slot) in enumerate(zip(cases, slots, strict=True)):
             while True:
                 try:
-                    task = _reference(
-                        case,
-                        slot,
-                        derive_seed(seed, i, case["group"]),
-                        gen,
-                        short_series=short,
-                    )
-                    if practice.use_stages(task, strategy):
+                    item_seed = derive_seed(seed, i, case["group"])
+                    if v3:
+                        task, pending = _v3_reference(
+                            case,
+                            slot,
+                            item_seed,
+                            gen,
+                            ledger,
+                            estimates,
+                            strategy,
+                            start_pair=pairing and not pair and sequence % 8 == 0,
+                        )
+                    else:
+                        task = _reference(
+                            case, slot, item_seed, gen, short_series=short
+                        )
+                    if not v3 and practice.use_stages(task, strategy):
                         feature = (
                             "structure_curriculum"
                             if task.verifier_spec["family"] == "structure"
@@ -913,13 +1097,15 @@ class TrainStream:
                         )
                         task = practice.staged(task, clocks.get(feature, 0), strategy)
                     elif (
-                        structure
+                        not v3
+                        and structure
                         and task.verifier_spec["family"] == "structure"
                         and derive_seed(task.seed, "practice-graph") % 3 == 0
                     ):
                         task = practice.structures(task)
                     elif (
                         numeric
+                        and not (v3 and task.verifier_spec["topic"] == "estimation")
                         and (
                             task.verifier_spec["topic"] == "estimation"
                             or "audit" in task.verifier_spec["expected"]
@@ -930,6 +1116,8 @@ class TrainStream:
                     ex = _verified(task, dumps(task.verifier_spec["expected"]))
                     if blocked(ex):
                         raise ValueError("excluded example")
+                    if v3 and pending:
+                        pair = pending
                 except _INVALID as exc:
                     errors.append({"source": case["group"], "reason": str(exc)[:128]})
                     case = take()
@@ -963,7 +1151,8 @@ class TrainStream:
             "historical_reviews": admitted["historical"],
             "blind_examples": admitted["blind"] + historical_blind,
             "historical_blind": historical_blind,
-            "blind_references": len(replacements - {"structure"}),
+            "blind_references": len(replacements - {"structure"}) - visible_steps,
+            **({"visible_steps": visible_steps} if v3 else {}),
             "structure_recoveries": int("structure" in replacements),
             "admissions": [admissions[x.task.group_id] for x in selected],
             "queue_events": queue_events,
@@ -1010,6 +1199,19 @@ class TrainStream:
             }
         if reshuffle_from is not None:
             new_cursor["reshuffle_from"] = reshuffle_from
+        if v3:
+            new_cursor["exposure"] = ledger.snapshot()
+            if pair:
+                new_cursor["paired_panel"] = pair
+            # The original compatibility counters used to advance during an
+            # update even when the batch did not exercise the corresponding skill.
+            new_cursor["curriculum_steps"] = {
+                "structure_curriculum": clocks.get("structure_curriculum", 0)
+                + int(strategy.structure_graph) * ledger.batch["structure"],
+                "numeric_curriculum": clocks.get("numeric_curriculum", 0)
+                + int(strategy.forecast_steps)
+                * (ledger.batch["estimation"] - ledger.visible["estimation"]),
+            }
         return selected, new_cursor, used
 
 

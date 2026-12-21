@@ -14,7 +14,13 @@ BASE_STEPS = (8, 24, 56, 120, 248)
 FULL_LEARNING = {"numeric_weighting": "value", "self_slots": 8, "thought_slots": 8}
 # These knobs operate on the optimizer or loss after selection. Other E8
 # proposals must show a change to the examples actually used for training.
-CONDITIONAL_FIELDS = {"max_grad_norm", "trace_mass", "field_loss", "numeric_weighting"}
+CONDITIONAL_FIELDS = {
+    "max_grad_norm",
+    "trace_mass",
+    "field_loss",
+    "numeric_weighting",
+    "numeric_distance",
+}
 TRAINING_FIELDS = CONDITIONAL_FIELDS | {
     "lr",
     "effective_lr",
@@ -34,6 +40,20 @@ ARMS = {
     "E7": {},
     "E8": {},
     "E10": FULL_LEARNING.copy(),
+}
+
+
+# Paired variants of the new method. Kept disjoint from historical E0..E10.
+V3_ARMS = {
+    "joint": {},
+    "no_graph": {"structure_graph": False},
+    "no_ordinal": {"numeric_distance": False},
+    "no_forecast_steps": {"forecast_steps": False},
+    "no_balancing": {"balanced_mix": False},
+    "no_evidence": {"partial_evidence": False},
+    "lr1": {"effective_lr": "one"},
+    "lr2": {"effective_lr": "two"},
+    "adaptive": {},
 }
 
 
@@ -77,12 +97,39 @@ def observed_change(config, metrics):
 
 def spec(arm, start_step, parent, updates, seed, *, state_digest=None):
     if (
-        arm not in ARMS
+        (arm not in ARMS and arm not in V3_ARMS)
         or seed not in SEEDS
         or type(start_step) is not int
         or start_step < 0
     ):
         raise ValueError("unsupported development arm or seed")
+    if arm in V3_ARMS:
+        if (
+            start_step
+            or parent != "M0"
+            or state_digest is not None
+            or type(updates) is not int
+            or updates not in (32, 64, 128)
+            and not (updates >= 256 and arm in ("joint", "adaptive"))
+        ):
+            raise ValueError(
+                "new-method trials require a fresh M0 parent and a declared horizon"
+            )
+        policy = {
+            "format": 2,
+            "arm": arm,
+            "parent": parent,
+            "start_step": 0,
+            "updates": updates,
+            "seed": seed,
+            "eval_seeds": list(EVAL_SEEDS),
+            "state_digest": None,
+            "overrides": V3_ARMS[arm],
+            "teacher_selection": True,
+            "meta_trials": arm == "adaptive",
+            "split": "skills-dev-v1",
+        }
+        return dict(policy, experiment=fingerprint(policy))
     # Two updates exercise restoring the parent and then the first new LoRA.
     # This isolated smoke run is not a score comparison or a generation cap.
     smoke = arm == "E10" and start_step > 0 and updates == 2

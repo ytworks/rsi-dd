@@ -20,7 +20,7 @@ from .adapter_pool import AdapterPool
 from .common import config, digest, dumps, read, write
 from .data import load
 from .inference import Fleet, validate_key, wait_for_servers
-from .model_registry import read_registry, resolve_specialist
+from .model_registry import read_registry, resolve_specialist, specialist_assignment
 from .stream import _train_only
 
 ROLES = ("planner", "teacher", "student", "student", "selection")
@@ -184,9 +184,27 @@ class Worker:
         started = time.monotonic()
 
         def ask(role, skill, query):
-            topic = job.get("actual_topic") or query[0].verifier_spec.get("topic")
+            topic = (
+                job.get("actual_topic")
+                or query[0].verifier_spec.get("topic")
+                or job["slot"]["topic"]
+            )
+            requested = {}
+
+            def select():
+                family = job["slot"]["family"]
+                if self.teacher_selection and role in ("specialist", "review"):
+                    basis, selected = specialist_assignment(
+                        read_registry(self.registry), skill, family, topic
+                    )
+                else:
+                    basis = family if role == "historical" else role
+                    selected = self.who(role, skill, family, topic)
+                requested.update(basis=basis, requested=selected)
+                return selected
+
             key, reply = self.pool.ask_one(
-                lambda: self.who(role, skill, job["slot"]["family"], topic),
+                select,
                 query,
                 follow_latest=role == "student",
             )
@@ -194,6 +212,11 @@ class Worker:
                 {
                     "role": role,
                     "key": key,
+                    **requested,
+                    "topic": topic,
+                    "family": job["slot"]["family"],
+                    "seed": query[1],
+                    "calls": reply.get("calls", 1),
                     "task_id": query[0].task_id,
                     "difficulty": query[0].est_difficulty,
                     "rows": len(query[0].image_refs),
@@ -231,6 +254,9 @@ class Worker:
                     revisit
                     and family in ("prediction", "ranking")
                     and "blind_policy" in question
+                    # Preserve fresh specialist comparisons even during a
+                    # severe regression, when review_due may be true every time.
+                    and (not job.get("learning_v3") or job["seed"] % 2 == 0)
                 ):
                     question["blind_specialist"] = "historical"
                 if self.work.put("question", question):
@@ -275,6 +301,8 @@ class Worker:
                 # Only train jobs come through solve(). Never record answers,
                 # reasoning strings, model prompts or evaluation records.
                 event = {
+                    "attempt_id": digest([job["gen"], job["source"], job["seed"], op]),
+                    "learning_v3": job.get("learning_v3", False),
                     "op": op,
                     "difficulty": job["level"],
                     "endpoint": case["endpoint"],
@@ -289,7 +317,8 @@ class Worker:
                     "actual": stats.get("topic", job.get("actual_topic")),
                     "calls": calls,
                     "published": published,
-                    "student": job.get("student"),
+                    "student": job.get("student")
+                    or next((c["key"] for c in calls if c["role"] == "student"), None),
                     "stats": dict(stats),
                     "seconds": elapsed,
                     "time": time.time(),
@@ -298,6 +327,7 @@ class Worker:
                     "a"
                 ) as dest:
                     fcntl.flock(dest, fcntl.LOCK_EX)
+                    event["time"] = time.time()
                     dest.write(dumps(event) + "\n")
                     dest.flush()
             except (OSError, ValueError, KeyError, TypeError):
@@ -343,9 +373,8 @@ class Worker:
         latest = self.latest()
         state = read_registry(self.registry)
         boundaries = []
-        inherited = live.optional(live.STATE / "current.json", {}).get(
-            "inherited_generations", 0
-        )
+        current = live.optional(live.STATE / "current.json", {})
+        inherited = current.get("inherited_generations", 0)
         for path in sorted((live.STATE / "generations").glob("*.json")):
             generation = int(path.stem)
             if generation <= inherited or not unseen(state, generation):
@@ -364,6 +393,7 @@ class Worker:
                 stats["selection_missing_boundary"] += 1
         draining = (live.META / "drain.json").exists()
         latest.update(
+            learning_v3=current.get("recipe", {}).get("learning_v3", False),
             assist=self.replica == 2 and not draining,
             parallel=not draining,
             boundaries=boundaries,
@@ -497,6 +527,7 @@ class Worker:
         if op == "select":
             ran, stats = result
             self.next_probe = time.monotonic() + (2 if ran else 12)
+            self.last_selection = time.monotonic()
         else:
             stats = result
             self.done += 1
@@ -541,6 +572,20 @@ class Worker:
         if not getattr(self, "teacher_selection", True):
             return False
         draining = (live.META / "drain.json").exists()
+        if self.replica in (2, 4) and hasattr(self, "work"):
+            now = time.monotonic()
+            if now >= getattr(self, "_pressure_check", 0):
+                current = live.optional(live.STATE / "current.json", {})
+                self._pressure_check = now + 2
+                self._undersupplied = bool(
+                    current.get("recipe", {}).get("learning_v3")
+                    and self.work.size("question")
+                    and sum(1 for _ in live.QUEUE.glob("*/ready/*.json")) < 8
+                )
+            if self._undersupplied and now - getattr(self, "last_selection", -60) < 30:
+                # Temporarily give the student the inference slots. Keep a
+                # bounded cadence for selection even if the queue stays thin.
+                return False
         if not draining and self.replica == 2 and hasattr(self, "registry"):
             # GPU 4 owns the 64-case contest. GPU 2 can independently probe
             # a newer candidate without holding the registry writer lease.
@@ -623,7 +668,7 @@ class Worker:
 
 def serve(replica):
     cfg = config()
-    records = load(live.INPUT, "train", cfg)
+    records = live.rollout_training(load(live.INPUT, "train", cfg))
     dev = load(live.INPUT, "train_dev", cfg) if replica in (2, 4) else None
     claims = Claims(live.QUEUE / "champions", replica, live.CKPT)
     url = f"http://vllm{replica}:8000/v1"

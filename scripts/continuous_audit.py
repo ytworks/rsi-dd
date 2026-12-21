@@ -193,6 +193,38 @@ def _snapshot(root, db, current, generation):
         totals["long_window_examples"] += int(metrics.get("long_window_examples", 0))
         totals["clipped"] += int(metrics.get("clipped", False))
         totals["oom_retried"] += int(metrics.get("oom_retry_index") is not None)
+        for outcome in (
+            "examples",
+            "unsupported_tokenizer",
+            "prompt_overflow",
+            "insufficient_centers",
+            "unmapped",
+        ):
+            metric = "numeric_distance_" + outcome
+            if metric in metrics:
+                totals[metric] += metrics[metric]
+        if full := metrics.get("gradient_audit"):
+            totals["gradient_audits"] += 1
+            for field in (
+                "coordinates",
+                "norm",
+                "post_clip_norm",
+                "parameter_delta_l2",
+            ):
+                observations["exact_gradient/" + field].append(full.get(field))
+            for family, measurement in full["families"].items():
+                for field in (
+                    "examples",
+                    "norm",
+                    "cosine",
+                    "post_clip_cosine",
+                    "descent_cosine",
+                ):
+                    observations[f"exact_gradient/{family}/{field}"].append(
+                        measurement.get(field)
+                    )
+            for pair, cosine in full.get("pairs", {}).items():
+                observations["exact_gradient/pair/" + pair].append(cosine)
         probe = metrics.get("gradient_probe") or {}
         if probe:
             totals["gradient_probes"] += 1
@@ -217,7 +249,11 @@ def _snapshot(root, db, current, generation):
             counts["difficulty"][str(item.get("difficulty"))] += 1
             if item.get("endpoint"):
                 counts["endpoint"][item["endpoint"]] += 1
-            if item.get("projection") == "structure":
+            if item.get("panel_view"):
+                counts["paired_views"][item["panel_view"]] += 1
+            if item.get("projection") == "visible_steps":
+                totals["visible_steps"] += 1
+            elif item.get("projection") == "structure":
                 # A second, source-verified task derived from the same pair.
                 # It is not another forecast or another independent success.
                 totals["structure_recoveries"] += 1
@@ -228,14 +264,23 @@ def _snapshot(root, db, current, generation):
                     counts["triggers"][item["trigger"]] += 1
             if item.get("stage") is not None:
                 stage = item["stage"]
+                independent = item.get("curriculum") == "causal-skills-v3"
                 if (
                     type(stage) is not int
                     or not 0 <= stage <= 5
-                    or family not in ("structure", "prediction")
+                    or independent
+                    and family == "structure"
+                    and stage == 5
+                    or (
+                        family not in ("structure", "prediction")
+                        and not (independent and family == "ranking")
+                    )
                 ):
                     errors["invalid_stage"] += 1
                 else:
-                    stage_key = f"{family}/{stage}"
+                    stage_key = (
+                        "independent/" if independent else ""
+                    ) + f"{family}/{stage}"
                     aux = "graph" if family == "structure" else "calculation"
                     counts["stage"][stage_key] += 1
                     counts["stage_weight"][stage_key] += detail["mass"]
@@ -303,7 +348,11 @@ def _snapshot(root, db, current, generation):
                 ] += 1
                 totals["active_limits"] += int(item["constrained"])
                 totals["ties"] += int(item["tied"])
-            elif topic in ("ordering", "subset"):
+            elif (
+                topic in ("ordering", "subset")
+                and not item.get("curriculum")
+                and item.get("projection") != "visible_steps"
+            ):
                 counts["visible"][topic] += 1
             for tag in ("graph_aux", "numeric_aux"):
                 totals[tag] += int(bool(item.get(tag)))
@@ -617,7 +666,35 @@ def lines(audit):
                 ),
             ]
         )
+    if t["visible_steps"] or counts.get("paired_views"):
+        result.append(
+            f"  可視情報の検証済み途中判断 {t['visible_steps']}例  "
+            f"同一パネルの複合/予測単独/構造単独/逆順 {joined('paired_views', 'full prediction structure reverse')}例"
+        )
+    if any(k.startswith("numeric_distance_") for k in t):
+        result.append(
+            f"  数値距離損失を適用 {t['numeric_distance_examples']}例  "
+            f"未適用（トークン化/入力長/区間不足/位置特定不可） "
+            f"{t['numeric_distance_unsupported_tokenizer']}/{t['numeric_distance_prompt_overflow']}/"
+            f"{t['numeric_distance_insufficient_centers']}/{t['numeric_distance_unmapped']}例"
+        )
+    if t["gradient_audits"]:
+        result.append(
+            f"  全座標の勾配測定 {t['gradient_audits']}回  "
+            f"クリップ前後のノルム（中央値/95%点） {percentile('exact_gradient/norm')}  "
+            f"{percentile('exact_gradient/post_clip_norm')}"
+        )
     if counts.get("stage"):
+        for family, label, levels in (
+            ("prediction", "予測", 6),
+            ("ranking", "順位・候補", 6),
+            ("structure", "構造", 5),
+        ):
+            keys = [f"independent/{family}/{level}" for level in range(levels)]
+            if any(counts["stage"].get(k) for k in keys):
+                result.append(
+                    f"  {label}の独立教材（段階0〜{levels - 1}） {joined('stage', ' '.join(keys))}例"
+                )
         for family, label in (("prediction", "数値"), ("structure", "構造")):
             keys = [f"{family}/{level}" for level in range(6)]
             if any(counts["stage"].get(k) for k in keys):

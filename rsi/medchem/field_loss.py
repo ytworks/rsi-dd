@@ -54,6 +54,8 @@ def primary_first(ex):
     ):
         return ex
     spec = ex.task.verifier_spec
+    if spec.get("paired_smiles_first"):
+        return ex
     aux = set()
     if spec.get("stage_aux"):
         aux.update(("calculation", "graph"))
@@ -136,7 +138,9 @@ def target_spans(proc, ex, labels, thinking):
     return tags + payload + ["syntax"] * 2
 
 
-def normalized_weights(legacy, tags, *, syntax_share=SYNTAX_SHARE, numeric="balanced"):
+def normalized_weights(
+    legacy, tags, *, syntax_share=SYNTAX_SHARE, numeric="balanced", protect=False
+):
     """Keep KL and thinking exact, split answer mass between syntax and components."""
     import torch
 
@@ -170,6 +174,32 @@ def normalized_weights(legacy, tags, *, syntax_share=SYNTAX_SHARE, numeric="bala
     mass = float(legacy[start:].double().sum())
     semantic = (1 - syntax_share) / components
     result = legacy.clone()
+    # A replayed composite graph is decoded after the gold SMILES and can
+    # simply be copied from it. Keep the full SMILES budget. Independent
+    # image-to-graph tasks have no SMILES and still train the entire graph.
+    if protect and "structure" in tags and "graph" in tags:
+        labels = Counter(tags[start:])
+        shares = {"structure": 1 - syntax_share, "syntax": syntax_share}
+    elif protect and "record" in tags and "primary" in tags:
+        # Analogue scores are conditional on the first identification.
+        # Give it as much semantic mass as all dependent fields together.
+        labels = Counter(tags[start:])
+        shares = {
+            "record": (1 - syntax_share) / 2,
+            "primary": (1 - syntax_share) / 2,
+            "syntax": syntax_share,
+        }
+    else:
+        shares = None
+    if shares is not None:
+        if set(labels) - shares.keys() - {"graph"}:
+            raise ValueError("unexpected protected target layout")
+        result[start:] = torch.tensor(
+            [mass * shares.get(tag, 0.0) / labels[tag] for tag in tags[start:]],
+            dtype=legacy.dtype,
+            device=legacy.device,
+        )
+        return result
     if numeric != "balanced" and "value" in tags:
         # Component mass is independent of tokenizer length. Preserve KL,
         # the original thinking coefficient and the syntax budget exactly.

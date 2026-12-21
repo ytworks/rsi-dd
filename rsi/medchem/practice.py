@@ -29,9 +29,10 @@ from .turns import forecast_drawings
 _LIMIT = re.compile(r"and with at most ([0-9]+) non-hydrogen atoms")
 _GRAPH = "structure-practice-v1"
 _NUMERIC = "scale-and-abstention-v1"
+CAUSAL = "causal-skills-v3"
 
 
-def short_case(case, seed, target):
+def short_case(case, seed, target, *, force=False):
     """Sample short contexts without choosing a target by the measured value.
 
     One third of seeds are short. Retain natural ties in half the short
@@ -40,13 +41,13 @@ def short_case(case, seed, target):
     if any(case.get(k, "train") != "train" for k in ("split", "role")):
         raise ValueError("short series require train sources")
     rng = random.Random(derive_seed(seed, "short-series-v1"))
-    if rng.randrange(3):
+    if rng.randrange(3) and not force:
         return case
     compounds = list(case["compounds"])
     rng.shuffle(compounds)
     if target is not None:
         compounds.sort(key=lambda x: x["smiles"] != target)
-    if rng.randrange(2):
+    if not force and rng.randrange(2):
         distinct = {}
         for compound in compounds:
             distinct.setdefault(compound["value"], compound)
@@ -286,6 +287,44 @@ def verify_numeric(task, answer):
         return False
 
 
+def forecast_id(task):
+    """Bind the actual withheld molecules, visible evidence, and selection constraints.
+
+    The ordering of drawing labels and the answer's JSON representation are
+    immaterial. A different threshold can produce an identical selected set.
+    """
+    spec = task.verifier_spec
+    drawings = forecast_drawings(task)
+    labels = set(spec["labels"])
+    assay = re.search(
+        r"^Same assay\. Recorded (\S+) \((.+)\): ", task.prompt, re.MULTILINE
+    )
+    if not assay or not labels or not labels <= drawings.keys():
+        raise ValueError("missing forecast evidence")
+    limit = _LIMIT.search(task.prompt)
+    threshold = spec.get("threshold")
+    if spec["topic"] == "subset":
+        threshold = task.prompt.partition(
+            'Give "selected", all candidate IDs at or above '
+        )[2].partition(" ")[0]
+        if not threshold or not limit:
+            raise ValueError("missing subset constraints")
+    return digest(
+        [
+            task.group_id,
+            spec["topic"],
+            assay.groups(),
+            sorted(drawings[k] for k in labels),
+            sorted(
+                (s, spec["values"][k]) for k, s in drawings.items() if k not in labels
+            ),
+            threshold,
+            limit[1] if limit else None,
+            spec["expected"].get("smiles"),
+        ]
+    )
+
+
 def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
     """Minimal exposure description, without any prompt, target or trace."""
     task = ex.task
@@ -293,6 +332,10 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
     row = row or {}
     recipe = row.get("recipe", {})
     result = forecast or recipe.get("forecast_result", {})
+    causal = spec.get("stage_aux") == CAUSAL
+    partial = bool(spec.get("visible_steps"))
+    if partial:
+        result = {}
     pair = recipe.get("blind", {})
     labels = spec.get("labels", []) if hidden else []
     values = [spec["values"][k] for k in labels]
@@ -327,6 +370,10 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
             task.kind,
         ]
     )
+    if causal or partial:
+        exercise = digest([exercise, task.prompt])
+    elif hidden and not (spec.get("stage_aux") or spec.get("numeric_aux")):
+        exercise = forecast_id(task)
     return {
         "task_id": task.task_id,
         "original_id": row.get("task_id", task.task_id),
@@ -346,7 +393,7 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
         "family": spec["family"],
         "topic": spec["topic"],
         "difficulty": task.est_difficulty,
-        "hidden": hidden,
+        "hidden": hidden and not (causal or partial),
         "candidates": len(labels),
         "rows": len(spec.get("values", {})),
         "constrained": bool(
@@ -374,6 +421,12 @@ def admission(ex, row, slot, origin, category, hidden, *, forecast=None):
             and "calculation" in spec["expected"]
         ),
         "stage": spec.get("stage"),
+        **({"curriculum": CAUSAL} if causal else {}),
+        **(
+            {"panel_id": spec["panel_id"], "panel_view": spec["panel_view"]}
+            if "panel_id" in spec
+            else {}
+        ),
         "issued_step": recipe.get("issued_step"),
         "turn_candidate": "turn" in recipe,
         "turn_source": (recipe.get("turn") or {}).get("source", recipe.get("role"))
@@ -591,6 +644,12 @@ def verify_staged(task, answer):
     """Recompute the entire auxiliary label, including after ledger serialization."""
     spec = task.verifier_spec
     try:
+        if spec.get("stage_aux") == CAUSAL:
+            from .forecast_curriculum import verify_forecast
+            from .structure_curriculum import verify_graph
+
+            verify = verify_graph if spec["family"] == "structure" else verify_forecast
+            return verify(task, json.loads(answer, object_pairs_hook=unique))
         if spec.get("stage_aux") != _STAGE or not images(task):
             return False
         suffix, key, data = _stage(spec, spec["stage"])

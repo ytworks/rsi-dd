@@ -45,6 +45,38 @@ def write(path, body):
     os.replace(f.name, path)
 
 
+def validate_start(root):
+    """Never seed a new run with the scores or workers of a lost ledger."""
+    state = root / "state"
+    if not (state / "ledger.db").exists():
+        for directory in (
+            "state",
+            "incoming",
+            "ckpt",
+            "admitted",
+            "reports",
+            "requests",
+            "evalstate",
+            "serve",
+            "meta",
+            "trials",
+        ):
+            if any(
+                p.is_file() or p.is_symlink() for p in (root / directory).rglob("*")
+            ):
+                raise ValueError(
+                    "existing training artifacts without a ledger, choose a fresh root for M0"
+                )
+        return
+    current = read(state / "current.json")
+    complete = current.get("target") is not None and current["target"] == current.get(
+        "completed"
+    )
+    forked = not current and read(state / "fork.json").get("generation") is not None
+    if not (complete or forked):
+        raise ValueError("choose a fresh root for M0 or resume the existing lineage")
+
+
 def setup(root):
     for name in (
         "state/jobs",
@@ -325,6 +357,10 @@ def trial_request(root):
             # that allocation even when a later slice has earned fresh budget.
             if e8:
                 return None
+        elif paused and paused.get("code") and paused["code"] != current.get("code"):
+            # A trial journal is immutable. Preserve its work and parent pins,
+            # but never present it to the next build as a resumable slice.
+            return None
         elif paused:
             keys = (
                 paused["key"],
@@ -372,8 +408,12 @@ def trial_request(root):
         "budget": budget,
         "applied_steps": current.get("step", 0),
         "curriculum_steps": parent.get("trial_cursor", {}).get("curriculum_steps", {}),
-        "recent_drawings": current.get("trial_cursor", {}).get("recent_drawings", []),
+        "recent_drawings": parent.get("trial_cursor", {}).get("recent_drawings", []),
     }
+    if current["recipe"].get("learning_v3"):
+        job["exposure"] = parent.get("trial_cursor", {}).get("exposure", {})
+        job["code"] = current["code"]
+        job["applied_steps"] = parent["step"]
     champions = root / "incoming/champions"
     registry = read(champions / "registry.json")
     if e8:
@@ -590,7 +630,7 @@ def finish_trial(directory, active):
         (directory / "active.json").unlink(missing_ok=True)
     if (
         resumable
-        and decision["status"] != "paused"
+        and decision["status"] not in ("paused", "incomplete")
         and re.fullmatch(r"[0-9a-f]{32}", job["trial_id"])
     ):
         folder = directory.parent / "trials" / ("trial-" + job["trial_id"])
@@ -623,6 +663,26 @@ def shadow_step(root, services):
     drain = directory / "drain.json"
     acks = [root / f"incoming/{i}/drained.json" for i in (3, 4)]
     with retention(root):
+        current = read(root / "state/current.json")
+        paused = read(directory / "paused.json")
+        if (
+            paused.get("code")
+            and current.get("code")
+            and paused["code"] != current["code"]
+        ):
+            trial_id = paused["trial_id"]
+            if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
+                raise ValueError("invalid paused trial id")
+            write(
+                directory / "incompatible" / f"{trial_id}.json",
+                dict(
+                    paused,
+                    reason="code_changed",
+                    receipt=read(directory / "cost.json").get("trial"),
+                ),
+            )
+            (directory / "paused.json").unlink()
+            drain.unlink(missing_ok=True)
         pending = read(drain)
         if pending:
             if pending.get("generation") != read(directory / "request.json").get(
@@ -633,11 +693,24 @@ def shadow_step(root, services):
             if any(read(path) != pending for path in acks):
                 return False
         else:
+            if current.get("recipe", {}).get("learning_v3"):
+                # Keep two rollout GPUs until a full queue allowance is available.
+                # A bounded delay prevents indefinite starvation of comparisons.
+                supply = sum(1 for _ in (root / "incoming").glob("[0-4]/ready/*.json"))
+                delay = directory / "supply-delay.json"
+                if supply < 8:
+                    start = read(delay).get("since")
+                    if start is None:
+                        write(delay, {"since": time.time()})
+                        return False
+                    if time.time() - start < 120:
+                        return False
             job = trial_request(root)
             if not job:
                 return False
             if "trial_id" in job:
                 job.setdefault("initial_budget", job["budget"])
+            (directory / "supply-delay.json").unlink(missing_ok=True)
             write(directory / "request.json", job)
             # An initial M0 contest can be in flight before the registry is
             # first published. The selection owner already knows how to drain.
@@ -921,6 +994,7 @@ def fork(root, source, gen):
             "--gen",
             str(gen),
         )
+        write(root / "state/fork.json", {"generation": gen})
         # Ledger.branch preserves the full ancestry, and live.fork publishes
         # an export job for each past boundary. Keep its history even if the
         # corresponding weights were retired, but never queue a missing model.
@@ -1228,6 +1302,11 @@ def main():
         ap.error("development scoring is only available on an isolated run")
     if branch and (a.action == "assess" or a.count is not None):
         ap.error("development runs have fixed update budgets and public data only")
+    if a.action == "start" and not branch:
+        try:
+            validate_start(root)
+        except ValueError as exc:
+            ap.error(str(exc))
     setup(root)
     build(assets)
     if a.action == "dev-score":
@@ -1249,6 +1328,7 @@ def main():
             "count": a.count,
             "resume": a.action == "resume",
             "fixed": name == "control",
+            "learning_v3": not branch and name != "control",
             "requested": time.time(),
         },
     )

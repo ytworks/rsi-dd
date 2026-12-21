@@ -27,13 +27,17 @@ def _key(value):
     return value
 
 
-def resolve_specialist(reg, skill, family=None, topic=None):
+def specialist_assignment(reg, skill, family=None, topic=None):
     """Only confirmed assignments are routable. Historical draws remain separate."""
     confirmed = reg.get("family_teachers", {})
     for name in (topic, family):
         if name in confirmed:
-            return _key(confirmed[name])
-    return _key(reg["specialists"][skill])
+            return name, _key(confirmed[name])
+    return skill, _key(reg["specialists"][skill])
+
+
+def resolve_specialist(reg, skill, family=None, topic=None):
+    return specialist_assignment(reg, skill, family, topic)[1]
 
 
 def read_registry(directory: Path) -> dict:

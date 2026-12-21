@@ -70,20 +70,23 @@ def trial_plan(current, decision, role, policy):
     recipe = current["recipe"]
     if not recipe.get("enhanced"):
         return {"hours": floor}
-    steps = 4 if role != "strategy" else 16
+    v3 = recipe.get("learning_v3")
+    steps = 4 if role != "strategy" else (32 if v3 else 16)
     proposal = {}
     if (
         role == "strategy"
         and decision.get("status") == "shortlisted"
-        and decision.get("steps") in (16, 32)
+        and decision.get("steps") in ((32, 64) if v3 else (16, 32))
         and decision.get("arms", {}).get("incumbent") == recipe
     ):
-        steps = 32 if decision["steps"] == 16 else 128
+        steps = (
+            decision["steps"] * 2 if v3 else (32 if decision["steps"] == 16 else 128)
+        )
         proposal = {
             "shortlist": decision["shortlist"],
             "prior_trial": decision["generation"],
         }
-    elif role == "strategy" and not current.get("strategy_origin"):
+    elif not v3 and role == "strategy" and not current.get("strategy_origin"):
         # Interleave non-promoting factorial and replay checks with regular proposals.
         index = decision.get("control_cycle", -1) + 1
         proposal["control_cycle"] = index

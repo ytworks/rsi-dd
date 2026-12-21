@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import random
@@ -20,7 +21,7 @@ from .curriculum import (
     proposal_task,
     revision_feedback,
 )
-from .tasks import unique
+from .tasks import draw, unique
 
 
 def review_due(job, bank):
@@ -53,7 +54,15 @@ def review_due(job, bank):
 def assignments(records, cfg, state, strategy, weak, block):
     """Preserve all eight MedChem anchors, then adapt practice to recent gains."""
     generation = state["completed"] + 1
-    estimates = sy.signals(weak, state["history"], strategy=strategy)
+    v3 = getattr(strategy, "learning_v3", False)
+    estimates = sy.signals(
+        weak,
+        state["history"],
+        strategy=strategy,
+        best=(state.get("steer_best") or (state.get("cursor") or {}).get("steer_best"))
+        if v3
+        else None,
+    )
     seed = derive_seed(
         state.get("experiment_seed", cfg["seed"]), "online", generation, block
     )
@@ -117,6 +126,14 @@ def assignments(records, cfg, state, strategy, weak, block):
             }[mode]
         yield {
             **(
+                {
+                    "learning_v3": True,
+                    "partial_evidence": getattr(strategy, "partial_evidence", False),
+                }
+                if v3
+                else {}
+            ),
+            **(
                 {"blind_policy": blind.POLICY}
                 if slot.family in {"ranking", "prediction"}
                 else {}
@@ -152,6 +169,24 @@ def _check_source(job, case):
         raise ValueError("expected a matching training source")
 
 
+def planning_panel(draft, case):
+    """Show the structural planner a choice of images, never a measured value."""
+    _check_source({"source": draft.group_id}, case)
+    spec = draft.verifier_spec
+    if spec["family"] != "structure":
+        raise ValueError("expected a structure draft")
+    drawings = [c["smiles"] for c in case["compounds"]]
+    random.Random(derive_seed(draft.seed, "structure-panel-v1")).shuffle(drawings)
+    refs = tuple(hashlib.sha256(draw(s, spec["style"])).hexdigest() for s in drawings)
+    return draft.model_copy(
+        update={
+            "task_id": digest(["structure-panel-v1", draft.task_id, refs]),
+            "image_refs": refs,
+            "verifier_spec": dict(spec, draw=drawings),
+        }
+    )
+
+
 def prepare(job, case, ask):
     """The model chooses bounded parameters. The domain renders and scores."""
     _check_source(job, case)
@@ -162,8 +197,11 @@ def prepare(job, case, ask):
     draft = st._make(
         case, slot, job["seed"], job["gen"], "M0", level=job["level"], variant=0
     )
+    if job.get("learning_v3") and slot.family == "structure":
+        draft = planning_panel(draft, case)
+        job["panel_plan"] = True
     query = planner_prompt(draft, slot, job["score"], job["level"])
-    if "blind_policy" in job:
+    if "blind_policy" in job or job.get("learning_v3"):
         query = blind.view(query)
     key, reply = ask("curriculum", slot.skill, (query, job["seed"], ""))
     try:
@@ -184,6 +222,8 @@ def build(job, case, key):
     options = {}
     if "plan" in job:
         draft = st._make(*args, level=job["level"], variant=0)
+        if job.get("panel_plan"):
+            draft = planning_panel(draft, case)
         _, target, level, variant = decode_plan(draft, {"answer": job["plan"]})
         options.update(level=level, target=target, variant=variant)
     elif job["mode"] in {"frontier", "weak", "transfer", "review", "explore"}:
@@ -232,6 +272,7 @@ def _recipe(job):
             "mode",
             "plan",
             "planner",
+            "panel_plan",
             "short_series",
             "student",
             "role",
@@ -357,6 +398,8 @@ def student(job, case, cfg, ask, publish, enqueue):
             and job["seed"] % 4 == 0
             and enqueue("review", dict(job, reply=reply))
         ):
+            if job.get("learning_v3"):
+                stats["review_requested"] = 1
             return stats
         publish_answer(
             job, case, key, reply, first, 1, reply["tokens"], cfg["effort"], publish
@@ -476,7 +519,14 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
             if not revision and actual == answer:
                 stopped_early = True
                 break
-            if verdict.credit > best.credit:
+            # Retain a complete but incorrect answer over a broken JSON turn.
+            # It can be corrected with the same verifier feedback on replay.
+            if verdict.credit > best.credit or (
+                job.get("learning_v3")
+                and verdict.credit == best.credit
+                and "parse_error" in best.flags
+                and "parse_error" not in verdict.flags
+            ):
                 best, answer = verdict, actual
     stats["unresolved"] = 1
     return stats

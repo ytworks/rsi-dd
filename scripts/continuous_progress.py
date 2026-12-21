@@ -37,6 +37,12 @@ def _score(root, g, key):
     done = _read(report)
     pending = _read(report.with_suffix(".progress"))
     if done and done.get("key") == key:
+        details = _read(root / "reports/diagnostics" / report.name)
+        if details and all(
+            details.get(k) == done.get(k)
+            for k in ("key", "generation", "suite_id", "model_id")
+        ):
+            done["diagnostics"] = details["summary"]
         return {"status": "scored", **done}
     if done or pending.get("key", key) != key:
         return {"status": "mismatch"}
@@ -71,10 +77,40 @@ def _forecasts(root, gates):
             continue
         reports.append(report)
     done = {r["generation"] for r in reports}
+    partial = {}
+    if type(status.get("generation")) is int:
+        gen = status["generation"]
+        if gen in done:
+            status = {}
+        elif not 0 <= gen < len(gates) or status.get("key") != gates[gen][
+            "training"
+        ].get("key"):
+            status = {"status": "mismatch"}
+    for path in (directory / "progress").glob("*.json"):
+        job = _read(path)
+        g = job.get("generation")
+        if type(g) is not int or g in done:
+            continue
+        if (
+            not 0 <= g < len(gates)
+            or path.name != f"{g:09d}.json"
+            or job.get("role") != "forecast-v1"
+            or job.get("key") != gates[g]["training"].get("key")
+            or not job.get("model_id")
+            or not job.get("suite_id")
+            or (reports and reports[0]["suite_id"] != job["suite_id"])
+            or not 0 <= job.get("completed", -1) <= job.get("total", 0)
+        ):
+            status = {"status": "mismatch"}
+            continue
+        if status.get("generation") == g:
+            status = {**job, **status}
+        else:
+            partial[str(g)] = job
     missing = {}
     for gate in gates:
         g = gate["generation"]
-        if g in done or g == status.get("generation"):
+        if g in done or g == status.get("generation") or str(g) in partial:
             continue
         key = gate["training"].get("key")
         if gate["evaluation"]["status"] != "scored":
@@ -88,7 +124,12 @@ def _forecasts(root, gates):
         else:
             reason = "missing"
         missing[str(g)] = reason
-    return {"reports": reports, "progress": status, "missing": missing}
+    return {
+        "reports": reports,
+        "progress": status,
+        "missing": missing,
+        "partial": partial,
+    }
 
 
 def _replicas(root):
@@ -861,6 +902,12 @@ def _forecast_lines(forecast, brief):
     }
     for g, reason in forecast.get("missing", {}).items():
         lines.append(f"  {_name(int(g))} 未測定  {labels[reason]}")
+    for g, job in sorted(
+        forecast.get("partial", {}).items(), key=lambda pair: int(pair[0])
+    ):
+        lines.append(
+            f"  {_name(int(g))} 採点途中・待機  {job['completed']}/{job['total']} 回答"
+        )
     p = forecast["progress"]
     if p:
         label = {
@@ -1483,6 +1530,40 @@ def render(s, brief=False):
         if ev["status"] == "scored":
             lines.append(
                 "       " + _inference_stats(ev["stats"], show_truncated=False)
+            )
+        if diag := ev.get("diagnostics"):
+            joint = diag["objectives"]
+            lines.append(
+                "       構造  "
+                + "  ".join(
+                    f"{label} {_credit(joint['structure_parts'][key])}"
+                    for key, label in (
+                        ("direct", "直接読取"),
+                        ("secondary", "複合問"),
+                        ("matching", "照合"),
+                    )
+                )
+            )
+            lines.append(
+                "       予測  "
+                + "  ".join(
+                    f"{label} {_credit(joint['forecast_parts'][key])}"
+                    for key, label in (
+                        ("estimation", "数値"),
+                        ("classification", "分類"),
+                        ("ordering", "順位"),
+                        ("subset", "集合"),
+                    )
+                )
+            )
+            numeric = diag["numeric"]
+            mismatch = (
+                f"{numeric['unit_mismatch']}/{numeric['unit_checked']}"
+                if numeric["unit_checked"]
+                else "未計測"
+            )
+            lines.append(
+                f"       数値回答の形式不正 {numeric['invalid']}/{numeric['responses']}  単位不一致 {mismatch}  分類の均衡精度 {_credit(diag['classification']['balanced_accuracy'])}  証拠判定を除く平均 {_credit(diag['excluding_evidence'])}"
             )
         if "stats" in ev and not brief:
             stats = ev["stats"]

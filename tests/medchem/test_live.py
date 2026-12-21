@@ -32,7 +32,12 @@ class FakeTrainer:
         for ex in examples:
             assert ex.task.domain == "medchem" and ex.task.group_id.startswith("train-")
             assert ex.task.image_refs and ex.reasoning is None
-            assert MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
+            if ex.task.verifier_spec.get("stage_aux"):
+                from rsi.medchem.session import _target
+
+                assert _target(ex, keep_turn=True).answer == ex.answer
+            else:
+                assert MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
         prev = (
             0
             if parent == "M0"

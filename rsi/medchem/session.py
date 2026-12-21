@@ -20,8 +20,9 @@ from pathlib import Path
 
 from rsi.train import _runtime as rt
 
-from . import field_loss, reasoning, train
+from . import field_loss, numeric_loss, reasoning, train
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
+from .gradient_audit import GradientAudit
 from .gradient_probe import GradientProbe
 from .inference import validate_key
 from .tasks import MedChemScorer, unique
@@ -178,6 +179,11 @@ def _target(ex, *, keep_turn=False):
             or plan["difficulty"] not in (0, 1, 2)
         ):
             raise ValueError("invalid curriculum proposal")
+    elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("visible_steps"):
+        from .partial_evidence import verify_steps
+
+        if not verify_steps(ex.task, ex.answer):
+            raise ValueError("unverified visible evidence")
     elif ex.task.kind == "medchem" and ex.task.verifier_spec.get("stage_aux"):
         from .practice import verify_staged
 
@@ -205,7 +211,10 @@ def _target_weights(recipe, ex, legacy, tags):
     if not recipe.get("field_loss") or ex.task.kind == "medchem_plan":
         return legacy
     return field_loss.normalized_weights(
-        legacy, tags, numeric=recipe.get("numeric_weighting", "balanced")
+        legacy,
+        tags,
+        numeric=recipe.get("numeric_weighting", "balanced"),
+        protect=recipe.get("learning_v3", False),
     )
 
 
@@ -219,6 +228,16 @@ class TrainerSession(train.Trainer):
         self.step = 0
         self.code = version()
         self.binding = None
+        self.numeric_objective = None
+
+    def _numeric_source(self):
+        if self.numeric_objective is None:
+            from .live import INPUT
+
+            self.numeric_objective = numeric_loss.NumericObjective.from_public(
+                INPUT, self.cfg
+            )
+        return self.numeric_objective
 
     def adapter(self, name):
         if name == "M0":
@@ -294,6 +313,7 @@ class TrainerSession(train.Trainer):
         shrink=None,
         extended=False,
         strategy_probe=None,
+        gradient_audit=None,
     ):
         import torch
 
@@ -306,6 +326,10 @@ class TrainerSession(train.Trainer):
         trace_mass = recipe.get("trace_mass", reasoning.TRACE)
         trace_weight = 0.0
         details = []
+        distance_probe = (strategy_probe or {}).get("field") == "numeric_distance"
+        distance = recipe.get("learning_v3") and recipe.get("numeric_distance")
+        if distance or distance_probe:
+            numeric_source = self._numeric_source()
         # Seventeen is coprime with the four-step anchor schedule. Sampling
         # every 16 updates would systematically miss three out of four forms.
         probe = (
@@ -317,7 +341,12 @@ class TrainerSession(train.Trainer):
             try:
                 ex = _target(raw, keep_turn=bool(profile))
                 if profile:
-                    if recipe.get("primary_first"):
+                    # Keep the two paired-order interventions distinct even if
+                    # the adaptive strategy changes the default for other data.
+                    if (
+                        recipe.get("primary_first")
+                        or ex.task.verifier_spec.get("panel_view") == "full"
+                    ):
                         ex = field_loss.primary_first(ex)
                     ex, thinking = reasoning.target(self.proc, ex)
                 a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
@@ -348,6 +377,33 @@ class TrainerSession(train.Trainer):
                     legacy = reasoning.partition(n, thinking, trace_mass)
                     tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
                     weights = _target_weights(recipe, ex, legacy, tags)
+                    numeric = None
+                    numeric_status = None
+                    spec = ex.task.verifier_spec
+                    if (
+                        (distance or distance_probe)
+                        and ex.task.kind == "medchem"
+                        and spec.get("topic") == "estimation"
+                        and "value" in spec["expected"]
+                    ):
+                        if "value" in tags:
+                            numeric, numeric_status = numeric_source.prepare(
+                                ex.task, self.proc, self.cfg
+                            )
+                        else:
+                            numeric_status = "unmapped"
+                        if distance_probe and numeric is not None:
+                            stats["strategy_weight_changes"] += int(
+                                distance != strategy_probe["previous"]
+                            )
+                        if not distance:
+                            numeric, numeric_status = None, None
+                        else:
+                            stats["numeric_distance_" + numeric_status] += 1
+                            if numeric is not None:
+                                weights, numeric_mass = numeric_loss.reserve(
+                                    weights, tags
+                                )
                     if strategy_probe and strategy_probe["field"] in (
                         "field_loss",
                         "numeric_weighting",
@@ -359,6 +415,8 @@ class TrainerSession(train.Trainer):
                             strategy_probe["field"]: strategy_probe["previous"],
                         }
                         prior_weights = _target_weights(prior_recipe, ex, legacy, tags)
+                        if numeric is not None:
+                            prior_weights, _ = numeric_loss.reserve(prior_weights, tags)
                         stats["strategy_weight_changes"] += int(
                             not torch.equal(weights, prior_weights)
                         )
@@ -409,14 +467,37 @@ class TrainerSession(train.Trainer):
                 if seen != n:
                     raise RuntimeError("incomplete supervision")
                 if profile:
-                    spec = ex.task.verifier_spec
                     planner = ex.task.kind == "medchem_plan"
                     family = "planner" if planner else spec["family"]
-                    if probe is not None:
-                        probe.observe(family)
                     values = torch.cat(pieces).cpu().tolist()
                     coeffs = weights.tolist()
                     fields = field_loss.summarize(tags, coeffs, values, masses[i])
+                    if numeric is not None:
+                        # This independent position has no gold measurement or
+                        # answer prefix, and is supervised exactly once even
+                        # for a multi-window trajectory.
+                        ordinal, error = numeric.loss(self.model)
+                        scale = numeric_mass * masses[i]
+                        scaled = (ordinal + error) * (scale / 2)
+                        if not torch.isfinite(scaled):
+                            raise FloatingPointError("non-finite numeric loss")
+                        scaled.backward()
+                        contribution = scaled.detach().item()
+                        mean_loss += contribution
+                        fields["numeric_distance"] = {
+                            "tokens": 1,
+                            "weight": scale,
+                            "loss": contribution,
+                        }
+                        stats["ordinal_loss"] += ordinal.detach().item() * scale / 2
+                        stats["distance_loss"] += error.detach().item() * scale / 2
+                        max_window = max(max_window, numeric.batch["ids"].shape[1])
+                        count += 1
+                        del ordinal, error, scaled
+                    if probe is not None:
+                        probe.observe(family)
+                    if gradient_audit is not None:
+                        gradient_audit.observe(family)
                     detail = {
                         "family": family,
                         "topic": "planner" if planner else spec["topic"],
@@ -433,7 +514,7 @@ class TrainerSession(train.Trainer):
                         "mass": masses[i],
                         "thinking_tokens": thinking,
                         "answer_tokens": n - (7 + thinking if thinking else 4),
-                        "windows": len(pieces),
+                        "windows": len(pieces) + int(numeric is not None),
                         "max_window_tokens": max_window,
                         "max_omitted_history": max_omitted,
                         "primary_first": raw.answer != ex.answer,
@@ -442,6 +523,8 @@ class TrainerSession(train.Trainer):
                         "loss": sum(x["loss"] for x in fields.values()),
                         "fields": fields,
                     }
+                    if numeric_status:
+                        detail["numeric_distance"] = numeric_status
                     if split_at is not None:
                         # A subset of fields, not extra tokens or loss.
                         detail["after_omission"] = field_loss.summarize(
@@ -469,6 +552,8 @@ class TrainerSession(train.Trainer):
         }
         if probe is not None:
             audit["gradient_probe"] = probe.summary()
+        if distance:
+            audit["numeric_source"] = numeric_source.identity
         return (
             mean_loss,
             count,
@@ -497,11 +582,21 @@ class TrainerSession(train.Trainer):
             raise ValueError("invalid clipping limit")
         if any(
             type(recipe.get(k, False)) is not bool
-            for k in ("field_loss", "primary_first", "long_window")
+            for k in (
+                "field_loss",
+                "primary_first",
+                "long_window",
+                "learning_v3",
+                "numeric_distance",
+                "gradient_audit",
+            )
         ):
             raise ValueError("invalid field loss settings")
         ids = [ex.key() for ex in examples]
-        request = digest([self.lineage, key, parent, self.seed, lr, ids, metadata])
+        parts = [self.lineage, key, parent, self.seed, lr, ids, metadata]
+        if recipe.get("learning_v3") and recipe.get("numeric_distance"):
+            parts.append(self._numeric_source().identity)
+        request = digest(parts)
         target = self.root / key
         if target.exists():
             record = verify_checkpoint(self.root, key, self.cfg)
@@ -540,6 +635,14 @@ class TrainerSession(train.Trainer):
             extended = requested and self.long_window_enabled
             shrink = None
             while True:
+                gradient_audit = (
+                    GradientAudit(self.params, recipe.get("targets", "all"))
+                    if recipe.get("learning_v3")
+                    and recipe.get("gradient_audit")
+                    and self.step % 17 == 0
+                    and retry is None
+                    else None
+                )
                 try:
                     loss, tokens, windowed, stats = self._backward(
                         examples,
@@ -549,6 +652,7 @@ class TrainerSession(train.Trainer):
                         shrink=shrink,
                         extended=extended,
                         strategy_probe=metadata.get("strategy_probe"),
+                        gradient_audit=gradient_audit,
                     )
                     break
                 except InvalidExample as exc:
@@ -613,6 +717,8 @@ class TrainerSession(train.Trainer):
                         ).sum()
                     )
                 )
+            if gradient_audit is not None:
+                stats["gradient_audit"] = gradient_audit.finish(before)
             del before
         finally:
             opt.zero_grad(set_to_none=True)

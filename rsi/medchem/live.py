@@ -69,6 +69,14 @@ LEARNING_SWITCHES = (
     "structure_curriculum",
     "freshness_weighting",
 )
+V3_SWITCHES = (
+    "structure_graph",
+    "forecast_steps",
+    "balanced_mix",
+    "numeric_distance",
+    "partial_evidence",
+)
+V3_FIELDS = {*V3_SWITCHES, "learning_v3", "gradient_audit"}
 V2_FIELDS = {*LEARNING_SWITCHES, "learning_v2", "numeric_weighting", "effective_lr"}
 
 
@@ -123,12 +131,33 @@ class Recipe(Strategy):
     numeric_weighting: str = "balanced"
     effective_lr: str = "scaled"
 
+    learning_v3: bool = False
+    structure_graph: bool = False
+    forecast_steps: bool = False
+    balanced_mix: bool = False
+    partial_evidence: bool = False
+    numeric_distance: bool = False
+    gradient_audit: bool = False
+
+    def v3_policy(self):
+        """Installed once for a fresh M0 lineage, never on an existing ledger."""
+        if self.learning_v3:
+            return self
+        return replace(
+            self.main_policy(),
+            **dict.fromkeys(V3_FIELDS, True),
+            effective_lr="standard",
+            prefer_short=False,
+        )
+
     def actual_lr(self):
         return {
             "scaled": reasoning.learning_rate(self.lr),
             "low": 1.5e-5,
             "standard": 3e-5,
             "high": 5e-5,
+            "one": 1e-5,
+            "two": 2e-5,
         }[self.effective_lr]
 
     def upgraded(self):
@@ -161,6 +190,7 @@ class Recipe(Strategy):
                 k: [False, True]
                 for k in (
                     *AUDIT_SWITCHES,
+                    *sorted(V3_FIELDS),
                     *LEARNING_SWITCHES,
                     "learning_v2",
                     "enhanced",
@@ -174,7 +204,7 @@ class Recipe(Strategy):
             "max_grad_norm": [0.5, 1.0, 2.0],
             "self_slots": [0, 2, 4, 6, 8],
             "numeric_weighting": ["balanced", "value", "auxiliary"],
-            "effective_lr": ["scaled", "low", "standard", "high"],
+            "effective_lr": ["scaled", "low", "standard", "high", "one", "two"],
             "repair_slots": [0, 1, 2, 3],
             "thought_slots": [2, 4, 6, 8],
             "trace_mass": [0.25, 0.40, 0.60],
@@ -192,6 +222,10 @@ class Recipe(Strategy):
         if isinstance(raw, dict) and set(raw) in (
             base,
             base | loss,
+            set(cls.choices()) - V3_FIELDS,
+            set(cls.choices()) - V3_FIELDS - loss,
+            set(cls.choices()) - V3_FIELDS - V2_FIELDS,
+            set(cls.choices()) - V3_FIELDS - V2_FIELDS - loss,
             set(cls.choices()) - loss,
             set(cls.choices()) - V2_FIELDS,
             set(cls.choices()) - V2_FIELDS - loss,
@@ -227,7 +261,7 @@ def latest_weak():
     return weak
 
 
-def recipe_for(state):
+def recipe_for(state, *, evidence=None):
     current = Recipe.parse(dumps(state["recipe"]))
     seen = state["last_trial"]
     if state.get("strategy_origin"):
@@ -255,6 +289,12 @@ def recipe_for(state):
                         if getattr(current, k) != v
                     }
                     if len(diff) == 1 and diff <= set(ONLINE_FIELDS):
+                        if evidence is not None and state.get("adaptive_strategy"):
+                            evidence.update(
+                                trial_id=decision["trial_id"],
+                                decision=digest(decision),
+                                field=next(iter(diff)),
+                            )
                         current = candidate
         except (KeyError, TypeError, ValueError, OSError):
             traceback.print_exc()
@@ -308,7 +348,7 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
             "limit": getattr(recipe, field),
             "configured_step": batch["step"],
         }
-    if not configured or state.get("strategy_applied"):
+    if not configured or (state.get("strategy_applied") and not change):
         return
     field = configured["field"]
     if field != "teacher":
@@ -325,7 +365,9 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
             ) == reasoning.example_masses(examples, recipe.objective):
                 return
             if field == "primary_first" and not any(
-                field_loss.primary_first(x).answer != x.answer for x in examples
+                x.task.verifier_spec.get("panel_view") != "full"
+                and field_loss.primary_first(x).answer != x.answer
+                for x in examples
             ):
                 return
             if field in CONDITIONAL_FIELDS:
@@ -378,6 +420,11 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
 ONLINE_FIELDS = (
+    # Repeated source schedules cannot be switched by a matched 16-source
+    # shadow. Use a full-length development branch for these two factors.
+    "structure_graph",
+    "partial_evidence",
+    "numeric_distance",
     *LEARNING_SWITCHES,
     "numeric_weighting",
     "effective_lr",
@@ -513,7 +560,8 @@ class MedChemProvider:
         )
 
     def reserve(self, state, excluded):
-        recipe, trial = recipe_for(state)
+        adopted = {}
+        recipe, trial = recipe_for(state, evidence=adopted)
         if self.enhanced and not state.get("fixed"):
             recipe = (
                 recipe.upgraded() if state.get("experiment") else recipe.main_policy()
@@ -522,7 +570,13 @@ class MedChemProvider:
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
         history = state["history"]
-        for obs in observations():
+        if recipe.learning_v3:
+            from .teacher_effect import observations_since
+
+            windows = observations_since(QUEUE, history, gen)
+        else:
+            windows = observations()
+        for obs in windows:
             if not any(h.get("block") == obs["block"] for h in history):
                 history = [
                     *history,
@@ -557,7 +611,9 @@ class MedChemProvider:
         b = {"step": step, "used": used, "ordered_ids": [x.key() for x in examples]}
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
-            _record_strategy(b, state, change, ready, recipe, examples, select)
+            _record_strategy(
+                b, state, change or adopted or None, ready, recipe, examples, select
+            )
         info = cursor["last"]
         for rid in info.get("retired_ids", []):
             if isinstance(rid, str) and rid.isalnum():
@@ -669,7 +725,9 @@ def _trial_cursor(state):
     """Only training progression, never examples or sealed evaluation data."""
     cursor = state.get("cursor") or {}
     return {
-        k: cursor[k] for k in ("curriculum_steps", "recent_drawings") if k in cursor
+        k: cursor[k]
+        for k in ("curriculum_steps", "recent_drawings", "exposure")
+        if k in cursor
     }
 
 
@@ -739,6 +797,8 @@ def retire_optimizer(ledger, step, *, keep=None):
 def branch_recipe(recipe, branch):
     """Isolate each change from the full pre-upgrade MedChem recipe."""
     validate_branch(branch)
+    if branch["split"] == "skills-dev-v1":
+        return replace(recipe.v3_policy(), **branch["overrides"])
     baseline = replace(
         recipe.upgraded(),
         **dict.fromkeys(LEARNING_SWITCHES, False),
@@ -762,6 +822,8 @@ def initialize_policy(ledger, state, branch):
             state["experiment"] = branch["experiment"]
             state["experiment_seed"] = branch["seed"]
             state["inherited_generations"] = state["completed"]
+            if branch["arm"] == "adaptive":
+                state["adaptive_strategy"] = True
             if branch["arm"] == "E8":
                 state["strategy_origin"] = {
                     "key": branch["parent"],
@@ -794,7 +856,10 @@ def mainline():
     opts = settings()
     spec = read(STATE / "command.json")
     write(STATE / "policy.json", opts)
-    ledger = Ledger(STATE / "ledger.db", identity(cfg), asdict(Recipe(lr=cfg["lr"])))
+    initial = Recipe(lr=cfg["lr"])
+    if spec.get("learning_v3") and not spec.get("fixed"):
+        initial = initial.v3_policy()
+    ledger = Ledger(STATE / "ledger.db", identity(cfg), asdict(initial))
     s = ledger.begin(spec["epoch"], spec["count"], resume=spec["resume"])
     code = version()
     if spec.get("fixed"):
@@ -827,6 +892,7 @@ def mainline():
                 s,
                 history=s["history"][-6:],
                 cursor=None,
+                steer_best=(s.get("cursor") or {}).get("steer_best", {}),
                 trial_cursor=_trial_cursor(s),
                 limit=steps_for(s["completed"] + 1, opts),
                 code=code,
@@ -839,12 +905,26 @@ def mainline():
         return
     status("loading", step=s["step"], generation=s["completed"] + 1)
     stage_cache(Path("/hf"), Path("/tmp/worker-hf"))
-    stream = TrainStream(cfg, load(INPUT, "train", cfg))
+    records = load(INPUT, "train", cfg)
+    if s["recipe"].get("learning_v3"):
+        from . import development_split
+
+        records, held = development_split.partition(records)
+        signature = development_split.manifest(records, held)
+        path = STATE / "skills-dev.json"
+        if path.exists() and read(path) != signature:
+            raise ValueError("development partition changed during resume")
+        write(path, signature)
+    stream = TrainStream(cfg, records)
     if branch:
         # Preserve the referenced source permutation/cursor and Adam state.
         # Independently seed batch choices, not the frozen data manifest.
         stream.experiment_seed = branch["seed"]
     session = TrainerSession(CKPT, cfg, branch["seed"] if branch else cfg["seed"])
+    if s["recipe"].get("learning_v3"):
+        from .numeric_loss import NumericObjective
+
+        session.numeric_objective = NumericObjective(records)
     provider = MedChemProvider(ledger, session, stream, code, enhanced=True)
     controller = RunController(ledger, provider, opts)
     excluded = set()
@@ -954,11 +1034,23 @@ def dispatch():
         time.sleep(1)
 
 
+def rollout_training(records):
+    """Wait for a committed policy before exposing any potential holdout rows."""
+    from .development_split import training
+
+    while not (STATE / "current.json").exists():
+        if (STATE / "stop").exists():
+            raise SystemExit(0)
+        time.sleep(0.5)
+    policy = read(STATE / "current.json")["recipe"]
+    return training(records) if policy.get("learning_v3") else records
+
+
 def generate(replica):
     from .stream import rollout
 
     cfg = config()
-    records = load(INPUT, "train", cfg)
+    records = rollout_training(load(INPUT, "train", cfg))
     directory = QUEUE / str(replica)
     ready = directory / "ready"
     ready.mkdir(exist_ok=True, parents=True)
@@ -1081,6 +1173,8 @@ def entry():
         ident = identity(cfg)
         initial = asdict(Recipe(lr=cfg["lr"]))
         source = Ledger(Path("/source/ledger.db"), ident, initial)
+        if not a.gen and source.state()["recipe"].get("learning_v3"):
+            initial = asdict(Recipe(lr=cfg["lr"]).v3_policy())
         target = Ledger(STATE / "ledger.db", ident, initial)
         target.branch(source, a.gen)
         for row in target.since(0):

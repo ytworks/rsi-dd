@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -22,7 +22,7 @@ from statistics import mean
 from rsi.continuous.serving import export_valid, replay_lease, selection_folder
 from rsi.store.schemas import derive_seed
 
-from . import contrasts, live, teacher
+from . import contrasts, development_split, live, strategy_experiment, teacher
 from .common import SKILLS, config, digest, dumps, read, write
 from .curriculum import proposal_task
 from .data import load
@@ -188,6 +188,12 @@ def alternatives(recipe, ready):
         for k in (*live.ONLINE_FIELDS, "long_window", "direct_only")
         if not (
             (k in live.V2_FIELDS and not recipe.learning_v2)
+            or (k in live.V3_FIELDS and not recipe.learning_v3)
+            or (
+                recipe.learning_v3
+                and k in ("field_loss", "direct_only", "prefer_short")
+            )
+            or (k == "recover_forecasts" and recipe.component_recovery)
             or (k == "teacher" and not recipe.learning_v2)
             or (k == "numeric_weighting" and not recipe.field_loss)
             or (k == "lr" and recipe.effective_lr != "scaled")
@@ -214,7 +220,8 @@ def alternatives(recipe, ready):
         options["effective_lr"] = [
             v
             for v in options["effective_lr"]
-            if not math.isclose(
+            if (not recipe.learning_v3 or v in ("one", "two", "standard"))
+            and not math.isclose(
                 replace(recipe, effective_lr=v).actual_lr(), recipe.actual_lr()
             )
         ]
@@ -268,6 +275,16 @@ def experiment_options(recipe, ready, previous):
             "repair_slots",
             "trace_mass",
             "objective",
+            None,
+        )
+    if recipe.learning_v3:
+        rotation = (
+            *live.V3_SWITCHES,
+            "effective_lr",
+            "trace_mass",
+            "objective",
+            "targets",
+            "teacher",
             None,
         )
     start = previous.get("experiment_index", -1) + 1
@@ -423,6 +440,7 @@ def retry_material(
 def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None):
     """Materialize A/B training plans before measuring any of their scores."""
     result = {}
+    frequencies = Counter(r["endpoint"] for r in train)
     for seed in opts["train_seeds"]:
         batches = list(shared_batches(train, ready, seed, opts["steps"]))
         for name, recipe in arms.items():
@@ -433,9 +451,12 @@ def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None)
                     "applied_steps": request["applied_steps"],
                     "curriculum_steps": dict(request.get("curriculum_steps", {})),
                     "recent_drawings": list(request.get("recent_drawings", [])),
+                    "exposure": dict(request.get("exposure", {})),
                 }
             for i, (records, items) in enumerate(batches):
                 stream = TrainStream(dict(cfg, seed=seed), records)
+                if recipe.learning_v3:
+                    stream.frequencies = frequencies
                 if rollout and i % 4 == 0:
                     items = [*items, *rollout(name, records, seed, i, recipe)]
                 examples, cursor, _ = stream.reserve_batch(
@@ -464,6 +485,16 @@ def trial_fingerprint(steps, recipe):
     return digest(
         [
             recipe.actual_lr(),
+            recipe.numeric_distance
+            if recipe.learning_v3
+            and any(
+                x.task.kind == "medchem"
+                and x.task.verifier_spec.get("topic") == "estimation"
+                and "value" in x.task.verifier_spec.get("expected", {})
+                for batch in steps
+                for x in batch
+            )
+            else None,
             recipe.targets,
             recipe.numeric_weighting if recipe.field_loss else None,
             recipe.max_grad_norm,
@@ -617,6 +648,8 @@ def _run(request, cfg, opts, budget, folder, result):
     incumbent = live.Recipe.parse(dumps(request["recipe"]))
     budget.phase("preparing")
     train = load(live.INPUT, "train", cfg)
+    if incumbent.learning_v3:
+        train = development_split.training(train)
     dev = load(live.INPUT, "meta_dev", cfg)
     if {x["group"] for x in train} & {x["group"] for x in dev}:
         raise ValueError("development cohort overlaps training data")
@@ -728,7 +761,10 @@ def _run(request, cfg, opts, budget, folder, result):
         train_seeds=seeds,
         eval_seeds=opts["eval_seeds"],
         paired_eval_seeds={
-            str(seed): opts["eval_seeds"][i] for i, seed in enumerate(seeds)
+            str(seed): (
+                opts["eval_seeds"] if incumbent.learning_v3 else opts["eval_seeds"][i]
+            )
+            for i, seed in enumerate(seeds)
         },
         steps=opts["steps"],
         trials=[],
@@ -811,6 +847,7 @@ def _run(request, cfg, opts, budget, folder, result):
                         "tokens",
                         "windowed_examples",
                         "field_loss_examples",
+                        "numeric_distance_examples",
                         "primary_first_examples",
                         "long_window_examples",
                         "long_window_fallback",
@@ -825,7 +862,11 @@ def _run(request, cfg, opts, budget, folder, result):
             export_adapter(folder, key, cfg)
             checkpoints[name, seed] = key
             budget.phase("screening", arm=name, seed=seed)
-            paired_opts = dict(opts, eval_seeds=[opts["eval_seeds"][i]])
+            paired_opts = (
+                opts
+                if incumbent.learning_v3
+                else dict(opts, eval_seeds=[opts["eval_seeds"][i]])
+            )
             rows = score(fleet, key, dev_a, paired_opts, budget)
             scores[name].extend(rows)
             costs[name] += sum(row["tokens"] for row in rows)
@@ -839,14 +880,29 @@ def _run(request, cfg, opts, budget, folder, result):
                     "cells": len(rows),
                 }
             )
+    if (
+        incumbent.learning_v3
+        and not control
+        and len({r.numeric_distance for r in arms.values()}) > 1
+    ) and any(
+        not result["observed"][f"{name}/{seed}"]["numeric_distance_examples"]
+        for name, arm in arms.items()
+        if arm.numeric_distance
+        for seed in seeds
+    ):
+        result.update(status="unchanged", reason="numeric_objective_unobserved")
+        return
     ranking = {}
     for name in arms:
         changes = (detailed_deltas if incumbent.enhanced else skill_deltas)(
             scores["incumbent"], scores[name]
         )
-        ranking[name] = mean(row["score"] for row in scores[name]) - regression_cost(
-            changes
+        utility = (
+            strategy_experiment.objectives(scores[name])["joint"]
+            if incumbent.learning_v3
+            else mean(row["score"] for row in scores[name])
         )
+        ranking[name] = utility - regression_cost(changes)
     result["screening_utility"] = ranking
     if control:
         result.update(
@@ -875,7 +931,9 @@ def _run(request, cfg, opts, budget, folder, result):
                 fleet,
                 key,
                 dev_b,
-                dict(opts, eval_seeds=[opts["eval_seeds"][i]]),
+                opts
+                if incumbent.learning_v3
+                else dict(opts, eval_seeds=[opts["eval_seeds"][i]]),
                 budget,
             )
             on_b[name][seed] = rows
@@ -918,6 +976,34 @@ def _run(request, cfg, opts, budget, folder, result):
     if reason:
         result["reason"] = reason
     accept = accept and comparison["retained_gain"] > 0 and not reason
+    if incumbent.learning_v3:
+        trial = strategy_experiment.PairedTrial(tuple(seeds), tuple(opts["eval_seeds"]))
+        assessment = strategy_experiment.compare_strategies(
+            on_b["incumbent"], on_b[challenger], trial
+        )
+        comparison["joint_objectives"] = assessment
+        # Reject or defer only the proposed policy. The online learner never waits.
+        result.pop("reason", None)
+        delta = assessment["changes"]
+        reason = None
+        if not assessment["pareto_gain"]:
+            reason = "tradeoff_or_no_joint_gain"
+        elif not assessment["replicated"]:
+            reason = "seed_disagreement"
+        elif delta["joint"] + min(0, delta["other"]) <= 0:
+            reason = "other_skills_regressed"
+        elif opts["steps"] >= 128 and assessment["paired"]["lower"] <= 0:
+            reason = "insufficient_evidence"
+        if reason:
+            result["reason"] = reason
+        accept = reason is None
+        result["joint_gain"] = {
+            name: assessment["candidate" if name == challenger else "incumbent"][
+                "joint"
+            ]
+            - strategy_experiment.objectives(parent_rows)["joint"]
+            for name in on_b
+        }
     budget.check()
     result.update(
         comparison=comparison,
@@ -955,7 +1041,9 @@ def compare():
         role = request.get("role", "strategy")
         steps = request.get("steps", 16 if role == "strategy" else 4)
         if steps not in (
-            (16, 32, 128) if role == "strategy" and not request.get("control") else (4,)
+            (16, 32, 64, 128)
+            if role == "strategy" and not request.get("control")
+            else (4,)
         ):
             raise ValueError("invalid trial horizon")
         opts = dict(
@@ -1033,7 +1121,8 @@ def compare():
             effect["gain_per_gpu_hour"] = None
     if decision.get("credit_gain"):
         decision["gain_per_gpu_hour"] = {}
-        for arm, gain in decision["credit_gain"].items():
+        decision["gain_objective"] = "joint" if "joint_gain" in decision else "mean"
+        for arm, gain in decision.get("joint_gain", decision["credit_gain"]).items():
             seconds = sum(t for (name, _), t in budget.spent.items() if name == arm)
             decision["gain_per_gpu_hour"][arm] = (
                 gain * 3600 / seconds if budget.arm_cost_complete and seconds else None

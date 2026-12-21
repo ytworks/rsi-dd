@@ -39,7 +39,7 @@ def _answer(spec, text):
     return None
 
 
-def _graph(value, strip_charge):
+def _graph(value, strip_charge, *, strip_order=False):
     # Compare heavy atom connectivity including bond order. Do not remove
     # stereo by turning off isomeric output: that would also erase isotopes.
     mol = Chem.MolFromSmiles(value)
@@ -51,6 +51,13 @@ def _graph(value, strip_charge):
             atom.SetNumExplicitHs(0)
             atom.SetNoImplicit(True)
             atom.SetNumRadicalElectrons(0)
+        mol.UpdatePropertyCache(strict=False)
+    if strip_order:
+        for atom in mol.GetAtoms():
+            atom.SetIsAromatic(False)
+        for bond in mol.GetBonds():
+            bond.SetIsAromatic(False)
+            bond.SetBondType(Chem.BondType.SINGLE)
         mol.UpdatePropertyCache(strict=False)
     return Chem.MolToSmiles(mol, isomericSmiles=True)
 
@@ -96,7 +103,10 @@ def structure_breakdown(spec, text):
         elif found == ref:
             error = "exact"
         elif _graph(found, True) != _graph(ref, True):
-            error = "connectivity"
+            same_edges = _graph(found, True, strip_order=True) == _graph(
+                ref, True, strip_order=True
+            )
+            error = "bond_order" if same_edges else "connectivity"
         elif _graph(found, False) != _graph(ref, False):
             error = "charge_isotope"
         else:
@@ -163,7 +173,7 @@ def cell(task, text, *, endpoint=None, reasoning=None):
     elif topic == "classification":
         result.update(positive=ref["above"], predicted_positive=a.get("above") is True)
     else:
-        result["unit_error"] = a.get("unit") != ref["unit"]
+        result["unit_error"] = bool(a) and a.get("unit") != ref["unit"]
         v, y = a.get("value"), ref["value"]
         if not result["unit_error"] and type(v) in (float, int):
             try:
@@ -317,6 +327,41 @@ def controls(task):
     return altered
 
 
+def direct_controls(task):
+    """Hold the user text fixed. Never put a transcription answer in a control prompt."""
+    spec = task.verifier_spec
+    if (
+        spec.get("max_public_similarity") is not None
+        or spec["family"] != "structure"
+        or spec["topic"] not in DIRECT
+    ):
+        raise ValueError("requires a public direct drawing task")
+    style = 4 + derive_seed("dev-style", task.task_id) % 4
+    if style == spec["style"]:
+        style = 4 + (style - 3) % 4
+    refs = tuple(hashlib.sha256(draw(s, style)).hexdigest() for s in spec["draw"])
+    changed = task.model_copy(
+        update={
+            "task_id": digest(["redrawn", task.task_id]),
+            "image_refs": refs,
+            "verifier_spec": dict(spec, style=style),
+        }
+    )
+    return {"redrawn": changed, "no_image": no_image(task)}
+
+
+def no_image(task):
+    """Remove image tokens as well as pixels. Never give the target SMILES for direct tasks."""
+    spec = task.verifier_spec
+    return task.model_copy(
+        update={
+            "image_refs": (),
+            "verifier_spec": dict(spec, draw=[]),
+            "task_id": digest(["no-image", task.task_id]),
+        }
+    )
+
+
 def ablate(key, tasks, ask, offset):
     """Rotate two of three families. Image-only swaps measure sensitivity, never accuracy."""
     eligible = [
@@ -331,9 +376,13 @@ def ablate(key, tasks, ask, offset):
         position = offset if family == "analogue" else offset // 2
         sample.append(choices[position % len(choices)])
     queries = [
-        (probe, derive_seed("dev-ablation", task.task_id), "")
+        (
+            no_image(probe) if arm == "text" else probe,
+            derive_seed("dev-ablation", task.task_id),
+            "",
+        )
         for task in sample
-        for probe in controls(task).values()
+        for arm, probe in controls(task).items()
     ]
     replies = iter(ask(key, queries))
     result = {}

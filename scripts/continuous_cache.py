@@ -139,6 +139,9 @@ def protected(root, pins):
             )
             pins.update(row.get("specialists", {}).values())
     meta = root / "meta"
+    for path in (meta / "incompatible").glob("*.json"):
+        record = read(path)
+        pins.update(record.get(k) for k in ("key", "incumbent_key", "candidate_key"))
     if (meta / "paused.json").exists():
         paused = read(meta / "paused.json")
         pins.update(paused.get(k) for k in ("key", "incumbent_key", "candidate_key"))

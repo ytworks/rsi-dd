@@ -16,6 +16,7 @@ from rsi.store.schemas import derive_seed
 from . import stream as st
 from .common import digest, dumps
 from .inference import validate_key
+from .partial_evidence import extract_verified_steps, project_steps, verify_steps
 from .tasks import unique
 from .train import Example
 from .turns import EVIDENCE_VERSION, evidence_matches, forecast_evidence
@@ -249,10 +250,11 @@ def finish(task, job, cfg, ask, publish, recipe):
     a = job["blind_first"]
     b = reply["answer"] if st._complete(reply) else ""
     components = job.get("component_recovery", False)
-    recover = (
-        components
-        or job.get("recover_forecasts")
-        or cfg.get("recover_forecasts", False)
+    # The policy recorded on a v3 job takes precedence over process defaults.
+    recover = components or (
+        job["recover_forecasts"]
+        if job.get("learning_v3")
+        else job.get("recover_forecasts") or cfg.get("recover_forecasts", False)
     )
     first, second, agreement, role, target = _outcome(task, a, b, recover=recover)
     result = _assessment(task, first, second, (a, b) if components else None)
@@ -265,6 +267,11 @@ def finish(task, job, cfg, ask, publish, recipe):
         "blind_historical": int(who == "historical"),
         "blind_historical_passed": int(who == "historical" and second.passed),
     }
+    if job.get("learning_v3"):
+        primary = task.verifier_spec["skills"][0]
+        stats["blind_primary_gain"] = (
+            second.component_scores[primary] - first.component_scores[primary]
+        )
     outcome = (
         ("both" if second.passed else "student_only")
         if first.passed
@@ -349,6 +356,36 @@ def finish(task, job, cfg, ask, publish, recipe):
     emit("reference" if reference else "self", recipe)
     if components:
         derived["role"] = recipe["role"]
+        if reference and job.get("learning_v3") and job.get("partial_evidence"):
+            # The task and first answer are already fixed. Never consult a
+            # hidden value to decide which intermediate statements to reuse.
+            options = []
+            for source, raw, enabled in (
+                ("student", job.get("blind_student_turn"), policy["student"]),
+                (who, reply, policy["teacher"]),
+            ):
+                if (
+                    not enabled
+                    or not raw
+                    or not st._complete(raw)
+                    or not st._has_reasoning(raw)
+                ):
+                    continue
+                steps = extract_verified_steps(task, raw["reasoning"])
+                if steps:
+                    options.append((len(steps), source, sorted(s.key for s in steps)))
+            if options:
+                n, source, keys = max(options)
+                emit(
+                    "reference",
+                    dict(
+                        derived,
+                        projection="visible_steps",
+                        step_keys=keys,
+                        step_source=source,
+                    ),
+                )
+                stats["blind_visible_steps"] = n
         if reference and result["student_auxiliary"] is not None:
             _structure_only(task, pair, result)
             emit("reference", dict(derived, projection="structure"))
@@ -453,9 +490,12 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
         ):
             raise ValueError("unverified forecast proposal")
         origin = "proposal"
+    visible = recipe.get("projection") == "visible_steps"
+    if visible != ("step_keys" in recipe or "step_source" in recipe):
+        raise ValueError("mismatched visible evidence")
     if "projection" in recipe and (
         not reference
-        or recipe["projection"] != "structure"
+        or recipe["projection"] not in ("structure", "visible_steps")
         or not components
         or traced
         or "turn" in recipe
@@ -489,6 +529,14 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
             )
     if forecast is not None and recover:
         forecast.update(result)
+    if visible:
+        if recipe["step_source"] not in ("student", who):
+            raise ValueError("invalid evidence source")
+        projected = project_steps(task, recipe["step_keys"])
+        answer = dumps(projected.verifier_spec["expected"])
+        if not verify_steps(projected, answer):
+            raise ValueError("invalid visible evidence")
+        return Example(projected, answer)
     if "turn" not in recipe or discard_trace:
         if "projection" in recipe:
             return _structure_only(task, pair, result)

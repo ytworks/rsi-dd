@@ -15,7 +15,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from rsi.continuous.experiments import ARMS, SEEDS, fingerprint, spec
+from rsi.continuous.experiments import ARMS, SEEDS, V3_ARMS, fingerprint, spec
 from scripts.continuous_archive import KEY, validate
 from scripts.continuous_cache import FILES, inventory
 from scripts.continuous_host import lease, read, setup, write
@@ -141,6 +141,7 @@ def create(assets, name, arm, seed, updates, *, from_step):
     target = parent / name
     if parent.resolve() != parent or target.exists() or target.is_symlink():
         raise ValueError("unsafe or occupied destination")
+    parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent, prefix=".develop-") as work:
         path = Path(work)
         setup(path)
@@ -158,7 +159,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--name", required=True)
-    p.add_argument("--arm", choices=sorted(ARMS), required=True)
+    p.add_argument("--arm", choices=sorted(ARMS | V3_ARMS), required=True)
     p.add_argument("--seed", type=int, choices=SEEDS, required=True)
     p.add_argument("--updates", type=int, required=True)
     p.add_argument(

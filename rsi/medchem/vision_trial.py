@@ -191,6 +191,7 @@ def measure(tasks, seed, infer):
     scorer = MedChemScorer()
     rows = []
     by_skill = {}
+    direct = {}
     for task in tasks:
         spec = task.verifier_spec
         reply = infer(task, derive_seed("vision-trial", seed, task.task_id))
@@ -199,6 +200,17 @@ def measure(tasks, seed, infer):
         skill = spec["skills"][0]
         primary = verdict.component_scores[skill]
         by_skill.setdefault(skill, []).append(primary)
+        if spec["family"] == "structure":
+            scores = direct.setdefault(
+                spec["topic"], {"original": [], "redrawn": [], "no_image": []}
+            )
+            scores["original"].append(primary)
+            for arm, control in dev_diagnostics.direct_controls(task).items():
+                probe_reply = infer(
+                    control, derive_seed("vision-trial", seed, task.task_id)
+                )
+                text = "" if probe_reply["truncated"] else probe_reply["answer"]
+                scores[arm].append(scorer.score(spec, text).component_scores[skill])
         rows.append(
             [
                 verdict.credit,
@@ -222,9 +234,7 @@ def measure(tasks, seed, infer):
                 replies.append(infer(task, trial_seed))
                 if i % len(dev_diagnostics.CONTROLS) == 0:
                     # Same exact text, no images and no replacement SMILES.
-                    reply = infer(
-                        task.model_copy(update={"image_refs": ()}), trial_seed
-                    )
+                    reply = infer(dev_diagnostics.no_image(task), trial_seed)
                     answer = "" if reply["truncated"] else reply["answer"]
                     spec = task.verifier_spec
                     absent[spec["topic"]] = scorer.score(spec, answer).credit
@@ -249,6 +259,13 @@ def measure(tasks, seed, infer):
         "reasoning_tokens": mean(r[6] for r in rows),
         "diagnostics": dev_diagnostics.summarize(rows),
         "controls": [controls(offset) for offset in (0, 1)],
+        "direct_controls": {
+            topic: {
+                "n": len(scores["original"]),
+                **{k: mean(v) for k, v in scores.items()},
+            }
+            for topic, scores in direct.items()
+        },
     }
 
 
@@ -274,7 +291,17 @@ def train_arm(trainer, out, trial, records, recipe, check):
     cursor = {}
     for i in range(protocol["steps"]):
         check()
-        examples, cursor, _ = stream.reserve_batch(1, i + 1, cursor, [], recipe)
+        from rsi.continuous.controller import steps_for
+
+        within = i
+        generation = 1
+        opts = settings()
+        while within >= steps_for(generation, opts):
+            within -= steps_for(generation, opts)
+            generation += 1
+        examples, cursor, _ = stream.reserve_batch(
+            generation, within, cursor, [], recipe
+        )
         order = digest([e.key() for e in examples])
         if i < len(history):
             if order != history[i]["batch"]:
@@ -295,8 +322,17 @@ def experiment(args, check):
             "a fresh isolated process and trial-only settings are required"
         )
     cfg = config()
-    recipe = Recipe(lr=cfg["lr"]).upgraded()
+    legacy = getattr(args, "legacy", False)
+    base = Recipe(lr=cfg["lr"])
+    recipe = base.main_policy() if legacy else base.v3_policy()
+    if not legacy and args.parent != "M0":
+        raise Incompatible("new vision trials must start from M0")
     records, tasks = cohorts(args.public, cfg)
+    from .development_split import training
+    from .numeric_loss import NumericObjective
+
+    if not legacy:
+        records = training(records)
     with tempfile.TemporaryDirectory() as tmp:
         stage_cache(args.hf, Path(tmp))
         check()
@@ -311,6 +347,8 @@ def experiment(args, check):
             args.ckpt, cfg, args.seed, hf=args.hf, lineage="vision"
         ).start(args.parent)
         check()
+        if not legacy:
+            trainer.numeric_objective = NumericObjective(records)
         initial = probe(trainer, tasks[0], {})
         layout = attach(trainer, args.arm, args.seed)
         if probe(trainer, tasks[0], layout) != initial:
@@ -497,6 +535,11 @@ def main():
     run_parser = modes.add_parser("run")
     run_parser.add_argument("--arm", choices=ARMS, required=True)
     run_parser.add_argument("--parent", required=True)
+    run_parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="use the previous v2 policy and data partition",
+    )
     for name in ("ckpt", "hf", "public", "out"):
         run_parser.add_argument(
             "--" + name, type=lambda v: Path(v).resolve(), required=True

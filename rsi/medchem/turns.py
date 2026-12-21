@@ -278,6 +278,7 @@ def forecast_evidence(task, reasoning):
         for k in (group if isinstance(group, list) else [group])
     }
     comparable = values.copy()
+    declarations = {}
     if "value" in final:
         comparable[spec["labels"][0]] = final["value"]
     evidence = set()
@@ -314,6 +315,9 @@ def forecast_evidence(task, reasoning):
             return -1
         if eid and f"E{eid} {label} = " not in task.prompt:
             return -1
+        if label in declarations and declarations[label] != value:
+            return -1
+        declarations[label] = value
         if label in comparable:
             # The prompt renders the same decimal as str(values[label]).
             # A fixed absolute tolerance can silently turn tiny readings into zero.
@@ -326,6 +330,34 @@ def forecast_evidence(task, reasoning):
             and (value >= Decimal(str(spec["threshold"]))) != final["above"]
         ):
             return -1
+    # Explicit candidate estimates must be internally consistent, including
+    # with a claimed order or subset. They never earn evidence credit.
+    if ranks:
+        for left, a in declarations.items():
+            for right, b in declarations.items():
+                if (
+                    left in ranks
+                    and right in ranks
+                    and ((a > b) != (ranks[left] < ranks[right]))
+                ):
+                    return -1
+    if "selected" in final:
+        rule = re.search(
+            r'Give "selected", all candidate IDs at or above (\S+) .*?'
+            r"(?: and with at most (\d+) non-hydrogen atoms)?, as an array\.",
+            task.prompt,
+        )
+        if not rule:
+            return -1
+        for label, value in declarations.items():
+            if label in values:
+                continue
+            allowed = rule[2] is None or (
+                feature_counts(drawings[label])["heavy_atoms"] <= int(rule[2])
+            )
+            if (allowed and value >= Decimal(rule[1])) != (label in final["selected"]):
+                return -1
+    comparable.update(declarations)
     for left, sign, right in _ORDER.findall(plain):
         if left in ranks and right in ranks:
             higher, lower = (left, right) if sign == ">" else (right, left)

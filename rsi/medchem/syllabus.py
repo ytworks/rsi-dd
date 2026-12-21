@@ -104,7 +104,7 @@ def signals(weak, history, *, best=None, strategy=None):
         peak = (best or {}).get(family, current)
         deficit = max(0.0, peak - current) * support / (support + 4)
         credit, mass = 1 + current * support, 2 + support
-        exposure = total = tokens = 0
+        exposure = total = tokens = paired_gain = attempts = teacher_only = 0
         last = None
         observed_sources = set()
         for age, row in enumerate(reversed(history), 1):
@@ -126,6 +126,15 @@ def signals(weak, history, *, best=None, strategy=None):
                 exposure += n
                 total += obs["recovered"] * n / obs["n"]
                 tokens += obs["tokens"] * n / obs["n"]
+                if getattr(strategy, "learning_v3", False):
+                    fraction = n / obs["n"]
+                    attempts += fraction * obs.get("teacher_attempted", 0)
+                    teacher_only += fraction * obs.get("teacher_recovered", 0)
+                    paired_gain += (
+                        fraction
+                        * obs.get("blind_attempted", 0)
+                        * (obs.get("paired_gain") or 0)
+                    )
         if exposure:
             costs[topic] = tokens / exposure
         estimates[topic] = {
@@ -135,6 +144,8 @@ def signals(weak, history, *, best=None, strategy=None):
             "seen": exposure,
             "last_trained": last,
             "recovery": total / (exposure + 2),
+            "teacher_recovery": teacher_only / (attempts + 2),
+            "paired_gain": paired_gain / (attempts + 2),
         }
 
     typical = max(1, median(costs.values())) if costs else 1
@@ -161,6 +172,11 @@ def signals(weak, history, *, best=None, strategy=None):
             + (1 - p)
             + 0.5 * (4 * p * (1 - p))
             + (row["recovery"] if getattr(strategy, "recovery_weight", True) else 0)
+            + (
+                max(0, row["paired_gain"])
+                if getattr(strategy, "recovery_weight", True)
+                else 0
+            )
             + abs(row["change"])
             + review
             + 0.5 * row["support"]

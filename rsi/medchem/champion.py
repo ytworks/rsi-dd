@@ -292,7 +292,10 @@ def _configure_families(s, ordered):
     for family in FAMILIES:
         previous = s.get("review_bank", {}).get(family, {}).get("key")
         incumbents.setdefault(family, previous or s["specialists"][PRIMARY[family]])
-    for topic in (*diagnostics.BLIND, *diagnostics.DIRECT):
+    topics = (*diagnostics.BLIND, *diagnostics.DIRECT)
+    if s.get("learning_v3"):
+        topics += ("identity", "local_pairs")
+    for topic in topics:
         incumbents.setdefault(topic, incumbents[FAMILY[topic]])
     s.setdefault("confirm_scores", {})
 
@@ -323,6 +326,7 @@ def family_candidates(s):
             "baseline": old,
             "delta": delta,
             "sources": len(positions),
+            "wins": sum(x[str(i)][1] > y[str(i)][1] for i in positions),
             "zero_tie": tie,
             "confirm_sources": 0,
             "confirm_delta": None,
@@ -373,6 +377,10 @@ def confirm_specialist(s):
         # A single lucky success after a 0-vs-0 screen is insufficient.
         wins = sum(xs[i][1] > ys[i][1] for i in positions)
         passed = delta > 0 and (not entry["zero_tie"] or wins >= 2)
+        if s.get("learning_v3"):
+            # A single source, even on the confirmation split, cannot
+            # determine an assignment. This never affects training progress.
+            passed &= min(entry["sources"], len(positions)) >= 2
         entry.update(
             confirm_sources=len(positions),
             confirm_delta=delta,
@@ -460,6 +468,24 @@ def _contest(s):
             "status": "retained",
         }
         deltas[role] = entry
+        if s.get("learning_v3") and role == "general":
+            # A large gain on easy evidence exercises can otherwise mask
+            # simultaneous losses in visual interpretation and prediction.
+            changes = {
+                name: mean(
+                    challenger[str(i)][1] - incumbent[str(i)][1]
+                    for i in indices
+                    if FAMILIES[i % len(FAMILIES)] in families
+                )
+                for name, families in (
+                    ("structure", ("structure", "analogue")),
+                    ("forecast", ("ranking", "prediction")),
+                )
+            }
+            entry["objectives"] = changes
+            if min(changes.values()) < 0 or max(changes.values()) <= 0:
+                entry["status"] = "retained_objectives"
+                continue
         if delta <= 0:
             continue
         if delta <= max(se, 1 / len(indices)):
@@ -871,7 +897,10 @@ def run_once(
         if not path.exists():
             if helper:
                 return False
-            _save(path, _new(suite))
+            state = _new(suite)
+            if latest.get("learning_v3"):
+                state["learning_v3"] = True
+            _save(path, state)
         s = read(path)
         if s["suite"] != suite:
             raise ValueError("train_dev cohort or inference configuration changed")

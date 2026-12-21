@@ -17,6 +17,7 @@ from .inference import validate_key
 from .tasks import unique
 
 FORMAT = "medchem-train-replay-v1"
+PANEL_FORMAT = "medchem-panel-replay-v1"
 _FIELDS = {
     "format",
     "version",
@@ -89,7 +90,7 @@ def capture(case, row):
     planned = "plan" in recipe
     plan = json.loads(recipe["plan"], object_pairs_hook=unique) if planned else {}
     body = {
-        "format": FORMAT,
+        "format": PANEL_FORMAT if planned and recipe.get("panel_plan") else FORMAT,
         "version": VERSION,
         "source_id": _source(case),
         "row_id": row["id"],
@@ -118,7 +119,9 @@ def _validate(case, record, generation):
     if (
         set(record) != _FIELDS | {"checksum"}
         or record["checksum"] != digest({k: record[k] for k in _FIELDS})
-        or record["format"] != FORMAT
+        or record["format"] not in (FORMAT, PANEL_FORMAT)
+        or record["format"] == PANEL_FORMAT
+        and (record["family"] != "structure" or record["target_index"] is None)
         or record["version"] != VERSION
         or record["source_id"] != _source(case)
         or record["origin"] not in ("self", "revision")
@@ -158,6 +161,10 @@ def _build(case, record, generation, key, seed):
         draft = stream._make(
             case, slot, seed, generation, key, level=record["draft_level"], variant=0
         )
+        if record["format"] == PANEL_FORMAT:
+            from .teacher import planning_panel
+
+            draft = planning_panel(draft, case)
         drawings = draft.verifier_spec["draw"]
         if record["target_index"] >= len(drawings):
             raise ValueError("unavailable training target")

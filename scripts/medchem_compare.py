@@ -14,6 +14,7 @@ from statistics import mean
 from rsi.continuous.experiments import SEEDS, has_strategy_evidence, validate
 from rsi.medchem.common import digest, read
 from rsi.medchem.evaluation import paired, summary
+from rsi.medchem.strategy_experiment import PairedTrial, compare_strategies
 
 
 def _strategy_exposure(root, policy, current):
@@ -70,7 +71,7 @@ def _load(root):
     if (
         report["branch"] != policy
         or not report.get("scorer")
-        or report["split"] != "train_dev"
+        or report["split"] != policy["split"]
         or report["experiment"] != policy["experiment"]
         or current["experiment"] != policy["experiment"]
         or report["step"] != policy["start_step"] + policy["updates"]
@@ -80,13 +81,14 @@ def _load(root):
         or digest(rows) != report["rows_digest"]
     ):
         raise ValueError("development result does not belong to this branch")
+    size = 256 if policy["format"] == 2 else 64
     for samples in rows.values():
         if (
-            len(samples) != 128
-            or len({row["group"] for row in samples}) != 64
+            len(samples) != size * 2
+            or len({row["group"] for row in samples}) != size
             or {row["seed"] for row in samples} != set(policy["eval_seeds"])
         ):
-            raise ValueError("expected two matched draws on 64 development sources")
+            raise ValueError("expected both draws on the complete development cohort")
     proxies = [
         read(path)["gpu_seconds"]
         for path in (root / "incoming").glob("*/counter.json")
@@ -99,6 +101,23 @@ def _load(root):
         "trial_gpu_s": read(meta)["spent"] if meta.is_file() else None,
         "rollout_workers_reporting": len(proxies),
     }
+    if policy["format"] == 2:
+        cost["strategy_decisions"] = current.get("strategy_decisions", 0)
+        cost["strategy_changes"] = current.get("strategy_changes", 0)
+        cost["baseline_joint"] = report["diagnostics"]["parent"]["objectives"]["joint"]
+        cost["latest_joint"] = report["diagnostics"]["latest"]["objectives"]["joint"]
+        total = (
+            cost["training_s"]
+            + (cost["rollout_gpu_s"] or 0)
+            + (cost["trial_gpu_s"] or 0)
+        )
+        cost["joint_gain_per_gpu_hour"] = (
+            (cost["latest_joint"] - cost["baseline_joint"]) * 3600 / total
+            if total
+            and len(proxies) == 5
+            and (not policy["meta_trials"] or cost["trial_gpu_s"] is not None)
+            else None
+        )
     if policy["arm"] == "E8":
         cost["strategy"] = _strategy_exposure(root, policy, current)
     protocol = (report["suite"], report["scorer"], current["experiment_code"])
@@ -144,11 +163,14 @@ def compare(controls, candidates):
             item = _load(path)
             policy = item[0]
             key = role, policy["seed"]
-            if key in loaded or (role == "control") != (policy["arm"] == "E0"):
-                raise ValueError("expected one E0 and one non-control branch per seed")
+            if key in loaded or (role == "control") != (
+                policy["arm"] in ("E0", "joint")
+            ):
+                raise ValueError("expected one matching control and candidate per seed")
             loaded[key] = item
     if (
         len(loaded) != 4
+        or len({v[0]["format"] for v in loaded.values()}) != 1
         or len(
             {
                 (p["parent"], p["start_step"], p["state_digest"], p["updates"], s)
@@ -180,8 +202,29 @@ def compare(controls, candidates):
         if item["paired"] is not None
     ]
     measured = len(changes) == len(SEEDS)
+    extra = {}
+    if branch["format"] == 2:
+        extra["objectives"] = compare_strategies(
+            {s: loaded["control", s][2] for s in SEEDS},
+            {s: loaded["candidate", s][2] for s in SEEDS},
+            PairedTrial(SEEDS, tuple(branch["eval_seeds"])),
+        )
+        extra["cost_normalized_gain"] = {}
+        for s in SEEDS:
+            c, d = [
+                loaded[k, s][3]["joint_gain_per_gpu_hour"]
+                for k in ("control", "candidate")
+            ]
+            extra["cost_normalized_gain"][str(s)] = (
+                d - c if None not in (c, d) else None
+            )
+        if branch["arm"] == "adaptive":
+            measured = all(
+                loaded["candidate", s][3]["strategy_changes"] > 0 for s in SEEDS
+            )
     return {
-        "split": "train_dev",
+        **extra,
+        "split": branch["split"],
         "descriptive_only": True,
         "auto_promote": False,
         "arm": branch["arm"],

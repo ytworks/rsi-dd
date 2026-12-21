@@ -337,3 +337,50 @@ def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
     write(path / "meta/decision.json", dict(decision, winner={}))
     with pytest.raises(ValueError, match="committed E8"):
         compare(controls, strategies)
+
+
+def test_skills_panel_resume_uses_only_reserved_sources(run):
+    tip, draws, output = run
+    panel = be.live.INPUT / "train.jsonl"
+    data = [
+        {
+            "group": f"source-{i}",
+            "endpoint": "LogD",
+            "unit": "log10",
+            "compounds": [
+                {
+                    "smiles": "C" * j + "C1CCCCC1",
+                    "value": j,
+                    "identity": f"{i}-{j}",
+                    "series": f"family-{i}",
+                }
+                for j in range(4)
+            ],
+        }
+        for i in range(300)
+    ]
+    panel.write_text("\n".join(dumps(r) for r in data))
+    manifest = read(panel.parent / "manifest.json")
+    manifest["files"]["train"] = sha(panel)
+    write(panel.parent / "manifest.json", manifest)
+    train, held = be.development_split.partition(data)
+    write(be.live.STATE / "skills-dev.json", be.development_split.manifest(train, held))
+    branch = spec("joint", 0, "M0", 32, 417)
+    write(be.live.STATE / "branch.json", branch)
+    write(be.live.SERVE / "development.json", branch)
+    current = be.live.STATE / "current.json"
+    write(current, dict(read(current), step=32, experiment=branch["experiment"]))
+    binding = be.live.CKPT / tip / "binding.json"
+    write(binding, dict(read(binding), step=32))
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        be.evaluate()
+    report = be.evaluate()
+    assert report["stats"]["clusters"] == 256
+    assert report["diagnostics"]["latest"]["observed"] == 512
+    assert report["diagnostics"]["latest"]["objectives"]["joint"] == 1
+    assert report["diagnostics"]["parent"]["objectives"]["joint"] == 0
+    assert len(draws[tip]) == 512 and set(draws[tip]) == set(draws["M0"])
+    assert {r["group"] for r in read(output / "rows.json")["latest"]} == {
+        r["group"] for r in held
+    }
+    assert "raw-thought" not in dumps(report)

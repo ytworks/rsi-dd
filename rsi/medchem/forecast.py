@@ -24,6 +24,7 @@ from rsi.store.schemas import derive_seed
 from .assessment import Assessment, _stats, _validate
 from .common import ROOT, config, digest, read, sha, write
 from .data import keys
+from .diagnostic_report import GenerationDiagnostics, ObservedFleet
 from .evaluation import breakdown, forecast_comparison
 from .inference import Fleet, wait_for_servers
 from .tasks import MedChemFamily, unique
@@ -99,15 +100,50 @@ class _Interleave:
 class ForecastAssessment(Assessment):
     """Reuse durable assessment cells in a disjoint model/suite namespace."""
 
+    def _measure(self, key, model, tasks, seeds, progress):
+        # No diagnostics on steer or the single-use final arms.
+        eligible = any(
+            tasks
+            and role in self.cohorts
+            and any(tasks[0] is t for t in self.cohorts[role][0])
+            for role in ("gate", SUITE)
+        )
+        previous = self.fleet
+        if eligible:
+            self.fleet = ObservedFleet(
+                previous, GenerationDiagnostics(self.db), model, seeds
+            )
+        try:
+            return super()._measure(key, model, tasks, seeds, progress)
+        finally:
+            self.fleet = previous
+
     def _run(self, path, progress_path):
         # Sealed jobs retain their original multi-arm claim and live paths.
         if not path.name.startswith(("gate-", "steer-")):
             return super()._run(path, progress_path)
         live = self.fleet.root
         with self._checkpoint(_validate(path)):
-            if not path.name.startswith("gate-") or not (self.private / SUITE).is_dir():
+            if not path.name.startswith("gate-"):
                 return super()._run(path, progress_path)
-            return self._interleaved_gate(path, progress_path, live)
+            if (self.private / SUITE).is_dir():
+                self._interleaved_gate(path, progress_path, live)
+            else:
+                super()._run(path, progress_path)
+            done = read(self.reports / path.name)
+            model = done["model_id"]
+            write(
+                self.reports.parent / "diagnostics" / path.name,
+                {
+                    **{
+                        k: done[k]
+                        for k in ("key", "generation", "suite_id", "model_id")
+                    },
+                    "summary": GenerationDiagnostics(self.db).collect(
+                        [model], self._rows(model)
+                    ),
+                },
+            )
 
     def _interleaved_gate(self, path, progress_path, live):
         cfg = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())[
@@ -167,16 +203,19 @@ class ForecastAssessment(Assessment):
             }:
 
                 def report(n, _, offset=offset):
-                    write(
-                        progress,
-                        dict(
-                            job,
-                            status="measuring",
-                            completed=offset + n,
-                            total=len(tasks),
-                            updated_at=time.time(),
-                        ),
+                    detail = dict(
+                        job,
+                        status="measuring",
+                        model_id=model,
+                        suite_id=suite,
+                        completed=offset + n,
+                        total=len(tasks),
+                        updated_at=time.time(),
                     )
+                    write(
+                        directory / "progress" / f"{job['generation']:09d}.json", detail
+                    )
+                    write(progress, detail)
 
                 cached = self._measure(key, cache_id, batch, [seed], report)
                 # Check for gate, steer and single-use jobs before the next
@@ -194,6 +233,10 @@ class ForecastAssessment(Assessment):
             topics=breakdown(rows, "topic"),
             finished_at=time.time(),
             descriptive_only=True,
+            model_id=model,
+            diagnostics=GenerationDiagnostics(self.db).collect(
+                [digest([model, i]) for i in range(0, len(tasks), BATCH)], rows
+            ),
         )
         if key != "M0":
             result["vs_m0"] = forecast_comparison(
@@ -203,6 +246,9 @@ class ForecastAssessment(Assessment):
                 self.cfg["min_clusters"],
             )
         write(directory / f"{job['generation']:09d}.json", result)
+        (directory / "progress" / f"{job['generation']:09d}.json").unlink(
+            missing_ok=True
+        )
         progress.unlink(missing_ok=True)
 
     def _pending_gate(self, directory):

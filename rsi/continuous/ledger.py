@@ -137,6 +137,15 @@ class Ledger:
             g = b["generation"]
             ended = s["within"] + 1 == limit
             old_recipe = s["recipe"]
+            adaptive = s.get("adaptive_strategy") and old_recipe.get("learning_v3")
+            if adaptive and old_recipe != b["recipe"]:
+                # Every new decision starts a separate evidence window. The
+                # committed rows keep all earlier (including inert) decisions.
+                if "strategy_configured" not in b:
+                    raise ValueError("missing adaptive trial provenance")
+                s.pop("strategy_configured", None)
+                s.pop("strategy_applied", None)
+                s["strategy_decisions"] = s.get("strategy_decisions", 0) + 1
             s.update(
                 step=b["step"],
                 latest=b["key"],
@@ -155,7 +164,7 @@ class Ledger:
             if "strategy_configured" in b:
                 cfg = b["strategy_configured"]
                 if (
-                    not s.get("strategy_origin")
+                    not (adaptive or s.get("strategy_origin"))
                     or b.get("experiment") != s.get("experiment")
                     or s.get("strategy_configured")
                     or s.get("strategy_applied")
@@ -187,13 +196,15 @@ class Ledger:
                 ] != fingerprint(b["ordered_ids"]):
                     raise ValueError("wrong committed E8 training examples")
                 if (
-                    not s.get("strategy_origin")
+                    not (adaptive or s.get("strategy_origin"))
                     or b.get("experiment") != s.get("experiment")
                     or s.get("strategy_applied")
                     or receipt["first_step"] != b["step"]
                 ):
                     raise ValueError("invalid development strategy receipt")
                 s["strategy_applied"] = receipt
+                if adaptive:
+                    s["strategy_changes"] = s.get("strategy_changes", 0) + 1
             s["history"] = b.get("history", s["history"])
             row = {
                 k: v for k, v in b.items() if k not in ("examples", "cursor", "history")

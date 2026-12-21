@@ -11,7 +11,7 @@ import fcntl
 from rsi.continuous.experiments import validate
 from rsi.store.schemas import derive_seed
 
-from . import assessment, champion, live
+from . import assessment, champion, development_split, diagnostic_report, live
 from .common import MODEL_REV, VERSION, config, digest, dumps, read, sha, write
 from .data import load
 from .evaluation import breakdown, forecast_comparison, paired, score_reply, task_set
@@ -53,7 +53,19 @@ def _adapter(key, step):
 
 def _scorer():
     """Bind the installed development entry point, separately from training."""
-    return digest([assessment._protocol_hash(), sha(__file__), sha(champion.__file__)])
+    from . import dev_diagnostics, strategy_experiment
+
+    return digest(
+        [
+            assessment._protocol_hash(),
+            sha(__file__),
+            sha(champion.__file__),
+            sha(development_split.__file__),
+            sha(diagnostic_report.__file__),
+            sha(dev_diagnostics.__file__),
+            sha(strategy_experiment.__file__),
+        ]
+    )
 
 
 def _cohort(cfg, seeds, scorer):
@@ -85,6 +97,25 @@ def _cohort(cfg, seeds, scorer):
             seeds,
             records,
             [t.digest() for t in ordered],
+        ]
+    )
+    return suite, cells
+
+
+def _skills_cohort(cfg, seeds, scorer):
+    train, held = development_split.partition(load(live.INPUT, "train", cfg))
+    if read(live.STATE / "skills-dev.json") != development_split.manifest(train, held):
+        raise ValueError("development panel does not match the training reservation")
+    tasks = task_set(held, development_split.VERSION, cfg["seed"])
+    cells = [(task, seed) for task in tasks for seed in seeds]
+    suite = digest(
+        [
+            development_split.VERSION,
+            MODEL_REV,
+            scorer,
+            cfg,
+            seeds,
+            [task.digest() for task in tasks],
         ]
     )
     return suite, cells
@@ -128,6 +159,7 @@ def _measure(directory, fleet, role, model, identity, cells, scorer):
         task, seed = cells[i]
         row = score_reply(task, seed, reply)
         assessment._prediction_details(task, reply, row)
+        row["diagnostic"] = diagnostic_report.classify(task, reply)
         write(path, {"scorer": scorer, "checksum": digest([token, row]), "row": row})
         rows[i] = row
 
@@ -152,7 +184,10 @@ def evaluate():
             write(protocol, {"scorer": scorer})
         if not protocol.exists() or read(protocol) != {"scorer": scorer}:
             raise ValueError("development scorer changed during resume")
-        suite, cells = _cohort(cfg, branch["eval_seeds"], scorer)
+        cohort = (
+            _skills_cohort if branch["split"] == development_split.VERSION else _cohort
+        )
+        suite, cells = cohort(cfg, branch["eval_seeds"], scorer)
         parent = branch["parent"]
         identity = digest(
             [
@@ -178,7 +213,18 @@ def evaluate():
             "experiment": branch["experiment"],
             "suite": suite,
             "scorer": scorer,
-            "split": "train_dev",
+            "split": branch["split"],
+            "diagnostics": {
+                k: diagnostic_report.aggregate_failures(
+                    v,
+                    {
+                        (r["t"], r["seed"]): r["diagnostic"]
+                        for r in v
+                        if "diagnostic" in r
+                    },
+                )
+                for k, v in rows.items()
+            },
             "parent": parent,
             "latest": latest,
             "step": step,
