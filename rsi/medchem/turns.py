@@ -53,6 +53,8 @@ _OPS = {
 _TOKEN = re.compile(rf"{_NUMBER}|\*\*|[=+*/×÷−^()-]")
 _PRIORITY = {"+": 1, "-": 1, "−": 1, "*": 2, "×": 2, "/": 2, "÷": 2, "^": 4, "**": 4}
 _SPACE = re.compile(r"\s*")
+_SPLIT_NUMBER = re.compile(r",\s*\d|[eE]\s*[+−-]?\s*\d(?!\d*\s+[A-H]\s*=)")
+_UNIT_SUFFIX = re.compile(r"\s*(log10|[kmpfnuµμ]?(?:M|g)(?:/[muµμ]?L)?)(?![\w/])")
 _WORDS = re.compile(
     r"x(?=\d)|(?:x|plus|minus|times|multiplied|divided|mod|over|to the power)\b"
     r"|\w+\s*\(",
@@ -64,7 +66,8 @@ _V3_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256
 _STYLE = r"\\+(?:display|text|script|scriptscript)style(?![a-zA-Z])"
 _BOX = re.compile(
     r"(?:\\+(?:boxed|fbox|mbox|boldsymbol|bm|text(?:bf|rm|it|sf|tt|normal)?"
-    r"|math(?:bf|rm|it|sf|tt|normal|cal|bb))\s*\{"
+    r"|math(?:bf|rm|it|sf|tt|normal|cal|bb)"
+    r"|(?:textcolor|colorbox)\s*\{[^{}]{1,64}\})\s*\{"
     rf"|\{{\s*{_STYLE}\s*|{_STYLE}\s*\{{)([^{{}}]{{1,256}})\}}"
 )
 _QUALIFIER = re.compile(
@@ -81,11 +84,11 @@ def _unbox(match):
     # Keep the grouping of expressions such as \boxed{1 + 2} * 10, but a
     # formatted label or sentence must stay visible to the claim scanner.
     body = re.sub(_STYLE, " ", match[1]).strip()
-    if (
-        re.fullmatch(_MATH, body)
-        and re.search(r"\d", body)
-        and not re.fullmatch(_NUMBER, body)
-    ):
+    # A style can cover just the mantissa, thousands group, or exponent.
+    # Adding spaces here would turn \text{3}e3 into a certified prefix of 3.
+    if re.fullmatch(r"[+−-]?(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)", body):
+        return body
+    if re.fullmatch(_MATH, body) and re.search(r"\d", body):
         return f"({body})"
     return f" {body} "
 
@@ -125,7 +128,7 @@ def _calculation(text, pos, *, standalone):
         if not token:
             # Allow punctuation, units and ordinary prose. An unsupported
             # mathematical continuation must not certify a numeric prefix.
-            if (
+            if _SPLIT_NUMBER.match(text, start) or (
                 start < len(text)
                 and text[start] not in ",.;:?]}\"'"
                 and (not text[start].isalpha() or _WORDS.match(text, start))
@@ -287,6 +290,10 @@ def forecast_evidence(task, reasoning):
             )
         except (ArithmeticError, ValueError):
             return -1
+        if unit and (label or conclusion):
+            suffix = _UNIT_SUFFIX.match(numeric, end)
+            if suffix and suffix[1] != unit[1]:
+                return -1
         if conclusion and value != Decimal(str(final["value"])):
             return -1
         if label is None:
