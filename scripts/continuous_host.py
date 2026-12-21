@@ -24,7 +24,8 @@ if not __package__:
     # The CLI runs by filename on a host without the training package installed.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rsi.continuous.serving import export_valid, selection_folder
+from rsi.continuous.experiments import validate as validate_branch
+from rsi.continuous.serving import export_job, export_valid, selection_folder
 from scripts import continuous_telemetry as telemetry
 
 
@@ -91,10 +92,11 @@ def fingerprint():
     return h.hexdigest()
 
 
-def docker(*args, capture=False, check=True):
+def docker(*args, capture=False, check=True, timeout=None):
     return subprocess.run(
         ["docker", *args],
         check=check,
+        timeout=timeout,
         text=True,
         stdout=subprocess.PIPE if capture else None,
     )
@@ -160,9 +162,17 @@ def build(assets):
         raise ValueError("training partition changed")
 
 
-def up(*names, check=False):
+def up(*names, check=False, timeout=None):
     return compose(
-        "up", "-d", "--no-build", "--pull", "never", "--no-deps", *names, check=check
+        "up",
+        "-d",
+        "--no-build",
+        "--pull",
+        "never",
+        "--no-deps",
+        *names,
+        check=check,
+        timeout=timeout,
     )
 
 
@@ -651,6 +661,59 @@ def shadow_step(root, services):
     return True
 
 
+def _finish_smoke(root, branch, current, services):
+    """Keep the CPU dispatcher alive until it acknowledges this exact final LoRA."""
+    from scripts.continuous_cache import committed
+
+    if validate_branch(branch) != read(root / "serve/development.json"):
+        raise ValueError("inconsistent development markers")
+    state, rows, _ = committed(root)
+    row = rows[-1]
+    step, key = row["step"], row["key"]
+    tip = {"step": step, "key": key}
+    if (
+        state["epoch"] != current["epoch"]
+        or state["experiment"] != branch["experiment"]
+        or current["experiment"] != branch["experiment"]
+        or step != branch["start_step"] + branch["updates"]
+        or step != current["step"]
+        or key != current["latest"]
+        or current["metrics"]["peft"] != row["metrics"]["peft"]
+        or read(root / "state/published.json") != tip
+    ):
+        raise ValueError("development tip differs from committed checkpoint")
+    folder = root / "ckpt" / key
+    training = read(folder / "train_binding.json")
+    job = root / "state/jobs" / f"{step:012}.json"
+    expected = export_job(row)
+    requested = False
+    for second in range(121):
+        if second:
+            time.sleep(1)
+        if (root / "state/stop").exists():
+            return None
+        if not job.exists():
+            # dispatch writes latest and only then removes the job. A stale
+            # acknowledgement or a damaged derived copy can be replayed once.
+            if read(root / "serve/latest.json") == expected and export_valid(
+                folder, key
+            ):
+                binding = read(folder / "binding.json")
+                if binding == dict(
+                    training,
+                    served=binding["served"],
+                    served_config=binding["served_config"],
+                ):
+                    return tip
+            if requested:
+                raise ValueError(f"invalid serving export for step {step}")
+            write(job, expected)
+            requested = True
+        if second == 0 and "dispatcher" not in services:
+            up("dispatcher", check=True, timeout=30)
+    raise TimeoutError(f"dispatcher did not acknowledge step {step} within 120s")
+
+
 def serve(root, epoch):
     # The file descriptor holding the GPU lease is inherited only by this supervisor.
     cleaner = None
@@ -720,6 +783,18 @@ def serve(root, epoch):
         stopped = compose("stop", "-t", "30", "shadow", check=False)
         if not getattr(stopped, "returncode", 0):
             _observe_shadow(root, active, ended=True)
+    result = {"stopped": True, "epoch": epoch}
+    failure = None
+    # A two-update E10 check can finish between two dispatch polls, well
+    # inside a generation. Archival alone cannot export an intra-generation tip.
+    if not stop and not status.get("manual"):
+        try:
+            branch = read(root / "state/branch.json")
+            if branch.get("arm") == "E10" and branch.get("updates") == 2:
+                result["exported"] = _finish_smoke(root, branch, current, services)
+        except Exception as exc:  # noqa: BLE001 - re-raise after releasing the services
+            failure = exc
+            result["export_error"] = str(exc)
     # Do not wait for a score. Unfinished requests stay on disk.
     compose("down", "--timeout", "30")
     # A short run may end between two cleaner sweeps, or before first export.
@@ -739,9 +814,9 @@ def serve(root, epoch):
     if (root / "meta/active.json").exists():
         finish_trial(root / "meta", read(root / "meta/active.json"))
     (root / "meta/drain.json").unlink(missing_ok=True)
-    write(
-        root / "supervisor.json", {"time": time.time(), "stopped": True, "epoch": epoch}
-    )
+    write(root / "supervisor.json", dict(result, time=time.time()))
+    if failure is not None:
+        raise RuntimeError(f"E10 export failed: {failure}") from failure
 
 
 def lease(assets):
@@ -876,6 +951,7 @@ def development_score(root):
         branch
         and branch == read(root / "serve/development.json")
         and supervisor.get("stopped")
+        and "export_error" not in supervisor
         and current.get("epoch") == supervisor.get("epoch")
         and current.get("experiment") == branch["experiment"]
         and current["step"] == branch["start_step"] + branch["updates"]
@@ -910,6 +986,44 @@ def development_score(root):
         compose("down", "--timeout", "30")
 
 
+def _export_retries(root, started):
+    """Keep failed export jobs durable for the next dispatcher invocation."""
+    jobs = list((root / "state/jobs").glob("*.json"))
+    failed = {}
+    if jobs:
+        status = read(root / "serve/error.json")
+        if status.get("time", 0) >= started:
+            attempts = status.get("attempts", {})
+            for path in jobs:
+                if attempts.get(read(path).get("key"), 0) >= 3:
+                    failed[f"export-{path.name}"] = "repeated export failures"
+    return len(jobs) > len(failed), failed
+
+
+def _regular_retries(reports, pending, replay, started, offsets):
+    """Count only this assessment invocation's failures on available copies."""
+    failed = dict(replay.get("regular_failed", {}))
+    deferred = set(replay.get("regular_deferred", ()))
+    for name in pending:
+        progress = (reports / name).with_suffix(".progress")
+        try:
+            # A failure before the first cell has no updated_at. Later
+            # failures can retain the timestamp of an older successful cell.
+            if progress.stat().st_mtime < started:
+                continue
+            status = read(progress)
+        except FileNotFoundError:
+            continue
+        if status.get("status") != "retry":
+            continue
+        attempts = status.get("attempts", 0)
+        if name in deferred:
+            offsets[name] = attempts
+        elif attempts - offsets.get(name, 0) >= 3:
+            failed[name] = "repeated evaluator failures"
+    return failed
+
+
 def drain(root):
     """Evaluate immutable requests without starting a single training process."""
     if not (root / "state/current.json").exists():
@@ -922,19 +1036,20 @@ def drain(root):
     extra = (root.parent.parent / "private/forecast-v1").is_dir()
     current = read(root / "state/current.json")
     started = time.time()
-    skipped = {}
+    skipped, regular, offsets = {}, {}, {}
+    reports = root / "reports/continuous"
+    requests = root / "requests/continuous"
     try:
         up("dispatcher", "vllm5", "vllm6", "assessment", check=True)
         while True:
             write(marker, {"time": time.time(), "step": current["step"]})
-            pending = list((root / "state/jobs").glob("*.json"))
-            for path in (root / "requests/continuous").glob("*.json"):
-                if not (root / "reports/continuous" / path.name).exists():
-                    pending.append(path)
-            regular_done = (
-                not pending
-                and (root / "reports/continuous/gate-000000000.json").is_file()
-            )
+            exporting, exports = _export_retries(root, started)
+            pending = {
+                path.name
+                for path in requests.glob("*.json")
+                if not (reports / path.name).is_file()
+            }
+            regular = {name: why for name, why in regular.items() if name in pending}
             if extra:
                 # A new assess invocation retries every unfinished generation.
                 # Limit repeated errors here only, never in the training loop.
@@ -945,23 +1060,41 @@ def drain(root):
                         and failure.get("attempts", 0) >= 3
                     ):
                         skipped[failure["generation"]] = "repeated evaluator failures"
-                with retention(root):
-                    replay = (
-                        _forecast(root, current, skip=skipped)
-                        if skipped
-                        else _forecast(root, current)
-                    )
+            options = {}
+            if not extra:
+                options["supplemental"] = False
+            if skipped:
+                options["skip"] = skipped
+            if regular:
+                options["regular_skip"] = regular
+            with retention(root):
+                replay = _forecast(root, current, **options)
+            failed = _regular_retries(reports, pending, replay, started, offsets)
+            newly_failed = failed.keys() - regular.keys()
+            regular.update(failed)
+            base = "gate-000000000.json"
+            regular_done = (
+                not exporting
+                and not pending.difference(regular)
+                and ((reports / base).is_file() or base in regular)
+            )
+            waiting = set(replay["forecast_pending"])
+            for generation in waiting:
+                name = f"gate-{generation:09d}.json"
+                if name in regular:
+                    skipped[generation] = "regular gate incomplete"
+                elif (requests / name).is_file() and (reports / name).is_file():
+                    # The evaluator may have succeeded during a later job.
+                    if skipped.get(generation) == "regular gate incomplete":
+                        del skipped[generation]
+                elif regular_done or (reports / name).is_file():
+                    # A missing immutable job cannot monopolize the replay
+                    # slot while a different generation still needs it.
+                    skipped[generation] = "missing immutable gate job"
+            if newly_failed and replay.get("forecast_replay") is not None:
+                # Give the cache a pass to release or hand off the slot.
+                continue
             if regular_done:
-                if not extra:
-                    return
-                waiting = set(replay["forecast_pending"])
-                for generation in waiting:
-                    name = f"gate-{generation:09d}.json"
-                    if not all(
-                        (root / p / "continuous" / name).is_file()
-                        for p in ("reports", "requests")
-                    ):
-                        skipped[generation] = "missing immutable gate job"
                 failures = {
                     **replay.get("forecast_failed", {}),
                     **{g: skipped[g] for g in waiting & skipped.keys()},
@@ -969,13 +1102,21 @@ def drain(root):
                 # M0 is the reference for every comparison. Otherwise finish
                 # all healthy generations before reporting any residual gaps.
                 if 0 in failures or not waiting.difference(failures):
+                    errors = []
+                    if regular or exports:
+                        incomplete = {**exports, **regular}
+                        detail = ", ".join(
+                            f"{name.removesuffix('.json')} ({incomplete[name]})"
+                            for name in sorted(incomplete)
+                        )
+                        errors.append(f"incomplete regular assessment: {detail}")
                     if failures:
                         detail = ", ".join(
                             f"G{g} ({failures[g]})" for g in sorted(failures)
                         )
-                        raise ValueError(
-                            f"incomplete supplemental assessment: {detail}"
-                        )
+                        errors.append(f"incomplete supplemental assessment: {detail}")
+                    if errors:
+                        raise ValueError("; ".join(errors))
                     return
             time.sleep(5)
     finally:

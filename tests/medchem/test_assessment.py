@@ -152,6 +152,61 @@ def test_durable_scoring_matches_finite_protocol(env):
         ]
 
 
+@pytest.mark.parametrize("role", ["gate", "steer"])
+def test_replay_resumes_partial_regular_cells_under_lease(env, monkeypatch, role):
+    from test_forecast_live import expose
+
+    from rsi.continuous.serving import replay_lease
+    from rsi.medchem import forecast
+
+    def service():
+        return closing(
+            forecast.ForecastAssessment(
+                env.fleet,
+                env.cfg,
+                requests=env.requests,
+                reports=env.reports,
+                private=env.private,
+                state=env.state,
+            )
+        )
+
+    live = env.fleet.root
+    replay = live / ".forecast-cache" / CANDIDATE
+    expose(live / CANDIDATE, 1)
+    target = env.enqueue(1, CANDIDATE, role)
+    env.fleet.fail_at = (16 if role == "gate" else 0) + 3
+    with service() as worker:
+        assert worker.poll() and not target.exists()
+    assert read(target.with_suffix(".progress"))["completed"] == 3
+    env.fleet.fail_at = None
+    expose(replay, 1)
+    (live / CANDIDATE / "binding.json").write_bytes(b"damaged")
+    (env.private / forecast.SUITE).mkdir()
+    monkeypatch.setattr(forecast, "BATCH", 1)
+    switches = []
+
+    with service() as worker:
+
+        def between():
+            assert env.fleet.root == live
+            with pytest.raises(BlockingIOError), replay_lease(replay, exclusive=True):
+                pytest.fail("replay released before gate completion")
+            switches.append(True)
+
+        monkeypatch.setattr(worker, "_poll_forecast", between)
+        assert worker.poll() and target.is_file()
+        assert bool(switches) == (role == "gate")
+        assert env.fleet.root == live
+        n = 16 if role == "gate" else 8
+        assert read(target)["stats"]["responses"] == n
+        assert (
+            len(set(env.fleet.calls))
+            == len(env.fleet.calls)
+            == (2 * n if role == "gate" else n)
+        )
+
+
 def test_failed_generation_yields_and_repairs_next_delta(env):
     with env.service() as service:
         seven = env.enqueue(7, CANDIDATE)

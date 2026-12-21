@@ -852,6 +852,21 @@ def test_e8_reports_only_committed_strategy_exposure(tmp_path):
     save(tmp_path, "state/current.json", **current)
     save(tmp_path, "meta/decision.json", status="adopted", generation=5)
     assert "戦略変更後の確定更新なし  効果は未測定" in cli(tmp_path)
+    config = {"field": "self_slots", "configured_step": 265, "previous": 4, "limit": 8}
+    for receipt in (
+        None,
+        dict(config, first_step=265, control_ids="a" * 64, batch_ids="a" * 64),
+    ):
+        save(
+            tmp_path,
+            "state/current.json",
+            **current,
+            strategy_configured=config,
+            strategy_applied=receipt,
+        )
+        assert "self_slots 設定変更済み  学習への反映は未確認  効果は未測定" in cli(
+            tmp_path
+        )
     save(
         tmp_path,
         "state/current.json",

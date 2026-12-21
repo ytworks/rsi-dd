@@ -276,6 +276,31 @@ def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
     assert result["status"] == "strategy_not_applied"
     assert result["both_positive"] is result["mean_delta"] is None
     assert all(x["paired"] is None for x in result["seeds"].values())
+    # A legacy last-step switch on BOTH seeds used to manufacture a measured
+    # result, even with identical 16 reference examples in both batches.
+    for path in strategies:
+        p = path / "state/current.json"
+        state = read(p)
+        decision = {
+            "trial_id": "a" * 32,
+            "steps": 128,
+            "status": "adopted",
+            "strategy_experiment": state["experiment"],
+            "winner": {"self_slots": 8},
+            "parent": "M0",
+            "parent_recipe": digest({"self_slots": 4}),
+        }
+        write(path / "meta/decision.json", decision)
+        receipt = {
+            "trial_id": decision["trial_id"],
+            "decision": digest(decision),
+            "field": "self_slots",
+        }
+        state.update(
+            recipe=decision["winner"], strategy_applied=dict(receipt, first_step=8)
+        )
+        write(p, state)
+    assert compare(controls, strategies)["status"] == "strategy_not_applied"
     for path in strategies:
         p = path / "state/current.json"
         state = read(p)
@@ -287,16 +312,21 @@ def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
             "strategy_experiment": state["experiment"],
             "winner": winner,
             "parent": "M0",
+            "parent_recipe": digest({"field_loss": True}),
         }
         write(path / "meta/decision.json", decision)
+        config = {
+            "trial_id": decision["trial_id"],
+            "decision": digest(decision),
+            "field": "field_loss",
+            "previous": True,
+            "limit": False,
+            "configured_step": 3,
+        }
         state.update(
             recipe=winner,
-            strategy_applied={
-                "trial_id": decision["trial_id"],
-                "decision": digest(decision),
-                "field": "field_loss",
-                "first_step": 4,
-            },
+            strategy_configured=config,
+            strategy_applied=dict(config, first_step=4, observed=True),
         )
         write(p, state)
         result = compare(controls, strategies)

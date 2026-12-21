@@ -1,6 +1,7 @@
 """Replay verified one-sided, component and context-bound teaching on CPU."""
 
 import json
+import os
 from dataclasses import asdict
 
 import pytest
@@ -12,7 +13,7 @@ from test_blind import CASE, CFG, job, pair
 from test_stream_mix import CASES, sample
 from test_turns import PROC
 
-from rsi.medchem import blind, live, reasoning, stream, teacher
+from rsi.medchem import blind, live, reasoning, stream, teacher, train
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.live import Recipe
 from rsi.medchem.session import _target
@@ -252,6 +253,23 @@ def test_consistent_calculation_keeps_exact_sampled_tokens(text):
     assert ex.sampled_ids == turn["ids"]
 
 
+def test_formatted_evidence_keeps_v3_queue_tally_without_hiding_contradictions():
+    _, (row,) = generate("student", thought=r"B = 2; \mathbf{E} = 6; \text{D} > B")
+    turn = row["recipe"]["turn"]
+    assert turn["evidence_count"] == 3
+    turn.update(evidence_version=3, evidence_count=1)
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    assert stream._restore(CASE, row).sampled_ids == turn["ids"]
+    turn["evidence_count"] = 2
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    with pytest.raises(ValueError, match="unverified forecast reasoning"):
+        stream._restore(CASE, row)
+    turn.update(reply(turn["answer"], r"B = 2; \mathbf{E} = 8"))
+    turn["evidence_count"] = 1
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    assert stream._restore(CASE, row).sampled_ids is None
+
+
 @pytest.mark.parametrize("legacy_count", (2, 3))
 def test_unversioned_order_chain_uses_its_original_evidence_tally(legacy_count):
     _, (row,) = generate("student", thought="B = 2; E > D > B")
@@ -277,13 +295,59 @@ def test_unversioned_order_chain_uses_its_original_evidence_tally(legacy_count):
             stream._restore(CASE, row)
 
 
-@pytest.mark.parametrize(
-    "claim,keep", [("999", False), ("3 × 10^3", False), ("2 + 1 = 3", True)]
-)
+_FORECASTS = [
+    ("therefore A = 999", False),
+    ("therefore A = 3 × 10^3", False),
+    ("therefore A = 2 + 1 = 3", True),
+    ("2 +\n2 = 2", False),
+    ("2 +\n2 = 4", True),
+    ("2 +\n" + " " * 300 + "2 = 2", False),
+    ("2 +\n" + " " * 300 + "2 = 4", True),
+    ("2\r\n+\r\n2\n=\n4", True),
+    ("1 + 1 = 2\n2 +\n2 = 2", False),
+    ("1 + 1 = 2\n2 +\n2 = 4", True),
+    (r"Final answer: $\text{999}$", False),
+    (r"Final answer: $\text{3}$", True),
+    (r"\text{Final} \textbf{answer:} $\mathbf{999}$", False),
+    (r"Final answer: $\displaystyle 999$", False),
+    (r"Final answer: $\displaystyle 3$", True),
+    (r"\(\mathbf{A} = 999\)", False),
+    (r"\(\mathbf{A} = 3\)", True),
+    (r"\(\text{A} = {\displaystyle \mathbf{3}}\)", True),
+    (r"\textbf{Final answer:} $\displaystyle \text{3} \times 10^{3}$", False),
+    (r"\boxed{\mathbf{A} = \frac{9}{3}}", True),
+    (r"\boxed{\mathbf{A} = \frac{9}{3}} \times 1000", False),
+    (r"\mathbf{A} < \text{B}", False),
+    ("A = 3 (estimated)", True),
+    ("A = 3 (estimated) × 10", False),
+    ("A = 3 (estimated) / 0", False),
+    ("A = 3 (2 + 1)", False),
+]
+
+
+@pytest.mark.parametrize("claim,keep", _FORECASTS)
+def test_current_and_v3_queued_forecasts_recheck_the_whole_claim(claim, keep):
+    trace = "B = 2; " + claim
+    _, (current,) = generate("student", thought=trace)
+    assert ("turn" in current["recipe"]) is keep
+    _, (row,) = generate("student")
+    turn = row["recipe"]["turn"]
+    turn.update(reply(turn["answer"], trace), evidence_version=3)
+    row["id"] = digest({k: row[k] for k in stream._FIELDS})
+    before = dumps(row)
+    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
+    assert n == (len(trace.encode()) if keep else 0)
+    assert ex.sampled_ids == (turn["ids"] if keep else None)
+    assert ex.reasoning == (trace if keep else None)
+    assert dumps(row) == before
+
+
+@pytest.mark.parametrize("claim,keep", _FORECASTS)
 def test_previously_reserved_forecasts_rechecked_before_training(claim, keep):
     task = teacher.build(job("prediction"), CASE, "M0")
     answer = dumps(task.verifier_spec["expected"])
-    trace = f"B = 2; therefore A = {claim}"
+    trace = "B = 2; " + claim
     ex = live.Example(
         task, answer, reasoning=trace, sampled_ids=reply(answer, trace)["ids"]
     )
@@ -315,6 +379,37 @@ def test_previously_reserved_forecasts_rechecked_before_training(claim, keep):
     for _ in range(2):
         assert provider.update(reservation) == (len(trace.encode()) if keep else 0)
         assert dumps(reservation) == before
+
+
+@pytest.mark.skipif(
+    not os.environ.get("RSI_INKLING_PROCESSOR"),
+    reason="local Inkling processor not configured",
+)
+def test_forecast_checks_reach_official_training_labels():
+    from transformers import AutoProcessor
+
+    proc = AutoProcessor.from_pretrained(
+        os.environ["RSI_INKLING_PROCESSOR"], local_files_only=True
+    )
+    task = teacher.build(job("prediction"), CASE, "M0")
+    answer = dumps(task.verifier_spec["expected"])
+    for claim, keep in _FORECASTS:
+        trace = "B = 2; " + claim
+        ids = proc.tokenizer.encode(
+            train.render_target(answer, trace), add_special_tokens=False
+        )
+        ex = live.Example(task, answer, reasoning=trace, sampled_ids=ids)
+        target, n = reasoning.target(proc, _target(ex, keep_turn=True))
+        batch = train.encode(proc, target, {"effort": "low", "max_seq_len": 8192})
+        expected = (
+            ids
+            if keep
+            else proc.tokenizer.encode(
+                train.render_target(answer), add_special_tokens=False
+            )
+        )
+        assert bool(n) is keep
+        assert batch["labels"].tolist() == expected
 
 
 @pytest.mark.parametrize(

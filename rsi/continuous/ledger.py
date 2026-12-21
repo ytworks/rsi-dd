@@ -9,6 +9,12 @@ import time
 from pathlib import Path
 
 from .controller import end_generation
+from .experiments import (
+    TRAINING_FIELDS,
+    fingerprint,
+    has_strategy_evidence,
+    observed_change,
+)
 
 
 def encode(value):
@@ -130,6 +136,7 @@ class Ledger:
                 raise ValueError("mismatched checkpoint commit")
             g = b["generation"]
             ended = s["within"] + 1 == limit
+            old_recipe = s["recipe"]
             s.update(
                 step=b["step"],
                 latest=b["key"],
@@ -153,34 +160,46 @@ class Ledger:
                     or s.get("strategy_configured")
                     or s.get("strategy_applied")
                     or cfg["configured_step"] != b["step"]
+                    or cfg["previous"] != old_recipe[cfg["field"]]
+                    or cfg["previous"] == cfg["limit"]
                     or cfg["limit"] != b["recipe"][cfg["field"]]
                 ):
                     raise ValueError("invalid development strategy configuration")
                 s["strategy_configured"] = cfg
-            if "strategy_applied" in b:
-                receipt = b["strategy_applied"]
+            receipt = b.get("strategy_applied")
+            if "strategy_probe" in b and observed_change(b["strategy_probe"], result):
+                receipt = dict(b["strategy_probe"], observed=True)
+            if receipt:
+                config = s.get("strategy_configured")
+                if (
+                    not config
+                    or config["limit"] != b["recipe"][config["field"]]
+                    or not has_strategy_evidence(receipt, config)
+                ):
+                    raise ValueError("missing committed E8 strategy evidence")
                 if receipt["field"] == "teacher":
-                    config = s.get("strategy_configured")
-                    if (
-                        not config
-                        or config["configured_step"] >= b["step"]
-                        or not all(receipt.get(k) == v for k, v in config.items())
-                        or not receipt.get("row_ids")
-                        or not set(receipt["row_ids"]).issubset(b["used"])
-                    ):
+                    if config["configured_step"] >= b["step"] or not set(
+                        receipt["row_ids"]
+                    ).issubset(b["used"]):
                         raise ValueError("missing committed teacher material")
+                elif receipt["field"] not in TRAINING_FIELDS and receipt[
+                    "batch_ids"
+                ] != fingerprint(b["ordered_ids"]):
+                    raise ValueError("wrong committed E8 training examples")
                 if (
                     not s.get("strategy_origin")
                     or b.get("experiment") != s.get("experiment")
                     or s.get("strategy_applied")
-                    or b["strategy_applied"]["first_step"] != b["step"]
+                    or receipt["first_step"] != b["step"]
                 ):
                     raise ValueError("invalid development strategy receipt")
-                s["strategy_applied"] = b["strategy_applied"]
+                s["strategy_applied"] = receipt
             s["history"] = b.get("history", s["history"])
             row = {
                 k: v for k, v in b.items() if k not in ("examples", "cursor", "history")
             }
+            if receipt:
+                row["strategy_applied"] = receipt
             row.update(
                 metrics=result,
                 ended=ended,

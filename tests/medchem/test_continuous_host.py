@@ -303,19 +303,20 @@ def assert_locked(root):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def snapshot(host, root, gen, *, key=None, retired=False):
+def snapshot(host, root, gen, *, key=None, retired=False, step=None):
     key = key or str(gen) * 64
     folder = root / "ckpt" / key
     peft = hashlib.sha256(b"{}weights").hexdigest()
     row = {
-        "ended": True,
+        "ended": step is None,
         "generation": gen,
-        "step": gen * 10,
+        "step": gen * 10 if step is None else step,
         "parent": "f" * 64,
         "key": key,
         "metrics": {"peft": peft},
     }
-    host.write(root / "state/generations" / f"{gen:09}.json", row)
+    if row["ended"]:
+        host.write(root / "state/generations" / f"{gen:09}.json", row)
     if retired:
         return row
     cfg = hashlib.sha256(b"{}").hexdigest()
@@ -346,6 +347,168 @@ def snapshot(host, root, gen, *, key=None, retired=False):
         },
     )
     return row
+
+
+@pytest.fixture
+def smoke(host, tmp_path, monkeypatch):
+    """Trainer committed step 256 inside G6. The dispatcher still serves 254."""
+    from rsi.continuous.experiments import spec
+    from rsi.continuous.ledger import Ledger
+    from rsi.medchem import live
+
+    host.setup(tmp_path)
+    state, serve = tmp_path / "state", tmp_path / "serve"
+    branch = spec("E10", 254, "a" * 64, 2, 417)
+    host.write(state / "branch.json", branch)
+    host.write(serve / "development.json", branch)
+    host.write(serve / "latest.json", {"key": branch["parent"], "step": 254})
+    row = snapshot(host, tmp_path, 6, step=256)
+    folder = tmp_path / "ckpt" / row["key"]
+    binding = host.read(folder / "binding.json")
+    (folder / "binding.json").unlink()
+    (folder / "vllm/adapter_model.safetensors").unlink()
+    ledger = Ledger(state / "ledger.db", "test", {})
+    run = ledger.begin("smoke", None)
+    run.update(
+        step=255,
+        latest=row["parent"],
+        completed=5,
+        within=7,
+        experiment=branch["experiment"],
+    )
+    with ledger.db:
+        ledger._set(run)
+    batch = dict(row, identity="test", cursor={}, recipe={}, used=[])
+    ledger.reserve(batch)
+    tip = ledger.commit(batch, dict(row["metrics"], step=256, loss=1), 128)
+    host.write(state / "current.json", ledger.state())
+    ledger.db.close()
+    host.write(state / "command.json", {"epoch": "smoke", "requested": 10})
+    host.write(state / "status.json", {"stage": "stopped", "step": 256, "time": 11})
+    monkeypatch.setattr(live, "STATE", state)
+    monkeypatch.setattr(live, "SERVE", serve)
+    monkeypatch.setattr(live, "CKPT", tmp_path / "ckpt")
+    monkeypatch.setattr(
+        live, "post_request", lambda *a: pytest.fail("unexpected score")
+    )
+    live.publish_step(tip)
+    events = []
+
+    def export(root, key, cfg):
+        assert root / key == folder
+        events.append("export")
+        (folder / ".export.lock").touch()
+        (folder / "vllm/adapter_model.safetensors").write_bytes(b"served")
+        host.write(folder / "binding.json", binding)
+
+    def end_poll(_):
+        raise StopIteration
+
+    def poll(_):
+        with pytest.raises(StopIteration):
+            live.dispatch()
+
+    def archive(args, **kw):
+        from scripts.continuous_cache import sweep
+
+        assert args[-1] == "--archive-only"
+        events.append("archive")
+        sweep(tmp_path, apply=True, archive_only=True)
+
+    monkeypatch.setattr(live, "export_adapter", export)
+    monkeypatch.setattr(
+        live, "time", SimpleNamespace(time=host.time.time, sleep=end_poll)
+    )
+    monkeypatch.setattr(host.time, "sleep", poll)
+    monkeypatch.setattr(host, "running", lambda: {"dispatcher"})
+    monkeypatch.setattr(host, "compose", lambda *args, **kw: events.append(args[0]))
+    monkeypatch.setattr(host.subprocess, "run", archive)
+    return SimpleNamespace(
+        events=events,
+        folder=folder,
+        poll=poll,
+        job=state / "jobs/000000000256.json",
+        latest=serve / "latest.json",
+        tip={"key": row["key"], "step": 256},
+    )
+
+
+def test_serving_ack_precedes_smoke_shutdown(host, smoke, tmp_path):
+    from scripts.continuous_progress import snapshot as progress
+
+    assert progress(tmp_path)["health"] == "exporting"
+    host.serve(tmp_path, "smoke")
+    assert smoke.events == ["export", "down", "archive"]
+    assert not smoke.job.exists()
+    assert host.read(smoke.latest)["step"] == 256
+    assert host.export_valid(smoke.folder, smoke.tip["key"])
+    assert host.read(tmp_path / "supervisor.json")["exported"] == smoke.tip
+    assert progress(tmp_path)["health"] == "finished"
+    host.serve(tmp_path, "smoke")
+    assert smoke.events.count("export") == 1
+
+
+@pytest.mark.parametrize("damage", ["weights", "binding", "latest", "lost_job"])
+def test_smoke_replays_only_the_exact_tip(host, smoke, tmp_path, damage):
+    expected = host.read(smoke.job)
+    if damage == "lost_job":
+        smoke.job.unlink()
+    else:
+        smoke.poll(1)
+        if damage == "weights":
+            (smoke.folder / "vllm/adapter_model.safetensors").write_bytes(b"corrupt")
+        elif damage == "binding":
+            binding = smoke.folder / "binding.json"
+            host.write(binding, dict(host.read(binding), peft="wrong-training-source"))
+        else:
+            host.write(smoke.latest, dict(expected, key="e" * 64))
+    smoke.events.clear()
+    host.serve(tmp_path, "smoke")
+    assert smoke.events == ["export", "down", "archive"]
+    assert host.read(smoke.latest) == expected
+    assert host.read(tmp_path / "supervisor.json")["exported"] == smoke.tip
+
+
+def test_smoke_timeout_is_not_success_and_can_resume(
+    host, smoke, tmp_path, monkeypatch
+):
+    from scripts.continuous_progress import snapshot as progress
+
+    waits = []
+    monkeypatch.setattr(host.time, "sleep", waits.append)
+    with pytest.raises(RuntimeError, match="dispatcher did not acknowledge step 256"):
+        host.serve(tmp_path, "smoke")
+    assert sum(waits) == 120 and smoke.job.exists()
+    assert smoke.events == ["down", "archive"]
+    assert progress(tmp_path)["health"] == "export_failed"
+    assert "export_error" in host.read(tmp_path / "supervisor.json")
+    monkeypatch.setattr(host.time, "sleep", smoke.poll)
+    monkeypatch.setattr(host, "running", set)
+    host.serve(tmp_path, "smoke")
+    assert smoke.events[-4:] == ["up", "export", "down", "archive"]
+    assert progress(tmp_path)["health"] == "finished"
+
+
+def test_smoke_never_passes_a_bad_dispatch_ack(host, smoke, tmp_path, monkeypatch):
+    def corrupt(delay):
+        smoke.poll(delay)
+        (smoke.folder / "vllm/adapter_config.json").write_bytes(b"corrupt")
+
+    monkeypatch.setattr(host.time, "sleep", corrupt)
+    with pytest.raises(RuntimeError, match="invalid serving export"):
+        host.serve(tmp_path, "smoke")
+    assert smoke.events == ["export", "export", "down", "archive"]
+    supervisor = host.read(tmp_path / "supervisor.json")
+    assert "export_error" in supervisor and "exported" not in supervisor
+    with pytest.raises(ValueError, match="completed development run"):
+        host.development_score(tmp_path)
+
+
+def test_manual_stop_interrupts_smoke_wait(host, smoke, tmp_path, monkeypatch):
+    monkeypatch.setattr(host.time, "sleep", lambda _: (tmp_path / "state/stop").touch())
+    host.serve(tmp_path, "smoke")
+    assert smoke.events == ["down", "archive"] and smoke.job.exists()
+    assert "export_error" not in host.read(tmp_path / "supervisor.json")
 
 
 def test_final_is_explicit_one_shot_and_generation_independent(host, tmp_path):

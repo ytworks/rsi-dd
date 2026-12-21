@@ -100,9 +100,16 @@ class ForecastAssessment(Assessment):
     """Reuse durable assessment cells in a disjoint model/suite namespace."""
 
     def _run(self, path, progress_path):
-        # No switching during single-use sealed evaluations or steer diagnostics.
-        if not path.name.startswith("gate-") or not (self.private / SUITE).is_dir():
+        # Sealed jobs retain their original multi-arm claim and live paths.
+        if not path.name.startswith(("gate-", "steer-")):
             return super()._run(path, progress_path)
+        live = self.fleet.root
+        with self._checkpoint(_validate(path)):
+            if not path.name.startswith("gate-") or not (self.private / SUITE).is_dir():
+                return super()._run(path, progress_path)
+            return self._interleaved_gate(path, progress_path, live)
+
+    def _interleaved_gate(self, path, progress_path, live):
         cfg = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())[
             "evaluation"
         ]
@@ -112,9 +119,14 @@ class ForecastAssessment(Assessment):
 
         def between():
             self.fleet = fleet
+            # A gate may itself be using a replay. Resolve the next forecast
+            # from /ckpt, then return to the leased gate copy even on failure.
+            regular = fleet.root
+            fleet.root = live
             try:
                 self._poll_forecast()
             finally:
+                fleet.root = regular
                 self.fleet = scheduler
 
         scheduler = _Interleave(
@@ -249,7 +261,7 @@ class ForecastAssessment(Assessment):
                 finally:
                     self.fleet.root = original
                 return
-        raise ValueError("forecast replay integrity failure")
+        raise ValueError("evaluation replay integrity failure")
 
     def poll(self):
         return super().poll() or self._poll_forecast()

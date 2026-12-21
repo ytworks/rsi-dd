@@ -19,6 +19,7 @@ else:
     from scripts import continuous_audit
     from scripts import continuous_telemetry as telemetry
 
+from rsi.continuous.experiments import has_strategy_evidence
 from rsi.continuous.serving import export_ready
 from scripts.continuous_reader import ledger_reader
 
@@ -455,6 +456,8 @@ def snapshot(root, now=None):
     state = root / "state"
     command = _read(state / "command.json")
     current = _read(state / "current.json")
+    branch = _read(state / "branch.json")
+    served = _read(root / "serve" / "latest.json")
     status = _read(state / "status.json")
     supervisor = _read(root / "supervisor.json")
     if supervisor.get("epoch") != command.get("epoch"):
@@ -471,6 +474,21 @@ def snapshot(root, now=None):
         stage = "starting"
     elif stage == "stopped":
         health = "stopped" if stopped or status.get("manual") else "finished"
+        if (
+            health == "finished"
+            and branch.get("arm") == "E10"
+            and branch.get("updates") == 2
+        ):
+            tip = {"step": current.get("step"), "key": current.get("latest")}
+            if not supervisor.get("stopped"):
+                health = "exporting"
+                stage = "exporting"
+            elif (
+                "export_error" in supervisor
+                or supervisor.get("exported") != tip
+                or any(served.get(k) != v for k, v in tip.items())
+            ):
+                health = "export_failed"
     elif stopped and supervisor.get("stopped"):
         health = "stopped"
     elif stopped:
@@ -537,11 +555,9 @@ def snapshot(root, now=None):
             costs[k] += counter.get(k, 0)
         totals.update(counter.get("counts", {}))
     active_gen = completed + 1 if current.get("within") or target != completed else None
-    served = _read(root / "serve" / "latest.json")
     retention = _read(root / "retention.json")
     storage = _storage(root, retention, command.get("requested", 0), now)
-    branch = _read(state / "branch.json")
-    stopped_run = health in {"finished", "stopped"}
+    stopped_run = health in {"finished", "stopped", "export_failed"}
     marker = _read(state / "assessing.json")
     assessing = bool(
         marker
@@ -1186,6 +1202,8 @@ def render(s, brief=False):
         "running": "稼働中",
         "stopped": "手動停止",
         "finished": "指定世代まで完了",
+        "exporting": "最終LoRAの配信確認・停止処理中",
+        "export_failed": "最終LoRAの配信未確認・停止済み",
         "stopping": "停止処理中",
         "stop_requested": "停止要求あり・稼働未確認",
         "recovering": "障害を記録・復旧待ち",
@@ -1198,6 +1216,7 @@ def render(s, brief=False):
         "loading": "モデル読込と最初の教材準備",
         "training": "重み更新",
         "committed": "更新保存済み",
+        "exporting": "配信用LoRAの確認",
         "replacing": "不正な教材を交換",
         "recovering": "復旧待ち",
         "stopped": "停止",
@@ -1219,9 +1238,17 @@ def render(s, brief=False):
         *_storage_lines(s["storage"], s["retention"]),
         *_hub_lines(s.get("private_hub"), s["time"]),
     ]
-    inactive = s["health"] in {"stopped", "finished"}
+    inactive = s["health"] in {"stopped", "finished", "export_failed"}
     if s.get("branch"):
         branch = s["branch"]
+        if s["health"] == "export_failed":
+            lines.append(
+                s["supervisor"].get(
+                    "export_error", "配信記録が確定した更新と一致しません"
+                )
+            )
+        elif s["health"] == "finished":
+            health = "指定更新まで完了"
         lines[0] = (
             f"開発比較  {health}  通算{branch['start_step'] + branch['updates']}更新まで"
         )
@@ -1230,15 +1257,18 @@ def render(s, brief=False):
         )
         if branch["arm"] == "E8":
             receipt = s.get("strategy_applied")
-            if receipt and receipt["field"] == "teacher" and not receipt.get("row_ids"):
-                receipt = None
-            if receipt:
+            configured = s.get("strategy_configured")
+            if has_strategy_evidence(receipt, configured):
                 first = receipt["first_step"]
                 lines.append(
                     f"E8 戦略変更  {receipt['field']}  通算{first}更新から適用  "
                     f"適用後の確定 {s['step'] - first + 1} 更新"
                 )
-            elif s.get("strategy_configured"):
+            elif configured and configured["field"] != "teacher":
+                lines.append(
+                    f"E8 {configured['field']} 設定変更済み  学習への反映は未確認  効果は未測定"
+                )
+            elif configured:
                 lines.append(
                     "E8 教師の再試行設定を変更済み  変更による教材の実投入なし  効果は未測定"
                 )

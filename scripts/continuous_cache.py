@@ -438,14 +438,46 @@ def _selection(root, state, registry, pins):
     return {"selection_restored": restored, "selection_missing": missing}
 
 
-def _forecast(root, state, *, skip=()):
-    """Use a single disposable replay slot, never a permanent second archive."""
+def _regular_requests(root, row, skip, failed):
+    """Only a pending, immutable request for this boundary can claim its replay."""
+    pending = []
+    for role in ("gate", "steer"):
+        name = f"{role}-{row['generation']:09d}.json"
+        request = root / "requests/continuous" / name
+        if (
+            name in skip
+            or (root / "reports/continuous" / name).is_file()
+            or not request.is_file()
+        ):
+            continue
+        try:
+            expected = {
+                "role": role,
+                "generation": row["generation"],
+                "key": row["key"],
+            }
+            if (
+                request.is_symlink()
+                or request.stat().st_size > 4096
+                or read(request) != expected
+            ):
+                raise ValueError("invalid request")
+            pending.append(name)
+        except ERRORS:
+            failed[name] = "request differs from ledger"
+    return pending
+
+
+def _forecast(root, state, *, skip=(), regular_skip=(), supplemental=True):
+    """Share one disposable replay between regular and supplemental assessment."""
     waiting, ready, failed = [], [], {}
     result = {
         "forecast_pending": waiting,
         "forecast_replay": None,
         "forecast_errors": 0,
         "forecast_failed": failed,
+        "regular_failed": {},
+        "regular_deferred": [],
     }
     if (root / "state/branch.json").exists():
         return result  # development trials never open either private cohort
@@ -454,54 +486,65 @@ def _forecast(root, state, *, skip=()):
         failed[gen] = reason
         result["forecast_errors"] += 1
 
+    baseline = {}
     try:
         base = root / "reports/forecast-v1/000000000.json"
-        baseline = read(base) if base.is_file() else {}
-        if base.exists() and (
-            not finished(
-                baseline, {"role": "forecast-v1", "generation": 0, "key": "M0"}
+        baseline = read(base) if supplemental and base.is_file() else {}
+        if (
+            supplemental
+            and base.exists()
+            and (
+                not finished(
+                    baseline, {"role": "forecast-v1", "generation": 0, "key": "M0"}
+                )
+                or not baseline.get("suite_id")
             )
-            or not baseline.get("suite_id")
         ):
-            fail(0, "invalid baseline")
-            baseline = {}
-        if not baseline:
-            waiting.append(0)
+            raise ValueError("invalid baseline")
+    except ERRORS:
+        fail(0, "invalid baseline")
+        baseline = {}
+    if supplemental and not baseline:
+        waiting.append(0)
+    try:
         rows = boundary_rows(root, state["identity"], 1)
     except ERRORS:
-        fail(0, "invalid baseline or ledger")
+        fail(0, "invalid ledger")
         traceback.print_exc()
         return result
     for gen, row in rows.items():
+        key = row["key"]
+        folder = root / "ckpt/.forecast-cache" / key
+        regular = _regular_requests(root, row, regular_skip, result["regular_failed"])
+        extra = False
         try:
-            key = row["key"]
-            folder = root / "ckpt/.forecast-cache" / key
             report = root / "reports/forecast-v1" / f"{gen:09d}.json"
             job = {"role": "forecast-v1", "generation": gen, "key": key}
-            if report.is_file():
+            if supplemental and report.is_file():
                 final = read(report)
-                if (
+                if not (
                     finished(final, job)
                     and baseline
                     and final.get("suite_id") == baseline["suite_id"]
                     and final["stats"]["responses"] == baseline["stats"]["responses"]
                 ):
-                    if folder.is_dir():
-                        _release_replay(root, folder, row)
-                else:
-                    # The evaluator publishes atomically. Keep malformed
-                    # reports intact for diagnosis and flag the missing job.
-                    waiting.append(gen)
-                    fail(gen, "invalid supplemental report")
-                continue
-            waiting.append(gen)
-            if gen in skip:
+                    raise ValueError("invalid supplemental report")
+            elif supplemental:
+                waiting.append(gen)
+                gate = root / "reports/continuous" / f"gate-{gen:09d}.json"
+                if gen not in skip and gate.is_file():
+                    if read(gate)["key"] != key:
+                        fail(gen, "gate checkpoint differs from ledger")
+                    else:
+                        extra = bool(baseline)
+        except ERRORS:
+            if gen not in waiting:
+                waiting.append(gen)
+            fail(gen, "invalid supplemental report")
+        try:
+            if not regular and not extra:
                 if folder.is_dir():
-                    _release_replay(root, folder, row, damaged=True)
-                continue
-            gate = root / "reports/continuous" / f"gate-{gen:09d}.json"
-            if gate.is_file() and read(gate)["key"] != key:
-                fail(gen, "gate checkpoint differs from ledger")
+                    _release_replay(root, folder, row, damaged=gen in skip)
                 continue
             if folder.is_dir():
                 if _replay_valid(root, folder, row):
@@ -509,26 +552,30 @@ def _forecast(root, state, *, skip=()):
                     continue
                 _release_replay(root, folder, row, damaged=True)
                 result["forecast_errors"] += 1
-            if (
-                baseline
-                and gate.is_file()
-                and not export_valid(root / "ckpt" / key, key)
-            ):
-                ready.append(row)
+            if not export_valid(root / "ckpt" / key, key):
+                # Failures before this slot becomes available must not exhaust
+                # the retry budget for the newly restored copy.
+                result["regular_deferred"].extend(regular)
+                ready.append((row, regular, extra))
         except BlockingIOError:
             # Never stage another generation while this slot is still leased.
             result["forecast_replay"] = gen
         except ERRORS:
-            fail(gen, "invalid report or replay")
+            result["regular_failed"].update(dict.fromkeys(regular, "invalid replay"))
+            if extra or not regular:
+                fail(gen, "invalid report or replay")
             traceback.print_exc()
     if result["forecast_replay"] is None:
-        for row in ready:
+        for row, regular, extra in ready:
             try:
                 stage_forecast(root, row)
                 result["forecast_replay"] = row["generation"]
                 break
             except ERRORS:
-                fail(row["generation"], "unavailable or invalid archive")
+                reason = "unavailable or invalid archive"
+                result["regular_failed"].update(dict.fromkeys(regular, reason))
+                if extra:
+                    fail(row["generation"], reason)
                 traceback.print_exc()
     return result
 
@@ -575,7 +622,7 @@ def sweep(root, *, apply=False, archive_only=False):
                 errors += len(archive["selection_missing"])
             forecast = _forecast(root, state)
             archive.update(forecast)
-            errors += forecast["forecast_errors"]
+            errors += forecast["forecast_errors"] + len(forecast["regular_failed"])
         retained_bytes = 0
         for path in (root / "ckpt").rglob("*"):
             try:

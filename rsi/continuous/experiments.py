@@ -12,6 +12,16 @@ BASE_STEPS = (8, 24, 56, 120, 248)
 # The main learner and its full development arm start from the same policy.
 # This is an initial choice only, not a constraint on later meta-trials.
 FULL_LEARNING = {"numeric_weighting": "value", "self_slots": 8, "thought_slots": 8}
+# These knobs operate on the optimizer or loss after selection. Other E8
+# proposals must show a change to the examples actually used for training.
+CONDITIONAL_FIELDS = {"max_grad_norm", "trace_mass", "field_loss", "numeric_weighting"}
+TRAINING_FIELDS = CONDITIONAL_FIELDS | {
+    "lr",
+    "effective_lr",
+    "targets",
+    "objective",
+    "primary_first",
+}
 # E9 has different weights and runtime. It only exists in vision_trial.
 ARMS = {
     "E0": {},
@@ -30,6 +40,39 @@ ARMS = {
 def fingerprint(data):
     body = json.dumps(data, allow_nan=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
+
+
+def has_strategy_evidence(receipt, config):
+    """Shared by commit, progress and comparison, including pre-upgrade reports."""
+    if not receipt:
+        return False
+    field = receipt["field"]
+    if not config:
+        # Legacy reports had no configuration record for optimizer changes.
+        return field in {"targets", "effective_lr"}
+    if not all(receipt.get(k) == v for k, v in config.items()):
+        return False
+    if field in TRAINING_FIELDS:
+        return field not in CONDITIONAL_FIELDS or receipt.get("observed") is True
+    if field == "teacher":
+        return bool(receipt.get("row_ids"))
+    actual, control = receipt.get("batch_ids"), receipt.get("control_ids")
+    return actual != control and all(
+        isinstance(key, str)
+        and len(key) == 64
+        and all(c in "0123456789abcdef" for c in key)
+        for key in (actual, control)
+    )
+
+
+def observed_change(config, metrics):
+    """The reserved coefficient may be inert after verification or clipping."""
+    field = config["field"]
+    if field == "max_grad_norm":
+        return metrics["grad_norm"] > min(config["limit"], config["previous"])
+    if field == "trace_mass":
+        return metrics.get("thinking_examples", 0) > 0
+    return metrics.get("strategy_weight_changes", 0) > 0
 
 
 def spec(arm, start_step, parent, updates, seed, *, state_digest=None):

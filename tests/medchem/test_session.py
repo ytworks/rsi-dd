@@ -301,13 +301,18 @@ def test_profile_diagnostics_survive_splits_and_replayed_snapshot(
         "max_grad_norm": 0.5,
         "objective": "family",
     }
-    meta = {"loss_profile": session.reasoning.PROFILE, "recipe": recipe}
+    meta = {
+        "loss_profile": session.reasoning.PROFILE,
+        "recipe": recipe,
+        "strategy_probe": {"field": "field_loss", "previous": False},
+    }
     trainer = session.TrainerSession(tmp_path, CFG, 42).start()
     trainer.proc = Processor()
     metrics = trainer.train_step(
         samples, 3e-5, key=digest(1), parent="M0", metadata=meta
     )
     details = metrics["per_example"]
+    assert metrics["strategy_weight_changes"] == 3
     assert (
         len(details)
         == metrics["windowed_examples"]

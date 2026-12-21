@@ -464,6 +464,109 @@ def test_e8_follows_confirmed_strategy_before_next_generation(
     assert _strategy_exposure(root, branch, resumed.ledger.state())["updates"] == 2
 
 
+def _confirm_e8(root, branch, state, **change):
+    decision = {
+        "status": "adopted",
+        "steps": 128,
+        "role": "strategy",
+        "parent": "M0",
+        "generation": 0,
+        "trial_id": "c" * 32,
+        "strategy_experiment": branch["experiment"],
+        "parent_recipe": digest(state["recipe"]),
+        "winner": dict(state["recipe"], **change),
+    }
+    write(live.META / "decision.json", decision)
+    write(root / "meta/decision.json", decision)
+
+
+@pytest.mark.parametrize("seed", [417, 733])
+def test_e8_empty_last_update_is_not_exposure(run, tmp_path, seed):
+    from rsi.continuous.experiments import spec
+    from scripts.medchem_compare import _strategy_exposure
+
+    ctrl = run.connect(real_size=True)
+    root = tmp_path / "run"
+    branch = spec("E8", 0, "M0", 8, seed)
+    live.initialize_policy(ctrl.ledger, ctrl.ledger.state(), branch)
+    for _ in range(7):
+        ctrl.tick(active)
+    state = ctrl.ledger.state()
+    control = ctrl.provider.reserve(ctrl.ledger.state(), set())
+    _confirm_e8(root, branch, state, self_slots=8)
+    row = ctrl.tick(active)
+    assert row["ended"] and row["ordered_ids"] == control["ordered_ids"]
+    assert row["used"] == [] and row["strategy_configured"]["previous"] == 4
+    assert row["recipe"]["self_slots"] == 8 and "strategy_applied" not in row
+    assert _strategy_exposure(root, branch, ctrl.ledger.state())["updates"] == 0
+
+
+def test_e8_waits_for_distinct_training_examples_even_after_resume(run, tmp_path):
+    from rsi.continuous.experiments import spec
+    from scripts.medchem_compare import _strategy_exposure
+
+    ctrl = run.connect(real_size=True)
+    root = tmp_path / "run"
+    branch = spec("E8", 0, "M0", 8, 417)
+    state = ctrl.ledger.state()
+    live.initialize_policy(ctrl.ledger, state, branch)
+    _confirm_e8(root, branch, state, self_slots=8)
+    ctrl.tick(active)
+    run.generate()
+    rows = list(live.ingest(ctrl.ledger))
+    for item in rows[1:]:
+        (live.QUEUE / "1/ready" / (item["id"] + ".json")).unlink()
+    unchanged = ctrl.tick(active)
+    assert len(unchanged["used"]) == 1 and "strategy_applied" not in unchanged
+    ctrl.ledger.db.close()
+    ctrl = run.connect(epoch="resumed", resume=True, real_size=True)
+    for item in rows[1:]:
+        write(live.QUEUE / "1/ready" / (item["id"] + ".json"), item)
+    pending = ctrl.provider.reserve(ctrl.ledger.state(), set())
+    ctrl.ledger.reserve(pending)
+    assert _strategy_exposure(root, branch, ctrl.ledger.state())["updates"] == 0
+    assert not any(ctrl.ledger.used(i) for i in pending["used"])
+    row = ctrl.tick(active)
+    assert len(row["used"]) > 4
+    receipt = row["strategy_applied"]
+    assert receipt["configured_step"] == 1
+    assert receipt["control_ids"] != receipt["batch_ids"] == digest(row["ordered_ids"])
+    exposure = _strategy_exposure(root, branch, ctrl.ledger.state())
+    assert exposure["updates"] == 1 and exposure["first_step"] == 3
+
+
+@pytest.mark.parametrize(
+    "field,limit,metric,ineffective,effective",
+    [
+        ("trace_mass", 0.6, "thinking_examples", 0, 1),
+        ("max_grad_norm", 0.5, "grad_norm", 0.3, 0.9),
+        ("numeric_weighting", "value", "strategy_weight_changes", 0, 1),
+    ],
+)
+def test_e8_requires_observed_objective_change(
+    run, tmp_path, field, limit, metric, ineffective, effective
+):
+    from rsi.continuous.experiments import spec
+    from scripts.medchem_compare import _strategy_exposure
+
+    ctrl = run.connect(real_size=True)
+    root = tmp_path / "run"
+    branch = spec("E8", 0, "M0", 8, 417)
+    state = ctrl.ledger.state()
+    live.initialize_policy(ctrl.ledger, state, branch)
+    _confirm_e8(root, branch, state, **{field: limit})
+    for value in (ineffective, effective):
+        b = ctrl.provider.reserve(ctrl.ledger.state(), set())
+        ctrl.ledger.reserve(b)
+        result = ctrl.provider.update(b)
+        result[metric] = value
+        ctrl.ledger.commit(b, result, 8)
+        # The replay request must have the same checksum as before commit.
+        assert ctrl.ledger.last_batch() == b
+        exposure = _strategy_exposure(root, branch, ctrl.ledger.state())
+        assert exposure["updates"] == int(value == effective)
+
+
 def test_shadow_replays_absolute_freshness_and_curriculum_separately(run, monkeypatch):
     from rsi.medchem import shadow
 

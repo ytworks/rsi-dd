@@ -10,6 +10,25 @@ from pathlib import Path
 BOUNDARY_VERSION = 2
 
 
+def export_job(row: dict) -> dict:
+    """Only publish the public projection of a committed step, including on retry."""
+    return {
+        k: row[k]
+        for k in (
+            "generation",
+            "step",
+            "key",
+            "parent",
+            "recipe",
+            "ended",
+            "updated",
+            "gpu_seconds",
+            "counts",
+            "metrics",
+        )
+    }
+
+
 def export_ready(folder: Path) -> bool:
     """A directory alone can be a trainer-only snapshot or an incomplete export.
 

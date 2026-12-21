@@ -14,12 +14,17 @@ from threading import Event, Thread
 import yaml
 
 from rsi.continuous.controller import RunController, steps_for
-from rsi.continuous.experiments import FULL_LEARNING
+from rsi.continuous.experiments import (
+    CONDITIONAL_FIELDS,
+    FULL_LEARNING,
+    TRAINING_FIELDS,
+)
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.ledger import Ledger
+from rsi.continuous.serving import export_job
 from rsi.store.schemas import Task
 
-from . import reasoning
+from . import field_loss, reasoning
 from .common import (
     MODEL_REV,
     ROOT,
@@ -286,31 +291,62 @@ def branch_strategy(state, current):
                 "trial_id": decision["trial_id"],
                 "decision": digest(decision),
                 "field": changes.pop(),
-                "first_step": state["step"] + 1,
             }
     except (KeyError, TypeError, ValueError, OSError):
         traceback.print_exc()
     return current, None
 
 
-def _record_strategy(batch, state, change, ready):
-    """Separate publishing the rescue policy from training on its material."""
-    if change:
-        if change["field"] == "teacher":
-            batch["strategy_configured"] = {
-                "decision": change["decision"],
-                "trial_id": change["trial_id"],
-                "field": "teacher",
-                "previous": state["recipe"]["teacher"],
-                "limit": batch["recipe"]["teacher"],
-                "configured_step": batch["step"],
-            }
-        else:
-            batch["strategy_applied"] = change
-        return
+def _record_strategy(batch, state, change, ready, recipe, examples, select):
+    """Record the first affected reservation. Only ledger commit publishes it."""
     configured = state.get("strategy_configured")
+    if change:
+        field = change["field"]
+        configured = batch["strategy_configured"] = {
+            **change,
+            "previous": state["recipe"][field],
+            "limit": getattr(recipe, field),
+            "configured_step": batch["step"],
+        }
     if not configured or state.get("strategy_applied"):
         return
+    field = configured["field"]
+    if field != "teacher":
+        previous = replace(recipe, **{field: configured["previous"]})
+        receipt = {**configured, "first_step": batch["step"]}
+        if field in TRAINING_FIELDS:
+            if (
+                field in {"lr", "effective_lr"}
+                and previous.actual_lr() == recipe.actual_lr()
+            ):
+                return
+            if field == "objective" and reasoning.example_masses(
+                examples, previous.objective
+            ) == reasoning.example_masses(examples, recipe.objective):
+                return
+            if field == "primary_first" and not any(
+                field_loss.primary_first(x).answer != x.answer for x in examples
+            ):
+                return
+            if field in CONDITIONAL_FIELDS:
+                batch["strategy_probe"] = receipt
+                return
+        else:
+            if not ready and field in {"self_slots", "repair_slots", "thought_slots"}:
+                return
+            # Same cursor, snapshot of ready rows, seed, exclusions and history.
+            # Discard the control cursor and every admission/retirement action.
+            control, _, _ = select(previous)
+            ids = [x.key() for x in control]
+            if ids == batch["ordered_ids"]:
+                return
+            receipt.update(
+                control_ids=digest(ids), batch_ids=digest(batch["ordered_ids"])
+            )
+        batch["strategy_applied"] = receipt
+        return
+    if change:
+        return  # The workers have not seen the new retry limit yet.
     consumed = set(batch["used"])
     evidence = []
     for row in ready:
@@ -482,7 +518,7 @@ class MedChemProvider:
             recipe = (
                 recipe.upgraded() if state.get("experiment") else recipe.main_policy()
             )
-        recipe, applied = branch_strategy(state, recipe)
+        recipe, change = branch_strategy(state, recipe)
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
         history = state["history"]
@@ -500,20 +536,28 @@ class MedChemProvider:
                     },
                 ][-12:]
         ready = list(ingest(self.ledger)) if state["step"] else []
-        examples, cursor, used = self.stream.reserve_batch(
-            gen,
-            state["within"],
-            dict(state["cursor"], applied_steps=state["step"])
-            if recipe.learning_v2 and state["step"]
-            else state["cursor"],
-            ready,
-            recipe,
-            weak=weak,
-            history=history,
-            exclude=excluded,
-        )
+
+        def select(policy):
+            return self.stream.reserve_batch(
+                gen,
+                state["within"],
+                dict(state["cursor"], applied_steps=state["step"])
+                if policy.learning_v2 and state["step"]
+                else state["cursor"],
+                ready,
+                policy,
+                weak=weak,
+                history=history,
+                exclude=excluded,
+            )
+
+        examples, cursor, used = select(recipe)
         if len(examples) != 16:
             raise ValueError("incomplete train batch")
+        b = {"step": step, "used": used, "ordered_ids": [x.key() for x in examples]}
+        if state.get("experiment"):
+            b["experiment"] = state["experiment"]
+            _record_strategy(b, state, change, ready, recipe, examples, select)
         info = cursor["last"]
         for rid in info.get("retired_ids", []):
             if isinstance(rid, str) and rid.isalnum():
@@ -539,26 +583,20 @@ class MedChemProvider:
                 if ex.reasoning:
                     topic = ex.task.verifier_spec["topic"]
                     traces[topic] = traces.get(topic, 0) + 1
-        ids = [x.key() for x in examples]
         b = {
+            **b,
             "loss_profile": reasoning.PROFILE,
             "dedicated_queues": not state.get("fixed", False),
             "parent": state["latest"],
-            "step": step,
             "generation": gen,
             "recipe": asdict(recipe),
             "last_trial": trial,
-            "used": used,
-            "ordered_ids": ids,
             "code": self.code,
             "identity": state["identity"],
             "cursor": cursor,
             "history": history,
             "counts": info["origins"],
         }
-        if state.get("experiment"):
-            b["experiment"] = state["experiment"]
-            _record_strategy(b, state, applied, ready)
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
         return json.loads(dumps(b))
@@ -617,6 +655,11 @@ class MedChemProvider:
                 "generation": b["generation"],
                 "recipe": b["recipe"],
                 "identity": b["identity"],
+                **(
+                    {"strategy_probe": b["strategy_probe"]}
+                    if "strategy_probe" in b
+                    else {}
+                ),
                 **({"mix": mix} if mix else {}),
             },
         )
@@ -632,21 +675,7 @@ def _trial_cursor(state):
 
 def publish_step(row):
     key = row["key"]
-    out = {
-        k: row[k]
-        for k in (
-            "generation",
-            "step",
-            "key",
-            "parent",
-            "recipe",
-            "ended",
-            "updated",
-            "gpu_seconds",
-            "counts",
-            "metrics",
-        )
-    }
+    out = export_job(row)
     write(STATE / "jobs" / f"{row['step']:012}.json", out)
     if row["ended"]:
         write(
@@ -889,6 +918,7 @@ def dispatch():
         post_request("gate", 0, "M0")
     # Failed exports cannot keep newer jobs from being served.
     retry = {}
+    attempts = {}
     while True:
         for p in sorted((STATE / "jobs").glob("*.json")):
             item = read(p)
@@ -905,12 +935,21 @@ def dispatch():
                     write(SERVE / "latest.json", item)
                 p.unlink()
                 retry.pop(key, None)
+                attempts.pop(key, None)
             except Exception as exc:  # noqa: BLE001 - isolate failures at the job boundary
                 traceback.print_exc()
                 retry[key] = time.time() + 15
+                # The last error alone can hide other broken exports. Only
+                # the assessment-only host bounds retries, never this worker.
+                attempts[key] = attempts.get(key, 0) + 1
                 write(
                     SERVE / "error.json",
-                    {"key": key, "reason": str(exc), "time": time.time()},
+                    {
+                        "key": key,
+                        "reason": str(exc),
+                        "time": time.time(),
+                        "attempts": attempts,
+                    },
                 )
         time.sleep(1)
 

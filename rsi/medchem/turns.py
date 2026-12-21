@@ -19,18 +19,22 @@ from rsi.train.data import (
 
 # Consume complete numeric literals. A comma followed by a digit is part
 # of the number, never punctuation after a shorter claimed measurement.
-EVIDENCE_VERSION = 3
+EVIDENCE_VERSION = 4
 _NUMBER = (
     r"(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{0,25})?|\.\d{1,25})"
     r"(?:[eE][+−-]?\d{1,3})?(?!\w|[.,]\d|,\s+\d|\.[eE][+−-]?\d)"
 )
 _LINK = r"(?::|≈|≃|~=|~|\bis\b|\bshould\s+be\b|\bmust\s+be\b)\s*(?=[+−(.-]|\d)"
+_LABEL = rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=\s*|(?i:{_LINK}))"
+# Scan a whole run once, including line breaks and arbitrary indentation.
+# An E starts an evidence ID or label unless it belongs to an exponent.
+_MATH = r"(?:[\d,\s.*/×÷^()+−-]|(?<=[\d.])[eE](?=[+−-]?\d))+"
+_EQUATION = re.compile(_MATH + "(?==)")
 _CLAIM = re.compile(
-    rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=\s*|(?i:{_LINK}))"
-    r'|(?i:("value"|\b(?:predicted value|final (?:value|answer)|prediction))'
+    rf"{_LABEL}"
+    r'|(?i:("value"|\b(?:predicted\s+value|final\s+(?:value|answer)|prediction))'
     rf"\s*(?:=\s*(?=[+−(.-]|\d)|{_LINK}))"
-    # Also verify stand-alone arithmetic, but never count it as evidence.
-    r"|(?<![\w.,])(?=[+−(-]|\d|\.\d)(?=[\d, .\t*/×÷^()+−eE-]{1,256}=)"
+    rf"|(?<![\w.,])(?=[+−(-]|\d|\.\d){_MATH}"
 )
 _ORDER = re.compile(r"(?=\b([A-H])\s*([<>])\s*([A-H])\b)")
 _LIST = re.compile(r'"(order|selected)"\s*:\s*(?=\[)')
@@ -56,29 +60,55 @@ _WORDS = re.compile(
 )
 _SUPER = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
 _EMPHASIS = re.compile(r"(?<![\w)*])(\*\*|__|`)(?=\S)([^\n]{1,256}?)(?<!\s)\1(?!\w)")
-_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256})\}")
+_V3_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256})\}")
+_STYLE = r"\\+(?:display|text|script|scriptscript)style(?![a-zA-Z])"
+_BOX = re.compile(
+    r"(?:\\+(?:boxed|fbox|mbox|boldsymbol|bm|text(?:bf|rm|it|sf|tt|normal)?"
+    r"|math(?:bf|rm|it|sf|tt|normal|cal|bb))\s*\{"
+    rf"|\{{\s*{_STYLE}\s*|{_STYLE}\s*\{{)([^{{}}]{{1,256}})\}}"
+)
+_QUALIFIER = re.compile(
+    r"(?<=[\d)])\s*\(\s*(?:(?:estimated|predicted|measured|observed|recorded|final)"
+    r"(?:\s+value)?|estimate|prediction|approx(?:imately|\.)?)\s*\)",
+    re.IGNORECASE,
+)
 _FRACTION = re.compile(
     r"\\+(?:[dt]?frac)\s*\{([^{}\n]{1,128})\}\s*\{([^{}\n]{1,128})\}"
 )
 
 
-def _claim_text(reasoning):
+def _unbox(match):
+    # Keep the grouping of expressions such as \boxed{1 + 2} * 10, but a
+    # formatted label or sentence must stay visible to the claim scanner.
+    body = re.sub(_STYLE, " ", match[1]).strip()
+    if (
+        re.fullmatch(_MATH, body)
+        and re.search(r"\d", body)
+        and not re.fullmatch(_NUMBER, body)
+    ):
+        return f"({body})"
+    return f" {body} "
+
+
+def _claim_text(reasoning, *, v3=False):
     """Normalize common display markup only for checking, never for training."""
     text = _EMPHASIS.sub(r"\2", reasoning).replace("$", " ")
     text = re.sub(r"\\+(?:approx\b|simeq\b)", "≈", text)
     text = re.sub(r"\\+(?:times\b|cdot\b)", "×", text)
     text = re.sub(r"\\+[\[\]()]", " ", text)
     text = re.sub(r"\^\{([+−-]?\d{1,3})\}", r"^\1", text)
+    if not v3:
+        text = re.sub(r"\\+(?:[,;:! ]|(?:q?quad|left|right)\b)", " ", text)
     for _ in range(4):
         # Retain grouping and everything outside a box. In particular,
         # \boxed{3} × 1000 must not be read as a prediction of three.
         previous = text
         text = _EMPHASIS.sub(r"\2", text)
         text = _FRACTION.sub(r"((\1)/(\2))", text)
-        text = _BOX.sub(r"(\1)", text)
+        text = _V3_BOX.sub(r"(\1)", text) if v3 else _BOX.sub(_unbox, text)
         if text == previous:
             break
-    return text
+    return text if v3 else re.sub(_STYLE, " ", text)
 
 
 def _decimal(literal):
@@ -101,6 +131,17 @@ def _calculation(text, pos, *, standalone):
                 and (not text[start].isalpha() or _WORDS.match(text, start))
             ):
                 raise ValueError("unsupported numeric suffix")
+            break
+        # A new equation may follow a complete number on its own line.
+        # Keep consuming any operator or unfinished left-hand side.
+        if (
+            tokens
+            and "\n" in text[end:start]
+            and tokens[-1] not in _PRIORITY
+            and tokens[-1] not in ("(", "=")
+            and (token[0][0].isdigit() or token[0][0] == ".")
+            and _EQUATION.match(text, start)
+        ):
             break
         if len(tokens) >= 64:
             raise ValueError("calculation too long")
@@ -225,21 +266,24 @@ def forecast_evidence(task, reasoning):
         lambda m: "^" + m[1].translate(_SUPER),
         plain,
     )
-    # A parenthesised unit is not implied multiplication. Strip only the
-    # exact assay unit and continue parsing any arithmetic that follows.
+    # Parenthesised units and prediction qualifiers are not multiplication.
+    # Remove only known annotations, then check *all* remaining arithmetic.
+    numeric = _QUALIFIER.sub(" ", numeric)
     unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
     if unit:
-        numeric = re.sub(rf"(?<=\d)\s*\({re.escape(unit[1])}\)", " ", numeric)
+        numeric = re.sub(rf"(?<=[\d)])\s*\({re.escape(unit[1])}\)", " ", numeric)
     end = 0
-    for claim in _CLAIM.finditer(numeric):
-        if claim.start() < end:
-            continue  # RHS of an equality already checked as one expression
+    while claim := _CLAIM.search(numeric, end):
         eid, label, conclusion = claim.groups()
+        end = claim.end()
         if conclusion and "value" not in final:
             continue
+        standalone = not (label or conclusion)
+        if standalone and not numeric.startswith("=", end):
+            continue  # a free number or expression, not an equality
         try:
             value, end = _calculation(
-                numeric, claim.end(), standalone=not (label or conclusion)
+                numeric, claim.start() if standalone else end, standalone=standalone
             )
         except (ArithmeticError, ValueError):
             return -1
@@ -263,7 +307,7 @@ def forecast_evidence(task, reasoning):
             and (value >= Decimal(str(spec["threshold"]))) != final["above"]
         ):
             return -1
-    for left, sign, right in _ORDER.findall(reasoning):
+    for left, sign, right in _ORDER.findall(plain):
         if left in ranks and right in ranks:
             higher, lower = (left, right) if sign == ">" else (right, left)
             if ranks[higher] >= ranks[lower]:
@@ -274,7 +318,7 @@ def forecast_evidence(task, reasoning):
                 return -1
             if left in values and right in values:
                 evidence.add(("order", *sorted((left, right))))
-    for label, raw, feature in _COUNT.findall(reasoning):
+    for label, raw, feature in _COUNT.findall(plain):
         key = "heavy_atoms" if "atom" in feature else feature.rstrip("s") + "s"
         if label not in drawings or feature_counts(drawings[label])[key] != int(raw):
             return -1
@@ -282,7 +326,7 @@ def forecast_evidence(task, reasoning):
     if unit:
         for claim in re.findall(
             r'\bunits?["\x27]?\s*(?:=|:|is\b)\s*["\x27]?([\w/%µμ-]+)',
-            reasoning,
+            plain,
             re.IGNORECASE,
         ):
             if claim != unit[1]:
@@ -290,9 +334,9 @@ def forecast_evidence(task, reasoning):
     return len(evidence)
 
 
-# Both earlier formats omitted the verifier version. Reconstruct their
-# *counts* only after the current verifier has checked the complete trace.
-_OLD_ORDER = re.compile(r"\b([A-H])\s*[<>]\s*([A-H])\b")
+# Reconstruct historical *counts* only after the current verifier has
+# checked the complete trace. The earliest formats omitted the version.
+_OLD_ORDER = re.compile(r"\b([A-H])\s*([<>])\s*([A-H])\b")
 _OLD_READING = re.compile(
     r"\b(?:E\d{1,2}\s+)?([A-H])\s*(?:=|:|\bis\b)\s*"
     r"([+-]?(?:\d{1,25}(?:\.\d{1,25})?|\.\d{1,25})(?:[eE][+-]?\d{1,3})?)(?!\w|\.\d)"
@@ -306,23 +350,37 @@ def evidence_matches(task, turn, count):
         return False
     if "evidence_version" in turn:
         version = turn["evidence_version"]
-        return type(version) is int and version == EVIDENCE_VERSION and saved == count
-    if saved == count:
+        if type(version) is not int or version not in (3, EVIDENCE_VERSION):
+            return False
+        if version == EVIDENCE_VERSION:
+            return saved == count
+    elif saved == count:
         return True
     spec = task.verifier_spec
     visible = spec["values"].keys() - set(spec["labels"])
     text = turn["reasoning"]
-    readings = set()
-    for label, raw in _OLD_READING.findall(text):
-        if label in visible:
-            if not math.isclose(
-                spec["values"][label], float(raw), rel_tol=1e-6, abs_tol=1e-9
-            ):
-                return False
-            readings.add(label)
+    if turn.get("evidence_version") == 3:
+        # v3 treated formatted labels as parenthesised expressions and
+        # looked for order and atom counts only in the original text.
+        order = _ORDER
+        readings = {
+            label
+            for _, label in re.findall(_LABEL, _claim_text(text, v3=True))
+            if label in visible
+        }
+    else:
+        order = _OLD_ORDER
+        readings = set()
+        for label, raw in _OLD_READING.findall(text):
+            if label in visible:
+                if not math.isclose(
+                    spec["values"][label], float(raw), rel_tol=1e-6, abs_tol=1e-9
+                ):
+                    return False
+                readings.add(label)
     pairs = {
         tuple(sorted((a, b)))
-        for a, b in _OLD_ORDER.findall(text)
+        for a, _, b in order.findall(text)
         if a in visible and b in visible
     }
     features = {

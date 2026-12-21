@@ -201,6 +201,14 @@ def _target(ex, *, keep_turn=False):
     return ex if keep_turn else replace(ex, reasoning=None, sampled_ids=None)
 
 
+def _target_weights(recipe, ex, legacy, tags):
+    if not recipe.get("field_loss") or ex.task.kind == "medchem_plan":
+        return legacy
+    return field_loss.normalized_weights(
+        legacy, tags, numeric=recipe.get("numeric_weighting", "balanced")
+    )
+
+
 class TrainerSession(train.Trainer):
     """One model, optimizer and RNG stream across all generations."""
 
@@ -277,7 +285,15 @@ class TrainerSession(train.Trainer):
         return self
 
     def _backward(
-        self, examples, mode, *, profile=None, recipe=None, shrink=None, extended=False
+        self,
+        examples,
+        mode,
+        *,
+        profile=None,
+        recipe=None,
+        shrink=None,
+        extended=False,
+        strategy_probe=None,
     ):
         import torch
 
@@ -331,15 +347,21 @@ class TrainerSession(train.Trainer):
                 if profile:
                     legacy = reasoning.partition(n, thinking, trace_mass)
                     tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
-                    weights = (
-                        field_loss.normalized_weights(
-                            legacy,
-                            tags,
-                            numeric=recipe.get("numeric_weighting", "balanced"),
+                    weights = _target_weights(recipe, ex, legacy, tags)
+                    if strategy_probe and strategy_probe["field"] in (
+                        "field_loss",
+                        "numeric_weighting",
+                    ):
+                        # Compare the coefficients on these exact verified labels.
+                        # No second forward pass, gradient, or optimizer update.
+                        prior_recipe = {
+                            **recipe,
+                            strategy_probe["field"]: strategy_probe["previous"],
+                        }
+                        prior_weights = _target_weights(prior_recipe, ex, legacy, tags)
+                        stats["strategy_weight_changes"] += int(
+                            not torch.equal(weights, prior_weights)
                         )
-                        if recipe.get("field_loss") and ex.task.kind != "medchem_plan"
-                        else legacy
-                    )
                     pieces = []
                     max_omitted = 0
                     max_window = 0
@@ -526,6 +548,7 @@ class TrainerSession(train.Trainer):
                         recipe=recipe,
                         shrink=shrink,
                         extended=extended,
+                        strategy_probe=metadata.get("strategy_probe"),
                     )
                     break
                 except InvalidExample as exc:

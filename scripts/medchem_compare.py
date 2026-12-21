@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from rsi.continuous.experiments import SEEDS, validate
+from rsi.continuous.experiments import SEEDS, has_strategy_evidence, validate
 from rsi.medchem.common import digest, read
 from rsi.medchem.evaluation import paired, summary
 
@@ -24,17 +24,23 @@ def _strategy_exposure(root, policy, current):
     if not receipt:
         return {"updates": 0, "decision": decision.get("status", "not_completed")}
     first = receipt["first_step"]
-    if receipt["field"] == "teacher":
-        config = current.get("strategy_configured")
-        if not config or not receipt.get("row_ids"):
-            # Older branches only recorded the switch, not its actual use.
-            return {"updates": 0, "decision": "unverified_teacher_material"}
-        if (
-            not all(receipt.get(k) == v for k, v in config.items())
-            or not policy["start_step"] < config["configured_step"] < first
-            or config["limit"] != current["recipe"]["teacher"]
-        ):
-            raise ValueError("inconsistent committed E8 teacher material")
+    config = current.get("strategy_configured")
+    if not has_strategy_evidence(receipt, config):
+        # Older branches recorded the switch even when nothing changed.
+        missing = (
+            "teacher_material" if receipt["field"] == "teacher" else "batch_change"
+        )
+        return {"updates": 0, "decision": "unverified_" + missing}
+    if config and (
+        not all(receipt.get(k) == v for k, v in config.items())
+        or not policy["start_step"] < config["configured_step"] <= first
+        or (receipt["field"] == "teacher" and config["configured_step"] == first)
+        or config["limit"] != current["recipe"][receipt["field"]]
+        or config["limit"] == config["previous"]
+        or digest(dict(current["recipe"], **{config["field"]: config["previous"]}))
+        != decision.get("parent_recipe")
+    ):
+        raise ValueError("inconsistent committed E8 configuration")
     if (
         type(first) is not int
         or not policy["start_step"] < first <= current["step"]
