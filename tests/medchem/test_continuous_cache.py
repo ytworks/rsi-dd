@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from rsi.train._runtime import tensors_sha256
 from scripts import continuous_cache as cache
 
 
@@ -36,7 +37,7 @@ def checkpoint(root, step, ended=False):
         "step": step,
         "key": key(step),
         "parent": key(step - 1),
-        "peft": cache.tensors_sha256(src),
+        "peft": tensors_sha256(src),
         "peft_config": hashlib.sha256(b"{}").hexdigest(),
     }
     if ended or step in (19, 20):
@@ -46,7 +47,14 @@ def checkpoint(root, step, ended=False):
         json.dumps(training, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     write(ckpt / "train_binding.json", training)
-    write(ckpt / "serve_binding.json", dict(training, served=cache.sha(copy)))
+    (copy.parent / cache.CONFIG).write_text("{}")
+    serving = dict(
+        training,
+        served=cache.sha(copy),
+        served_config=cache.sha(copy.parent / cache.CONFIG),
+    )
+    write(ckpt / "serve_binding.json", serving)
+    write(ckpt / "binding.json", serving)
     row = {
         "step": step,
         "key": key(step),
@@ -152,10 +160,15 @@ def test_shared_admission_survives_retired_generation(run):
     admitted = run / "admitted" / cache.sha(src)[:16]
     admitted.mkdir(parents=True)
     (admitted / cache.WEIGHTS).write_bytes(src.read_bytes())
-    write(folder(run, 16) / "binding.json", {"served": cache.sha(src)})
+    second = folder(run, 16)
+    (second / "vllm" / cache.WEIGHTS).write_bytes(src.read_bytes())
+    shared = {**cache.read(second / "binding.json"), "served": cache.sha(src)}
+    write(second / "binding.json", shared)
+    write(second / "serve_binding.json", shared)
     report(run, "gate")
     report(run, "steer")
-    assert cache.sweep(run, apply=True)["steps"] == [1, 8]
+    swept = cache.sweep(run, apply=True)
+    assert swept["steps"] == [1, 8] and swept["errors"] == 0
     assert (admitted / cache.WEIGHTS).exists()
 
 

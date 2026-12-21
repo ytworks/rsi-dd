@@ -2,10 +2,8 @@
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
-import re
 import sqlite3
 import stat
 import struct
@@ -15,11 +13,19 @@ import traceback
 from contextlib import closing, nullcontext
 from pathlib import Path
 
-from rsi.train._runtime import tensors_sha256
+from scripts.continuous_archive import (
+    CONFIG,
+    KEY,
+    WEIGHTS,
+    archive_boundary,
+    archive_path,
+    read,
+    sha,
+    validate,
+    verify_archive,
+)
+from scripts.continuous_archive import FILES as ARCHIVE_FILES
 
-KEY = re.compile("[0-9a-f]{64}")
-WEIGHTS = "adapter_model.safetensors"
-CONFIG = "adapter_config.json"
 FILES = {
     ".export.lock",
     "binding.json",
@@ -33,15 +39,6 @@ FILES = {
     f"vllm/{WEIGHTS}",
 }
 ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, struct.error)
-
-
-def read(path):
-    return json.loads(path.read_text())
-
-
-def sha(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def inventory(folder, allowed, subdirs=()):
@@ -58,24 +55,6 @@ def inventory(folder, allowed, subdirs=()):
             raise ValueError(f"unexpected checkpoint entry: {path}")
         size += st.st_blocks * 512
     return size
-
-
-def validate(folder, row, *, full):
-    record = read(folder / "train_binding.json")
-    body = {k: v for k, v in record.items() if k != "manifest_hash"}
-    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    if (
-        record["manifest_hash"] != hashlib.sha256(encoded.encode()).hexdigest()
-        or record["key"] != row["key"]
-        or record["step"] != row["step"]
-        or record["parent"] != row["parent"]
-        or record["peft"] != row["metrics"]["peft"]
-        or record["peft_config"] != sha(folder / "adapter" / CONFIG)
-        or record["peft"] != tensors_sha256(folder / "adapter")
-        or (full and record["optimizer"] != sha(folder / "optimizer.pt"))
-    ):
-        raise ValueError(f"checkpoint integrity failure at step {row['step']}")
-    return record
 
 
 def committed(root):
@@ -224,6 +203,16 @@ def reclaim(root, row, *, apply):
             or (copy.exists() and sha(copy) != served["served"])
         ):
             raise ValueError("inconsistent serving copy")
+        if row["ended"] and apply:
+            # Never retire a boundary on the strength of a directory name.
+            # Include the complete PEFT file, not just its tensor fingerprint.
+            hashes = verify_archive(root, row)["sha256"]
+            if (
+                hashes[f"adapter/{WEIGHTS}"] != sha(folder / "adapter" / WEIGHTS)
+                or hashes[f"vllm/{WEIGHTS}"] != served["served"]
+                or hashes[f"vllm/{CONFIG}"] != served["served_config"]
+            ):
+                raise ValueError("retained generation differs from original")
         admitted = root / "admitted" / served["served"][:16]
         remove_admitted = (
             row["ended"]
@@ -249,7 +238,13 @@ def publish(root, result):
     previous = read(path) if path.exists() else {}
     now = result["time"]
     history = [x for x in previous.get("history", []) if now - 86400 <= x["time"] < now]
-    history.append({"time": now, "retained_bytes": result["retained_bytes"]})
+    history.append(
+        {
+            "time": now,
+            "retained_bytes": result["retained_bytes"],
+            "archive_bytes": result["archive_bytes"],
+        }
+    )
     result.update(
         total_removed=previous.get("total_removed", 0) + result["removed"],
         total_bytes=previous.get("total_bytes", 0) + result["removed_bytes"],
@@ -262,14 +257,80 @@ def publish(root, result):
     os.replace(f.name, path)
 
 
-def sweep(root, *, apply=False):
+def _archive(root, rows, state, pins):
+    """Keep every available boundary, including any explicit pre-upgrade rescue."""
+    sources = {
+        row["generation"]: (row, root / "ckpt" / row["key"])
+        for row in rows
+        if row["ended"]
+    }
+    # A previous cleaner may already have retired a rescued checkpoint. Only
+    # import it if its identity and tensors agree with this run's own ledger.
+    for folder in (root / "protected-lora").glob("G[0-9]*"):
+        number = folder.name[1:]
+        if not number.isdecimal() or int(number) < 1:
+            continue
+        generation = int(number)
+        if generation in sources or archive_path(root, generation).exists():
+            continue
+        uri = (root / "state/ledger.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            entry = db.execute(
+                "SELECT body FROM steps WHERE ended=1 AND generation=?", (generation,)
+            ).fetchone()
+        if entry:
+            row = json.loads(entry[0])
+            if row["identity"] != state["identity"] or row["generation"] != generation:
+                raise ValueError("rescued checkpoint does not belong to this run")
+            sources[generation] = (row, folder)
+    copied, pending, errors = [], [], 0
+    for generation, (row, folder) in sorted(sources.items()):
+        try:
+            if archive_boundary(root, row, folder):
+                copied.append(generation)
+        except ERRORS as exc:
+            pins.add(row["key"])
+            pending.append(generation)
+            if not isinstance(exc, BlockingIOError):
+                errors += 1
+                traceback.print_exc()
+    archives = []
+    size = 0
+    for directory in (root / "archive-lora").glob("G[0-9]*"):
+        number = directory.name[1:]
+        if not number.isdecimal() or directory.is_symlink():
+            continue
+        try:
+            size += sum(
+                (directory / name).lstat().st_blocks * 512
+                for name in (*ARCHIVE_FILES, "manifest.json")
+            )
+        except OSError:
+            if int(number) not in pending:
+                errors += 1
+            continue
+        archives.append(int(number))
+    return {
+        "archived": copied,
+        "archive_pending": pending,
+        "archive_errors": errors,
+        "archive_count": len(archives),
+        "archive_latest": max(archives, default=None),
+        "archive_bytes": size,
+    }
+
+
+def sweep(root, *, apply=False, archive_only=False):
     root = root.resolve()
     with (root / "retention.lock").open("a") if apply else nullcontext() as lock:
         if lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         state, rows, pins = committed(root)
+        archive = _archive(root, rows, state, pins) if apply else {}
+        if archive_only:
+            return archive
         cutoff = protected(root, pins)
-        errors, removed_bytes, removed = 0, 0, []
+        errors, removed_bytes, removed = archive.get("archive_errors", 0), 0, []
         for row in rows:
             step, key = row["step"], row["key"]
             if step < 1 or step >= cutoff or key in pins:
@@ -299,6 +360,7 @@ def sweep(root, *, apply=False):
                 retained_bytes += st.st_blocks * 512
         remaining = [row for row in rows if (root / "ckpt" / row["key"]).is_dir()]
         result = {
+            **archive,
             "time": time.time(),
             "applied": apply,
             "removed": len(removed),
@@ -320,8 +382,14 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--watch-epoch")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--archive-only", action="store_true", help="skip all reclamation"
+    )
     args = parser.parse_args()
+    if args.archive_only and (not args.apply or args.watch_epoch):
+        parser.error("--archive-only requires --apply and a single pass")
     root = args.root.resolve()
+    publisher = None
     while True:
         if args.watch_epoch:
             supervisor = read(root / "supervisor.json")
@@ -333,15 +401,30 @@ def main():
             ):
                 return
         try:
-            result = sweep(root, apply=args.apply)
-            if result["removed"] or result["errors"] or not args.watch_epoch:
+            result = sweep(root, apply=args.apply, archive_only=args.archive_only)
+            if (
+                not args.watch_epoch
+                or result["removed"]
+                or result["errors"]
+                or result.get("archived")
+            ):
                 print(json.dumps(result), flush=True)
+            if args.archive_only and result["archive_pending"]:
+                raise SystemExit("generation archive incomplete, retry")
         except ERRORS:
             if not args.watch_epoch:
                 raise
             traceback.print_exc()
         if not args.watch_epoch:
             return
+        # Reporting and uploads must never hold retention.lock or stall archival.
+        if args.apply and (publisher is None or publisher.poll() is not None):
+            try:
+                from scripts.continuous_release import launch
+
+                publisher = launch(root)
+            except (ImportError, OSError):
+                traceback.print_exc()
         time.sleep(60)
 
 

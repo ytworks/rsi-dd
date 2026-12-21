@@ -317,7 +317,7 @@ def _storage(root, retention, requested, now):
     # per update. A restart may leave a long gap with no training.
     start = max(requested, now - 86400)
     samples = {
-        item["time"]: item["retained_bytes"]
+        item["time"]: item["retained_bytes"] + item.get("archive_bytes", 0)
         for item in retention.get("history", [])
         if start <= item.get("time", -1) <= now and item.get("retained_bytes", -1) >= 0
     }
@@ -511,6 +511,7 @@ def snapshot(root, now=None):
         "free_gib": storage["free_gib"],
         "storage": storage,
         "retention": retention,
+        "private_hub": _read(root / "private-hub/status.json"),
     }
 
 
@@ -553,7 +554,7 @@ def _storage_lines(storage, retention):
         pace = f"{rate:+,.2f} GiB/日（直近 {storage['elapsed_s'] / 3600:.1f} 時間）"
     remaining = f"約 {days:,.2f} 日" if days is not None else "未算出"
     lines = [
-        f"{label}  空き {available}  回収後の増減 {pace}  残り {remaining}（チェックポイントのみ）"
+        f"{label}  空き {available}  回収後の増減 {pace}  残り {remaining}（チェックポイントと世代末LoRA）"
     ]
     if not retention:
         lines.append("チェックポイント回収  記録なし")
@@ -575,7 +576,37 @@ def _storage_lines(storage, retention):
     lines.append(
         f"保護中の世代末  {boundaries or 'なし'}  記録 {_when(retention.get('time'))}{warning}"
     )
+    if "archive_count" in retention:
+        latest = retention.get("archive_latest")
+        pending = "・".join(_name(g) for g in retention.get("archive_pending", []))
+        lines.append(
+            f"永久保存LoRA  {retention['archive_count']} 世代（{gib('archive_bytes')}）"
+            f"  最新 {_name(latest) if latest else 'なし'}  保存待ち {pending or 'なし'}"
+            f"  保存エラー {retention.get('archive_errors', 0)} 件"
+        )
     return lines
+
+
+def _hub_lines(status, now):
+    if not status:
+        return []
+    state = {
+        "waiting_for_login": "本人認証待ち",
+        "waiting_for_score": "採点待ち",
+        "uploading": "転送中",
+        "published": "非公開・照合済み",
+        "retry": "再試行待ち",
+    }.get(status.get("state"), "未確認")
+    detail = ""
+    for field, title in (("candidate", "保存済み最高"), ("published", "登録済み")):
+        item = status.get(field)
+        if item:
+            detail += f"  {title} G{item['generation']} {item['score']:.2f} 点"
+    if status.get("error"):
+        detail += f"  {status['error']}"
+    if now - status.get("time", 0) > 300:
+        detail += "  監視更新が5分以上途絶"
+    return [f"HF非公開登録  {state}{detail}  記録 {_when(status.get('time'))}"]
 
 
 def _difference(comparison):
@@ -980,6 +1011,7 @@ def render(s, brief=False):
         f"本学習  {location}  完了 {s['completed']} 世代  累積 {s['step']} 更新",
         f"直近の工程  {stage}  最終更新 {_when(s['updated'])}  生存通知 {pulse}",
         *_storage_lines(s["storage"], s["retention"]),
+        *_hub_lines(s.get("private_hub"), s["time"]),
     ]
     if s["health"] == "running" and s["limit"] and g:
         lines.append(

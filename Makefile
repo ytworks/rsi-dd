@@ -75,6 +75,9 @@ lineage:          ## 系譜（scripts/run_lineage.sh。GENS 必須。専用構�
 .PHONY: medchem-check medchem-prepare medchem-verify medchem-8gpu medchem-report medchem-progress medchem-control
 medchem-progress:
 	scripts/medchem.sh progress
+.PHONY: medchem-archive medchem-hf-login medchem-hf-enable medchem-hf-check medchem-hf-sync
+medchem-archive medchem-hf-login medchem-hf-enable medchem-hf-check medchem-hf-sync:
+	scripts/medchem.sh $(patsubst medchem-%,%,$@)
 medchem-check:
 	scripts/medchem.sh check
 medchem-prepare:

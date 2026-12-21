@@ -9,6 +9,24 @@ export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
 [[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
 dc=(docker compose -f docker/medchem.yaml)
 case "${1:-}" in
+    archive|hf-login|hf-enable|hf-check|hf-sync)
+        run_root="$MC_ROOT/continuous/main"
+        [[ "${RUN_NAME:-main}" == main && -f "$run_root/state/ledger.db" ]] || { echo "main ledger required"; exit 64; }
+        umask 077
+        case "$1" in
+            archive) exec python3 -m scripts.continuous_cache --root "$run_root" --archive-only --apply ;;
+            hf-check) exec python3 -m scripts.continuous_release --root "$run_root" --check ;;
+        esac
+        hf_bin="$HOME/.local/share/rsi-medchem-publisher/venv/bin"
+        export HF_HOME="$HOME/.config/rsi-medchem/hf" HF_HUB_DISABLE_TELEMETRY=1 HF_ENDPOINT=https://huggingface.co
+        unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_TOKEN_PATH HF_OIDC_RESOURCE
+        if [[ "$1" == hf-login ]]; then
+            mkdir -p "$HF_HOME"
+            exec "$hf_bin/hf" auth login --format agent
+        fi
+        options=(--force)
+        if [[ "$1" == hf-enable ]]; then options+=(--enable); fi
+        exec "$hf_bin/python" -m scripts.continuous_release --root "$run_root" "${options[@]}" ;;
     main|resume|stop|progress|report|control|final|fork|build|assess|l2)
         command="$1"
         [[ "$command" != main ]] || command=start

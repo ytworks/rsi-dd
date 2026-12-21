@@ -458,6 +458,20 @@ def serve(root, epoch):
         time.sleep(10)
     # Do not wait for a score. Unfinished requests stay on disk.
     compose("down", "--timeout", "30")
+    # A short run may end between two cleaner sweeps, or before first export.
+    if (root / "state/ledger.db").is_file():
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.continuous_cache",
+                "--root",
+                str(root),
+                "--apply",
+                "--archive-only",
+            ],
+            check=False,
+        )
     if (root / "meta/active.json").exists():
         finish_trial(root / "meta", read(root / "meta/active.json"))
     (root / "meta/drain.json").unlink(missing_ok=True)
