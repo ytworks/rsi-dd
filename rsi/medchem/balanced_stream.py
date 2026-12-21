@@ -107,12 +107,12 @@ class ExposureLedger:
         mastery = estimates[topic]["estimate"]
         interval = 4 + round(8 * (1 - mastery))
         options = {
-            "transcription": (0, 1, 2, 3, 4),
-            "reassembly": (3, 1, 2, 4, 0),
-            "estimation": (0, 1, 2, 3, 5),
-            "classification": (0, 2, 3, 4),
-            "ordering": (3, 1, 2),
-            "subset": (4, 2, 3),
+            "transcription": (0, 1, 2, 3, 4, 5),
+            "reassembly": (3, 1, 2, 4, 0, 5),
+            "estimation": (0, 1, 2, 3, 6, 7, 8),
+            "classification": (0, 2, 3, 4, 7, 8),
+            "ordering": (3, 1, 2, 5, 7, 8),
+            "subset": (4, 2, 3, 5, 7, 8),
         }[topic]
         upper = min(len(options), 1 + count // interval, 1 + completed)
         # Alternate the newest stage with rehearsal. Even a struggling
@@ -215,37 +215,63 @@ def balance_properties(cases, slots, ledger, frequencies):
 
 
 def paired_view(task, variant):
-    """One subproblem per update with the exact same rendered panel and label."""
+    """Author separate training questions on one source panel, before solving.
+
+    The composite question and its answer are immutable. The two standalone
+    tasks each have their own IDs and labels derived from the source record.
+    """
+    from .turns import forecast_drawings
+
     spec = task.verifier_spec
-    if spec["topic"] != "estimation" or spec["skills"] != ["prediction", "structure"]:
+    if (
+        spec["topic"] != "estimation"
+        or spec["skills"] != ["prediction", "structure"]
+        or spec.get("max_public_similarity") is not None
+    ):
         raise ValueError("incomplete comparison panel")
-    lines = task.prompt.splitlines()
-    if len(lines) != 4 or not lines[1].startswith('Give "smiles" for '):
-        raise ValueError("unexpected composite training prompt")
+    drawings = forecast_drawings(task)
+    (label,) = spec["labels"]
     panel = digest([task.group_id, task.image_refs, spec["labels"], task.seed])
     spec = dict(spec, panel_id=panel, panel_view=variant)
+    if variant == "full":
+        return task.model_copy(update={"verifier_spec": spec})
+    header = (
+        "Images in order: "
+        + ", ".join(drawings)
+        + ". Return only one JSON object with the requested keys."
+    )
     if variant == "structure":
-        lines = lines[:2]
+        prompt = header + (
+            f'\nGive "smiles" for {label}, preserving specified stereochemistry and isotopes.'
+        )
         spec.update(
             family="structure",
             topic="transcription",
             skills=["structure"],
-            expected={"smiles": spec["expected"]["smiles"]},
+            expected={"smiles": drawings[label]},
         )
     elif variant == "prediction":
-        lines.pop(1)
+        _, found, assay = task.prompt.partition("\nSame assay. Recorded ")
+        description, sep, _ = assay.partition("): ")
+        endpoint, left, unit = description.partition(" (")
+        if not (found and sep and left and endpoint and unit):
+            raise ValueError("missing visible assay")
+        values = spec["values"]
+        observed = "; ".join(f"{k} = {values[k]}" for k in drawings if k != label)
+        prompt = header + (
+            f"\nSame assay. Recorded {endpoint} ({unit}): {observed}."
+            f'\nPredict the missing {endpoint} of {label} as numerical "value" and string "unit".'
+        )
         spec.update(
             skills=["prediction"],
-            expected={k: v for k, v in spec["expected"].items() if k != "smiles"},
+            expected={"unit": unit, "value": values[label]},
         )
-    elif variant == "reverse":
-        spec["paired_smiles_first"] = True
-    elif variant != "full":
+    else:
         raise ValueError("unknown paired view")
     return task.model_copy(
         update={
-            "task_id": digest([task.task_id, variant]),
-            "prompt": "\n".join(lines),
+            "task_id": digest([panel, variant, prompt]),
+            "prompt": prompt,
             "verifier_spec": spec,
         }
     )

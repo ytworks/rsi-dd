@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("rdkit")
 
 from rsi.medchem.adapter_pool import AdapterPool
-from rsi.medchem.common import BASE, config, sha, write
+from rsi.medchem.common import BASE, VERSION, config, digest, sha, write
 from rsi.serve.client import RequestRejected
 from rsi.store.schemas import Task
 
@@ -22,7 +22,7 @@ A, B, C, D, E = (c * 64 for c in "abcde")
 
 def question(seed=1, kind="medchem"):
     task = Task(
-        task_id="fixture",
+        task_id=digest([VERSION, None, "fixture", [], 1]),
         gen=0,
         domain="medchem",
         kind=kind,
@@ -244,7 +244,7 @@ def test_selector_retries_reclaimed_snapshot_and_fixed_key_fails_closed(server):
 
 
 def test_ordered_batch_keeps_effort_and_reasoning(server):
-    tasks = [question(5, "medchem_retry"), question(12, "medchem_plan"), question(3)]
+    tasks = [question(5), question(12, "medchem_plan"), question(3)]
     replies = server.pool.ask(A, tasks)
     assert [r["answer"] for r in replies] == ["5", "12", "3"]
     assert all(
@@ -254,10 +254,17 @@ def test_ordered_batch_keeps_effort_and_reasoning(server):
     assert len(server.events) == 1
     cfg = config()
     assert {b["seed"]: b["reasoning_effort"] for b in server.bodies} == {
-        5: cfg["retry_effort"],
+        5: cfg["effort"],
         12: cfg["plan_effort"],
         3: cfg["effort"],
     }
+
+
+@pytest.mark.parametrize("kind", ["medchem_retry", "medchem_revision"])
+def test_adapter_pool_cannot_retry_or_revise_answers(server, kind):
+    with pytest.raises(ValueError, match="unassisted"):
+        server.pool.ask_one("M0", question(kind=kind))
+    assert server.bodies == []
 
 
 def test_student_refills_newer_slot_until_older_tail_drains(server):

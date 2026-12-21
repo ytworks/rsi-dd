@@ -65,7 +65,7 @@ def measure(client, model, tasks, effort, full):
     def ask(task):
         payload = {
             "model": model,
-            "messages": messages(task, ""),
+            "messages": messages(task),
             "return_token_ids": True,
             "reasoning_effort": effort,
             "seed": 4261,
@@ -84,7 +84,9 @@ def measure(client, model, tasks, effort, full):
         else:
             msg = row["message"]
             content = msg.get("content") or "" if row["finish_reason"] == "stop" else ""
-            verdict = MedChemScorer().score(task.verifier_spec, content)
+            verdict = MedChemScorer().score(
+                task.verifier_spec, content, tool_calls=msg.get("tool_calls") or ()
+            )
             result.update(
                 tokens=res["usage"]["completion_tokens"],
                 reasoning_tokens=(

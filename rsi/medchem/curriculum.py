@@ -12,7 +12,7 @@ from rsi.store.schemas import derive_seed
 
 from . import syllabus
 from .common import SKILLS, digest, dumps
-from .tasks import MedChemFamily, MedChemScorer
+from .tasks import MedChemFamily, MedChemScorer, unique
 from .train import Example
 
 _CHOICES = {
@@ -71,38 +71,6 @@ class Strategy:
         return cls(**data)
 
 
-def revision_feedback(answer, verdict):
-    # Untrusted prior text must not introduce template tokens into a training sequence.
-    prior = dumps(answer[:1600]).replace("<", r"\u003c")
-    assessment = (
-        "passed" if verdict.passed else "failed checks " + ", ".join(verdict.flags)
-    )
-    return (
-        "\nPrevious answer (quoted data): "
-        + prior
-        + "\nVerification: "
-        + assessment
-        + ". Review the evidence and return a complete corrected JSON object only."
-    )
-
-
-def correction_task(task, prior):
-    """Recreate the exact repair prompt from a locally regraded failed answer."""
-    if not isinstance(prior, str):
-        raise TypeError("invalid previous answer")
-    verdict = MedChemScorer().score(task.verifier_spec, prior)
-    if verdict.passed:
-        raise ValueError("a passing answer is not a correction context")
-    prompt = task.prompt + revision_feedback(prior, verdict)
-    return task.model_copy(
-        update={
-            "kind": "medchem_revision",
-            "prompt": prompt,
-            "task_id": digest([task.task_id, prompt]),
-        }
-    )
-
-
 def proposal_task(task, text):
     return task.model_copy(
         update={
@@ -126,10 +94,18 @@ def planner_prompt(draft, slot, score, difficulty):
     )
 
 
+def _complete(reply):
+    return (
+        reply.get("finish_reason", "stop") == "stop"
+        and not reply.get("truncated")
+        and not reply.get("tool_calls")
+    )
+
+
 def decode_plan(draft, reply):
-    if reply.get("truncated"):
+    if not _complete(reply):
         raise ValueError
-    plan = json.loads(reply["answer"])
+    plan = json.loads(reply["answer"], object_pairs_hook=unique)
     if not isinstance(plan, dict) or set(plan) != {
         "target",
         "difficulty",
@@ -163,7 +139,6 @@ class MedChemCurriculum:
         self.on_sample = None
         self.plan_usage = {}
         self.proposals = {}
-        self.revisions = {}
         self.frontier = set()
         self.coverage = set()
         self.family, self.scorer = MedChemFamily(), MedChemScorer()
@@ -235,13 +210,12 @@ class MedChemCurriculum:
             "tokens": sum(x["tokens"] for x in proposals),
         }
         self.proposals.clear()
-        self.revisions.clear()
         self.frontier.clear()
         for (i, case, slot, sub, draft), reply, query in zip(
             planned, proposals, queries, strict=True
         ):
             try:
-                plan, target, level, var = decode_plan(draft, reply)
+                _, target, level, var = decode_plan(draft, reply)
             except (KeyError, ValueError, TypeError, RecursionError):
                 target, level, var = None, 1 + slot.form // 2, slot.form % 2
             tasks[i] = self.family.make(
@@ -256,7 +230,7 @@ class MedChemCurriculum:
                 extended=slot.extended,
             )
             if target is not None:
-                self.proposals[tasks[i].task_id] = Example(query[0], dumps(plan))
+                self.proposals[tasks[i].task_id] = Example(query[0], reply["answer"])
         self.slots = {t.task_id: s for t, s in zip(tasks, slots, strict=True)}
         self.stage = syllabus.phase(gen)
         return tasks
@@ -267,15 +241,10 @@ class MedChemCurriculum:
         student = cfg["student_samples"]
         adaptive = cfg["sampling"] == "adaptive"
         results = [[] for _ in tasks]
-        revisions = {}
-        hints = set()
-        retries = set()
 
-        # A hidden continuous assay value is not recoverable by equality search.
-        # Once a well-formed numerical prediction exists, use the train label.
-        def eligible(i, *, revision=False):
+        def eligible(i):
             batch = results[i]
-            if any(v.passed for v, _, _ in batch):
+            if any(v.passed for v, _ in batch):
                 return False
             if not adaptive:
                 return True
@@ -283,77 +252,37 @@ class MedChemCurriculum:
             if (
                 spec["family"] == "prediction"
                 and "value" in spec["expected"]
-                and any(
-                    v.component_scores.get("prediction", 0) > 0 for v, _, _ in batch
-                )
+                and any(v.component_scores.get("prediction", 0) > 0 for v, _ in batch)
             ):
+                # Do not search for equality after a numerical prediction.
                 return False
-            if not revision and len(batch) >= 2:
-                if i in retries:
-                    # An incomplete first response gets one shorter retry,
-                    # then feedback. Don't expand into more blind draws.
-                    return False
-                # Repetition (including repeated truncation) needs feedback, not more copies.
-                return batch[-1][1]["answer"] != batch[-2][1]["answer"]
-            return True
+            return len(batch) < 2 or (
+                not batch[0][1].get("truncated")
+                and batch[-1][1]["answer"] != batch[-2][1]["answer"]
+            )
 
-        def sample(indexes, start, stop, *, revision=False, reminder=False):
-            if not indexes:
-                return
+        def sample(indexes, start, stop):
             if self.on_sample:
-                phase = "再考" if revision else "追加解答" if start else "初回解答"
+                phase = "追加解答" if start else "初回解答"
                 self.on_sample(f"{phase}・検証 {len(indexes)} 問 × {stop - start} 回")
-            requests = []
-            for i in indexes:
-                task = tasks[i]
-                extra = ""
-                if (
-                    adaptive
-                    and not revision
-                    and start == 1
-                    and results[i][0][1].get("truncated")
-                ):
-                    retries.add(i)
-                    # Change only the inference request. Single-turn SFT and
-                    # OPSD always use the original question and standard effort.
-                    task = task.model_copy(update={"kind": "medchem_retry"})
-                if revision:
-                    verdict, reply, _ = max(results[i], key=lambda x: x[0].credit)
-                    extra = revision_feedback(reply["answer"], verdict)
-                    if reminder:
-                        extra += (
-                            "\nMethod reminder: "
-                            + syllabus.REMINDERS[task.verifier_spec["topic"]]
-                        )
-                        hints.add(i)
-                requests.extend(
-                    (task, derive_seed(task.seed, "sample", j), extra)
-                    for j in range(start, stop)
-                )
+            requests = [
+                (tasks[i], derive_seed(tasks[i].seed, "sample", j), "")
+                for i in indexes
+                for j in range(start, stop)
+            ]
             answers = self.fleet.ask(key, requests, check)
             if len(answers) != len(requests):
                 raise ValueError("incomplete training response batch")
-            for pos, (_, _, extra) in enumerate(requests):
+            for pos, reply in enumerate(answers):
                 i = indexes[pos // (stop - start)]
-                r = answers[pos]
-                verdict = self.scorer.score(
-                    tasks[i].verifier_spec, "" if r.get("truncated") else r["answer"]
-                )
-                if requests[pos][0].kind == "medchem_retry":
-                    # Do not copy a trace conditioned on another effort level.
-                    r = dict(r, reasoning=None)
-                results[i].append((verdict, r, revision))
-                if verdict.passed and revision:
-                    # The failed answer and flags are prompt-only. Never train a failed turn.
-                    prompt = tasks[i].prompt + extra
-                    revision_task = tasks[i].model_copy(
-                        update={
-                            "prompt": prompt,
-                            "task_id": digest([tasks[i].task_id, prompt]),
-                            "kind": "medchem_revision",
-                        }
-                    )
-                    revisions[tasks[i].task_id] = Example(revision_task, r["answer"])
+                answer = reply["answer"] if _complete(reply) else ""
+                verdict = self.scorer.score(tasks[i].verifier_spec, answer)
+                if verdict.passed and (
+                    "<|" in dumps(json.loads(answer))
+                    or "<|" in (reply.get("reasoning") or "")
+                ):
+                    raise ValueError("special token in training turn")
+                results[i].append((verdict, reply))
 
         start = 0
         ladder = (
@@ -367,16 +296,11 @@ class MedChemCurriculum:
                 break
             sample(active, start, stop)
             start = stop
-        for j in range(cfg["teacher_revisions"]):
-            active = [i for i in range(len(tasks)) if eligible(i, revision=True)]
-            if not active:
-                break
-            j0 = student + strategy.teacher + j
-            # Fade assistance without adding requests. The recorded first draw
-            # and the examples for single-turn inference are always unaided.
-            remind = (self.stage, j) in {("foundation", 0), ("integration", 1)}
-            sample(active, j0, j0 + 1, revision=True, reminder=remind)
-        self.revisions = revisions
+        retries = [
+            batch[1]
+            for batch in results
+            if len(batch) > 1 and batch[0][1].get("truncated")
+        ]
         self.frontier.clear()
         examples = []
         correct = 0
@@ -392,19 +316,15 @@ class MedChemCurriculum:
                 (
                     first.component_scores[primary],
                     recovered,
-                    sum(r["tokens"] for _, r, _ in batch),
+                    sum(r["tokens"] for _, r in batch),
                 )
             )
             if recovered:
                 self.recovered.add(task.task_id)
             if verified:
                 correct += 1
-                _, r, rev = min(verified, key=lambda x: x[1]["tokens"])
-                # Retain the complete selected turn, never a clipped prefix.
-                trace = None if rev else r.get("reasoning")
-                if trace and "<|" in trace:
-                    trace = None
-                ex = Example(task, r["answer"], trace)
+                _, r = min(verified, key=lambda x: x[1]["tokens"])
+                ex = Example(task, r["answer"], r.get("reasoning"))
             else:
                 ex = Example(task, dumps(task.verifier_spec["expected"]))
             if not self.scorer.score(task.verifier_spec, ex.answer).passed:
@@ -414,10 +334,10 @@ class MedChemCurriculum:
             examples.append((ex, first.credit))
             max_credit.append(max(x[0].credit for x in batch))
         total = sum(map(len, results))
-        ceiling = len(tasks) * (student + strategy.teacher + cfg["teacher_revisions"])
+        ceiling = len(tasks) * (student + strategy.teacher)
         return examples, {
             "stage": self.stage,
-            "reminders": len(hints),
+            "reminders": 0,
             "topic_substitutions": sum(
                 self.slots[t.task_id].topic != t.verifier_spec["topic"] for t in tasks
             ),
@@ -434,10 +354,10 @@ class MedChemCurriculum:
             "first_pass": mean(batch[0][0].passed for batch in results),
             "first_truncated": sum(bool(b[0][1].get("truncated")) for b in results),
             "truncation_retries": {
-                "effort": cfg["retry_effort"],
+                "effort": cfg["effort"],
                 "requests": len(retries),
-                "verified": sum(results[i][1][0].passed for i in retries),
-                "tokens": sum(results[i][1][1]["tokens"] for i in retries),
+                "verified": sum(v.passed for v, _ in retries),
+                "tokens": sum(r["tokens"] for _, r in retries),
             },
             "teacher": mean(max_credit),
             "planning": self.plan_usage,
@@ -445,15 +365,15 @@ class MedChemCurriculum:
             "proposal_valid": len(self.proposals) / max(1, self.plan_usage["requests"]),
             "proposal_frontier": len(self.frontier)
             / max(1, self.plan_usage["requests"]),
-            "corrected": len(revisions),
-            "revision_tasks": sum(any(rev for _, _, rev in b) for b in results),
+            "corrected": 0,
+            "revision_tasks": 0,
             "verified": correct / len(tasks),
             "reference_labels": len(tasks) - correct,
             "requests": total,
             "max_requests": ceiling,
             "first_pass_stops": sum(len(b) == 1 and b[0][0].passed for b in results),
-            "tokens": sum(r["tokens"] for b in results for _, r, _ in b),
-            "calls": sum(r.get("calls", 1) for b in results for _, r, _ in b),
+            "tokens": sum(r["tokens"] for b in results for _, r in b),
+            "calls": sum(r.get("calls", 1) for b in results for _, r in b),
             "tasks": len(tasks),
         }
 
@@ -516,16 +436,7 @@ class MedChemCurriculum:
             for x in candidates
             if x.task.task_id in self.frontier
         ]
-        revisions = [
-            self.revisions[x.task.task_id]
-            for x in candidates
-            if x.task.task_id in self.revisions
-        ]
-        auxiliary = []
-        for j in range(limit // 10):
-            for pool in (revisions, plans):
-                if j < len(pool) and len(auxiliary) < aux_room:
-                    auxiliary.append(pool[j])
+        auxiliary = plans[: min(limit // 10, aux_room)]
         # Preserve ordered preferences and prevent the late insertion of auxiliary
         # tasks from ejecting all retention examples.
         core = [x for x, _ in anchors] + known[:keep]
@@ -556,43 +467,14 @@ class MedChemCurriculum:
             ordered.extend(((i + shift) / len(group), ex) for i, ex in enumerate(group))
         return [ex for _, ex in sorted(ordered, key=lambda pair: pair[0])]
 
-    def rollouts(self, key, examples, check, *, revision=False):
-        # Distill a fresh single-turn policy only, without planner turns or failed-context prompts.
-        examples = [x for x in examples if x.task.kind == "medchem"]
-        requests = [(x.task, derive_seed(x.task.seed, "opsd"), "") for x in examples]
-        replies = self.fleet.ask(key, requests, check)
-        self.rollout_usage = {
-            "requests": len(requests),
-            "calls": sum(r.get("calls", 1) for r in replies),
-            "tokens": sum(r["tokens"] for r in replies),
-        }
-        out = []
-        for x, r in zip(examples, replies, strict=True):
-            if not r.get("ids") or not r["answer"] or r["truncated"]:
-                continue
-            feedback = None
-            if revision:
-                verdict = self.scorer.score(x.task.verifier_spec, r["answer"])
-                feedback = revision_feedback(r["answer"], verdict)
-            out.append(
-                Example(
-                    x.task,
-                    r["answer"],
-                    r.get("reasoning"),
-                    None if revision else x.answer,
-                    r["ids"],
-                    feedback=feedback,
-                )
-            )
-        return out
-
     def strategies(self, key, gen, incumbent, weak, check, *, previous=None):
         seed = derive_seed(self.cfg["seed"], "meta", gen)
         rng = random.Random(seed)
-        space = Strategy.choices()
+        # Keep historical strategy fields readable without proposing further
+        # updates conditioned on a privileged or verifier-generated prompt.
+        space = Strategy.choices() | {"opsd": [False], "revision": [False]}
+        incumbent = replace(incumbent, opsd=False, revision=False)
         baseline = Strategy(**{k: rng.choice(v) for k, v in space.items()})
-        if not baseline.opsd:
-            baseline = replace(baseline, revision=False)
         # Share training-side aggregate results only. Gate/holdout material never
         # becomes part of the model's prompt, even if a stored report gains fields.
         prior = [
@@ -607,7 +489,7 @@ class MedChemCurriculum:
         task = proposal_task(
             draft,
             "Improve the training strategy for these tasks. Use exactly one value per "
-            "key from the approved space. revision=true requires opsd=true. Return JSON only. Choices: "
+            "key from the approved space. Return JSON only. Choices: "
             + dumps(space)
             + ". Current: "
             + dumps(asdict(incumbent))
@@ -619,9 +501,7 @@ class MedChemCurriculum:
         )
         reply = self.fleet.ask(key, [(task, seed, "")], check)[0]
         try:
-            proposed = (
-                None if reply.get("truncated") else Strategy.parse(reply["answer"])
-            )
+            proposed = Strategy.parse(reply["answer"]) if _complete(reply) else None
         except (ValueError, TypeError, RecursionError):
             proposed = None
         # Include the single-factor ablation even if a generated proposal is invalid.
@@ -632,11 +512,8 @@ class MedChemCurriculum:
                 schedule="uniform" if incumbent.schedule == "adaptive" else "adaptive",
             ),
             "random": baseline,
-            "sft": replace(incumbent, opsd=False, revision=False),
-            "reference": replace(incumbent, opsd=True, revision=False),
-            "revision": replace(incumbent, opsd=True, revision=True),
         }
-        if proposed is not None:
+        if proposed is not None and not proposed.opsd and not proposed.revision:
             arms["proposed"] = proposed
         # Identical arms are not independent comparisons. Keep the incumbent first.
         unique = {}

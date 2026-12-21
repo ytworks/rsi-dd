@@ -35,6 +35,14 @@ def sample(root, shadow, read, write):
             "evaluation",
             "training",
         ]
+        if read(root / "state/current.json").get("recipe", {}).get("native_learning"):
+            roles[:5] = [
+                "student",
+                "planner" if shadow else "student",
+                "teacher",
+                "trial_eval" if shadow else "planner",
+                "trial_train" if shadow else "selection",
+            ]
         devices = {}
         for line in csv.reader(output.splitlines()):
             i, util, used = map(int, line)
@@ -101,3 +109,84 @@ def trial_plan(current, decision, role, policy):
     if policy.get("resumable_trials"):
         return {"hours": floor, "estimate_hours": hours, "steps": steps, **proposal}
     return {"hours": max(floor, hours), "steps": steps, **proposal}
+
+
+def supply(root, current, read, write):
+    """Measure public queue pressure every minute. No evaluation contents are read."""
+    path = root / "meta/supply.json"
+    previous = read(path)
+    now = time.time()
+    elapsed = now - previous.get("time", 0)
+    if previous and 0 <= elapsed < 60:
+        return previous
+    queues = root / "incoming"
+    ready, eligible, sources = 0, 0, set()
+    for item in queues.glob("[0-4]/ready/*.json"):
+        row = read(item)
+        if not row:
+            continue
+        ready += 1
+        draws = row.get("recipe", {}).get("native", {}).get("trials", ())
+        valid = [
+            d
+            for d in draws
+            if d.get("valid") and d.get("sampled_ids") and d.get("reasoning")
+        ]
+        if len({d.get("credit") for d in valid}) > 1 or (
+            valid and row["recipe"]["native"].get("teacher")
+        ):
+            eligible += 1
+            sources.add(row.get("source_id"))
+    pools, published = {}, 0
+    for i in range(5):
+        folder = queues / str(i)
+        counts = read(folder / "counter.json").get("counts", {})
+        published += counts.get("reasoning_published", 0)
+        pool = read(folder / "progress.json").get("pool", {})
+        pools[str(i)] = {
+            key: pool.get(key)
+            for key in (
+                "request_wait_seconds",
+                "adapter_switch_seconds",
+                "waiting",
+                "completed",
+            )
+        }
+    exposed = current.get("trial_cursor", {}).get("native_exposure", {})
+    debt = exposed.get("debt", {})
+    steps = current["step"] - previous.get("step", current["step"])
+    train_s = current.get("gpu_seconds", 0)
+    shortage = len(sources) < current["recipe"].get("thought_slots", 8)
+    elapsed_train = train_s - previous.get("training_s", train_s)
+    row = {
+        "time": now,
+        "step": current["step"],
+        "training_s": train_s,
+        "ready": ready,
+        "potential_reasoning": eligible,
+        "unique_sources": len(sources),
+        "published": published,
+        "shortage": shortage,
+        "skill_debt": debt,
+        "pools": pools,
+        "admitted": sum(exposed.get("trained", {}).values()),
+        "committed_per_minute": 60 * steps / elapsed
+        if previous and elapsed > 0
+        else None,
+        "published_per_minute": 60 * (published - previous["published"]) / elapsed
+        if previous and elapsed > 0
+        else None,
+        "trainer_outside_step_s": max(0, elapsed - elapsed_train)
+        if previous and steps
+        else None,
+        "evaluation_waiting": len(
+            list((root / "requests/continuous").glob("gate-*.json"))
+        ),
+        "trial_gpu_seconds": read(root / "meta/cost.json").get("spent", 0),
+    }
+    if previous and elapsed > 0:
+        row["admitted_per_minute"] = (
+            60 * (row["admitted"] - previous["admitted"]) / elapsed
+        )
+    write(path, row)
+    return row

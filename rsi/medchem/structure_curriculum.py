@@ -76,10 +76,12 @@ def build_graph_tasks(drawings, style):
     """Build each answer from the rendered source, including the rejoined edges."""
     mol, atoms, sites = _assembled(drawings, style)
     ids = {a.GetIdx(): i for i, a in enumerate(atoms, 1)}
-    edges, stereo, joins = [], [], []
+    edges, stereo, joins, rings = [], [], [], []
     for bond in mol.GetBonds():
         i, j = sorted((ids[bond.GetBeginAtomIdx()], ids[bond.GetEndAtomIdx()]))
         edges.append([i, j, str(bond.GetBondType())])
+        if bond.IsInRing():
+            rings.append([i, j])
         if sites[i - 1][0] != sites[j - 1][0]:
             joins.append([i, j])
         if bond.GetStereo() in (Chem.BondStereo.STEREOE, Chem.BondStereo.STEREOZ):
@@ -87,8 +89,6 @@ def build_graph_tasks(drawings, style):
     # A local question grounded at high-degree sites and actual join locations.
     focus = {i for pair in joins for i in pair}
     focus.update(i for i, a in enumerate(atoms, 1) if a.GetDegree() >= 3)
-    if not focus:
-        focus.add((len(atoms) + 1) // 2)
     neighbors = [
         [i, sorted(ids[n.GetIdx()] for n in atoms[i - 1].GetNeighbors())]
         for i in sorted(focus)
@@ -101,10 +101,34 @@ def build_graph_tasks(drawings, style):
         )
         + 'Use the drawn atoms including implicit carbons. Return only JSON with key "graph" containing '
     )
-    legend = (
-        " Sites numbered from 1 as [panel,x,y] in 400 by 320 pixels, origin top left, "
-        "panel numbers start at 1. " + dumps(sites)
+    # A data-independent indexing rule, never a list of coordinates, sites
+    # or a drawing-specific count. The model must localize the sites itself.
+    numbering = (
+        " Number sites from 1 in order of panel, x, then y. "
+        "Use nearest pixel centers in 400 by 320 pixels, origin top left, "
+        "panels numbered from 1."
     )
+    atom_types = [
+        [
+            i,
+            a.GetFormalCharge(),
+            a.GetIsotope(),
+            a.GetProp("_CIPCode") if a.HasProp("_CIPCode") else "",
+        ]
+        for i, a in enumerate(atoms, 1)
+        if a.GetFormalCharge() or a.GetIsotope() or a.HasProp("_CIPCode")
+    ]
+    atom_positions = [[*p, a.GetSymbol()] for p, a in zip(sites, atoms, strict=True)]
+    bonds = (
+        '"edges", all bonds as sorted [lower site,higher site,type] with type SINGLE, DOUBLE, TRIPLE or AROMATIC, '
+        'and "ring_bonds", the sorted site pairs belonging to any ring.'
+    )
+    types = (
+        '"annotations", sorted [site,formal charge,isotope mass or 0,CIP label or empty string] '
+        'only for charged, isotopic or stereo-assigned sites, and "stereo", sorted [lower site,higher site,E or Z] '
+        "for specified double bonds."
+    )
+    connectivity = {"edges": sorted(edges), "ring_bonds": sorted(rings)}
     return (
         GraphExercise(
             prefix
@@ -118,37 +142,34 @@ def build_graph_tasks(drawings, style):
         GraphExercise(
             prefix
             + '"atoms", an array of [panel,x,y,element] sorted by panel then x then y. Panel numbers start at 1. Use nearest pixel centers in 400 by 320 pixels, origin top left.',
-            {"atoms": [[*p, a.GetSymbol()] for p, a in zip(sites, atoms, strict=True)]},
+            {"atoms": atom_positions},
         ),
+        GraphExercise(prefix + bonds + numbering, connectivity),
         GraphExercise(
             prefix
-            + '"edges", all bonds as sorted [lower site,higher site,type] with type SINGLE, DOUBLE, TRIPLE or AROMATIC.'
-            + legend,
-            {"edges": sorted(edges)},
-        ),
-        GraphExercise(
-            prefix
-            + '"neighbors", sorted [site,sorted array of bonded sites] for sites '
-            + dumps(sorted(focus))
-            + ', and "joins", the sorted pairs of sites connected between panels (empty if none).'
-            + legend,
+            + '"neighbors", sorted [site,sorted array of bonded sites] for all sites '
+            "with at least three neighbors or any inter-panel bond, "
+            'and "joins", the sorted pairs of sites connected between panels (empty if none).'
+            + numbering,
             {"neighbors": neighbors, "joins": sorted(joins)},
         ),
         GraphExercise(
+            prefix + types.replace('"annotations"', '"atoms"') + numbering,
+            {"atoms": atom_types, "stereo": sorted(stereo)},
+        ),
+        # S5 rehearses the whole graph. Ordinary unprojected tasks supervise
+        # SMILES separately, so no gold graph can become a SMILES prefix.
+        GraphExercise(
             prefix
-            + '"atoms", sorted [site,formal charge,isotope mass or 0,CIP label or empty string] only for charged, isotopic or stereo-assigned sites, and "stereo", sorted [lower site,higher site,E or Z] for specified double bonds.'
-            + legend,
+            + '"atoms", an array of [panel,x,y,element] in site order. Include '
+            + bonds
+            + " Include "
+            + types
+            + numbering,
             {
-                "atoms": [
-                    [
-                        i,
-                        a.GetFormalCharge(),
-                        a.GetIsotope(),
-                        a.GetProp("_CIPCode") if a.HasProp("_CIPCode") else "",
-                    ]
-                    for i, a in enumerate(atoms, 1)
-                    if a.GetFormalCharge() or a.GetIsotope() or a.HasProp("_CIPCode")
-                ],
+                "atoms": atom_positions,
+                **connectivity,
+                "annotations": atom_types,
                 "stereo": sorted(stereo),
             },
         ),
@@ -164,7 +185,7 @@ def exercise(task, stage):
         or spec["topic"]
         != ("reassembly" if len(spec["draw"]) == 2 else "transcription")
         or type(stage) is not int
-        or not 0 <= stage < 5
+        or not 0 <= stage < 6
         or not images(task)
     ):
         raise ValueError("invalid structure curriculum source")

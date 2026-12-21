@@ -13,10 +13,9 @@ import pytest
 
 from rsi.medchem.common import BASE, config, write
 from rsi.serve.client import RequestRejected
-from rsi.store.schemas import Task
 
 pytest.importorskip("rdkit")
-from rsi.medchem import inference
+from rsi.medchem import inference, tasks
 
 
 @pytest.fixture
@@ -26,17 +25,18 @@ def fleet(tmp_path):
 
 
 def query(seed, kind="medchem"):
-    task = Task(
-        task_id="fixture",
-        gen=0,
-        domain="fixture",
-        kind=kind,
-        prompt="fixture",
-        verifier_spec={"draw": []},
-        proposer_ckpt="M0",
-        seed=1,
+    task = tasks.MedChemFamily().make(
+        {
+            "group": "fixture",
+            "endpoint": "LogD",
+            "unit": "log10",
+            "compounds": [{"smiles": "C" * i, "value": i} for i in range(1, 5)],
+        },
+        "structure",
+        1,
+        role="gate",
     )
-    return task, seed, ""
+    return task.model_copy(update={"kind": kind}), seed, ""
 
 
 def intercept(monkeypatch, handler):
@@ -95,6 +95,8 @@ def test_calibration_uses_two_public_replicas_then_restores_rollout(
     intercept(monkeypatch, handler)
     monkeypatch.setattr(inference, "Client", watch)
     with pytest.raises(InterruptedError), fleet.calibration_load():
+        with pytest.raises(ValueError, match="unassisted"):
+            fleet.ask("M0", [query(1, "medchem_plan")], lambda: None)
         fleet.ask("M0", [query(1)], lambda: None, fresh=True)
         raise InterruptedError
     fleet.ask("M0", [query(2)], lambda: None)
@@ -166,6 +168,7 @@ def test_error_cancels_peers_and_reuses_only_successes(monkeypatch, fleet, rejec
 
 
 def test_planning_uses_separate_effort_in_cache(monkeypatch, fleet):
+    fleet.evaluation = False
     calls = []
 
     async def handler(request):
@@ -207,19 +210,20 @@ def test_all_roles_can_use_remaining_context_and_save_complete_replies(
             "completion_tokens": 9273,
             "completion_tokens_details": {"reasoning_tokens": 9222},
         }
-        if body["seed"] == 5:
+        if body["seed"] == 3:
             result["choices"][0]["finish_reason"] = "length"
         return httpx.Response(200, json=result)
 
     intercept(monkeypatch, handler)
-    kinds = ("medchem", "medchem_plan", "medchem_retry", "medchem_revision", "medchem")
+    kinds = ("medchem", "medchem" if evaluation else "medchem_plan", "medchem")
     requests = [query(i, kind) for i, kind in enumerate(kinds, 1)]
     first = fleet.ask("M0", requests, lambda: None)
     assert first == fleet.ask("M0", requests, lambda: None)
-    assert len(calls) == 5
+    assert len(calls) == len(kinds)
     assert all(r["reasoning_tokens"] == 9222 and r["tokens"] == 9273 for r in first)
     assert first[0]["answer"] == "1" and first[0]["calls"] == 1
-    assert first[-1]["answer"] == "" and first[-1]["truncated"]
+    assert first[-1]["answer"] == "3" and first[-1]["truncated"]
+    assert first[-1]["response_hash"]
 
 
 def test_deadline_applies_to_replica_switch_before_first_completion(monkeypatch, fleet):
@@ -286,19 +290,117 @@ def test_only_fully_verified_active_adapter_skips_recheck(
     assert fleet.active is None
 
 
-@pytest.mark.parametrize("evaluation,expected", [(False, "minimal"), (True, "medium")])
-def test_retry_effort_is_confined_to_rollouts(monkeypatch, fleet, evaluation, expected):
-    seen = []
+@pytest.mark.parametrize("evaluation", [False, True])
+def test_assistance_rejected_before_activation(monkeypatch, fleet, evaluation):
     fleet.evaluation = evaluation
-    fleet.cfg["effort"] = "medium"
+    monkeypatch.setattr(fleet, "activate", lambda *_: pytest.fail("unexpected load"))
+    task, seed, _ = query(3)
+    evidence = dict(task.verifier_spec, evidence_format="assay-json-v2")
+    refused = [
+        query(1, "medchem_retry"),
+        query(2, "medchem_revision"),
+        (task.model_copy(update={"verifier_spec": evidence}), seed, ""),
+        (task, seed, "\nReview your prior answer."),
+    ]
+    if evaluation:
+        refused.extend(
+            [
+                query(4, "medchem_plan"),
+                (task.model_copy(update={"prompt": task.prompt + "!"}), seed, ""),
+                (task.model_copy(update={"image_refs": ()}), seed, ""),
+            ]
+        )
+    for bad in refused:
+        with pytest.raises(ValueError, match="MedChem"):
+            fleet.ask("M0", [query(0), bad], lambda: None)
+
+
+def test_follow_up_cannot_append_text_or_retry(monkeypatch, fleet):
+    fleet.evaluation = False
+    calls = []
+
+    async def handler(request):
+        if request.url.path == "/v1/models":
+            return models()
+        calls.append(json.loads(request.content)["seed"])
+        return answer(1)
+
+    intercept(monkeypatch, handler)
+    for bad in (query(2, "medchem_retry"), (query(2)[0], 2, "hint")):
+        with pytest.raises(ValueError, match="MedChem"):
+            fleet.ask(
+                "M0",
+                [query(1)],
+                lambda: None,
+                fresh=True,
+                follow_up=lambda *_, q=bad: q,
+            )
+    assert calls == [1, 1]
+
+
+def test_missing_final_never_uses_reasoning_or_repeats(monkeypatch, fleet):
+    task, seed, extra = query(8)
+    reasoning = json.dumps(task.verifier_spec["expected"])
+    calls = []
+
+    async def handler(request):
+        if request.url.path == "/v1/models":
+            return models()
+        calls.append(request)
+        data = answer(seed).json()
+        data["choices"][0]["message"] = {"content": None, "reasoning": reasoning}
+        return httpx.Response(200, json=data)
+
+    intercept(monkeypatch, handler)
+    (reply,) = fleet.ask("M0", [(task, seed, extra)], lambda: None)
+    assert len(calls) == 1
+    assert reply["reasoning"] == reasoning and reply["answer"] == ""
+
+
+@pytest.mark.parametrize(
+    "reason,tools",
+    [("stop", False), ("content_filter", False), ("tool_calls", True), ("stop", True)],
+)
+def test_only_original_input_and_native_final_are_eligible(
+    monkeypatch, fleet, reason, tools
+):
+    q = query(7)
+    task, seed, _ = q
+    correct = json.dumps(task.verifier_spec["expected"])
+    # A complete fenced answer must remain invalid. A syntactically perfect
+    # answer in a filtered response or tool call must also earn zero.
+    complete = reason == "stop" and not tools
+    raw = f"  \n```json\n{correct}\n```\n" if complete else correct
+    tool_calls = [{"id": "unexpected"}] if tools else []
+    seen = []
 
     async def handler(request):
         if request.url.path == "/v1/models":
             return models()
         body = json.loads(request.content)
-        seen.append((body["reasoning_effort"], body["max_tokens"]))
-        return answer(body["seed"])
+        seen.append(body)
+        data = answer(seed).json()
+        data["choices"][0].update(
+            finish_reason=reason,
+            message={"content": raw, "reasoning": correct, "tool_calls": tool_calls},
+        )
+        return httpx.Response(200, json=data)
 
     intercept(monkeypatch, handler)
-    fleet.ask("M0", [query(1), query(2, "medchem_retry")], lambda: None)
-    assert seen == [("medium", None), (expected, None)]
+    (reply,) = fleet.ask("M0", [q], lambda: None)
+    assert fleet.ask("M0", [q], lambda: None) == [reply]
+    assert seen == [
+        {
+            "model": BASE,
+            "messages": tasks.messages(task),
+            "seed": seed,
+            "reasoning_effort": fleet.cfg["effort"],
+            "return_token_ids": True,
+            "max_tokens": None,
+        }
+    ]
+    assert reply["finish_reason"] == reason
+    assert reply["tool_calls"] == tool_calls
+    assert reply["reasoning"] == correct
+    assert reply["answer"] == raw
+    assert not inference.native_io.score(task.verifier_spec, reply).exact

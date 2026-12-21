@@ -71,6 +71,10 @@ def pair(spec, first, second, case=CASE, available=True):
             pending.append(item)
         return available
 
+    if spec.get("component_recovery"):
+        import archive_forecast
+
+        return archive_forecast.collect(spec, case, CFG, ask, rows.append), rows, calls
     stats = teacher.student(spec, case, CFG, ask, rows.append, enqueue)
     if available:
         assert not rows and stats["blind_requested"] == 1

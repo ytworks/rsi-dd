@@ -109,6 +109,13 @@ def committed(root):
     if pending:
         batch = json.loads(pending[0])
         pins.update((batch["key"], batch["parent"]))
+        if batch.get("reference_key"):
+            pins.add(batch["reference_key"])
+        pins.update(
+            (ex.get("native") or {})["teacher"]
+            for ex in batch.get("examples", [])
+            if (ex.get("native") or {}).get("teacher")
+        )
     return state, rows, pins
 
 
@@ -120,6 +127,8 @@ def protected(root, pins):
     pins.add(served["key"])
     current = read(root / "state/current.json")
     pins.add(current["latest"])
+    if current.get("generation_start"):
+        pins.add(current["generation_start"])
     for p in (root / "incoming").glob("*/progress.json"):
         pins.add(read(p)["key"])
     # The selector replaces its registry before releasing the lease on a

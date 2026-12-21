@@ -117,7 +117,6 @@ def test_long_windows_keep_images_context_and_all_labels_once(example, distill):
     ex = replace(
         example,
         sampled_ids=list(range(10, 210)),
-        privileged="PRIVATE" if distill else None,
     )
     a = train.encode(proc, ex, CFG)
     b = train.encode(proc, ex, CFG, teacher=True) if distill else None
@@ -159,14 +158,11 @@ def test_long_windows_keep_images_context_and_all_labels_once(example, distill):
 
 def test_teacher_and_student_must_score_the_same_sampled_sequence(example):
     proc = LocalProcessor()
-    ex = replace(example, privileged="PRIVATE", sampled_ids=[77, 46, 32, 65])
+    ex = replace(example, sampled_ids=[77, 46, 32, 65])
     student, teacher = [train.encode(proc, ex, CFG, teacher=t) for t in (False, True)]
     assert student["labels"].tolist() == teacher["labels"].tolist() == ex.sampled_ids
-    assert teacher["cols"][0] > student["cols"][0]
+    assert torch.equal(teacher["ids"], student["ids"])
     assert torch.equal(student["pixel_values"], teacher["pixel_values"])
-    for b, expected in ((student, False), (teacher, True)):
-        text = bytes(t for t in b["ids"][0].tolist() if t < 256)
-        assert (b"PRIVATE" in text) is expected
     teacher["labels"][0] += 1
     with pytest.raises(ValueError, match="same rollout"):
         train.loss(torch.nn.Linear(1, 1), student, teacher)
@@ -251,7 +247,7 @@ def cpu():
         torch.set_num_threads(threads)
 
 
-@pytest.mark.parametrize("distill", [False, True, "revision"])
+@pytest.mark.parametrize("distill", [False, True])
 def test_image_conditioned_update_on_tiny_inkling(cpu, example, distill):
     proc = LocalProcessor()
     model, adapter = _tiny_model(len(proc), proc.image_token_id)
@@ -259,16 +255,8 @@ def test_image_conditioned_update_on_tiny_inkling(cpu, example, distill):
         adapter.lora_pair[rt.STUDENT_ADAPTER],
         adapter.lora_pair[rt.TEACHER_ADAPTER],
     )
-    frozen.load_state_dict(student.state_dict())
-    ex = (
-        replace(example, privileged="private context", sampled_ids=[101, 5, 99, 37, 52])
-        if distill
-        else example
-    )
-    if distill == "revision":
-        ex = replace(
-            ex, privileged=None, feedback="Review prior answer. Failed checks."
-        )
+    frozen_before = [p.detach().clone() for p in frozen.parameters()]
+    ex = replace(example, sampled_ids=[101, 5, 99, 37, 52]) if distill else example
     batch = train.encode(proc, ex, CFG)
     teacher = train.encode(proc, ex, CFG, teacher=True) if distill else None
     before = [p.detach().clone() for p in student.parameters()]
@@ -308,7 +296,9 @@ def test_image_conditioned_update_on_tiny_inkling(cpu, example, distill):
     assert any(
         not p.equal(b) for p, b in zip(student.parameters(), before, strict=True)
     )
-    assert all(p.equal(b) for p, b in zip(frozen.parameters(), before, strict=True))
+    assert all(
+        p.equal(b) for p, b in zip(frozen.parameters(), frozen_before, strict=True)
+    )
 
 
 @pytest.mark.skipif(
@@ -402,7 +392,7 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
     cfg = {**CFG, "rank": 2, "grad_accum": 2, "top_k": 16}
     if windowed:
-        cfg["max_seq_len"] = int(train.encode(proc, example, CFG)["cols"][0]) + 44
+        cfg["max_seq_len"] = int(train.encode(proc, example, CFG)["cols"][0]) + 10
     trainer = train.Trainer(tmp_path, cfg, hf=None)
     trainer.proc = proc
     monkeypatch.setattr(trainer, "_load", lambda *_: (model, {}))
@@ -411,7 +401,8 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
     record = train.read(tmp_path / key / "binding.json")
     assert record["metrics"]["steps"] == 1
     assert record["metrics"]["tokens"] == sum(
-        len(train.encode(proc, ex, CFG)["labels"]) for ex in examples
+        len(train.encode(proc, replace(ex, reasoning=None), CFG)["labels"])
+        for ex in examples
     )
     assert record["examples"] == 2 and record["dropped"] == 0
     assert record["windowed_examples"] == (2 if windowed else 0)
@@ -431,16 +422,15 @@ def test_trainer_commits_and_verifies_the_converted_adapter(
         trainer.adapter(key)
 
 
-def test_revision_prior_is_private_and_has_no_gold_answer(example):
-    proc = LocalProcessor()
-    ex = replace(
-        example, feedback="PREVIOUS RESPONSE AND BINARY CHECK", sampled_ids=[5, 7, 10]
-    )
-    a, b = (train.encode(proc, ex, CFG, teacher=t) for t in (False, True))
-    assert torch.equal(a["labels"], b["labels"])
-    for batch, teacher in ((a, False), (b, True)):
-        text = bytes(t for t in batch["ids"][0].tolist() if t < 256)
-        assert (b"PREVIOUS RESPONSE" in text) == teacher
-        assert b"Verified reference" not in text
-    with pytest.raises(ValueError, match="ambiguous"):
-        train.encode(proc, replace(ex, privileged="unwanted"), CFG, teacher=True)
+@pytest.mark.parametrize("teacher", [True, False])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"feedback": "previous answer"},
+        {"privileged": "private solution"},
+        {"feedback": "earlier", "privileged": "private"},
+    ],
+)
+def test_no_private_context_on_either_path(example, teacher, extra):
+    with pytest.raises(ValueError, match="private context|ambiguous"):
+        train.encode(LocalProcessor(), replace(example, **extra), CFG, teacher=teacher)

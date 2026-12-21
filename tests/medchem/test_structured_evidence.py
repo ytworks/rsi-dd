@@ -2,6 +2,7 @@
 
 import json
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -17,15 +18,15 @@ from test_structured_supervision import (
     _supervise,
 )
 
-from rsi.medchem import live, partial_evidence, reasoning, stream, teacher, turns
-from rsi.medchem import structured_evidence as structured
+from rsi.medchem import legacy_claims as turns
+from rsi.medchem import live, partial_evidence, stream
 from rsi.medchem.common import digest
 from rsi.medchem.session import _target
 
 
 @pytest.fixture
 def task():
-    return teacher.build(JOB, ASSAY, "M0")
+    return archive_forecast.build(JOB, ASSAY, "M0")
 
 
 def test_no_legacy_parser_and_no_prose_credit(task, monkeypatch):
@@ -118,24 +119,15 @@ def test_reject_whole_ambiguous_envelope(task, payload):
 )
 def test_free_text_never_becomes_a_hard_label_and_independent_facts_survive(task, body):
     text = body + "\n" + MARK + '{"unit":"nM","facts":{"reading.E3.D":5}}'
-    from test_turns import PROC
-
-    from rsi.medchem import trace_objective
-
-    # Only the typed observation earns credit. A free-form claim is a
-    # sampled history for KL, never a reference answer or a hard target.
+    # Preserve old receipts for audit while prohibiting their former
+    # private context and structured prompts in new supervision.
     assert turns.forecast_verdict(task, text) == (1, None)
     _, _, (row,) = _collect(JOB, ASSAY, text)
     sample = stream._restore(ASSAY, row)
-    target, n = _supervise(sample)
-    layout = trace_objective.layout(PROC, target, n)
-    assert layout.tags[: len(body.encode())] == ("prose",) * len(body.encode())
-    assert (body + "\n" + MARK) not in layout.hint
-    assert layout.hint.endswith('{"unit":"nM","facts":{"reading.E3.D":5}}')
-    assert json.loads(target.answer)["value"] == 3
-    final = _target(sample)
-    assert final.task.prompt == structured.original(task).prompt
-    assert not final.reasoning and not final.sampled_ids
+    assert sample.reasoning == text
+    assert json.loads(sample.answer)["value"] == 3
+    with pytest.raises(ValueError, match="assisted"):
+        _target(sample)
     _, _, (_, partial) = _collect(JOB, ASSAY, text, winner=None)
     assert partial["recipe"]["step_keys"] == ["reading.D"]
     assert "turn" not in partial["recipe"]
@@ -149,7 +141,7 @@ def test_bad_facts_are_not_in_the_proof_or_supervision(task):
     )
     assert turns.forecast_evidence(task, mixed) == -1
     _, _, (reference, partial) = _collect(JOB, ASSAY, mixed, winner=None)
-    assert _target(stream._restore(ASSAY, reference)).answer
+    assert stream._restore(ASSAY, reference).answer
     assert json.loads(partial["recipe"]["step_proof"]) == {
         "unit": "nM",
         "facts": {"reading.E3.D": 5, "higher.C.D": "D"},
@@ -176,18 +168,16 @@ def test_proof_is_rechecked_in_queue_and_pending_reservation(tamper):
     partial["id"] = digest({k: partial[k] for k in stream._FIELDS})
     with pytest.raises(ValueError):
         stream._restore(ASSAY, partial)
-    with pytest.raises(ValueError, match="unverified visible evidence"):
+    with pytest.raises(ValueError, match="assisted"):
         _target(live.load_example(pending))
-    assert json.loads(_target(stream._restore(ASSAY, reference)).answer)["value"] == 3
+    assert json.loads(stream._restore(ASSAY, reference).answer)["value"] == 3
 
 
-def test_original_explanation_receives_nonzero_weight_alongside_evidence():
-    pytest.importorskip("torch")
+def test_archived_evidence_is_not_a_live_training_prompt():
     _, _, (row,) = _collect(JOB, ASSAY, TRACE)
-    sample, count = _supervise(_reserve(ASSAY, row))
-    weights = reasoning.partition(len(sample.sampled_ids), count)
-    cut = 2 + TRACE.index(MARK)
-    assert (weights[2:cut] > 0).all()
-    assert (weights[cut : 2 + count] > 0).all()
-    assert weights[2 : 3 + count].sum().item() == pytest.approx(reasoning.TRACE)
-    assert _target(sample).task == structured.original(sample.task)
+    restored = stream._restore(ASSAY, row)
+    assert restored.reasoning == TRACE
+    with pytest.raises(ValueError, match="assisted"):
+        _target(restored, keep_turn=True)
+    with pytest.raises(ValueError, match="incompatible"):
+        stream._restore(ASSAY, row, strategy=live.Recipe().v4_policy())

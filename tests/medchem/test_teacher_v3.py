@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -53,19 +54,14 @@ def make_pair():
         component_recovery=True,
         partial_evidence=True,
     )
-    rows, pending = [], []
+    rows = []
 
     def ask(role, skill, query):
         assert set(query[0].verifier_spec) == {"draw", "style"}
         trace = "B = 2; A = 999; guess 12345" if role == "student" else "B = 999"
         return digest(role), reply('{"value":999,"unit":"log10"}', trace)
 
-    def enqueue(kind, item):
-        pending.append(item)
-        return True
-
-    teacher.student(spec, CASE, CFG, ask, rows.append, enqueue)
-    stats = teacher.assist("blind", pending[0], CASE, CFG, ask, rows.append, policy())
+    stats = archive_forecast.collect(spec, CASE, CFG, ask, rows.append)
     assert stats["blind_visible_steps"] == 1
     assert stats["blind_reference"] and stats["blind_neither"]
     return json.loads(dumps(rows))
@@ -180,7 +176,7 @@ def test_panel_plan_preserves_independent_drawings_through_replay():
             queries.append(q)
             assert set(q.verifier_spec) == {"draw", "style"} and len(q.image_refs) == 6
             return "M0", {"answer": dumps({"target": 4, "difficulty": 1, "variant": 0})}
-        return "M0", solved(q)
+        return "M0", solved(teacher.build(spec, CASES[0], "M0"))
 
     spec = teacher.prepare(spec, CASES[0], ask)
     q = teacher.build(spec, CASES[0], "M0")
@@ -265,7 +261,7 @@ def test_teaching_draws_only_change_material_owned_by_the_teaching_route():
         def ask(self, key, queries, check, *, fresh):
             out = []
             for (q, _, _), (base, *_) in zip(queries, visible, strict=True):
-                assert q == base.task
+                assert q == blind.view(base.task)
                 out.append(reply("{}", "guess"))
             return out
 
@@ -352,7 +348,7 @@ def test_online_planner_receives_seeded_best_without_full_trainer_cursor(monkeyp
     first = next(
         teacher.assignments(CASES, CFG, state, policy(), dict.fromkeys(SKILLS, 0.5), 0)
     )
-    assert first["learning_v3"] and first["partial_evidence"]
+    assert first["learning_v3"] and "partial_evidence" not in first
     assert captured == [{"structure": 0.88}]
 
 

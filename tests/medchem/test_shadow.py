@@ -394,6 +394,20 @@ def test_paired_student_effect_controls_role_decision(
     prior_strategy = {"generation": 0, "status": "unchanged"}
     write(live.META / "decision.json", prior_strategy)
     runs, seen, queries = {}, defaultdict(list), defaultdict(list)
+    baseline_seeds = set()
+    from rsi.medchem import teaching_effect
+
+    original = teaching_effect.matched_drafts
+    keys = {}
+
+    def fixture_drafts(*args, **kwargs):
+        drafts = original(*args, **kwargs)
+        for ref, *_ in drafts:
+            if not stream._hidden(ref.task):
+                keys[ref.task.task_id] = ref.task.verifier_spec["expected"]
+        return drafts
+
+    monkeypatch.setattr(teaching_effect, "matched_drafts", fixture_drafts)
     evaluation_groups = defaultdict(list)
     starts = []
     calls = []
@@ -420,18 +434,19 @@ def test_paired_student_effect_controls_role_decision(
             for ex in examples:
                 assert ex.task.group_id.startswith("train-")
                 assert stream._verified(ex.task, ex.answer)
-                allowed = (
-                    role == "teaching"
-                    and name == "candidate"
-                    and scenario != "same_input"
-                )
-                assert not ex.reasoning or allowed and not stream._hidden(ex.task)
-                example, n = reasoning.target(self.proc, ex)
-                if example.sampled_ids:
-                    assert n == 5 and example.reasoning == "check"
-                    tokens += len(example.sampled_ids)
-                else:
-                    tokens += len(render_target(example.answer).encode())
+                assert ex.reasoning is None and ex.sampled_ids is None
+                tokens += len(render_target(ex.answer).encode())
+                if ex.native:
+                    from rsi.medchem import outcome_learning
+
+                    assert (
+                        role == "teaching"
+                        and name == "candidate"
+                        and scenario != "same_input"
+                    )
+                    assert not stream._hidden(ex.task)
+                    plan = outcome_learning.plan(self.proc, ex)
+                    tokens += plan.winner["thinking"] + plan.loser["thinking"]
                 seen[seed, name].append(ex.task.group_id)
             runs[key] = name
             return {"tokens": tokens, "examples": len(examples)}
@@ -452,14 +467,25 @@ def test_paired_student_effect_controls_role_decision(
                     queries[key].append((task.task_id, task.prompt, seed))
                     candidate = key == parent and scenario != "same_input"
                     if role == "teaching":
-                        assert not stream._hidden(task) and task.kind == "medchem"
-                        answer = (
-                            dumps(task.verifier_spec["expected"]) if candidate else "{}"
-                        )
+                        assert task.kind == "medchem"
+                        assert set(task.verifier_spec) == {"draw", "style"}
+                        expected = keys[task.task_id]
+                        independent = seed in baseline_seeds
+                        if not independent:
+                            baseline_seeds.add(seed ^ (1 << 30))
+                        if independent and "smiles" in expected:
+                            answer = dumps({**expected, "smiles": "O"})
+                        else:
+                            answer = (
+                                dumps(expected)
+                                if candidate and not independent
+                                else "{}"
+                            )
+                        thought = "independent" if independent else "check"
                         ids = [
                             256,
                             257,
-                            *b"check",
+                            *thought.encode(),
                             259,
                             256,
                             258,
@@ -470,7 +496,7 @@ def test_paired_student_effect_controls_role_decision(
                         replies.append(
                             {
                                 "answer": answer,
-                                "reasoning": "check",
+                                "reasoning": thought,
                                 "ids": ids,
                                 "tokens": len(ids),
                             }
@@ -517,7 +543,9 @@ def test_paired_student_effect_controls_role_decision(
     for seed in result["train_seeds"]:
         assert seen[seed, "candidate"] == seen[seed, "incumbent"]
         assert len(set(seen[seed, "candidate"])) == 32
-    assert queries[parent] == queries["M0"] and queries[parent]
+    assert [q for q in queries[parent] if q[2] not in baseline_seeds] == queries[
+        "M0"
+    ] and queries[parent]
     for name in ("candidate", "incumbent"):
         assert set(evaluation_groups[name]) == set(evaluation_groups["baseline"])
         assert len(evaluation_groups[name]) == 64
@@ -696,14 +724,19 @@ def test_retry_trial_uses_real_servable_draws_on_observable_sources(sandbox):
 
     class FixedDraws:
         n = 0
+        expected = None
 
         def ask(self, key, queries, check, *, fresh):
             task, _, extra = queries[0]
-            assert not stream._hidden(task)
+            if self.expected is None:
+                assert not stream._hidden(task)
+                self.expected = task.verifier_spec["expected"]
+            else:
+                assert set(task.verifier_spec) == {"style", "draw"} and not extra
             assert key == sandbox["key"]
             self.n += 1
             success = self.n == 6 and not extra
-            answer = dumps(task.verifier_spec["expected"]) if success else str(self.n)
+            answer = dumps(self.expected) if success else str(self.n)
             return [{"answer": answer, "tokens": 5, "calls": 1}]
 
     outcomes = []

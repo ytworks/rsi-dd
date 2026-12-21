@@ -185,7 +185,7 @@ def test_reject_invalid_label_and_uncommitted_loss(tmp_path, batch, monkeypatch)
     assert not (tmp_path / digest(1)).exists()
 
 
-def test_opsd_uses_parent_and_original_sampled_ids(tmp_path, batch, monkeypatch):
+def test_private_reference_rejected_before_any_model_call(tmp_path, batch, monkeypatch):
     trainer = session.TrainerSession(tmp_path, CFG, 42).start()
     advance(trainer, batch, 1)
     frozen = []
@@ -193,9 +193,9 @@ def test_opsd_uses_parent_and_original_sampled_ids(tmp_path, batch, monkeypatch)
         train.rt, "add_frozen_teacher", lambda model, path: frozen.append(path)
     )
     rollout = replace(batch[1], answer="incorrect", privileged=batch[0].answer)
-    metrics = advance(trainer, [rollout], 2)
-    assert frozen == [tmp_path / digest(1) / "adapter"]
-    assert metrics["tokens"] == 2 and trainer.binding["loss"] == "opsd"
+    with pytest.raises(ValueError, match="unsupported training objective"):
+        advance(trainer, [rollout], 2)
+    assert not frozen and trainer.step == 1
 
 
 def test_oom_replays_entire_batch_once_and_retains_the_tail(
@@ -230,7 +230,6 @@ def test_new_loss_updates_across_windows_and_resumes_old_moments(
     advance(trainer, batch, 1)
     trainer = session.TrainerSession(tmp_path, CFG, 42).start(digest(1))
     # The fixture uses no real tokenizer. Simulate a rejected sampled turn.
-    monkeypatch.setattr(session.reasoning, "verified_turn", lambda proc, ex: None)
     first = []
 
     def opening(*args):
@@ -320,7 +319,7 @@ def test_profile_diagnostics_survive_splits_and_replayed_snapshot(
         == 3
     )
     assert metrics["clip_limit"] == 0.5 and metrics["clipped"]
-    assert metrics["primary_first_examples"] == 2 and not metrics["field_fallbacks"]
+    assert metrics["primary_first_examples"] == 0 and not metrics["field_fallbacks"]
     assert metrics["gradient_probe"]["coordinates"] == 16
     assert metrics["training_windows"] == sum(d["windows"] for d in details)
     assert all(d["max_omitted_history"] > 0 and d["after_omission"] for d in details)

@@ -74,7 +74,7 @@ def test_causal_exercises_recomputed_after_serialization_without_answer_prefix(
     family, variant
 ):
     task = MedChemFamily().make(CASE, family, 12, difficulty=2, variant=variant, gen=6)
-    for i in range(5 if family == "structure" else 6):
+    for i in range(6 if family == "structure" else 9):
         factory = graphs if family == "structure" else forecast_curriculum
         transformed = factory.project(task, i, practice.CAUSAL)
         restored = Task.model_validate_json(dumps(transformed.model_dump(mode="json")))
@@ -166,14 +166,12 @@ def test_balanced_references_keep_full_labels_and_pair_views_across_generation()
             "structure_curriculum": counts["structure"],
             "numeric_curriculum": counts["estimation"],
         }
-    assert set(panels) == {"full", "structure", "prediction", "reverse"}
+    assert set(panels) == {"full", "structure", "prediction"}
     assert len({ex.task.image_refs for ex in panels.values()}) == 1
     full = json.loads(panels["full"].answer)
-    assert full == json.loads(panels["reverse"].answer)
-    assert (
-        list(full)[-1] == "smiles"
-        and next(iter(json.loads(panels["reverse"].answer))) == "smiles"
-    )
+    assert panels["full"].answer == dumps(full)
+    with pytest.raises(ValueError, match="unknown paired view"):
+        bs.paired_view(panels["full"].task, "reverse")
     assert full == {
         **json.loads(panels["prediction"].answer),
         **json.loads(panels["structure"].answer),

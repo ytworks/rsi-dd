@@ -204,18 +204,13 @@ def test_diagnostic_error_causes_are_disjoint_and_private():
         )
 
 
-def test_image_control_sends_no_pixels():
-    tasks = task_set(records(), "train_dev", 33)
-
-    def ask(key, queries):
-        for t, _, _ in queries:
-            if "Reference drawing identities" in t.prompt:
-                assert not t.image_refs and len(messages(t)[0]["content"]) == 1
-            else:
-                assert t.image_refs
-        return [{"answer": "{}", "truncated": False} for _ in queries]
-
-    dev_diagnostics.ablate("M0", tasks, ask, 0)
+def test_development_queries_keep_the_original_prompt_and_images():
+    for task in task_set(records(), "train_dev", 33):
+        content = messages(task)[0]["content"]
+        assert content[0] == {"type": "text", "text": task.prompt}
+        assert "Reference drawing identities" not in task.prompt
+        assert task.image_refs and len(content) == 1 + len(task.image_refs)
+        assert all(part["type"] == "image_url" for part in content[1:])
 
 
 def test_multiple_partial_forecasts_remain_distinct(tmp_path):
@@ -245,16 +240,7 @@ def test_multiple_partial_forecasts_remain_distinct(tmp_path):
     assert "1" not in snapshot["missing"]
 
 
-def test_direct_image_controls_and_bond_order():
-    tasks = task_set(records(), "train_dev", 123)
-    for t in tasks:
-        if t.verifier_spec["family"] != "structure":
-            continue
-        pair = dev_diagnostics.direct_controls(t)
-        assert pair["redrawn"].image_refs != t.image_refs
-        assert len(messages(pair["redrawn"])[0]["content"]) == 1 + len(t.image_refs)
-        assert len(messages(pair["no_image"])[0]["content"]) == 1
-        assert all(x.prompt == t.prompt for x in pair.values())
+def test_structure_diagnostic_detects_bond_order():
     spec = {
         "family": "structure",
         "topic": "transcription",
@@ -315,6 +301,21 @@ def test_adaptive_counts_real_changes_not_just_adoptions(run):  # noqa: F811
                 "role": "strategy",
                 "generation": i,
                 "parent_recipe": digest(before["recipe"]),
+                "steps": 128,
+                "train_seeds": [417, 733],
+                "eval_seeds": [53, 97],
+                "arms": {
+                    "incumbent": before["recipe"],
+                    "proposed": dict(before["recipe"], **{field: value}),
+                },
+                "comparison": {
+                    "joint_objectives": {
+                        "replicated": True,
+                        "pareto_gain": True,
+                        "paired": {"lower": 0.01},
+                    }
+                },
+                "intervention": field,
                 "trial_id": str(i),
                 "winner": dict(before["recipe"], **{field: value}),
             },

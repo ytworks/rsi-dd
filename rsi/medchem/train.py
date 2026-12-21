@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image
 
@@ -29,6 +30,7 @@ class Example:
     privileged: str | None = None
     sampled_ids: list[int] | None = None
     feedback: str | None = None
+    native: dict | None = None
 
     @property
     def supervision(self):
@@ -47,24 +49,19 @@ class Example:
                 self.privileged,
                 self.sampled_ids,
                 self.feedback,
+                *([] if self.native is None else [self.native]),
             ]
         )
 
 
-def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
-    """Use the actual served template. Expand images before constructing shifted labels."""
-    import torch
-
-    task = ex.task
+def encode_prompt(proc, task, cfg):
+    """Render exactly one fixed, multimodal question with the served template."""
     text = task.prompt
-    if teacher:
-        if ex.supervision == "sft":
-            raise ValueError("missing distillation context")
-        text += (
-            ex.feedback
-            if ex.feedback is not None
-            else "\nVerified reference for your private use: " + ex.privileged
-        )
+    if (
+        task.kind not in {"medchem", "medchem_plan"}
+        or "evidence_format" in task.verifier_spec
+    ):
+        raise ValueError("assisted task cannot be encoded")
     pics = [Image.open(io.BytesIO(b)).convert("RGB") for b in images(task)]
     msg = [
         {
@@ -82,11 +79,21 @@ def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
         else cfg["effort"],
     )
     data = proc(text=prompt, images=pics, add_special_tokens=False, return_tensors="pt")
-    n = data.input_ids.shape[1]
     if int((data.input_ids == proc.image_token_id).sum()) != int(
         data.image_grid_thw.prod(-1).sum()
     ):
         raise ValueError("image token count mismatch")
+    return data
+
+
+def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
+    """Use the same prompt regardless of which weights consume it."""
+    import torch
+
+    if ex.supervision != "sft":
+        raise ValueError("private context is prohibited")
+    data = encode_prompt(proc, ex.task, cfg)
+    n = data.input_ids.shape[1]
     target = (
         ex.sampled_ids
         if ex.sampled_ids is not None
@@ -119,20 +126,29 @@ class TooLong(ValueError):
     pass
 
 
+def require_identical(student, teacher):
+    import torch
+
+    if student is not teacher and any(
+        not torch.equal(student[k], teacher[k])
+        for k in ("ids", "labels", "cols", "pixel_values", "image_grid_thw")
+    ):
+        raise ValueError("distillation must score the same rollout and input")
+
+
 def training_windows(student, teacher, limit):
     """Keep the full multimodal prompt and supervise each answer token once.
 
     Long continuations retain the assistant header and a recent suffix. Only
-    the new positions carry loss. Teacher and student use identical boundaries
-    even when their private prompt lengths differ.
+    the new positions carry loss. Both policies use the very same history.
     """
     import torch
 
     target = student["labels"]
-    if teacher is not None and not torch.equal(teacher["labels"], target):
-        raise ValueError("distillation requires matching targets")
+    if teacher is not None:
+        require_identical(student, teacher)
     size = len(target)
-    longest = max(b["ids"].shape[1] for b in (student, teacher) if b is not None)
+    longest = student["ids"].shape[1]
     if longest <= limit:
         yield student, teacher
         return
@@ -194,14 +210,23 @@ def loss(model, batch, teacher=None, *, top_k=256, chunk=64):
     if teacher is None:
         losses = positions(model, batch, heads.nll, (targets,), chunk=chunk)
     else:
-        if not torch.equal(teacher["labels"], batch["labels"]):
-            raise ValueError("distillation must score the same rollout")
+        require_identical(batch, teacher)
         with torch.no_grad(), rt.teacher_mode(model, True):
             tpl = positions(
                 model, teacher, lambda z: opsd.teacher_topk(z, top_k), (), chunk=chunk
             )
         losses = positions(model, batch, opsd.kl_from_teacher, tpl, chunk=chunk)
     return losses.sum(), targets.numel(), {}
+
+
+def load_processor(hf=Path("/hf")):
+    """One local, pinned processor for admission and optimization."""
+    from transformers import AutoProcessor
+
+    return AutoProcessor.from_pretrained(
+        str(hf / "hub/models--thinkingmachines--Inkling-2-Mini/snapshots" / MODEL_REV),
+        local_files_only=True,
+    )
 
 
 class Trainer:
@@ -227,16 +252,7 @@ class Trainer:
             init_adapter=self.adapter(start),
         )
         if self.proc is None:
-            from transformers import AutoProcessor
-
-            self.proc = AutoProcessor.from_pretrained(
-                str(
-                    self.hf
-                    / "hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
-                    / MODEL_REV
-                ),
-                local_files_only=True,
-            )
+            self.proc = load_processor(self.hf)
         return model, info
 
     def adapter(self, name):
@@ -260,6 +276,15 @@ class Trainer:
     def train(self, examples, start, lr, seed, budget_check):
         import math
 
+        from .reasoning import final_only
+
+        # Compatibility SFT runner has no comparisons. It may learn verified
+        # answers only. Native outcome pairs require TrainerSession.
+        if any(x.supervision != "sft" or x.native is not None for x in examples):
+            raise ValueError(
+                "native comparisons require TrainerSession and no private context"
+            )
+        examples = [final_only(x) for x in examples]
         key = digest(
             [
                 version(),
@@ -279,15 +304,6 @@ class Trainer:
             return key
         budget_check()
         model, info = self._load(start, seed)
-        modes = {x.supervision for x in examples}
-        if len(modes) != 1:
-            raise ValueError("a training run requires one supervision mode")
-        mode = modes.pop()
-        distill = mode != "sft"
-        if distill:
-            if start == "M0":
-                raise ValueError("OPSD requires the frozen SFT adapter")
-            rt.add_frozen_teacher(model, self.adapter(start))
         cfg = self.cfg
         # Reuse the validated CPU tensors on small trials. Cap retained bytes
         # independent of the number of examples and never cache model activations.
@@ -299,9 +315,7 @@ class Trainer:
         def prepare(ex):
             return (
                 encode(self.proc, ex, cfg, allow_windows=True),
-                encode(self.proc, ex, cfg, True, allow_windows=True)
-                if distill
-                else None,
+                None,
             )
 
         for ex in examples:
@@ -388,8 +402,8 @@ class Trainer:
                 "runtime": info,
                 "metrics": stats,
                 "config": digest(cfg),
-                "loss": "opsd" if distill else "sft",
-                "supervision": mode,
+                "loss": "sft",
+                "supervision": "sft",
                 "normalization": "per_example",
                 "trained_topics": dict(
                     Counter(

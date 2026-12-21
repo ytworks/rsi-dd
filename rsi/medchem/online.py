@@ -20,10 +20,16 @@ from .adapter_pool import AdapterPool
 from .common import config, digest, dumps, read, write
 from .data import load
 from .inference import Fleet, validate_key, wait_for_servers
-from .model_registry import read_registry, resolve_specialist, specialist_assignment
+from .model_registry import (
+    confirmed_teachers,
+    read_registry,
+    resolve_specialist,
+    specialist_assignment,
+)
 from .stream import _train_only
 
 ROLES = ("planner", "teacher", "student", "student", "selection")
+NATIVE_ROLES = ("student", "student", "teacher", "planner", "selection")
 WORK_LIMIT = 64
 
 
@@ -136,6 +142,8 @@ class Worker:
     def __init__(self, replica, cfg, pool, claims, records, dev):
         _train_only(records)
         self.replica, self.cfg, self.pool, self.claims = replica, cfg, pool, claims
+        current = live.optional(live.STATE / "current.json", {})
+        self.native_schedule = bool(current.get("recipe", {}).get("native_learning"))
         self.data = {case["group"]: case for case in records}
         self.records, self.dev = records, dev
         self.directory = live.QUEUE / str(replica)
@@ -150,7 +158,7 @@ class Worker:
         self.tracking = live.optional(self.directory / "counter.json", {})
         self.tracking.setdefault("sequence", 0)
         self.totals = Counter(self.tracking.get("counts", {}))
-        if replica == 1:
+        if replica == (2 if self.native_schedule else 1):
             self.totals["dedicated_blind_migrated"] += self.work.migrate_pairs()
         self.window = Counter()
         self.topics = {}
@@ -208,6 +216,22 @@ class Worker:
                 query,
                 follow_latest=role == "student",
             )
+            # read_registry also supplies a general fallback when a skill has no
+            # specialist yet. It can answer questions but must not supply KD.
+            reply = {k: v for k, v in reply.items() if k != "confirmed_specialist"}
+            if (
+                job.get("native_learning")
+                and role == "specialist"
+                and self.teacher_selection
+                and key != "M0"
+                and key == requested["requested"]
+            ):
+                raw = live.optional(self.registry / "registry.json", {})
+                basis = requested["basis"]
+                if confirmed_teachers(raw).get(basis) == key or (
+                    basis == skill and raw.get("specialists", {}).get(skill) == key
+                ):
+                    reply["confirmed_specialist"] = key
             calls.append(
                 {
                     "role": role,
@@ -237,9 +261,29 @@ class Worker:
             stats["verified_count"] += int(
                 row["origin"] not in ("proposal", "reference")
             )
-            stats["reasoning_published"] += int("turn" in row["recipe"])
+            samples = row["recipe"].get("native", {}).get("trials", ())
+            stats["reasoning_published"] += int(
+                "turn" in row["recipe"]
+                or row["origin"] != "proposal"
+                and any(
+                    t["valid"] and t["reasoning"] and t["sampled_ids"] for t in samples
+                )
+            )
 
         try:
+            # A queued response may have been generated with a different prompt.
+            # Quarantine the entire job, including any pending blind pair.
+            lineage = live.optional(live.STATE / "current.json", {}).get("recipe", {})
+            if (
+                job.get("native_learning", False)
+                != lineage.get("native_learning", False)
+                or "evidence_format" in job
+                or "revision_context" in job
+                or op == "review"
+                or job.get("retain_revision_context")
+                or job.get("partial_evidence")
+            ):
+                raise ValueError("retired training prompt")
             case = self.data[job["source"]]
             if op == "plan":
                 question = teacher.prepare(job, case, ask)
@@ -252,8 +296,13 @@ class Worker:
                 revisit = teacher.review_due(question, bank)
                 if (
                     revisit
-                    and family in ("prediction", "ranking")
-                    and "blind_policy" in question
+                    and (
+                        job.get("native_learning")
+                        or (
+                            family in ("prediction", "ranking")
+                            and "blind_policy" in question
+                        )
+                    )
                     # Preserve fresh specialist comparisons even during a
                     # severe regression, when review_due may be true every time.
                     and (not job.get("learning_v3") or job["seed"] % 2 == 0)
@@ -266,6 +315,7 @@ class Worker:
                     # sees only a new training prompt, never a dev trajectory.
                     if (
                         revisit
+                        and not job.get("native_learning")
                         and family not in ("prediction", "ranking")
                         and self.work.size("historical") < 16
                     ):
@@ -414,6 +464,10 @@ class Worker:
         if not self.plans:
             state = read(live.STATE / "current.json")
             block = self.tracking.get("plan_block", self.tracking["sequence"])
+            # The relief planner owns disjoint seeds while the primary is in META.
+            assignment = (
+                2 * block + int(self.replica == 1) if self.native_schedule else block
+            )
             self.plans.extend(
                 teacher.assignments(
                     self.records,
@@ -421,17 +475,24 @@ class Worker:
                     state,
                     live.Recipe(**state["recipe"]),
                     live.latest_weak(),
-                    block,
+                    assignment,
                 )
             )
             self.tracking["plan_block"] = block + 1
             write(self.directory / "counter.json", self.tracking)
         return self.plans.popleft()
 
+    def dispatch_role(self):
+        if not getattr(self, "native_schedule", False):
+            return ROLES[self.replica]
+        if self.replica == 1 and (live.META / "drain.json").exists():
+            return "planner"
+        return NATIVE_ROLES[self.replica]
+
     def teacher_jobs(self, active):
         """Protect short independent draws from long, multi-call rescues."""
         cap = min(24, self.cfg["concurrency"])
-        if not self.replica:
+        if self.dispatch_role() == "planner":
             cap = min(8, cap // 2)
         if cap < 3:
             # With fewer lanes than classes, multiplex without starvation.
@@ -439,13 +500,14 @@ class Worker:
             i = self.clock % len(kinds)
             return kinds[i:] + kinds[:i]
 
-        # GPU 1 keeps 4/24 and 2/24 slots free for incoming forecasts and
-        # replay, respectively. GPU 0 can help but never delays planning.
+        # The teacher reserves forecast and review capacity. The planner can help.
         floors = {"blind": cap // 6, "historical": cap // 12}
         targets = {"blind": cap // 3, "historical": max(1, cap // 6)}
         free = cap - sum(active.values())
         reserved = tuple(k for k, n in floors.items() if active[k] < n)
-        if self.replica == 1 and free <= sum(floors[k] - active[k] for k in reserved):
+        if self.dispatch_role() == "teacher" and free <= sum(
+            floors[k] - active[k] for k in reserved
+        ):
             return reserved
         primary = tuple(k for k, n in targets.items() if active[k] < n)
         regular = ("review", "rescue") if self.clock % 3 == 0 else ("rescue", "review")
@@ -454,15 +516,16 @@ class Worker:
         )
 
     def next_job(self, active_plans, active_others=0, active=None):
-        if self.replica == 0 and self.work.size("question") + active_plans < 48:
+        role = self.dispatch_role()
+        if role == "planner" and self.work.size("question") + active_plans < 48:
             return "plan", self.plan(), None
-        if self.replica == 0 and active_others >= min(8, self.cfg["concurrency"] // 2):
+        if role == "planner" and active_others >= min(8, self.cfg["concurrency"] // 2):
             # Long rescue chains must not occupy every planner slot.
             return None
         if sum(1 for _ in self.ready.glob("*.json")) >= self.limit:
             return None
         self.clock += 1
-        if self.replica in (0, 1):
+        if role in ("planner", "teacher"):
             kinds = self.teacher_jobs(active or Counter())
         else:
             kinds = ("question",)
@@ -485,7 +548,7 @@ class Worker:
         # "block" here is an observation window, never a model-switch barrier.
         row = dict(
             self.window,
-            role=ROLES[self.replica],
+            role=self.dispatch_role(),
             selecting=self.selecting(),
             pool=snapshot,
             key=snapshot["last_key"] or "M0",

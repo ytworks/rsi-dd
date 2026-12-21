@@ -1,9 +1,8 @@
-"""Independent train exercises projected from the visible parts of a missed forecast.
+"""Archive reader for pre-v4 observation receipts.
 
-No sampled prose, guessed measurement or hidden-derived predicate is a target.
-Persist validated structured facts, never the narrative of a miss. Rebind
-selectors to the source at replay and to the rendered images and observations
-at the supervision boundary.
+The legacy projection and text parser only authenticate historical records.
+The native learner schedules independent foundation exercises built from
+source cases. It never extracts intermediate observations from model text.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ from decimal import Decimal
 from . import structured_evidence as structured
 from .common import digest, dumps
 from .tasks import feature_counts, images, unique
-from .turns import _claim_text, assay_claims
 
 VERSION = "visible-facts-v1"
 STEP_VERIFIER = "visible-claims-v5"
@@ -69,6 +67,8 @@ def _proof_steps(task, proof):
 
 
 def _legacy_steps(task, reasoning):
+    from .legacy_claims import _claim_text, assay_claims
+
     table = structured.visible_table(task)
     observed, drawings = table.observed, table.drawings
     claims = assay_claims(_claim_text(reasoning), table.unit, table.endpoint)

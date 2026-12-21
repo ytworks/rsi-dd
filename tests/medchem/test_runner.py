@@ -310,12 +310,15 @@ def test_six_generations_after_interruption_and_fixed_control(factory, tmp_path)
     )
     for row in state["generations"][:-1]:
         arms = row["meta"]["trials"]
-        assert {"incumbent", "schedule", "reference", "revision", "proposed"} <= set(
-            arms
+        assert {"incumbent", "schedule", "proposed"} <= set(arms)
+        assert all(
+            not arm["strategy"]["opsd"]
+            and not arm["strategy"]["revision"]
+            and "distillation" not in arm["collection"]
+            for arm in arms.values()
         )
         assert all(x["collection"]["tasks"] == 16 for x in arms.values())
         assert arms["schedule"]["strategy"] == row["strategy"] | {"schedule": "uniform"}
-        assert arms["reference"]["collection"]["distillation"]["tokens"] == 120
         assert arms["incumbent"]["collection"]["planning"]["calls"] == 4
         assert (
             arms["incumbent"]["collection"]["stage"]
@@ -392,11 +395,11 @@ def test_curriculum_budget_and_fallback_labels(factory):
     tasks = run.curr.propose("M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 4, check)
     assert len({t.group_id for t in tasks}) == 4
     examples, metrics = run.curr.collect("M0", tasks, Strategy(), check)
-    assert metrics["requests"] == (2 + 2) * 4 and not metrics["verified"]
+    assert metrics["requests"] == 2 * 4 and not metrics["verified"]
     assert metrics["reference_labels"] == 4
     run.cfg["sampling"] = "fixed"
     fixed, reference = run.curr.collect("M0", tasks, Strategy(), check)
-    assert reference["requests"] == (4 + 4 + 2) * 4
+    assert reference["requests"] == (4 + 4) * 4
     assert [x.key() for x, _ in examples] == [x.key() for x, _ in fixed]
     assert all(
         ex.answer == dumps(ex.task.verifier_spec["expected"]) for ex, _ in examples
@@ -492,7 +495,7 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     def controlled(fleet, key, *args, **kwargs):
         calls.append(key)
         # Only the last (valid model-proposed) strategy solves the held-out tasks.
-        fleet.reject = len(calls) < 6
+        fleet.reject = len(calls) < 4
         try:
             return base(fleet, key, *args, **kwargs)
         finally:
@@ -505,7 +508,7 @@ def test_meta_adopts_only_winner_and_keeps_previous_on_budget_exhaustion(
     run.budget.book["meta"]["2"] = run.budget.meta_left(2)
     retained, incomplete = run.improve(2, "M0", chosen, weak, 16)
     assert retained == chosen and incomplete["status"] == "incomplete"
-    assert len(calls) == 6
+    assert len(calls) == 4
 
 
 def test_rotation_and_focus_are_effective_at_small_budget(factory):
@@ -577,9 +580,12 @@ def test_mixed_adaptive_and_fixed_collection(factory, monkeypatch):
         for (task, _, extra), answer in zip(queries, answers, strict=True):
             k = task.task_id
             attempts[k] = attempts.get(k, 0) + 1
-            solved = (True, attempts[k] >= 2, bool(extra), False)[group[k]]
+            assert extra == "" and task is tasks[tasks.index(task)]
+            solved = (True, attempts[k] >= 2, attempts[k] >= 3, False)[group[k]]
             if not solved:
-                answer["answer"] = "invalid"
+                answer["answer"] = (
+                    f"invalid-{attempts[k]}" if group[k] == 2 else "invalid"
+                )
         return answers
 
     monkeypatch.setattr(run.fleet, "ask", mixed)
@@ -590,41 +596,65 @@ def test_mixed_adaptive_and_fixed_collection(factory, monkeypatch):
     assert [x.key() for x, _ in adaptive] == [x.key() for x, _ in fixed]
     for metrics in [stats, baseline]:
         assert metrics["first_pass"] == 0.25 and metrics["verified"] == 0.75
-        assert metrics["corrected"] == metrics["reference_labels"] == 4
-    assert (stats["calls"], baseline["calls"]) == (40, 108)
-    assert (stats["tokens"], baseline["tokens"]) == (400, 1080)
+        assert metrics["corrected"] == metrics["revision_tasks"] == 0
+        assert metrics["reference_labels"] == 4
+    assert (stats["calls"], baseline["calls"]) == (36, 80)
+    assert (stats["tokens"], baseline["tokens"]) == (360, 800)
 
 
-def test_revision_examples_only_from_verified_corrections(factory, monkeypatch):
+def test_historical_strategy_cannot_inject_inputs_or_trigger_distillation(
+    factory, monkeypatch
+):
     run = factory[0]()
     curr = run.curr
-    tasks = curr.propose(
-        "M0", 1, Strategy(), dict.fromkeys(SKILLS, 0.5), 16, run.budget.check
+    legacy = Strategy(opsd=True, revision=True)
+    weak = dict.fromkeys(SKILLS, 0.5)
+    tasks = curr.propose("M0", 1, legacy, weak, 16, run.budget.check)
+    original = {t.task_id: t for t in tasks}
+    attempts = {}
+    ask = run.fleet.ask
+
+    def answer(key, queries, check, **kwargs):
+        replies = ask(key, queries, check, **kwargs)
+        for (task, _, extra), reply in zip(queries, replies, strict=True):
+            assert task is original[task.task_id] and not extra
+            seen = attempts.get(task.task_id, 0)
+            attempts[task.task_id] = seen + 1
+            if seen:
+                reply.update(
+                    answer="  " + reply["answer"] + "\n", reasoning="raw trace"
+                )
+            else:
+                reply["answer"] = "wrong <|message_user|>"
+        return replies
+
+    monkeypatch.setattr(run.fleet, "ask", answer)
+    pool, metrics = curr.collect("M0", tasks, legacy, run.budget.check)
+    assert metrics["first_pass"] == 0 and metrics["verified"] == 1
+    assert metrics["corrected"] == metrics["revision_tasks"] == 0
+    assert metrics["requests"] == 2 * len(tasks)
+    for ex, _ in pool:
+        assert ex.answer == "  " + dumps(ex.task.verifier_spec["expected"]) + "\n"
+        assert ex.reasoning == "raw trace" and ex.supervision == "sft"
+    selected = curr.select(pool, legacy, 16)
+    assert all(x.task.kind in {"medchem", "medchem_plan"} for x in selected)
+    run.fit(1, "M0", selected, legacy, 10, collection=metrics)
+    assert len(run.trainer.saved) == 1 and "distillation" not in metrics
+
+
+def test_legacy_distillation_proposal_is_excluded_from_meta(factory, monkeypatch):
+    run = factory[0]()
+    legacy = Strategy(opsd=True, revision=True)
+
+    def propose(key, queries, check):
+        return [{"answer": dumps(asdict(legacy)), "tokens": 1}]
+
+    monkeypatch.setattr(run.fleet, "ask", propose)
+    choices = run.curr.strategies(
+        "M0", 2, legacy, dict.fromkeys(SKILLS, 0.5), run.budget.check
     )
-    real = run.fleet.ask
-
-    def needs_revision(key, queries, check, **kwargs):
-        answers = real(key, queries, check, **kwargs)
-        for (_, _, extra), a in zip(queries, answers, strict=True):
-            if not extra:
-                a["answer"] = "wrong <|message_user|>"
-        return answers
-
-    monkeypatch.setattr(run.fleet, "ask", needs_revision)
-    pool, metrics = curr.collect("M0", tasks, Strategy(), run.budget.check)
-    assert metrics["corrected"] == metrics["revision_tasks"] == 16
-    selected = curr.select(pool, Strategy(), 16)
-    revisions = [x for x in selected if x.task.kind == "medchem_revision"]
-    assert len(revisions) == 1
-    x = revisions[0]
-    assert "wrong" in x.task.prompt and "<|" not in x.task.prompt
-    assert curr.scorer.score(x.task.verifier_spec, x.answer).passed
-    distill = curr.rollouts("M0", selected, run.budget.check, revision=True)
-    assert len(distill) == 14
-    for ex in distill:
-        assert ex.supervision == "revision" and ex.privileged is None
-        assert "failed checks" in ex.feedback and "<|" not in ex.feedback
-        assert ex.sampled_ids == [1, 2]
+    assert "proposed" not in choices
+    assert all(not plan.opsd and not plan.revision for plan in choices.values())
 
 
 def test_restart_for_final_is_permitted_within_reserve(tmp_path, monkeypatch):

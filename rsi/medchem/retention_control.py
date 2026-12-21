@@ -18,6 +18,7 @@ from .tasks import unique
 
 FORMAT = "medchem-train-replay-v1"
 PANEL_FORMAT = "medchem-panel-replay-v1"
+SHORT_FORMAT = "medchem-short-replay-v4"
 _FIELDS = {
     "format",
     "version",
@@ -92,7 +93,11 @@ def capture(case, row):
     planned = "plan" in recipe
     plan = json.loads(recipe["plan"], object_pairs_hook=unique) if planned else {}
     body = {
-        "format": PANEL_FORMAT if planned and recipe.get("panel_plan") else FORMAT,
+        "format": PANEL_FORMAT
+        if planned and recipe.get("panel_plan")
+        else SHORT_FORMAT
+        if recipe.get("native_learning") and recipe.get("short_series")
+        else FORMAT,
         "version": VERSION,
         "source_id": _source(case),
         "row_id": row["id"],
@@ -121,7 +126,12 @@ def _validate(case, record, generation):
     if (
         set(record) != _FIELDS | {"checksum"}
         or record["checksum"] != digest({k: record[k] for k in _FIELDS})
-        or record["format"] not in (FORMAT, PANEL_FORMAT)
+        or record["format"] not in (FORMAT, PANEL_FORMAT, SHORT_FORMAT)
+        or record["format"] == SHORT_FORMAT
+        and (
+            record["family"] not in ("prediction", "ranking")
+            or not record["short_series"]
+        )
         or record["format"] == PANEL_FORMAT
         and (record["family"] != "structure" or record["target_index"] is None)
         or record["version"] != VERSION
@@ -181,6 +191,7 @@ def _build(case, record, generation, key, seed):
         level=record["level"],
         variant=record["variant"],
         short_series=record["short_series"],
+        native=record["format"] == SHORT_FORMAT,
     )
 
 

@@ -254,6 +254,8 @@ def _snapshot(root, db, current, generation):
                 counts["endpoint"][item["endpoint"]] += 1
             if item.get("panel_view"):
                 counts["paired_views"][item["panel_view"]] += 1
+            if detail.get("numeric_distance") == "examples":
+                counts["numeric_by_topic"][topic] += 1
             if item.get("projection") == "visible_steps":
                 totals["visible_steps"] += 1
             elif item.get("projection") == "structure":
@@ -267,13 +269,16 @@ def _snapshot(root, db, current, generation):
                     counts["triggers"][item["trigger"]] += 1
             if item.get("stage") is not None:
                 stage = item["stage"]
-                independent = item.get("curriculum") == "causal-skills-v3"
+                v4 = item.get("curriculum") == "causal-skills-v4"
+                independent = v4 or item.get("curriculum") == "causal-skills-v3"
+                if v4:
+                    totals["native_stages"] += 1
+                last_stage = 8 if v4 else 5
+                if family == "structure" and independent:
+                    last_stage = 5 if v4 else 4
                 if (
                     type(stage) is not int
-                    or not 0 <= stage <= 5
-                    or independent
-                    and family == "structure"
-                    and stage == 5
+                    or not 0 <= stage <= last_stage
                     or (
                         family not in ("structure", "prediction")
                         and not (independent and family == "ranking")
@@ -669,10 +674,16 @@ def lines(audit):
                 ),
             ]
         )
-    if t["visible_steps"] or counts.get("paired_views"):
+    if t["visible_steps"]:
+        result.append(f"  可視情報の検証済み途中判断 {t['visible_steps']}例")
+    if counts.get("paired_views"):
         result.append(
-            f"  可視情報の検証済み途中判断 {t['visible_steps']}例  "
-            f"同一パネルの複合/予測単独/構造単独/逆順 {joined('paired_views', 'full prediction structure reverse')}例"
+            f"  同一パネルの複合/予測単独/構造単独 {joined('paired_views', 'full prediction structure')}例"
+            + (
+                f"  旧方式の逆順 {counts['paired_views']['reverse']}例"
+                if counts["paired_views"].get("reverse")
+                else ""
+            )
         )
     if any(k.startswith("numeric_distance_") for k in t):
         result.append(
@@ -682,6 +693,10 @@ def lines(audit):
             f"{t['numeric_distance_insufficient_centers']}/{t['numeric_distance_unmapped']}/"
             f"{t['numeric_distance_oom_fallback']}例"
         )
+        if counts.get("numeric_by_topic"):
+            result.append(
+                f"  訓練用補助層の推定/閾値/順位/候補選択 {joined('numeric_by_topic', 'estimation classification ordering subset')}例"
+            )
     if t["gradient_audits"]:
         result.append(
             f"  全座標の勾配測定 {t['gradient_audits']}回  "
@@ -690,9 +705,9 @@ def lines(audit):
         )
     if counts.get("stage"):
         for family, label, levels in (
-            ("prediction", "予測", 6),
-            ("ranking", "順位・候補", 6),
-            ("structure", "構造", 5),
+            ("prediction", "予測", 9 if t["native_stages"] else 6),
+            ("ranking", "順位・候補", 9 if t["native_stages"] else 6),
+            ("structure", "構造", 6 if t["native_stages"] else 5),
         ):
             keys = [f"independent/{family}/{level}" for level in range(levels)]
             if any(counts["stage"].get(k) for k in keys):

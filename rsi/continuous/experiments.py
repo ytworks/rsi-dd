@@ -18,7 +18,7 @@ FULL_LEARNING = {"numeric_weighting": "value", "self_slots": 8, "thought_slots":
 CONDITIONAL_FIELDS = {
     "max_grad_norm",
     "trace_mass",
-    "prose_share",
+    "pair_share",
     "field_loss",
     "numeric_weighting",
     "numeric_distance",
@@ -28,7 +28,6 @@ TRAINING_FIELDS = CONDITIONAL_FIELDS | {
     "effective_lr",
     "targets",
     "objective",
-    "primary_first",
 }
 # E9 has different weights and runtime. It only exists in vision_trial.
 ARMS = {
@@ -36,7 +35,7 @@ ARMS = {
     "E1": {"retain_student_turns": True, "retain_teacher_turns": True},
     "E2": {"numeric_curriculum": True, "numeric_weighting": "value"},
     "E3": {"structure_curriculum": True, "component_recovery": True},
-    "E4": {"retain_revision_context": True},
+    "E4": {"retain_student_turns": True},
     "E5": {"self_slots": 8, "thought_slots": 8, "trace_mass": 0.60},
     "E6": {"freshness_weighting": True},
     "E7": {},
@@ -46,13 +45,36 @@ ARMS = {
 
 
 # Paired variants of the new method. Kept disjoint from historical E0..E10.
+MEASURED_ONLY = {
+    "self_slots": 0,
+    "repair_slots": 0,
+    "pair_learning": False,
+    "kd_learning": False,
+    "structure_graph": False,
+    "forecast_steps": False,
+    "numeric_distance": False,
+    "schedule": "uniform",
+}
 V3_ARMS = {
     "joint": {},
     "no_graph": {"structure_graph": False},
     "no_ordinal": {"numeric_distance": False},
     "no_forecast_steps": {"forecast_steps": False},
     "no_balancing": {"balanced_mix": False},
-    "no_evidence": {"partial_evidence": False},
+    "no_evidence": {"component_recovery": False},
+    "no_pair": {"pair_learning": False},
+    "no_kd": {"kd_learning": False},
+    "reference_generation": {"comparison_reference": "generation"},
+    "measured": MEASURED_ONLY.copy(),
+    "measured_graph": dict(MEASURED_ONLY, structure_graph=True),
+    "measured_numeric": dict(MEASURED_ONLY, numeric_distance=True),
+    "uniform": {"schedule": "uniform"},
+    "by_skill": {"objective": "skill"},
+    "clip_half": {"max_grad_norm": 0.5},
+    "clip_two": {"max_grad_norm": 2.0},
+    "pcgrad": {"gradient_mode": "pcgrad"},
+    "target_qv": {"targets": "qv"},
+    "target_attention": {"targets": "attention"},
     "lr1": {"effective_lr": "one"},
     "lr2": {"effective_lr": "two"},
     "adaptive": {},
@@ -67,11 +89,42 @@ def fingerprint(data):
 def recipe_fingerprints(recipe):
     """Accept an earlier decision only when the missing coefficient is implicit."""
     fingerprints = {fingerprint(recipe)}
-    if recipe.get("prose_share") == DEFAULT_PROSE_SHARE:
+    if (
+        not recipe.get("native_learning")
+        and recipe.get("prose_share") == DEFAULT_PROSE_SHARE
+    ):
         fingerprints.add(
             fingerprint({k: v for k, v in recipe.items() if k != "prose_share"})
         )
     return fingerprints
+
+
+def exploration_receipt(config, batch):
+    """One verified, consumed native trajectory witnesses the first exposure."""
+    for row in batch["cursor"]["last"]["admissions"]:
+        if row.get("row_id") not in batch["used"] or "exploration_policy" not in row:
+            continue
+        receipt = dict(
+            config,
+            first_step=batch["step"],
+            row_ids=[row["row_id"]],
+            issued_step=row.get("issued_step"),
+            exploration_policy=row["exploration_policy"],
+            exploration=row.get("exploration"),
+            mastery=row.get("mastery"),
+            native_draws=row.get("native_draws"),
+        )
+        if has_strategy_evidence(receipt, config):
+            return receipt
+    return None
+
+
+def _is_digest(key):
+    return (
+        isinstance(key, str)
+        and len(key) == 64
+        and all(c in "0123456789abcdef" for c in key)
+    )
 
 
 def has_strategy_evidence(receipt, config):
@@ -88,13 +141,32 @@ def has_strategy_evidence(receipt, config):
         return field not in CONDITIONAL_FIELDS or receipt.get("observed") is True
     if field == "teacher":
         return bool(receipt.get("row_ids"))
+    if field == "exploration":
+        from rsi.medchem.curriculum_controller import budget
+
+        try:
+            score = receipt["mastery"]
+            issued = receipt["issued_step"]
+            return (
+                isinstance(receipt["row_ids"], list)
+                and len(receipt["row_ids"]) == 1
+                and _is_digest(receipt["row_ids"][0])
+                and receipt["exploration_policy"] == fingerprint(config)
+                and type(issued) is int
+                and type(receipt["first_step"]) is int
+                and type(config["configured_step"]) is int
+                and 0 < config["configured_step"] <= issued < receipt["first_step"]
+                and type(score) in (int, float)
+                and type(receipt["native_draws"]) is int
+                and type(receipt["exploration"]) is int
+                and receipt["exploration"] == config["limit"]
+                and receipt["native_draws"] == budget(score, config["limit"])
+                and receipt["native_draws"] != budget(score, config["previous"])
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
     actual, control = receipt.get("batch_ids"), receipt.get("control_ids")
-    return actual != control and all(
-        isinstance(key, str)
-        and len(key) == 64
-        and all(c in "0123456789abcdef" for c in key)
-        for key in (actual, control)
-    )
+    return actual != control and _is_digest(actual) and _is_digest(control)
 
 
 def observed_change(config, metrics):
@@ -102,6 +174,8 @@ def observed_change(config, metrics):
     field = config["field"]
     if field == "max_grad_norm":
         return metrics["grad_norm"] > min(config["limit"], config["previous"])
+    if field == "pair_share":
+        return metrics.get("strategy_weight_changes", 0) > 0
     if field == "trace_mass":
         return metrics.get("thinking_examples", 0) > 0
     return metrics.get("strategy_weight_changes", 0) > 0

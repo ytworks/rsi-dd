@@ -207,6 +207,20 @@ def test_legacy_forecasts_migrate_once_and_skip_active_locks(tmp_path):
         assert read(tmp_path / "blind" / (digest(item) + ".json")) == item
 
 
+@pytest.mark.parametrize("field", ["evidence_format", "revision_context"])
+@pytest.mark.parametrize("op", ["question", "blind", "rescue", "review"])
+def test_inflight_modified_prompts_quarantined_before_inference(system, field, op):
+    planner, worker, *_ = system.workers
+    job = dict(planner.plan(), **{field: "historical"})
+    assert worker.work.put(op, job)
+    handle, claimed = worker.work.take(op)
+    with pytest.raises(ValueError, match="retired training prompt"):
+        worker.solve(op, claimed, handle)
+    assert handle.closed and not system.pool.calls
+    assert worker.work.size(op) == 0
+    assert read(worker.work.root / op / (digest(job) + ".invalid")) == job
+
+
 def test_rotation_replays_all_families_even_with_no_regressions(system):
     planner, teacher, student, *_ = system.workers
     seen = Counter()

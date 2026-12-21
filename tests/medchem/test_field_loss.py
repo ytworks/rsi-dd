@@ -41,10 +41,10 @@ def example(answer):
     return train.Example(task, answer)
 
 
-def test_primary_first_changes_only_direct_compound_answer():
+def test_retired_ordering_switch_never_changes_the_answer():
     ex = example('{"smiles":"CC","unit":"nM","value":1.23e-07}')
     changed = fld.primary_first(ex)
-    assert changed.answer == '{"unit":"nM","value":1.23e-07,"smiles":"CC"}'
+    assert changed is ex
     assert json.loads(changed.answer) == json.loads(ex.answer)
     assert fld.primary_first(changed) is changed
     for untouched in (
@@ -67,7 +67,7 @@ def test_primary_first_changes_only_direct_compound_answer():
     ],
 )
 def test_token_accounting_and_gradients(thinking, text):
-    ex = example(text.strip())
+    ex = example(text)
     labels = payload(text, thinking)
     proc = SimpleNamespace(tokenizer=CharTokenizer())
     tags = fld.target_spans(proc, ex, labels, thinking)
@@ -146,7 +146,7 @@ def test_structure_exercise_rechecks_graph_and_keeps_smiles_primary():
     data = task.verifier_spec["expected"]
     ex = train.Example(task, dumps(data))
     ordered = fld.primary_first(session._target(ex))
-    assert list(json.loads(ordered.answer)) == ["smiles", "graph"]
+    assert ordered.answer == ex.answer
     ids = payload(ordered.answer)
     tags = fld.target_spans(SimpleNamespace(tokenizer=CharTokenizer()), ordered, ids, 0)
     assert {"structure", "graph"} <= set(tags)
@@ -185,7 +185,7 @@ def test_gradient_probe_is_rng_neutral_bounded_and_observes_increments():
 
 
 @pytest.mark.parametrize("partner", [False, True])
-def test_analogue_order_follows_dependencies_for_direct_targets_only(partner):
+def test_analogue_order_retains_original_position_for_all_targets(partner):
     ex = example(
         dumps(
             {
@@ -203,10 +203,7 @@ def test_analogue_order_follows_dependencies_for_direct_targets_only(partner):
     ex.task.verifier_spec = {"family": "analogue", "skills": ["structure"]}
     ordered = fld.primary_first(ex)
     assert json.loads(ordered.answer) == json.loads(ex.answer)
-    names = list(json.loads(ordered.answer))
-    assert names[0] == "record"
-    if partner:
-        assert names.index("partners") < names.index("directions")
+    assert ordered is ex
     sampled = replace(ex, reasoning="opaque", sampled_ids=[1, 2, 3])
     assert fld.primary_first(sampled) is sampled
     tags = fld.target_spans(
@@ -226,6 +223,6 @@ def test_numeric_practice_answer_must_pass_both_checks():
     data = task.verifier_spec["expected"]
     ex = train.Example(task, dumps(data))
     ordered = fld.primary_first(session._target(ex))
-    assert list(json.loads(ordered.answer))[-1] == "magnitude"
+    assert ordered.answer == ex.answer
     with pytest.raises(ValueError, match="numeric"):
         session._target(replace(ex, answer=dumps(dict(data, magnitude=9))))

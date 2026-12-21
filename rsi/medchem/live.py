@@ -18,6 +18,7 @@ from rsi.continuous.experiments import (
     CONDITIONAL_FIELDS,
     FULL_LEARNING,
     TRAINING_FIELDS,
+    exploration_receipt,
     recipe_fingerprints,
 )
 from rsi.continuous.experiments import validate as validate_branch
@@ -25,7 +26,7 @@ from rsi.continuous.ledger import Ledger
 from rsi.continuous.serving import export_job
 from rsi.store.schemas import Task
 
-from . import field_loss, reasoning, trace_objective
+from . import native_meta, reasoning
 from .common import (
     MODEL_REV,
     ROOT,
@@ -64,7 +65,6 @@ def settings():
 LEARNING_SWITCHES = (
     "retain_student_turns",
     "retain_teacher_turns",
-    "retain_revision_context",
     "component_recovery",
     "numeric_curriculum",
     "structure_curriculum",
@@ -78,7 +78,24 @@ V3_SWITCHES = (
     "partial_evidence",
 )
 V3_FIELDS = {*V3_SWITCHES, "learning_v3", "gradient_audit"}
-V2_FIELDS = {*LEARNING_SWITCHES, "learning_v2", "numeric_weighting", "effective_lr"}
+V2_FIELDS = {
+    *LEARNING_SWITCHES,
+    "retain_revision_context",
+    "learning_v2",
+    "numeric_weighting",
+    "effective_lr",
+}
+
+
+NATIVE_FIELDS = {
+    "native_learning",
+    "pair_share",
+    "pair_learning",
+    "kd_learning",
+    "gradient_mode",
+    "exploration",
+    "comparison_reference",
+}
 
 
 AUDIT_SWITCHES = (
@@ -88,10 +105,8 @@ AUDIT_SWITCHES = (
     "reshuffle_train",
     "structure_practice",
     "numeric_practice",
-    "primary_first",
     "field_loss",
     "adaptive_review",
-    "prefer_short",
 )
 
 
@@ -101,7 +116,15 @@ class Recipe(Strategy):
     repair_slots: int = 2
     thought_slots: int = 4
     trace_mass: float = reasoning.TRACE
-    prose_share: float = trace_objective.PROSE_SHARE
+    # The prose field is read solely to identify historical records.
+    prose_share: float = 0.50
+    native_learning: bool = False
+    pair_share: float = 0.50
+    pair_learning: bool = True
+    kd_learning: bool = True
+    gradient_mode: str = "plain"
+    exploration: int = 2
+    comparison_reference: str = "M0"
     objective: str = "example"
     targets: str = "all"
     enhanced: bool = False
@@ -117,7 +140,7 @@ class Recipe(Strategy):
     prefer_short: bool = False
     direct_only: bool = False
     long_window: bool = False
-    critic: bool = True
+    critic: bool = False
     cost_weight: bool = True
     recovery_weight: bool = True
     max_grad_norm: float = 1.0
@@ -150,6 +173,24 @@ class Recipe(Strategy):
             **dict.fromkeys(V3_FIELDS, True),
             effective_lr="standard",
             prefer_short=False,
+        )
+
+    def v4_policy(self):
+        if self.native_learning:
+            return self
+        return replace(
+            self.v3_policy(),
+            native_learning=True,
+            opsd=False,
+            revision=False,
+            prefer_short=False,
+            retain_revision_context=False,
+            critic=False,
+            primary_first=False,
+            partial_evidence=False,
+            direct_only=False,
+            trace_mass=0.40,
+            pair_share=0.50,
         )
 
     def actual_lr(self):
@@ -192,6 +233,12 @@ class Recipe(Strategy):
                 k: [False, True]
                 for k in (
                     *AUDIT_SWITCHES,
+                    "retain_revision_context",
+                    "primary_first",
+                    "prefer_short",
+                    "native_learning",
+                    "pair_learning",
+                    "kd_learning",
                     *sorted(V3_FIELDS),
                     *LEARNING_SWITCHES,
                     "learning_v2",
@@ -211,6 +258,10 @@ class Recipe(Strategy):
             "thought_slots": [2, 4, 6, 8],
             "trace_mass": [0.25, 0.40, 0.60],
             "prose_share": [0.25, 0.50, 0.75],
+            "pair_share": [0.25, 0.50, 0.75],
+            "comparison_reference": ["M0", "generation"],
+            "exploration": [1, 2, 3],
+            "gradient_mode": ["plain", "pcgrad"],
             "objective": ["example", "skill", "family"],
             "targets": ["all", "attention", "qv"],
         }
@@ -233,12 +284,37 @@ class Recipe(Strategy):
             set(cls.choices()) - V2_FIELDS,
             set(cls.choices()) - V2_FIELDS - loss,
         )
+        if (
+            isinstance(raw, dict)
+            and raw.get("native_learning")
+            and set(raw) != set(cls.choices())
+        ):
+            raise ValueError("incomplete native policy")
+        if isinstance(raw, dict) and not NATIVE_FIELDS.intersection(raw):
+            historical += tuple(
+                keys - NATIVE_FIELDS for keys in (*historical, set(cls.choices()))
+            )
         if isinstance(raw, dict) and (
             set(raw) in historical
             or (set(raw) | {"prose_share"}) in (*historical, set(cls.choices()))
         ):
             text = dumps({**asdict(cls()), **raw})
-        return super().parse(text)
+        recipe = super().parse(text)
+        if recipe.native_learning and (
+            not recipe.learning_v3
+            or not recipe.learning_v2
+            or recipe.primary_first
+            or recipe.retain_revision_context
+            or recipe.prefer_short
+            or recipe.critic
+            or recipe.opsd
+            or recipe.revision
+            or recipe.partial_evidence
+            or recipe.direct_only
+            or recipe.prose_share != 0.50
+        ):
+            raise ValueError("assisted or incompatible native learning policy")
+        return recipe
 
 
 def optional(path, default=None):
@@ -288,6 +364,7 @@ def recipe_for(state, *, evidence=None):
                     decision["parent_recipe"]
                     in recipe_fingerprints(asdict(current)) | {digest(state["recipe"])}
                     and decision["status"] == "adopted"
+                    and (not current.native_learning or native_meta.witnessed(decision))
                 ):
                     candidate = Recipe.parse(dumps(decision["winner"]))
                     diff = {
@@ -296,6 +373,11 @@ def recipe_for(state, *, evidence=None):
                         if getattr(current, k) != v
                     }
                     if len(diff) == 1 and diff <= set(ONLINE_FIELDS):
+                        if (
+                            current.native_learning
+                            and decision.get("intervention") not in diff
+                        ):
+                            return current, seen
                         if evidence is not None and state.get("adaptive_strategy"):
                             evidence.update(
                                 trial_id=decision["trial_id"],
@@ -359,6 +441,14 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
     if not configured or (state.get("strategy_applied") and not change):
         return
     field = configured["field"]
+    if field == "exploration":
+        # The worker fixed the draw count at issue time. Reselecting from
+        # the same queue cannot reconstruct a different exploration policy.
+        if recipe.native_learning and not change:
+            receipt = exploration_receipt(configured, batch)
+            if receipt:
+                batch["strategy_applied"] = receipt
+        return
     if field != "teacher":
         previous = replace(recipe, **{field: configured["previous"]})
         receipt = {**configured, "first_step": batch["step"]}
@@ -371,12 +461,6 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
             if field == "objective" and reasoning.example_masses(
                 examples, previous.objective
             ) == reasoning.example_masses(examples, recipe.objective):
-                return
-            if field == "primary_first" and not any(
-                x.task.verifier_spec.get("panel_view") != "full"
-                and field_loss.primary_first(x).answer != x.answer
-                for x in examples
-            ):
                 return
             if field in CONDITIONAL_FIELDS:
                 batch["strategy_probe"] = receipt
@@ -428,10 +512,7 @@ def _record_strategy(batch, state, change, ready, recipe, examples, select):
 
 # These parameters actually affect streaming SFT. OPSD stays a separate trial.
 ONLINE_FIELDS = (
-    # Repeated source schedules cannot be switched by a matched 16-source
-    # shadow. Use a full-length development branch for these two factors.
     "structure_graph",
-    "partial_evidence",
     "numeric_distance",
     *LEARNING_SWITCHES,
     "numeric_weighting",
@@ -445,19 +526,17 @@ ONLINE_FIELDS = (
     "select",
     "thought_slots",
     "trace_mass",
-    "prose_share",
+    "pair_share",
+    "exploration",
     "objective",
     "targets",
     "field_loss",
-    "primary_first",
     "stagger_anchors",
     "max_grad_norm",
     "structure_practice",
     "numeric_practice",
     "short_series",
     "recover_forecasts",
-    "critic",
-    "prefer_short",
     "cost_weight",
     "recovery_weight",
 )
@@ -471,18 +550,20 @@ def dump_example(ex):
         "sampled_ids": ex.sampled_ids,
         "feedback": ex.feedback,
         "privileged": ex.privileged,
+        "native": ex.native,
     }
 
 
 def load_example(raw):
+    if raw.get("privileged") is not None or raw.get("feedback") is not None:
+        raise ValueError("assisted example cannot enter training")
     return Example(**{**raw, "task": Task.model_validate(raw["task"])})
 
 
 def identity(cfg):
     data = read(INPUT / "manifest.json")
-    # continuous-v1 originally mixed scheduling settings into its data identity.
-    # Preserve its exact encoding for stopped ledgers. Mutable scheduling
-    # knobs are persisted in policy.json and in each new reservation instead.
+    # A separate schema ID prevents opening a stopped v1 ledger. Scheduling
+    # knobs are bound to each reservation, independent of the asset identity.
     layout = settings()
     for section in ("learning", "vision", "evaluation"):
         layout.pop(section, None)
@@ -497,7 +578,7 @@ def identity(cfg):
     }
     return digest(
         [
-            "continuous-v1",
+            "continuous-native-v4",
             MODEL_REV,
             TRAIN_REV,
             data,
@@ -577,10 +658,11 @@ class MedChemProvider:
             )
         recipe, change = branch_strategy(state, recipe)
         gen, step = state["completed"] + 1, state["step"] + 1
-        weak = latest_weak()
+        measured = state.get("measured_only", False)
+        weak = dict.fromkeys(SKILLS, 0.5) if measured else latest_weak()
         history = state["history"]
         observation_delta = {}
-        if recipe.learning_v3 and not state["step"]:
+        if measured or (recipe.learning_v3 and not state["step"]):
             # M0 preparation runs off the ledger thread and uses only measured
             # examples. The first normal reservation reads all arrivals.
             windows = []
@@ -606,15 +688,38 @@ class MedChemProvider:
                         },
                     },
                 ][-12:]
-        ready = list(ingest(self.ledger)) if state["step"] else []
+        ready = list(ingest(self.ledger)) if state["step"] and not measured else []
+
+        if recipe.native_learning and state["step"]:
+            self.stream.proc = getattr(self.session, "proc", None)
+            self.stream.current_key = state["latest"]
+
+        start_cursor = dict(state["cursor"])
+        if (
+            recipe.native_learning
+            and trial != state["last_trial"]
+            and not state.get("fixed")
+        ):
+            decision = optional(META / "decision.json", {})
+            if (
+                native_meta.witnessed(decision)
+                and decision.get("generation") == trial
+                and decision.get("winner") == asdict(recipe)
+            ):
+                exposure = dict(start_cursor.get("native_exposure", {}))
+                for field in ("effects", "gain"):
+                    values = dict(exposure.get(field, {}))
+                    values.update(decision.get("learning_effects", {}).get(field, {}))
+                    exposure[field] = values
+                start_cursor["native_exposure"] = exposure
 
         def select(policy):
             return self.stream.reserve_batch(
                 gen,
                 state["within"],
-                dict(state["cursor"], applied_steps=state["step"])
+                dict(start_cursor, applied_steps=state["step"])
                 if policy.learning_v2 and state["step"]
-                else state["cursor"],
+                else start_cursor,
                 ready,
                 policy,
                 weak=weak,
@@ -625,11 +730,17 @@ class MedChemProvider:
         examples, cursor, used = select(recipe)
         if len(examples) != 16:
             raise ValueError("incomplete train batch")
-        b = {"step": step, "used": used, "ordered_ids": [x.key() for x in examples]}
+        b = {
+            "step": step,
+            "used": used,
+            "ordered_ids": [x.key() for x in examples],
+            "cursor": cursor,
+        }
         if observation_delta:
             b["observation_delta"] = observation_delta
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
+        if state.get("experiment") or state.get("adaptive_strategy"):
             _record_strategy(
                 b, state, change or adopted or None, ready, recipe, examples, select
             )
@@ -655,7 +766,7 @@ class MedChemProvider:
         if recipe.learning_v2:
             traces = history[-1]["collection"].setdefault("thought_topics", {})
             for ex in examples:
-                if ex.reasoning:
+                if ex.reasoning and not recipe.native_learning:
                     topic = ex.task.verifier_spec["topic"]
                     traces[topic] = traces.get(topic, 0) + 1
         b = {
@@ -668,15 +779,38 @@ class MedChemProvider:
             "last_trial": trial,
             "code": self.code,
             "identity": state["identity"],
-            "cursor": cursor,
             "history": history,
             "counts": info["origins"],
         }
+        if recipe.native_learning:
+            b["reference_key"] = (
+                state["latest"] if not state["within"] else state["generation_start"]
+            )
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
         return json.loads(dumps(b))
 
+    @staticmethod
+    def _validate_batch(b):
+        if b.get("loss_profile") != reasoning.PROFILE:
+            raise ValueError(
+                "incompatible reserved loss profile, use the original build"
+            )
+        if (
+            digest({k: v for k, v in b.items() if k not in ("key", "examples")})
+            != b["key"]
+        ):
+            raise ValueError("reservation checksum mismatch")
+        recipe = Recipe.parse(dumps(b["recipe"]))
+        if recipe.native_learning and "reference_key" not in b:
+            raise ValueError("missing generation reference")
+        examples = [load_example(raw) for raw in b["examples"]]
+        if [x.key() for x in examples] != b["ordered_ids"]:
+            raise ValueError("reservation checksum mismatch")
+        return recipe, examples
+
     def recover(self, b):
+        self._validate_batch(b)
         if not (CKPT / b["key"]).exists():
             return None
         record = verify_checkpoint(CKPT, b["key"], self.session.cfg)
@@ -684,23 +818,17 @@ class MedChemProvider:
             record["parent"] != b["parent"]
             or record["ordered_ids"] != b["ordered_ids"]
             or record["metadata"]["batch"] != b["key"]
+            or record["metadata"].get("loss_profile") != b["loss_profile"]
         ):
             raise ValueError("published batch mismatch")
         self.session.start(b["key"])
         return record["metrics"]
 
     def update(self, b):
+        recipe, examples = self._validate_batch(b)
         if self.session.key != b["parent"]:
             self.session.start(b["parent"])
-        examples = [load_example(raw) for raw in b["examples"]]
-        if [ex.key() for ex in examples] != b["ordered_ids"] or digest(
-            {k: v for k, v in b.items() if k not in ("key", "examples")}
-        ) != b["key"]:
-            raise ValueError("reservation checksum mismatch")
-        # A pre-upgrade pending batch retains the exact original request and
-        # optimizer step. All newly reserved batches carry the new objective.
-        profile = b.get("loss_profile")
-        lr = b["recipe"]["lr"]
+        profile = b["loss_profile"]
         info = b.get("cursor", {}).get("last", {})
         mix = {
             k: info[k]
@@ -721,11 +849,12 @@ class MedChemProvider:
             mix["dedicated_queues"] = True
         return self.session.train_step(
             examples,
-            Recipe.parse(dumps(b["recipe"])).actual_lr() if profile else lr,
+            recipe.actual_lr(),
             key=b["key"],
             parent=b["parent"],
             metadata={
-                **({"loss_profile": profile} if profile else {}),
+                "loss_profile": profile,
+                "reference_key": b.get("reference_key", "M0"),
                 "batch": b["key"],
                 "generation": b["generation"],
                 "recipe": b["recipe"],
@@ -745,7 +874,7 @@ def _trial_cursor(state):
     cursor = state.get("cursor") or {}
     return {
         k: cursor[k]
-        for k in ("curriculum_steps", "recent_drawings", "exposure")
+        for k in ("curriculum_steps", "recent_drawings", "exposure", "native_exposure")
         if k in cursor
     }
 
@@ -817,7 +946,7 @@ def branch_recipe(recipe, branch):
     """Isolate each change from the full pre-upgrade MedChem recipe."""
     validate_branch(branch)
     if branch["split"] == "skills-dev-v1":
-        return replace(recipe.v3_policy(), **branch["overrides"])
+        return replace(recipe.v4_policy(), **branch["overrides"])
     if any(getattr(recipe, name) for name in V3_FIELDS):
         # A legacy arm may inherit weights and Adam state from a v3 tip.
         # Rebuild its policy, including the pre-v3 slot and brevity defaults.
@@ -842,10 +971,12 @@ def initialize_policy(ledger, state, branch):
             state["recipe"] = asdict(
                 branch_recipe(Recipe.parse(dumps(state["recipe"])), branch)
             )
+            if branch["arm"] in {"measured", "measured_graph", "measured_numeric"}:
+                state["measured_only"] = True
             state["experiment"] = branch["experiment"]
             state["experiment_seed"] = branch["seed"]
             state["inherited_generations"] = state["completed"]
-            if branch["arm"] == "adaptive":
+            if branch["meta_trials"] and branch["split"] == "skills-dev-v1":
                 state["adaptive_strategy"] = True
             if branch["arm"] == "E8":
                 state["strategy_origin"] = {
@@ -880,13 +1011,21 @@ def mainline():
     spec = read(STATE / "command.json")
     write(STATE / "policy.json", opts)
     initial = Recipe(lr=cfg["lr"])
-    if spec.get("learning_v3") and not spec.get("fixed"):
+    if spec.get("native_learning"):
+        initial = initial.v4_policy()
+    elif spec.get("learning_v3") and not spec.get("fixed"):
         initial = initial.v3_policy()
     ledger = Ledger(STATE / "ledger.db", identity(cfg), asdict(initial))
+    if spec.get("native_learning") and not ledger.state()["recipe"].get(
+        "native_learning"
+    ):
+        raise ValueError("native runs require a new M0 lineage")
     s = ledger.begin(spec["epoch"], spec["count"], resume=spec["resume"])
     code = version()
     if spec.get("fixed"):
         s["fixed"] = True
+    elif spec.get("native_learning"):
+        s["adaptive_strategy"] = True
     branch = optional(STATE / "branch.json")
     if branch:
         if s.get("experiment_code", code) != code:
@@ -949,7 +1088,7 @@ def mainline():
         stream.experiment_seed = branch["seed"]
     session = TrainerSession(CKPT, cfg, branch["seed"] if branch else cfg["seed"])
     if s["recipe"].get("learning_v3"):
-        from .numeric_loss import NumericObjective
+        from .numeric_objective import NumericObjective
 
         session.numeric_objective = NumericObjective(records)
     provider = MedChemProvider(ledger, session, stream, code, enhanced=True)
@@ -1178,7 +1317,8 @@ def entry():
             raise
     elif a.role == "generate":
         # Keep the original pinned-block worker for the fixed-policy control.
-        if optional(STATE / "command.json", {}).get("fixed"):
+        command = optional(STATE / "command.json", {})
+        if command.get("fixed") and not command.get("native_learning"):
             generate(a.replica)
         else:
             from .online import serve
@@ -1201,7 +1341,7 @@ def entry():
         initial = asdict(Recipe(lr=cfg["lr"]))
         source = Ledger(Path("/source/ledger.db"), ident, initial)
         if not a.gen and source.state()["recipe"].get("learning_v3"):
-            initial = asdict(Recipe(lr=cfg["lr"]).v3_policy())
+            initial = asdict(Recipe(lr=cfg["lr"]).v4_policy())
         target = Ledger(STATE / "ledger.db", ident, initial)
         target.branch(source, a.gen)
         for row in target.since(0):

@@ -19,7 +19,15 @@ from pathlib import Path
 
 from rsi.train import _runtime as rt
 
-from . import field_loss, numeric_loss, reasoning, trace_objective, train
+from . import (
+    field_loss,
+    native_distillation,
+    numeric_loss,
+    outcome_learning,
+    reasoning,
+    trace_objective,
+    train,
+)
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
 from .gradient_audit import GradientAudit, format_key
 from .gradient_probe import GradientProbe
@@ -30,10 +38,10 @@ from .tasks import MedChemScorer, unique
 class InvalidExample(ValueError):
     """Zero-based index of a rejected example. No update was committed."""
 
-    def __init__(self, index, reason, *, numeric_aux=False, prose_aux=False):
+    def __init__(self, index, reason, *, numeric_aux=False, branch="answer"):
         self.index = index
         self.numeric_aux = numeric_aux
-        self.prose_aux = prose_aux
+        self.branch = branch
         super().__init__(f"example {index}: {reason}")
 
 
@@ -75,9 +83,12 @@ def _publish(staging, target):
 
 
 def verify_checkpoint(root, key, cfg, *, optimizer=True):
+    return verify_folder(Path(root) / key, key, cfg, optimizer=optimizer)
+
+
+def verify_folder(folder, key, cfg, *, optimizer):
     """Verify local training files without deserializing tensors or reading vLLM."""
     validate_key(key)
-    folder = Path(root) / key
     record = read(folder / "train_binding.json")
     fingerprint = record.pop("manifest_hash", None)
     if (
@@ -161,14 +172,12 @@ def _target(ex, *, keep_turn=False):
     if ex.task.domain != "medchem":
         raise ValueError("unexpected training domain")
     if ex.supervision != "sft":
-        if ex.task.kind != "medchem" or not ex.sampled_ids:
-            raise ValueError("OPSD requires a complete sampled turn")
-        if (
-            ex.privileged is not None
-            and not MedChemScorer().score(ex.task.verifier_spec, ex.privileged).passed
-        ):
-            raise ValueError("invalid privileged solution")
-        return ex
+        raise ValueError("private context is prohibited")
+    if (
+        ex.task.kind in {"medchem_retry", "medchem_revision"}
+        or "evidence_format" in ex.task.verifier_spec
+    ):
+        raise ValueError("assisted task cannot be supervised")
     if ex.task.kind == "medchem_plan":
         plan = json.loads(ex.answer, object_pairs_hook=unique)
         if (
@@ -201,7 +210,7 @@ def _target(ex, *, keep_turn=False):
         if not verify_numeric(ex.task, ex.answer):
             raise ValueError("unverified numeric practice answer")
     elif (
-        ex.task.kind not in {"medchem", "medchem_revision"}
+        ex.task.kind != "medchem"
         or not MedChemScorer().score(ex.task.verifier_spec, ex.answer).passed
     ):
         raise ValueError("unverified answer")
@@ -251,6 +260,11 @@ class TrainerSession(train.Trainer):
         validate_key(key)
         self.root.mkdir(parents=True, exist_ok=True)
         binding = None if key == "M0" else verify_checkpoint(self.root, key, self.cfg)
+        if binding and binding["metadata"].get("loss_profile") not in (
+            None,
+            reasoning.PROFILE,
+        ):
+            raise ValueError("incompatible training checkpoint loss profile")
         self.key = self.model = self.optimizer = None
         self.params = {}
         self.binding = binding
@@ -281,8 +295,12 @@ class TrainerSession(train.Trainer):
         self.layout = [
             (n, tuple(p.shape), str(p.dtype)) for n, p in self.params.items()
         ]
+        self.numeric_head = numeric_loss.make_head(self.model)
+        auxiliary = (
+            [] if self.numeric_head is None else list(self.numeric_head.parameters())
+        )
         self.optimizer = torch.optim.AdamW(
-            list(self.params.values()),
+            [*self.params.values(), *auxiliary],
             lr=self.cfg.get("lr", 1e-4),
             weight_decay=self.cfg.get("weight_decay", 0.0),
         )
@@ -298,6 +316,8 @@ class TrainerSession(train.Trainer):
                 or state["peft"] != binding["peft"]
             ):
                 raise ValueError("optimizer does not belong to this adapter and batch")
+            if self.numeric_head is not None:
+                self.numeric_head.load_state_dict(state["numeric_head"])
             self.optimizer.load_state_dict(state["optimizer"])
             self.step = state["step"]
             _restore_rng(state["rng"])
@@ -316,7 +336,10 @@ class TrainerSession(train.Trainer):
         strategy_probe=None,
         gradient_audit=None,
         numeric_fallback=frozenset(),
-        prose_fallback=frozenset(),
+        pair_fallback=frozenset(),
+        kd_fallback=frozenset(),
+        frozen=None,
+        reference="M0",
     ):
         import torch
 
@@ -326,7 +349,7 @@ class TrainerSession(train.Trainer):
         recipe = recipe or {}
         objective = recipe.get("objective", "example")
         masses = reasoning.example_masses(examples, objective)
-        trace_mass = recipe.get("trace_mass", reasoning.TRACE)
+        native_learned = []
         trace_weight = 0.0
         details = []
         distance_probe = (strategy_probe or {}).get("field") == "numeric_distance"
@@ -341,89 +364,157 @@ class TrainerSession(train.Trainer):
             else None
         )
         for i, raw in enumerate(examples):
-            numeric_aux = prose_aux = False
-            trace = trace_status = None
+            numeric_aux, branch = False, "answer"
             try:
-                ex = _target(raw, keep_turn=bool(profile))
-                if profile:
-                    # Keep the two paired-order interventions distinct even if
-                    # the adaptive strategy changes the default for other data.
-                    if (
-                        recipe.get("primary_first")
-                        or ex.task.verifier_spec.get("panel_view") == "full"
-                    ):
-                        ex = field_loss.primary_first(ex)
-                    ex, thinking = reasoning.target(self.proc, ex)
-                if profile and thinking and "evidence_format" in ex.task.verifier_spec:
-                    try:
-                        trace = trace_objective.layout(self.proc, ex, thinking)
-                    except (IndexError, ValueError, TypeError, NotImplementedError):
-                        # An unmappable prefix is never a hard supervision target.
-                        ex, thinking = reasoning.final_only(ex), 0
-                        trace_status = "unmapped"
-                try:
-                    a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
-                except train.TooLong:
-                    if not trace:
-                        raise
-                    ex, thinking = reasoning.final_only(ex), 0
-                    trace, trace_status = None, "prompt_too_long"
-                    a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
-                b = (
-                    train.encode(self.proc, ex, self.cfg, True, allow_windows=True)
-                    if mode != "sft"
-                    else None
-                )
-                if trace:
-                    if i in prose_fallback:
-                        trace_status = "oom_fallback"
-                    else:
-                        prose_aux = True
-                        try:
-                            b = trace.teacher(self.proc, ex, self.cfg)
-                            trace_status = "distilled"
-                        except train.TooLong:
-                            trace_status = "context_fallback"
-                        prose_aux = False
+                ex = _target(raw)
+                a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
                 limit = self.cfg["max_seq_len"]
                 if extended:
                     # Both arms use the same prompt eligibility. Only the
                     # amount of answer history in each training window changes.
                     limit = max(limit, train.SHADOW_WINDOW)
-                if i == shrink:
-                    # Retain both prompts even when the teacher needs more space.
-                    prompt = max(
-                        item["ids"].shape[1] - len(item["labels"])
-                        for item in (a, b)
-                        if item is not None
-                    )
-                    limit = max(limit // 2, prompt + 1)
-                windowed += any(
-                    item is not None and item["ids"].shape[1] > limit for item in (a, b)
-                )
-                # Normalize over the full target once, even across many windows.
+                # A failure on CE can shrink only that path. Earlier native
+                # comparisons keep their own original context and coefficients.
                 n = len(a["labels"])
+                prompt = a["ids"].shape[1] - n
+                answer_limit = max(limit // 2, prompt + 1) if i == shrink else limit
+                thinking = 0
+                native_windows = 0
+                native_fields = {}
+                max_omitted = 0
+                max_window = 0
                 if profile:
-                    legacy = reasoning.partition(n, thinking, trace_mass)
-                    tags = field_loss.target_spans(self.proc, ex, a["labels"], thinking)
+                    if recipe.get("native_learning") and ex.task.verifier_spec.get(
+                        "visible_steps"
+                    ):
+                        raise ValueError("legacy evidence cannot enter native learning")
+                    if raw.native:
+                        from .native_io import policy_hash
+
+                        if not isinstance(raw.native, dict) or not isinstance(
+                            raw.native.get("trials"), list
+                        ):
+                            raise ValueError("malformed native trial record")
+                        bound = policy_hash(self.cfg, ex.task.kind)
+                        if any(
+                            not isinstance(t, dict)
+                            or t.get("inference_config_hash") != bound
+                            for t in raw.native["trials"]
+                        ):
+                            raise ValueError("native inference configuration changed")
+                    plan = (
+                        outcome_learning.plan(self.proc, ex)
+                        if raw.native
+                        else outcome_learning.Plan()
+                    )
+                    pair = bool(
+                        plan.winner
+                        and recipe.get("pair_learning", True)
+                        and i not in pair_fallback
+                    )
+                    kd = bool(
+                        plan.teacher
+                        and recipe.get("kd_learning", True)
+                        and i not in kd_fallback
+                    )
+                    if kd:
+                        try:
+                            kd = frozen.distinct(plan.teacher["checkpoint"])
+                        except FileNotFoundError:
+                            kd = False
+                            stats["kd_unavailable"] += 1
+                        else:
+                            stats["kd_same_weights"] += int(not kd)
+                    if prompt + 2 >= limit:
+                        stats["native_prompt_too_long"] += int(pair or kd)
+                        pair = kd = False
+                    pair_mass, kd_mass = trace_objective.coefficients(
+                        recipe, pair=pair, kd=kd
+                    )
+                    if (strategy_probe or {}).get("field") in (
+                        "trace_mass",
+                        "pair_share",
+                        "comparison_reference",
+                    ):
+                        key = strategy_probe["field"]
+                        prior_recipe = {**recipe, key: strategy_probe["previous"]}
+                        old_mass = trace_objective.coefficients(
+                            prior_recipe, pair=pair, kd=kd
+                        )
+                        stats["strategy_weight_changes"] += int(
+                            old_mass != (pair_mass, kd_mass)
+                            or (
+                                key == "comparison_reference"
+                                and pair
+                                and reference != "M0"
+                            )
+                        )
+                    for name, component in (("pair", pair_mass), ("kd", kd_mass)):
+                        if not component:
+                            continue
+                        branch = name
+                        scale = component * masses[i]
+                        if name == "pair":
+                            loss, windows = outcome_learning.backward(
+                                self.model,
+                                a,
+                                plan.winner,
+                                plan.loser,
+                                limit,
+                                scale,
+                                frozen=frozen.select(reference),
+                            )
+                            traces = [plan.winner, plan.loser]
+                        else:
+                            loss, windows = native_distillation.backward(
+                                self.model,
+                                a,
+                                plan.rollout,
+                                limit,
+                                scale,
+                                top_k=self.cfg["top_k"],
+                                frozen=frozen.select(plan.teacher["checkpoint"]),
+                            )
+                            traces = [plan.rollout]
+                        branch = "answer"
+                        size = sum(t["thinking"] for t in traces)
+                        for t in traces:
+                            length = prompt + 2 + t["thinking"]
+                            max_window = max(max_window, min(limit, length))
+                            max_omitted = max(max_omitted, length - limit)
+                        native_fields[name] = {
+                            "tokens": size,
+                            "loss": loss,
+                            "weight": scale,
+                        }
+                        stats[name + "_examples"] += 1
+                        stats[name + "_tokens"] += size
+                        stats[name + "_weight"] += scale
+                        stats[name + "_loss"] += loss
+                        thinking += size
+                        native_windows += windows
+                        mean_loss += loss
+                        trace_weight += scale
+                    if native_fields:
+                        native_learned.append(ex.task.group_id)
+                        if hasattr(gradient_audit, "mark_phase"):
+                            gradient_audit.mark_phase("reasoning")
+                    count += thinking
+                    legacy = trace_objective.answer_weights(n, pair_mass, kd_mass)
+                    tags = field_loss.target_spans(self.proc, ex, a["labels"], 0)
                     weights = _target_weights(recipe, ex, legacy, tags)
                     field_active = weights is not legacy
                     numeric = None
                     numeric_status = None
                     spec = ex.task.verifier_spec
-                    if (
-                        (distance or distance_probe)
-                        and ex.task.kind == "medchem"
-                        and spec.get("topic") == "estimation"
-                        and "value" in spec["expected"]
-                    ):
+                    if (distance or distance_probe) and numeric_loss.supports(ex.task):
                         if i in numeric_fallback:
                             # Replay from the original, unreserved weights.
                             numeric_status = "oom_fallback"
-                        elif "value" in tags:
+                        elif numeric_loss.has_tags(tags):
                             numeric_aux = True
                             numeric, numeric_status = numeric_source.prepare(
-                                ex.task, self.proc, self.cfg
+                                ex.task, self.proc, self.cfg, encoded=a
                             )
                             numeric_aux = False
                         else:
@@ -458,40 +549,13 @@ class TrainerSession(train.Trainer):
                         stats["strategy_weight_changes"] += int(
                             not torch.equal(weights, prior_weights)
                         )
-                    if trace:
-                        # Field weighting and ordinal loss operate on the answer.
-                        # Keep all of that mass unchanged. Never fall back to
-                        # cloning an unverified prefix when the teacher is absent.
-                        share = (
-                            recipe.get("prose_share", trace_objective.PROSE_SHARE)
-                            if b is not None
-                            else 0.0
-                        )
-                        weights = trace.distribute(weights, share)
-                        if (strategy_probe or {}).get("field") == "prose_share":
-                            stats["strategy_weight_changes"] += int(
-                                b is not None and share != strategy_probe["previous"]
-                            )
-                    if trace_status:
-                        stats["narrative_" + trace_status] += 1
                     pieces = []
-                    max_omitted = 0
-                    max_window = 0
                     split_at = None
-                    if thinking:
-                        trace_weight += trace_mass * masses[i]
-                    prior = reasoning.opening_policy(self.model, self.proc, a, thinking)
+                    prior = reasoning.opening_policy(self.model, self.proc, a, 0)
                     stats["branch_examples"] += 1
                     stats["thinking_examples"] += int(thinking > 0)
                     stats["thinking_tokens"] += thinking
-                    if "evidence_format" in raw.task.verifier_spec:
-                        if raw.task.verifier_spec.get("visible_steps"):
-                            stats["structured_partial_examples"] += 1
-                        else:
-                            stats["structured_forecast_examples"] += 1
-                            stats["structured_thinking_examples"] += int(thinking > 0)
-                            stats["structured_thinking_tokens"] += thinking
-                    stats["answer_tokens"] += n - (7 + thinking if thinking else 4)
+                    stats["answer_tokens"] += n - 4
                     stats["discarded_turns"] += int(
                         bool(raw.sampled_ids) and not thinking
                     )
@@ -499,27 +563,14 @@ class TrainerSession(train.Trainer):
                         thinking > 0 and ex.task.proposer_ckpt == "M0"
                     )
                 seen = 0
-                for student, teacher in train.training_windows(a, b, limit):
+                windowed += int(a["ids"].shape[1] > answer_limit or max_omitted > 0)
+                for student, teacher in train.training_windows(a, None, answer_limit):
                     if profile:
                         omitted = student.get("omitted_history", 0)
                         max_window = max(max_window, student["ids"].shape[1])
                         if omitted and split_at is None:
                             split_at = seen
                         max_omitted = max(max_omitted, omitted)
-                        prose_aux = trace is not None and teacher is not None
-                        distillation = {}
-                        if prose_aux:
-                            distillation = {
-                                "teacher": teacher,
-                                "prose": trace.span,
-                                "top_k": self.cfg["top_k"],
-                            }
-                            first, last = trace.span
-                            stats["narrative_teacher_positions"] += max(
-                                0,
-                                min(last, seen + len(student["labels"]))
-                                - max(first, seen),
-                            )
                         value, tokens = reasoning.window_loss(
                             self.model,
                             student,
@@ -527,7 +578,6 @@ class TrainerSession(train.Trainer):
                             prior,
                             seen,
                             pieces=pieces,
-                            **distillation,
                         )
                         scaled = (
                             value / len(examples)
@@ -542,7 +592,6 @@ class TrainerSession(train.Trainer):
                     if not torch.isfinite(scaled):
                         raise FloatingPointError("non-finite training loss")
                     scaled.backward()
-                    prose_aux = False
                     mean_loss += scaled.detach().item()
                     seen += tokens
                     del value, scaled
@@ -555,12 +604,17 @@ class TrainerSession(train.Trainer):
                     values = torch.cat(pieces).cpu().tolist()
                     coeffs = weights.tolist()
                     fields = field_loss.summarize(tags, coeffs, values, masses[i])
+                    if native_fields:
+                        fields["thinking"] = {
+                            k: sum(part[k] for part in native_fields.values())
+                            for k in ("tokens", "weight", "loss")
+                        }
                     if numeric is not None:
                         # This independent position has no gold measurement or
                         # answer prefix, and is supervised exactly once even
                         # for a multi-window trajectory.
                         numeric_aux = True
-                        ordinal, error = numeric.loss(self.model)
+                        ordinal, error = numeric.loss(self.model, self.numeric_head)
                         scale = numeric_mass * masses[i]
                         scaled = (ordinal + error) * (scale / 2)
                         if not torch.isfinite(scaled):
@@ -573,8 +627,9 @@ class TrainerSession(train.Trainer):
                             "weight": scale,
                             "loss": contribution,
                         }
-                        stats["ordinal_loss"] += ordinal.detach().item() * scale / 2
-                        stats["distance_loss"] += error.detach().item() * scale / 2
+                        first, second = numeric.metrics
+                        stats[first] += ordinal.detach().item() * scale / 2
+                        stats[second] += error.detach().item() * scale / 2
                         max_window = max(max_window, numeric.batch["ids"].shape[1])
                         count += 1
                         del ordinal, error, scaled
@@ -582,6 +637,8 @@ class TrainerSession(train.Trainer):
                     if probe is not None:
                         probe.observe(family)
                     if gradient_audit is not None:
+                        if hasattr(gradient_audit, "mark_phase"):
+                            gradient_audit.mark_phase("answer")
                         gradient_audit.observe(family, format_key(family, topic, spec))
                     detail = {
                         "family": family,
@@ -598,8 +655,10 @@ class TrainerSession(train.Trainer):
                         or len(spec.get("skills", [])) > 1,
                         "mass": masses[i],
                         "thinking_tokens": thinking,
-                        "answer_tokens": n - (7 + thinking if thinking else 4),
-                        "windows": len(pieces) + int(numeric is not None),
+                        "answer_tokens": n - 4,
+                        "windows": len(pieces)
+                        + int(numeric is not None)
+                        + native_windows,
                         "max_window_tokens": max_window,
                         "max_omitted_history": max_omitted,
                         "primary_first": raw.answer != ex.answer,
@@ -608,20 +667,8 @@ class TrainerSession(train.Trainer):
                         "loss": sum(x["loss"] for x in fields.values()),
                         "fields": fields,
                     }
-                    if "evidence_format" in raw.task.verifier_spec:
-                        detail["evidence_format"] = raw.task.verifier_spec[
-                            "evidence_format"
-                        ]
-                    if trace_status:
-                        detail["narrative_status"] = trace_status
-                    if trace:
-                        # A disjoint breakdown within fields.thinking, not
-                        # additional training tokens or a second loss.
-                        parts = trace.summary(coeffs, values, masses[i])
-                        detail["reasoning_components"] = parts
-                        for component, metrics in parts.items():
-                            for key, number in metrics.items():
-                                stats[f"trace_{component}_{key}"] += number
+                    if native_fields:
+                        detail["reasoning_components"] = native_fields
                     if numeric_status:
                         detail["numeric_distance"] = numeric_status
                     if split_at is not None:
@@ -639,10 +686,13 @@ class TrainerSession(train.Trainer):
                     i,
                     str(exc) or type(exc).__name__,
                     numeric_aux=numeric_aux,
-                    prose_aux=prose_aux,
+                    branch=branch,
                 ) from exc
         audit = {
             "per_example": details,
+            "native_learned": native_learned,
+            "pair_oom_fallback": len(pair_fallback),
+            "kd_oom_fallback": len(kd_fallback),
             "max_window_tokens": max(
                 (d["max_window_tokens"] for d in details), default=0
             ),
@@ -679,8 +729,26 @@ class TrainerSession(train.Trainer):
         mode = modes.pop()
         profile = metadata.get("loss_profile")
         recipe = metadata.get("recipe", {}) if profile else {}
-        if profile is not None and (profile != reasoning.PROFILE or mode != "sft"):
+        if mode != "sft" or (profile is not None and profile != reasoning.PROFILE):
             raise ValueError("unsupported training objective")
+        if not profile and any(x.native is not None for x in examples):
+            raise ValueError("native samples require a versioned loss profile")
+        if self.binding and self.binding["metadata"].get("loss_profile") not in (
+            None,
+            profile,
+        ):
+            raise ValueError("incompatible loss profile at parent")
+        if recipe.get("comparison_reference", "M0") not in ("generation", "M0"):
+            raise ValueError("invalid comparison reference")
+        reference = (
+            metadata["reference_key"]
+            if recipe.get("comparison_reference") == "generation"
+            else "M0"
+        )
+        validate_key(reference)
+        if recipe.get("gradient_mode", "plain") not in ("plain", "pcgrad"):
+            raise ValueError("invalid gradient mode")
+        project = recipe.get("gradient_mode") == "pcgrad"
         clip_limit = recipe.get("max_grad_norm", self.cfg.get("max_grad_norm", 1.0))
         if type(clip_limit) not in (int, float) or not 0 < clip_limit < math.inf:
             raise ValueError("invalid clipping limit")
@@ -688,7 +756,8 @@ class TrainerSession(train.Trainer):
             type(recipe.get(k, False)) is not bool
             for k in (
                 "field_loss",
-                "primary_first",
+                "pair_learning",
+                "kd_learning",
                 "long_window",
                 "learning_v3",
                 "numeric_distance",
@@ -711,8 +780,6 @@ class TrainerSession(train.Trainer):
             return record["metrics"]
         if self.key != parent:
             raise ValueError("stale parent")
-        if mode != "sft" and parent == "M0":
-            raise ValueError("OPSD requires a frozen SFT parent")
         model, opt = self.model, self.optimizer
         cuda = next(iter(self.params.values())).is_cuda
         t0 = time.monotonic()
@@ -722,8 +789,7 @@ class TrainerSession(train.Trainer):
         if rt.TEACHER_ADAPTER in getattr(model, "peft_config", {}):
             model.delete_adapter(rt.TEACHER_ADAPTER)
             model.set_adapter(rt.STUDENT_ADAPTER)
-        if mode != "sft":
-            rt.add_frozen_teacher(model, self.adapter(parent))
+        frozen = native_distillation.FrozenAdapters(self, parent)
         model.train()
         if {n: id(p) for n, p in model.named_parameters() if p.requires_grad} != {
             n: id(p) for n, p in self.params.items()
@@ -739,13 +805,17 @@ class TrainerSession(train.Trainer):
             extended = requested and self.long_window_enabled
             shrink = None
             numeric_fallback = set()
-            prose_fallback = set()
+            pair_fallback = set()
+            kd_fallback = set()
             while True:
                 gradient_audit = (
                     GradientAudit(self.params, recipe.get("targets", "all"))
-                    if recipe.get("learning_v3")
-                    and recipe.get("gradient_audit")
-                    and self.step % 17 == 0
+                    if project
+                    or (
+                        recipe.get("learning_v3")
+                        and recipe.get("gradient_audit")
+                        and self.step % 17 == 0
+                    )
                     else None
                 )
                 try:
@@ -759,7 +829,10 @@ class TrainerSession(train.Trainer):
                         strategy_probe=metadata.get("strategy_probe"),
                         gradient_audit=gradient_audit,
                         numeric_fallback=numeric_fallback,
-                        prose_fallback=prose_fallback,
+                        pair_fallback=pair_fallback,
+                        kd_fallback=kd_fallback,
+                        frozen=frozen,
+                        reference=reference,
                     )
                     break
                 except InvalidExample as exc:
@@ -770,10 +843,10 @@ class TrainerSession(train.Trainer):
                         # The ordinal input is independent of the answer window.
                         # Bound retries to one fallback per affected example.
                         numeric_fallback.add(retry)
-                    elif exc.prose_aux and retry not in prose_fallback:
-                        # Retry the whole update with zero prefix CE and
-                        # supervision of verified steps and the final answer.
-                        prose_fallback.add(retry)
+                    elif exc.branch == "pair" and retry not in pair_fallback:
+                        pair_fallback.add(retry)
+                    elif exc.branch == "kd" and retry not in kd_fallback:
+                        kd_fallback.add(retry)
                     elif shrink is not None:
                         raise
                     elif extended:
@@ -796,6 +869,16 @@ class TrainerSession(train.Trainer):
                     long_window_requested=requested,
                     long_window_fallback=requested and not extended,
                     mix=metadata.get("mix", {}),
+                )
+            if project:
+                stats["pcgrad"] = gradient_audit.project_conflicts()
+            if self.numeric_head is not None:
+                stats["numeric_head_grad_norm"] = float(
+                    torch.nn.utils.clip_grad_norm_(
+                        self.numeric_head.parameters(),
+                        clip_limit,
+                        error_if_nonfinite=True,
+                    )
                 )
             norm = float(
                 torch.nn.utils.clip_grad_norm_(
@@ -876,6 +959,9 @@ class TrainerSession(train.Trainer):
                     "layout": self.layout,
                     "request": request,
                     "optimizer": rt._to_cpu(opt.state_dict()),
+                    "numeric_head": rt._to_cpu(self.numeric_head.state_dict())
+                    if self.numeric_head is not None
+                    else None,
                     "rng": _rng_state(),
                     "peft": metrics["peft"],
                 },
@@ -905,7 +991,7 @@ class TrainerSession(train.Trainer):
                 "runtime": self.info,
                 "metrics": metrics,
                 "dropped": 0,
-                "loss": "sft" if mode == "sft" else "opsd",
+                "loss": profile or "sft",
                 "supervision": mode,
                 "normalization": "per_" + recipe.get("objective", "example"),
                 "trained_topics": dict(

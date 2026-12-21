@@ -61,6 +61,7 @@ class AdapterPool:
             ("requests", "completed", "failed", "loads", "unloads"), 0
         )
         self._waiting = 0
+        self._switch_seconds = self._wait_seconds = 0.0
         self._last_key = None
         self._student = None
         self._student_refs = Counter()
@@ -73,6 +74,8 @@ class AdapterPool:
                 **self._totals,
                 "active": dict(self._active),
                 "waiting": self._waiting,
+                "adapter_switch_seconds": self._switch_seconds,
+                "request_wait_seconds": self._wait_seconds,
                 "loaded": list(self._loaded),
                 "last_key": self._last_key,
                 "student": self._student,
@@ -142,6 +145,7 @@ class AdapterPool:
                 raise RuntimeError("adapter did not unload")
             self._totals["unloads"] += 1
         if name not in self._loaded:
+            switching = time.monotonic()
             self._control.post(
                 self.url + "/load_lora_adapter",
                 json={"lora_name": name, "lora_path": location},
@@ -150,6 +154,7 @@ class AdapterPool:
             if name not in self._loaded:
                 raise RuntimeError("adapter did not load")
             self._totals["loads"] += 1
+            self._switch_seconds += time.monotonic() - switching
         # Touch only the selected adapter. Idle LoRAs can be evicted in LRU order.
         self._loaded[name] = self._loaded.pop(name)
         return name
@@ -237,6 +242,8 @@ class AdapterPool:
             requested = time.monotonic()
             with self._lease(key_or_supplier, rolling) as (key, name):
                 accepted = time.monotonic()
+                with self._cv:
+                    self._wait_seconds += accepted - requested
                 wall = time.time()
                 fleet = _LeasedFleet(self, key, name)
                 (reply,) = fleet.ask(key, [query], lambda: None, fresh=True)

@@ -1,9 +1,9 @@
 """CPU-only replay of the live paired forecast path with sampled byte tokens."""
 
 import json
-import re
 from dataclasses import replace
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -11,14 +11,12 @@ pytest.importorskip("PIL")
 
 from test_blind import CASE, CFG, job
 from test_online_teacher import BASE, CASES, WEAK
-from test_turns import PROC
 from test_verified_experience import reply
 
-from rsi.medchem import blind, live, reasoning, stream, structured_evidence, teacher
+from rsi.medchem import blind, live, stream, structured_evidence, teacher
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.partial_evidence import STEP_VERIFIER
 from rsi.medchem.session import _target
-from rsi.medchem.turns import EVIDENCE_VERSION
 
 FORMAT = "assay-json-v1"
 MARK = "MEDCHEM_EVIDENCE_V1 "
@@ -42,10 +40,10 @@ TRACE = (
 
 
 def _collect(spec, case, thought, winner="student"):
-    original = teacher.build(spec, case, "M0")
+    original = archive_forecast.build(spec, case, "M0")
     # Spaces in the answer make re-encoding the canonical JSON detectable.
     answer = json.dumps(original.verifier_spec["expected"])
-    requests, pending, rows = [], [], []
+    requests, rows = [], []
 
     def ask(role, skill, query):
         public, seed, extra = query
@@ -60,14 +58,7 @@ def _collect(spec, case, thought, winner="student"):
             else "No evidence.",
         )
 
-    def enqueue(kind, item):
-        assert kind == "blind"
-        pending.append(json.loads(dumps(item)))
-        return True
-
-    teacher.student(spec, case, CFG, ask, rows.append, enqueue)
-    assert not rows
-    teacher.assist("blind", pending[0], case, CFG, ask, rows.append, POLICY)
+    archive_forecast.collect(spec, case, CFG, ask, rows.append)
     assert requests == list(
         zip(
             ("student", spec.get("blind_specialist", "specialist")),
@@ -82,44 +73,36 @@ def _reserve(case, row):
     source = [case, *(c for c in CASES if c["group"] != case["group"])]
     trainer = stream.TrainStream(CFG, source)
     batch, _, used = trainer.reserve_batch(row["generation"], 1, {}, [row], POLICY)
+    if (
+        "evidence_format" in row["recipe"]
+        or {"turn", "trace_policy"} <= row["recipe"].keys()
+    ):
+        assert not used
+        return stream._restore(case, row)
     assert used == [row["id"]]
     (sample,) = [ex for ex in batch if ex.task.group_id == case["group"]]
     return live.load_example(json.loads(dumps(live.dump_example(sample))))
 
 
 def _supervise(sample):
-    return reasoning.target(PROC, _target(sample, keep_turn=True))
+    # An archive can still be audited. A v4 learner must not train it.
+    if "evidence_format" in sample.task.verifier_spec:
+        with pytest.raises(ValueError, match="assisted"):
+            _target(sample, keep_turn=True)
+    return sample, len((sample.reasoning or "").encode())
 
 
 @pytest.mark.parametrize("family", ["prediction", "ranking"])
 def test_live_assignments_replay_the_exact_prompt_and_sampled_turn(family):
     jobs = teacher.assignments(CASES, CFG, BASE, POLICY, WEAK, 0)
     spec = next(j for j in jobs if j["slot"]["family"] == family and not j["planned"])
-    assert spec["evidence_format"] == structured_evidence.CURRENT
+    assert "evidence_format" not in spec
     case = next(c for c in CASES if c["group"] == spec["source"])
     task = teacher.build(spec, case, "M0")
-    assert (
-        structured_evidence.CURRENT_PREFIX in task.prompt
-        and task.verifier_spec["evidence_format"] == structured_evidence.CURRENT
-    )
-    tag, label, value = re.search(r"(E\d+) ([A-H]) = (\d+)", task.prompt).groups()
-    trace = (
-        "I compared the visible drawings.\n"
-        + structured_evidence.CURRENT_PREFIX
-        + dumps({"unit": case["unit"], "facts": {f"reading.{tag}.{label}": int(value)}})
-    )
-    _, answer, (row,) = _collect(spec, case, trace, "specialist")
-    assert row["recipe"]["evidence_format"] == structured_evidence.CURRENT
-    assert row["recipe"]["turn"]["evidence_version"] == EVIDENCE_VERSION
-    supervised, count = _supervise(_reserve(case, row))
-    assert supervised.task.prompt == task.prompt
-    assert supervised.task.image_refs == task.image_refs
-    assert (
-        supervised.task.verifier_spec["evidence_format"] == structured_evidence.CURRENT
-    )
-    assert supervised.answer == answer
-    assert supervised.reasoning == trace and count == len(trace.encode())
-    assert supervised.sampled_ids == reply(answer, trace)["ids"]
+    assert structured_evidence.CURRENT_PREFIX not in task.prompt
+    assert "evidence_format" not in task.verifier_spec
+    with pytest.raises(ValueError, match="retired training input"):
+        teacher.build(dict(spec, evidence_format=FORMAT), case, "M0")
 
 
 @pytest.mark.parametrize("family,form,level", [("prediction", 1, 2), ("ranking", 0, 1)])
@@ -141,7 +124,7 @@ def test_historical_teacher_preserves_composite_classification_and_order(
 
 def test_observable_ranking_uses_its_original_prompt():
     original = job("ranking", level=0)
-    assert teacher.build({**JOB, **original}, ASSAY, "M0") == teacher.build(
+    assert archive_forecast.build({**JOB, **original}, ASSAY, "M0") == teacher.build(
         original, ASSAY, "M0"
     )
 
@@ -155,7 +138,7 @@ def test_hidden_value_does_not_enter_the_prompt_and_old_jobs_still_replay():
             for c in ASSAY["compounds"]
         ],
     )
-    assert blind.view(teacher.build(JOB, changed, "M0")) == blind.view(task)
+    assert blind.view(archive_forecast.build(JOB, changed, "M0")) == blind.view(task)
     accepted, count = _supervise(_reserve(ASSAY, row))
     assert count == len(TRACE.encode())
     assert accepted.sampled_ids == reply(answer, TRACE)["ids"]
@@ -188,18 +171,15 @@ def test_invalid_evidence_loses_only_the_trace_even_if_already_reserved(bad):
         raw, reasoning=bad, answer=answer, sampled_ids=reply(answer, bad)["ids"]
     )
     for sample in (raw, live.load_example(live.dump_example(pending))):
-        supervised, count = _supervise(sample)
-        assert json.loads(supervised.answer) == {"value": 3, "unit": "nM"}
-        assert count == 0 and supervised.reasoning is None
-        assert supervised.sampled_ids is None
+        with pytest.raises(ValueError, match="assisted"):
+            _target(sample, keep_turn=True)
+        assert json.loads(sample.answer) == {"value": 3, "unit": "nM"}
 
 
 def test_missed_forecast_projects_only_explicit_facts_and_keeps_the_reference():
     text = "E1 E = 6 nM.\n" + TRACE
     _, answer, (reference, partial) = _collect(JOB, ASSAY, text, winner=None)
-    assert json.loads(_target(stream._restore(ASSAY, reference)).answer) == json.loads(
-        answer
-    )
+    assert json.loads(stream._restore(ASSAY, reference).answer) == json.loads(answer)
     assert partial["recipe"]["step_verifier"] == STEP_VERIFIER
     assert partial["recipe"]["step_source"] == "student"
     target, count = _supervise(_reserve(ASSAY, partial))

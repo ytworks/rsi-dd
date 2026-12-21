@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import shutil
 import tempfile
@@ -134,6 +135,7 @@ class Budget:
             not math.isfinite(remaining)
             or remaining <= 0
             or (live.STATE / "stop").exists()
+            or (live.META / "yield.json").exists()
         ):
             raise TimeoutError("shadow trial interrupted or exhausted")
         return time.time() + remaining / 2
@@ -182,34 +184,35 @@ def split_dev(records, seed):
 
 def alternatives(recipe, ready):
     available = {row.get("origin") for row in ready}
-    has_turn = any("turn" in row.get("recipe", {}) for row in ready)
-    structured = recipe.learning_v3 and any(
-        row.get("recipe", {}).get("evidence_format") and "turn" in row["recipe"]
-        for row in ready
+    has_turn = any(
+        row.get("recipe", {}).get("native", {}).get("trials") for row in ready
+    )
+    has_teacher = any(
+        row.get("recipe", {}).get("native", {}).get("teacher") for row in ready
     )
     options = {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
-        for k in (*live.ONLINE_FIELDS, "long_window", "direct_only")
+        for k in live.ONLINE_FIELDS
         if not (
-            (k == "prose_share" and not structured)
+            (k == "pair_share" and (not has_teacher or not recipe.native_learning))
+            or (k == "exploration" and not recipe.native_learning)
+            or (
+                recipe.native_learning
+                and k
+                in {
+                    "teacher",
+                    "repair_slots",
+                    "retain_student_turns",
+                    "retain_teacher_turns",
+                }
+            )
             or (k in live.V2_FIELDS and not recipe.learning_v2)
             or (k in live.V3_FIELDS and not recipe.learning_v3)
-            or (
-                recipe.learning_v3
-                and k in ("field_loss", "direct_only", "prefer_short")
-            )
+            or (recipe.learning_v3 and k == "field_loss")
             or (k == "recover_forecasts" and recipe.component_recovery)
             or (k == "teacher" and not recipe.learning_v2)
             or (k == "numeric_weighting" and not recipe.field_loss)
             or (k == "lr" and recipe.effective_lr != "scaled")
-            or (
-                k in ("direct_only", "long_window")
-                and not (recipe.enhanced and has_turn)
-            )
-            or (
-                k == "critic"
-                and not any("review" in x.get("recipe", {}) for x in ready)
-            )
             or (
                 k == "recover_forecasts"
                 and not any("forecast_result" in x.get("recipe", {}) for x in ready)
@@ -234,7 +237,7 @@ def alternatives(recipe, ready):
 
 
 def candidates(recipe, options, reply, seed):
-    if reply.get("truncated"):
+    if not _complete(reply):
         raise ValueError("incomplete strategy proposal")
     change = json.loads(reply["answer"], object_pairs_hook=unique)
     if not isinstance(change, dict) or len(change) != 1:
@@ -259,7 +262,6 @@ def experiment_options(recipe, ready, previous):
     if recipe.enhanced:
         rotation = (
             "field_loss",
-            "primary_first",
             "stagger_anchors",
             "recover_forecasts",
             "structure_practice",
@@ -267,9 +269,6 @@ def experiment_options(recipe, ready, previous):
             "numeric_practice",
             "targets",
             None,
-            "critic",
-            "direct_only",
-            "long_window",
             "cost_weight",
             "recovery_weight",
             "max_grad_norm",
@@ -287,7 +286,9 @@ def experiment_options(recipe, ready, previous):
             *live.V3_SWITCHES,
             "effective_lr",
             "trace_mass",
-            "prose_share",
+            "pair_share",
+            "exploration",
+            "max_grad_norm",
             "objective",
             "targets",
             "teacher",
@@ -346,9 +347,9 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
         "Propose one change to improve the model's medicinal chemistry skills. "
         "Return one JSON object with exactly one key from the alternatives and "
         "one of that key's listed values. No other keys. Current recipe: "
-        + dumps(asdict(incumbent))
+        + dumps({k: getattr(incumbent, k) for k in live.ONLINE_FIELDS})
         + ". trace_mass controls verified reasoning loss per native turn. "
-        "prose_share divides that loss between self-distillation of the explanation and learning verified facts. "
+        "pair_share divides reasoning weight between independent outcome comparisons and frozen teacher KL. "
         "thought_slots bounds such turns per 16 sources. objective mixes uniform "
         "example and group weighting. targets selects LoRA projections to update."
         + ". Skill scores: "
@@ -426,6 +427,11 @@ def retry_material(
         stats["tokens"] += reply["tokens"]
         return parent, reply
 
+    if recipe.native_learning:
+        rows = []
+        teacher.student(job, case, cfg, ask, rows.append, lambda *_: False)
+        stats["rescued"] += len(rows)
+        return rows
     _, first = ask("student", None, (task, derive_seed(job["seed"], "draw", 0), ""))
     answer = first["answer"] if _complete(first) else ""
     if MedChemScorer().score(task.verifier_spec, answer).passed:
@@ -448,6 +454,11 @@ def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None)
     """Materialize A/B training plans before measuring any of their scores."""
     result = {}
     frequencies = Counter(r["endpoint"] for r in train)
+    proc = None
+    if any(arm.native_learning for arm in arms.values()):
+        from .train import load_processor
+
+        proc = load_processor()
     for seed in opts["train_seeds"]:
         batches = list(shared_batches(train, ready, seed, opts["steps"]))
         for name, recipe in arms.items():
@@ -459,9 +470,13 @@ def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None)
                     "curriculum_steps": dict(request.get("curriculum_steps", {})),
                     "recent_drawings": list(request.get("recent_drawings", [])),
                     "exposure": dict(request.get("exposure", {})),
+                    "native_exposure": dict(request.get("native_exposure", {})),
                 }
             for i, (records, items) in enumerate(batches):
                 stream = TrainStream(dict(cfg, seed=seed), records)
+                if proc is not None:
+                    stream.proc = proc
+                    stream.current_key = request["key"]
                 if recipe.learning_v3:
                     stream.frequencies = frequencies
                 if rollout and i % 4 == 0:
@@ -506,19 +521,16 @@ def trial_fingerprint(steps, recipe):
             recipe.numeric_weighting if recipe.field_loss else None,
             recipe.max_grad_norm,
             recipe.field_loss,
-            recipe.primary_first,
+            recipe.pair_learning,
+            recipe.kd_learning,
             recipe.long_window,
             [
                 [
                     [x.key() for x in batch],
                     live.reasoning.example_masses(batch, recipe.objective),
-                    recipe.trace_mass if any(x.sampled_ids for x in batch) else None,
-                    recipe.prose_share
-                    if recipe.learning_v3
-                    and any(
-                        x.sampled_ids and x.task.verifier_spec.get("evidence_format")
-                        for x in batch
-                    )
+                    recipe.trace_mass if any(x.native for x in batch) else None,
+                    recipe.pair_share
+                    if any(x.native and x.native.get("teacher") for x in batch)
                     else None,
                 ]
                 for batch in steps
@@ -662,12 +674,25 @@ def _run(request, cfg, opts, budget, folder, result):
     incumbent = live.Recipe.parse(dumps(request["recipe"]))
     budget.phase("preparing")
     train = load(live.INPUT, "train", cfg)
-    if incumbent.learning_v3:
+    if incumbent.native_learning:
+        train, held = development_split.partition(train)
+        if read(live.STATE / "skills-dev.json") != development_split.manifest(
+            train, held
+        ):
+            raise ValueError("native trial development panel changed")
+    elif incumbent.learning_v3:
         train = development_split.training(train)
     dev = load(live.INPUT, "meta_dev", cfg)
     if {x["group"] for x in train} & {x["group"] for x in dev}:
         raise ValueError("development cohort overlaps training data")
     dev_a, dev_b = split_dev(dev, cfg["seed"])
+    if incumbent.native_learning:
+        # Use the public 64 for screening only. The separate 256-source
+        # development panel never enters the queue, teacher, or numeric priors.
+        if {x["group"] for x in held} & {x["group"] for x in dev}:
+            raise ValueError("development panels overlap")
+        dev_a = dev_a + dev_b
+        dev_b = task_set(held, development_split.VERSION, cfg["seed"])
     if len(set(opts["train_seeds"])) != 2 or len(set(opts["eval_seeds"])) != 2:
         raise ValueError("expected two distinct training and evaluation seeds")
     role = request.get("role", "strategy")
@@ -751,7 +776,7 @@ def _run(request, cfg, opts, budget, folder, result):
         if incumbent.enhanced:
             arms.pop("random", None)
     rollout = None
-    if len({x.teacher for x in arms.values()}) > 1:
+    if len({(x.teacher, x.exploration) for x in arms.values()}) > 1:
         result["retry_trials"] = {}
 
         def rollout(name, records, seed, block, recipe):
@@ -762,6 +787,13 @@ def _run(request, cfg, opts, budget, folder, result):
             return retry_material(
                 request, cfg, records, seed, block, weak, recipe, fleet, budget, stats
             )
+
+    if incumbent.native_learning:
+        stage_cache(Path("/hf"), Path("/tmp/shadow-hf"))
+        # Native admission needs AutoProcessor before TrainerSession._load.
+        # Use the same patch order and GC policy as the training runtime.
+        os.environ["UNSLOTH_GC_KEEP_LAYERS"] = "0"
+        import unsloth  # noqa: F401
 
     sets = training_sets(request, cfg, opts, train, ready, weak, arms, rollout=rollout)
     if control == "review":
@@ -802,8 +834,13 @@ def _run(request, cfg, opts, budget, folder, result):
         result.update(status="unchanged", reason="proposal_has_no_effect")
         return
     budget.phase("loading_parent")
-    stage_cache(Path("/hf"), Path("/tmp/shadow-hf"))
+    if not incumbent.native_learning:
+        stage_cache(Path("/hf"), Path("/tmp/shadow-hf"))
     session = TrainerSession(folder, cfg, cfg["seed"], lineage="shadow")
+    if incumbent.native_learning:
+        from .numeric_objective import NumericObjective
+
+        session.numeric_objective = NumericObjective(train)
     session.long_window_enabled = any(arm.long_window for arm in arms.values())
     checkpoints = {}
     if incumbent.enhanced:
@@ -851,6 +888,29 @@ def _run(request, cfg, opts, budget, folder, result):
                         "loss_profile": live.reasoning.PROFILE,
                         "recipe": asdict(recipe),
                         "trial": request["generation"],
+                        "reference_key": parent,
+                        **(
+                            {
+                                "strategy_probe": {
+                                    "field": factor,
+                                    "previous": getattr(incumbent, factor),
+                                }
+                            }
+                            if name != "incumbent"
+                            and not control
+                            and (
+                                factor := next(
+                                    (
+                                        k
+                                        for k in live.ONLINE_FIELDS
+                                        if getattr(recipe, k) != getattr(incumbent, k)
+                                    ),
+                                    None,
+                                )
+                            )
+                            in live.CONDITIONAL_FIELDS
+                            else {}
+                        ),
                         "arm": name,
                         "train_seed": seed,
                     },
@@ -862,8 +922,10 @@ def _run(request, cfg, opts, budget, folder, result):
                         "windowed_examples",
                         "field_loss_examples",
                         "numeric_distance_examples",
-                        "narrative_teacher_positions",
-                        "primary_first_examples",
+                        "pair_examples",
+                        "kd_examples",
+                        "strategy_weight_changes",
+                        "thinking_examples",
                         "long_window_examples",
                         "long_window_fallback",
                         "clipped",
@@ -907,18 +969,29 @@ def _run(request, cfg, opts, budget, folder, result):
     ):
         result.update(status="unchanged", reason="numeric_objective_unobserved")
         return
-    if (
-        incumbent.learning_v3
-        and not control
-        and len({r.prose_share for r in arms.values()}) > 1
-        and any(
-            not result["observed"][f"{name}/{seed}"]["narrative_teacher_positions"]
-            for name in arms
-            for seed in seeds
-        )
-    ):
-        result.update(status="unchanged", reason="prose_objective_unobserved")
-        return
+    if incumbent.native_learning and not control:
+        changed = [
+            k
+            for k in live.ONLINE_FIELDS
+            if getattr(incumbent, k) != getattr(arms["proposed"], k)
+        ]
+        if len(changed) != 1:
+            raise ValueError("expected a single observed intervention")
+        field = changed[0]
+        result["intervention"] = field
+        if field in live.CONDITIONAL_FIELDS:
+            for seed in seeds:
+                seen = result["observed"][f"proposed/{seed}"]
+                if field == "max_grad_norm":
+                    observed = any(
+                        result["observed"][f"{name}/{seed}"]["clipped"]
+                        for name in ("incumbent", "proposed")
+                    )
+                else:
+                    observed = seen["strategy_weight_changes"] > 0
+                if not observed:
+                    result.update(status="unchanged", reason="intervention_unobserved")
+                    return
     ranking = {}
     for name in arms:
         changes = (detailed_deltas if incumbent.enhanced else skill_deltas)(
@@ -1009,6 +1082,12 @@ def _run(request, cfg, opts, budget, folder, result):
             on_b["incumbent"], on_b[challenger], trial
         )
         comparison["joint_objectives"] = assessment
+        if incumbent.native_learning:
+            from .native_meta import effects
+
+            result["learning_effects"] = effects(
+                parent, opts["steps"], train, sets, challenger, on_b, trial
+            )
         # Reject or defer only the proposed policy. The online learner never waits.
         result.pop("reason", None)
         delta = assessment["changes"]
@@ -1130,6 +1209,7 @@ def compare():
             isinstance(exc, TimeoutError)
             or budget.cost() >= budget.limit
             or (live.STATE / "stop").exists()
+            or (live.META / "yield.json").exists()
         ):
             decision["status"] = "paused"
         if is_strategy:

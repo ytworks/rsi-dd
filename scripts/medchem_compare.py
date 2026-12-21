@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 from statistics import mean
 
@@ -20,6 +21,7 @@ from rsi.continuous.experiments import (
 from rsi.medchem.common import digest, read
 from rsi.medchem.evaluation import paired, summary
 from rsi.medchem.strategy_experiment import PairedTrial, compare_strategies
+from scripts.continuous_reader import ledger_reader
 
 
 def _strategy_exposure(root, policy, current):
@@ -69,7 +71,56 @@ def _strategy_exposure(root, policy, current):
     }
 
 
-def _load(root):
+def _exposure(root, policy, tip):
+    """Measure applied treatments from the committed prefix, never a queue."""
+    ledger = root / "state/ledger.db"
+    if not ledger.is_file():
+        return None
+    counts = Counter()
+    previous = policy["parent"]
+    with ledger_reader(ledger) as db:
+        steps = db.execute("SELECT step,key,parent,body FROM steps ORDER BY step")
+        for step, key, parent, body in steps:
+            row = json.loads(body)
+            if (
+                step != counts["updates"] + 1
+                or row["step"] != step
+                or row["key"] != key
+                or parent != previous
+                or row["parent"] != parent
+                or row["experiment"] != policy["experiment"]
+            ):
+                raise ValueError("training treatment ledger mismatch")
+            previous = key
+            counts["updates"] += 1
+            metrics = row["metrics"]
+            for field in (
+                "numeric_distance_examples",
+                "pair_examples",
+                "kd_examples",
+                "pcgrad",
+            ):
+                counts[field] += metrics.get(field, 0)
+            for admission in row.get("audit", {}).get("admissions", []):
+                counts["graph"] += int(
+                    admission.get("curriculum") == "causal-skills-v4"
+                    and admission["family"] == "structure"
+                )
+                counts["generated"] += int(
+                    admission.get("origin") != "reference"
+                    or admission.get("row_id") is not None
+                )
+    if previous != tip or counts["updates"] != policy["updates"]:
+        raise ValueError("treatment exposure missing committed updates")
+    if (
+        policy["arm"] in ("measured", "measured_graph", "measured_numeric")
+        and counts["generated"]
+    ):
+        raise ValueError("generated examples in measured-only branch")
+    return dict(counts)
+
+
+def _load(root, *, parent=False):
     folder = root / "incoming/branch-eval"
     report = read(folder / "summary.json")
     rows = read(folder / "rows.json")
@@ -137,6 +188,24 @@ def _load(root):
     ):
         raise ValueError("missing or changed training identity")
     protocol += (identity,)
+    if parent:
+        if (
+            policy["format"] != 2
+            or policy["parent"] != "M0"
+            or policy["arm"] != "measured"
+        ):
+            raise ValueError("expected native M0 measured branch")
+        return (
+            dict(policy, arm="M0"),
+            protocol,
+            rows["parent"],
+            {
+                "training_s": 0,
+                "joint_gain_per_gpu_hour": None,
+            },
+        )
+    if policy["format"] == 2:
+        cost["exposure"] = _exposure(root, policy, current["latest"])
     return policy, protocol, rows["latest"], cost
 
 
@@ -174,13 +243,17 @@ def _contrast(a, b):
 
 def compare(controls, candidates):
     loaded = {}
-    for role, paths in (("control", controls), ("candidate", candidates)):
+    use_parent = controls is None
+    for role, paths in (
+        ("control", candidates if use_parent else controls),
+        ("candidate", candidates),
+    ):
         for path in paths:
-            item = _load(path)
+            item = _load(path, parent=use_parent and role == "control")
             policy = item[0]
             key = role, policy["seed"]
-            if key in loaded or (role == "control") != (
-                policy["arm"] in ("E0", "joint")
+            if key in loaded or (
+                policy["format"] == 1 and (role == "control") != (policy["arm"] == "E0")
             ):
                 raise ValueError("expected one matching control and candidate per seed")
             loaded[key] = item
@@ -195,10 +268,26 @@ def compare(controls, candidates):
         )
         != 1
         or len({v[0]["arm"] for v in loaded.values()}) != 2
+        or any(
+            len({loaded[role, seed][0]["arm"] for seed in SEEDS}) != 1
+            for role in ("control", "candidate")
+        )
     ):
         raise ValueError(
             "match parent, seeds, update count, arms, suite and scorer before comparing"
         )
+    control_arm = loaded["control", SEEDS[0]][0]["arm"]
+    candidate_arm = loaded["candidate", SEEDS[0]][0]["arm"]
+    if not (
+        control_arm in ("joint", "E0")
+        or (control_arm == "M0" and candidate_arm == "measured")
+        or (
+            control_arm == "measured"
+            and candidate_arm in {"measured_graph", "measured_numeric", "joint"}
+        )
+        or (control_arm in {"no_pair", "no_kd", "uniform"} and candidate_arm == "joint")
+    ):
+        raise ValueError("unsupported paired control")
     by_seed = {}
     for seed in SEEDS:
         _, _, control, cost0 = loaded["control", seed]
@@ -234,6 +323,27 @@ def compare(controls, candidates):
             extra["cost_normalized_gain"][str(s)] = (
                 d - c if None not in (c, d) else None
             )
+        # A comparison with no applied treatment has no measured effect.
+        for disabled, metric in (
+            ("no_pair", "pair_examples"),
+            ("no_kd", "kd_examples"),
+        ):
+            if disabled in (control_arm, candidate_arm):
+                role = "candidate" if control_arm == disabled else "control"
+                measured &= all(
+                    (loaded[role, s][3].get("exposure") or {}).get(metric, 0) > 0
+                    for s in SEEDS
+                )
+        marker = {
+            "measured_graph": "graph",
+            "measured_numeric": "numeric_distance_examples",
+            "pcgrad": "pcgrad",
+        }.get(candidate_arm)
+        if marker:
+            measured &= all(
+                (loaded["candidate", s][3].get("exposure") or {}).get(marker, 0) > 0
+                for s in SEEDS
+            )
         if branch["arm"] == "adaptive":
             measured = all(
                 loaded["candidate", s][3]["strategy_changes"] > 0 for s in SEEDS
@@ -244,6 +354,7 @@ def compare(controls, candidates):
         "descriptive_only": True,
         "auto_promote": False,
         "arm": branch["arm"],
+        "control_arm": control_arm,
         "updates": branch["updates"],
         "parent": branch["parent"],
         "seeds": by_seed,
@@ -255,7 +366,13 @@ def compare(controls, candidates):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--control", nargs=2, type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--control", nargs=2, type=Path)
+    source.add_argument(
+        "--parent",
+        action="store_true",
+        help="read the matching M0 cells in each measured branch",
+    )
     parser.add_argument("--candidate", nargs=2, type=Path, required=True)
     args = parser.parse_args()
     print(

@@ -4,6 +4,7 @@ import json
 import os
 from dataclasses import asdict
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -44,7 +45,7 @@ def generate(winner, *, thought=None, planned=False):
     rubric = full.verifier_spec
     label = next(k for k in rubric["values"] if k not in rubric["labels"])
     claim = f"{label} = {rubric['values'][label]}"
-    pending, rows = [], []
+    rows = []
 
     def ask(role, skill, query):
         task, seed, extra = query
@@ -56,14 +57,7 @@ def generate(winner, *, thought=None, planned=False):
         trace = (thought or claim).replace("CLAIM", claim)
         return digest(role), reply(answer, trace + f"; from {role}")
 
-    def enqueue(kind, item):
-        assert kind == "blind"
-        pending.append(item)
-        return True
-
-    teacher.student(spec, CASE, CFG, ask, rows.append, enqueue)
-    assert not rows
-    stats = teacher.assist("blind", pending[0], CASE, CFG, ask, rows.append, Recipe())
+    stats = archive_forecast.collect(spec, CASE, CFG, ask, rows.append)
     return stats, json.loads(dumps(rows))
 
 
@@ -74,9 +68,8 @@ def test_single_success_uses_verified_original_context_and_selected_tokens(winne
     assert row["teacher_key"] == digest(winner)
     assert row["recipe"]["issued_step"] == 120
     assert row["recipe"]["turn"]["source"] == winner
-    ex, count = reasoning.target(
-        PROC, _target(stream._restore(CASE, row), keep_turn=True)
-    )
+    ex = stream._restore(CASE, row)
+    count = len((ex.reasoning or "").encode())
     assert count and ex.reasoning.endswith(winner)
     assert stream._restore(CASE, row, effort="minimal").reasoning is None
     masked = stream._restore(CASE, row, strategy=Recipe(learning_v2=True))
@@ -214,7 +207,8 @@ def test_contradictory_queued_trace_preserves_only_reverified_final():
     turn = row["recipe"]["turn"]
     turn.update(reply(turn["answer"], "B = 2; therefore A = 999"))
     row["id"] = digest({k: row[k] for k in stream._FIELDS})
-    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    ex = stream._restore(CASE, row)
+    n = len((ex.reasoning or "").encode())
     assert n == 0 and ex.reasoning is None and ex.sampled_ids is None
     assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
 
@@ -300,7 +294,8 @@ def test_consistent_calculation_keeps_exact_sampled_tokens(text):
     turn = row["recipe"]["turn"]
     assert turn["evidence_version"] == EVIDENCE_VERSION
     assert turn["evidence_count"] == 1
-    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    ex = stream._restore(CASE, row)
+    n = len((ex.reasoning or "").encode())
     assert n == len(turn["reasoning"].encode())
     assert ex.sampled_ids == turn["ids"]
 
@@ -431,7 +426,8 @@ def test_current_and_v3_queued_forecasts_recheck_the_whole_claim(claim, keep):
     turn.update(reply(turn["answer"], trace), evidence_version=3)
     row["id"] = digest({k: row[k] for k in stream._FIELDS})
     before = dumps(row)
-    ex, n = reasoning.target(PROC, _target(stream._restore(CASE, row), keep_turn=True))
+    ex = stream._restore(CASE, row)
+    n = len((ex.reasoning or "").encode())
     assert json.loads(ex.answer) == {"value": 3, "unit": "log10"}
     assert n == (len(trace.encode()) if keep else 0)
     assert ex.sampled_ids == (turn["ids"] if keep else None)
@@ -467,13 +463,12 @@ def test_previously_reserved_forecasts_rechecked_before_training(claim, keep):
             assert examples[0].key() == ex.key()
             target, n = reasoning.target(PROC, _target(examples[0], keep_turn=True))
             assert target.answer == answer
-            assert target.reasoning == (trace if keep else None)
-            assert target.sampled_ids == (ex.sampled_ids if keep else None)
+            assert target.reasoning is None and target.sampled_ids is None
             return n
 
     provider = live.MedChemProvider(None, Session(), None, "new")
     for _ in range(2):
-        assert provider.update(reservation) == (len(trace.encode()) if keep else 0)
+        assert provider.update(reservation) == 0
         assert dumps(reservation) == before
 
 
@@ -497,14 +492,10 @@ def test_forecast_checks_reach_official_training_labels():
         ex = live.Example(task, answer, reasoning=trace, sampled_ids=ids)
         target, n = reasoning.target(proc, _target(ex, keep_turn=True))
         batch = train.encode(proc, target, {"effort": "low", "max_seq_len": 8192})
-        expected = (
-            ids
-            if keep
-            else proc.tokenizer.encode(
-                train.render_target(answer), add_special_tokens=False
-            )
+        expected = proc.tokenizer.encode(
+            train.render_target(answer), add_special_tokens=False
         )
-        assert bool(n) is keep
+        assert n == 0
         assert batch["labels"].tolist() == expected
 
 
@@ -620,37 +611,20 @@ def test_planner_learns_only_verified_frontier_not_answers():
         assert all(r["origin"] != "proposal" for r in rows)
 
 
-def test_revision_grades_prior_and_replays_exact_quoted_context_only_as_input():
+def test_previous_answer_never_becomes_new_prompt_even_with_legacy_flag():
     spec = dict(job("rationale"), retain_revision_context=True)
     prior = '{"previous":"<|message_model|>"}'
     prompts, rows = [], []
 
     def ask(role, skill, query):
         task, _seed, extra = query
-        if not extra:
-            return digest(role), reply(prior, "wrong turn")
-        assert "<|" not in extra
-        prompts.append(messages(task, extra))
-        return digest(role), reply(dumps(task.verifier_spec["expected"]), "rechecked")
+        assert not extra and prior not in task.prompt
+        prompts.append(messages(task))
+        return digest(role), reply(prior, "wrong turn")
 
     stats = teacher.student(spec, CASE, CFG, ask, rows.append, lambda *_: True)
-    assert stats["corrected"] == 1
-    (row,) = json.loads(dumps(rows))
-    ex, count = reasoning.target(
-        PROC, _target(stream._restore(CASE, row), keep_turn=True)
-    )
-    assert ex.task.kind == "medchem_revision" and messages(ex.task) == prompts[0]
-    assert count and ex.reasoning == "rechecked" and not ex.feedback
-    assert "previous" not in ex.answer and ex.supervision == "sft"
-    control = stream._restore(CASE, row, strategy=Recipe(learning_v2=True))
-    assert (
-        control.task.kind == "medchem"
-        and control.reasoning is None
-        and control.answer == ex.answer
-    )
-    row["recipe"]["revision_context"]["prior"] = ex.answer
-    with pytest.raises(ValueError):
-        stream._restore(CASE, row)
+    assert stats["revisions"] == 0 and not rows
+    assert len(prompts) > 1 and all(p == prompts[0] for p in prompts)
 
 
 @pytest.mark.parametrize("size", [7, 8])

@@ -1,7 +1,7 @@
-"""Versioned, train-only observations inside an original Inkling thinking turn.
+"""Pre-v4 archive verification only.
 
-The public question specifies the syntax. Only the observed rows in the
-question and the visible drawings supply the answers to these checks.
+The literal instruction bytes are part of old task hashes. No serving
+or active selection path may append them or score prose by these rules.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ _FORMATS = {
 
 
 def request(task, recipe):
-    """Stamp new forecast tasks only. Old jobs reconstruct the original prompt."""
+    """Reconstruct a historical task solely to authenticate its stored hash."""
     if "evidence_format" not in recipe:
         return task
     fmt = recipe["evidence_format"]
@@ -311,49 +311,3 @@ def split_turn(task, reasoning, *, partial=False):
     if not partial and not prose.strip():
         raise InvalidNarrative("missing thinking prefix")
     return prose, proof
-
-
-def signals_for_keys(keys):
-    """Capabilities, not the number of easy rows copied or paraphrased."""
-    found = {"anchor"}
-    for key in keys:
-        op = key.partition(".")[0]
-        if op in FEATURES:
-            found.add("structure")
-        elif op in ("higher", "difference"):
-            found.add("contrast")
-        elif op == "delta":
-            found.update(("structure", "transfer"))
-    return tuple(sorted(found))
-
-
-def learning_signals(task, reasoning):
-    if "evidence_format" not in task.verifier_spec:
-        return ()
-    return signals_for_keys(verified_facts(task, reasoning).keys)
-
-
-def skill_priority(skills):
-    if "transfer" in skills:
-        return 3
-    return int("structure" in skills) + int("contrast" in skills)
-
-
-def comparison_key(task, reasoning):
-    """Tie-break between independently correct samples, never certify prose.
-
-    Verified operations take precedence over any surface cue. Only on a tie
-    distinguish a phrase from a one-word acknowledgement or repetition.
-    """
-    prose, proof = split_turn(task, reasoning)
-    explanation = (
-        len(
-            {
-                word.casefold()
-                for word in prose.split()
-                if any(c.isalpha() for c in word)
-            }
-        )
-        > 1
-    )
-    return (skill_priority(signals_for_keys(proof.keys)) if proof else 0, explanation)

@@ -19,8 +19,9 @@ from rsi.store.schemas import derive_seed
 from . import dev_diagnostics as diagnostics
 from .common import MODEL_REV, SKILLS, VERSION, digest, read, write
 from .evaluation import task_set
-from .inference import validate_key
+from .inference import validate_key, validate_unassisted
 from .model_registry import confirmed_teachers
+from .native_io import complete
 from .strategy_experiment import objectives
 from .syllabus import FAMILIES, FAMILY, PRIMARY
 from .tasks import MedChemFamily, MedChemScorer, split_drawing
@@ -65,7 +66,7 @@ def _owners(s):
         history.add(s["pending_probe"]["key"])
     history.update(s.get("family_teachers", {}).values())
     history.update(s.get("candidate_incumbents", {}).values())
-    for queue in ("waiting", "boundaries", "controls"):
+    for queue in ("waiting", "boundaries"):
         history.update(item["key"] for item in s.get(queue, []))
     history.update(row["previous"] for row in s.get("family_candidates", {}).values())
     return history | {
@@ -161,12 +162,15 @@ def _save(path, s):
         }
     s["updated"] = time.time()
     write(path, s)
-    for field in ("last_family_decision", "last_ablation"):
-        report = s.get(field)
-        if report:
-            target = path.parent / "development" / f"{field}-{report['step']:012}.json"
-            if not target.exists():
-                write(target, report)
+    report = s.get("last_family_decision")
+    if report:
+        target = (
+            path.parent
+            / "development"
+            / f"last_family_decision-{report['step']:012}.json"
+        )
+        if not target.exists():
+            write(target, report)
 
 
 def _summary(rows):
@@ -199,6 +203,7 @@ def _measure(key, ask, tasks, indices, endpoints=None, cache=None, *, components
     missing = _missing(rows, indices, components)
     for index in missing:
         task = tasks[index % SIZE]
+        validate_unassisted(task)
         seed = derive_seed("champion", task.task_id, index // SIZE)
         queries.append((task, seed, ""))
     scorer = MedChemScorer()
@@ -208,7 +213,7 @@ def _measure(key, ask, tasks, indices, endpoints=None, cache=None, *, components
         task = tasks[index % SIZE]
         spec = task.verifier_spec
         truncated = bool(reply.get("truncated"))
-        verdict = scorer.score(spec, "" if truncated else reply["answer"])
+        verdict = scorer.score(spec, reply["answer"] if complete(reply) else "")
         rows[str(index)] = [
             verdict.credit,
             verdict.component_scores[spec["skills"][0]],
@@ -219,7 +224,7 @@ def _measure(key, ask, tasks, indices, endpoints=None, cache=None, *, components
             reply.get("reasoning_tokens"),
             diagnostics.cell(
                 task,
-                "" if truncated else reply["answer"],
+                reply["answer"] if complete(reply) else "",
                 endpoint=(endpoints or {}).get(task.group_id),
                 reasoning=reply.get("reasoning"),
             ),
@@ -564,16 +569,6 @@ def _contest(s):
         return pending[0], None
 
     if "family_teachers" in s:
-        # One diagnostic slice for M0, then every fourth completed contender.
-        # It runs after the promotion is durable and does not participate in it.
-        controls = s.setdefault("controls", [])
-        if not s.get("baseline_ablation"):
-            controls.append({"key": "M0", "step": 0})
-        if (
-            s.get("full_contests", 0) % 4 == 0
-            and s.get("last_ablation", {}).get("key") != key
-        ):
-            controls.append({"key": key, "step": s["candidate_step"]})
         _finish_families(s)
 
     return None, {
@@ -690,10 +685,7 @@ def _target(s, latest):
 
 
 def _advance(s):
-    while s["candidate"] or s["queued"] or s.get("controls"):
-        if s.get("controls"):
-            s["stage"] = "ablation"
-            return "ablation", s["controls"][0]["key"], []
+    while s["candidate"] or s["queued"]:
         if not s["candidate"]:
             waiting = s.get("waiting", [])
             row = waiting.pop(0) if waiting else {}
@@ -744,14 +736,7 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
         or s.get("pending_probe")
     )
     upgrading = enhanced and "family_teachers" not in s
-    if not (
-        bootstrap
-        or due
-        or s["candidate"]
-        or s["queued"]
-        or s.get("controls")
-        or upgrading
-    ):
+    if not (bootstrap or due or s["candidate"] or s["queued"] or upgrading):
         # A recovered key may already have a final decision. Persist closure
         # of its gap even if this idle slice needs no new inference.
         if check_cursor and read(path) != s:
@@ -780,7 +765,7 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
         item = {
             "stage": stage,
             "key": model,
-            "batch": diagnostics.CONTROL_BATCH if stage == "ablation" else len(indices),
+            "batch": len(indices),
             "completed": len(
                 s["confirm_scores" if stage == "confirm" else "scores"].get(model, {})
             ),
@@ -794,37 +779,20 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
             f"slice-{digest([s['suite'], model, stage, indices])}.json"
         )
         try:
-            if stage == "ablation":
-                try:
-                    controls = diagnostics.ablate(
-                        model, ordered, ask, max(0, s.get("full_contests", 0) - 1) // 4
-                    )
-                except Exception as exc:  # noqa: BLE001 - isolate optional controls
-                    # An auxiliary control never rejects a teacher or
-                    # holds the selection queue behind an unsupported probe.
-                    controls = {"error": type(exc).__name__}
-                s["last_ablation"] = {
-                    "key": model,
-                    "step": s["controls"].pop(0)["step"],
-                    "controls": controls,
-                }
-                if model == "M0":
-                    s["baseline_ablation"] = True
-            else:
-                if stage == "confirm":
-                    ordered = _confirmation_tasks(records, ordered, cfg["seed"])
-                rows = _measure(
-                    model,
-                    ask,
-                    ordered,
-                    indices,
-                    {r["group"]: r["endpoint"] for r in records},
-                    cache,
-                    components=s.get("learning_v3", False),
-                )
-                s["confirm_scores" if stage == "confirm" else "scores"].setdefault(
-                    model, {}
-                ).update(rows)
+            if stage == "confirm":
+                ordered = _confirmation_tasks(records, ordered, cfg["seed"])
+            rows = _measure(
+                model,
+                ask,
+                ordered,
+                indices,
+                {r["group"]: r["endpoint"] for r in records},
+                cache,
+                components=s.get("learning_v3", False),
+            )
+            s["confirm_scores" if stage == "confirm" else "scores"].setdefault(
+                model, {}
+            ).update(rows)
         except Exception as exc:
             write(progress, dict(item, error=type(exc).__name__))
             raise
@@ -951,6 +919,16 @@ def run_once(
             raise ValueError("train_dev cohort or inference configuration changed")
         if helper:
             return _probe_worker(path, s, latest, records, cfg, ask, pin)
+        # Only the registry owner can retire old image probes and release their
+        # pins. Keep completed reports and pending teacher comparisons intact.
+        if "controls" in s or s.get("stage") == "ablation":
+            s.pop("controls", None)
+            if s.get("stage") == "ablation":
+                s["stage"] = "idle"
+            progress = path.with_name("selection-progress.json")
+            if progress.exists() and read(progress).get("stage") == "ablation":
+                progress.unlink(missing_ok=True)
+            _save(path, s)
         if enhanced:
             try:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)

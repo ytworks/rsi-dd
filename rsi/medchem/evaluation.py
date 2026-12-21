@@ -16,10 +16,11 @@ from statistics import mean, median
 from rsi.eval.stats import PairedItem, paired_bounds, paired_draws
 from rsi.store.schemas import derive_seed
 
+from . import native_io
 from .common import SKILLS, VERSION, config, digest, dumps, read, version, write
 from .data import load
-from .inference import Fleet, validate_key, wait_for_servers
-from .tasks import MedChemFamily, MedChemScorer, component
+from .inference import Fleet, validate_key, validate_unassisted, wait_for_servers
+from .tasks import MedChemFamily, MedChemScorer, component  # noqa: F401 - public v3 evaluator API
 
 
 def task_set(records, role, seed):
@@ -52,6 +53,9 @@ def task_set(records, role, seed):
 def measure(fleet, key, tasks, seeds, check, fresh=False):
     # Replicate labels are shared across the paired arms. Separate RNG streams
     # for distinct tasks avoid correlated draws across unrelated questions.
+    tasks = list(tasks)
+    for task in tasks:
+        validate_unassisted(task)
     labels = [(task, s) for task in tasks for s in seeds]
     queries = [
         (task, derive_seed("medchem-inference", task.task_id, s), "")
@@ -71,7 +75,8 @@ def measure(fleet, key, tasks, seeds, check, fresh=False):
 def score_reply(task, seed, reply):
     """Shared v3 scoring for legacy batches and durable, one-cell-at-a-time evaluation."""
     spec = task.verifier_spec
-    v = MedChemScorer().score(spec, "" if reply["truncated"] else reply["answer"])
+    v = native_io.score(spec, reply)
+    components = dict(v.component_scores)
     return dict(
         t=task.task_id,
         group=task.group_id,
@@ -80,10 +85,10 @@ def score_reply(task, seed, reply):
         family=spec["family"],
         topic=spec["topic"],
         proximity=spec["max_public_similarity"],
-        primary=v.component_scores[spec["skills"][0]],
-        components=v.component_scores,
-        passed=v.passed,
-        invalid="parse_error" in v.flags,
+        primary=components[spec["skills"][0]],
+        components=components,
+        passed=v.exact,
+        invalid="parse_error" in v.error_categories,
         reasoning_tokens=reply.get("reasoning_tokens"),
         **{
             k: reply[k]

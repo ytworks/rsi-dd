@@ -36,14 +36,19 @@ class Simulated:
     def __init__(self, mode):
         self.mode = mode
         self.requests = []
+        self.draws = Counter()
 
     def ask(self, key, queries, check):
         results = []
         for t, _, extra in queries:
+            assert extra == ""
+            self.draws[t.task_id] += 1
             self.requests.append((t, extra))
             if t.kind == "medchem_plan":
                 answer = dumps({"target": 0, "difficulty": 1, "variant": 0})
-            elif self.mode == "solve" or (self.mode == "recover" and extra):
+            elif self.mode == "solve" or (
+                self.mode == "recover" and self.draws[t.task_id] == 2
+            ):
                 answer = dumps(t.verifier_spec["expected"])
             else:
                 answer = "invalid"
@@ -62,13 +67,12 @@ class WithTurns:
 
     def ask(self, key, queries, check):
         ((task, _, extra),) = queries
+        assert extra == "" and task.kind in {"medchem_plan", "medchem"}
         self.calls[task.task_id] += 1
         answer = task.verifier_spec["expected"]
         truncated = False
         if task.kind == "medchem_plan":
             answer = {"target": 0, "difficulty": 1, "variant": 0}
-        elif self.mode == "revision" and not extra:
-            answer = {}
         elif self.calls[task.task_id] == 1:
             if self.mode == "retry":
                 truncated = True
@@ -120,7 +124,7 @@ def test_verified_turns_prioritized_intact_and_deferred(key):
     policy = Strategy(schedule="uniform", select="balanced")
     stream = TrainStream(config(), records())
     cursor = {"gen": 1, "block": 1}
-    # Fully verified canonical-only answers are also available.
+    # Verified final-only answers are also available.
     ready.sort(key=lambda row: "turn" in row["recipe"])
     for step in (1, 2):
         examples, cursor, used = stream.reserve_batch(1, step, cursor, ready, policy)
@@ -133,7 +137,7 @@ def test_verified_turns_prioritized_intact_and_deferred(key):
             row = by_task[ex.task.task_id]
             turn = row["recipe"]["turn"]
             assert ex.task.proposer_ckpt == key
-            assert ex.answer == turn["answer"] != row["answer"]
+            assert ex.answer == turn["answer"] == row["answer"]
             assert ex.reasoning == turn["reasoning"] == "think " * 9000
             assert ex.sampled_ids == turn["ids"] == [45] * 9000
         ready = [r for r in ready if r["id"] not in used]
@@ -175,10 +179,23 @@ def test_trace_provenance_and_reverification():
     assert all(ex.sampled_ids is ex.reasoning is None for ex in examples)
 
 
-@pytest.mark.parametrize("mode", ["revision", "retry"])
-def test_feedback_and_retry_traces_are_never_relabelled(mode):
-    ready = with_turns(mode)
-    assert ready and all("turn" not in row["recipe"] for row in ready)
+def test_retry_keeps_the_exact_sample_without_feedback():
+    ready = with_turns("retry")
+    turns = [row for row in ready if "turn" in row["recipe"]]
+    assert turns and all(row["attempts"] == 2 for row in turns)
+    assert all(row["origin"] == "self" for row in turns)
+    for row in turns:
+        assert row["answer"] == row["recipe"]["turn"]["answer"]
+        assert row["recipe"]["turn"]["ids"] == [45] * 7
+
+
+def test_hidden_hits_preserve_raw_model_text():
+    ready = with_turns()
+    hidden = [row for row in ready if row["family"] in {"prediction", "ranking"}]
+    assert hidden
+    for row in hidden:
+        assert row["answer"].startswith(" ") and row["answer"].endswith("\n")
+        assert row["answer_hash"] == digest(row["answer"])
 
 
 def play(mode="solve", *, seq=0):
@@ -257,12 +274,13 @@ def test_verified_replies_mixed_on_next_batch_and_deduplicated():
     assert set(end["last"]["rejected_ids"]) >= set(used)
 
 
-def test_blind_predictions_never_fished_for_matches_repair_and_proposal():
+def test_blind_predictions_never_fished_for_matches_on_retry():
     ready, stats, fleet = play("recover")
     assert stats["first_correct"] == 0
     assert 0 < stats["verified_count"] < 16
-    assert stats["corrected"] == stats["verified_count"]
-    assert {r["origin"] for r in ready} == {"revision", "proposal"}
+    assert stats["revisions"] == stats["corrected"] == 0
+    assert stats["recovered"] == stats["verified_count"]
+    assert {r["origin"] for r in ready} == {"self", "proposal"}
     hidden = [
         t.task_id
         for t, _ in fleet.requests
@@ -274,7 +292,7 @@ def test_blind_predictions_never_fished_for_matches_repair_and_proposal():
     examples, after, _ = stream.reserve_batch(
         1, 1, {"gen": 1, "block": 1}, ready, Strategy()
     )
-    assert after["last"]["origins"]["revision"] == 2
+    assert after["last"]["origins"]["self"] > 0
     assert all(
         ex.reasoning is None and "Previous answer" not in ex.task.prompt
         for ex in examples
@@ -287,7 +305,7 @@ def test_blind_predictions_never_fished_for_matches_repair_and_proposal():
     assert [e.task.kind for e in examples].count("medchem_plan") == 1
 
 
-def test_revision_fallback_unknown_sources_tampering_and_exclusion():
+def test_failed_draws_unknown_sources_tampering_and_exclusion():
     stream = TrainStream(config(), records())
     ready, stats, _ = play("fail")
     assert not ready and not stats["verified_count"]
@@ -334,7 +352,7 @@ def test_caps_and_review_of_declining_formats():
     assert len(ids) == 4
 
 
-def test_independent_turns_can_publish_and_repair_while_peer_is_pending(
+def test_independent_turns_can_publish_and_retry_while_peer_is_pending(
     monkeypatch, tmp_path
 ):
     cfg = config()
@@ -375,7 +393,7 @@ def test_independent_turns_can_publish_and_repair_while_peer_is_pending(
 
     def follow(i, q, r):
         if q[1] == 2:
-            return q[0], 3, "retry"
+            return q[0], 3, ""
         return None
 
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)

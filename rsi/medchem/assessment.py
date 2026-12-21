@@ -56,6 +56,7 @@ def _protocol_hash():
             "assessment",
             "evaluation",
             "inference",
+            "native_io",
             "tasks",
             "common",
             "analogue",

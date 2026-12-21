@@ -1,10 +1,9 @@
-"""Independent, one-shot forecasts on training data only.
+"""Independent, train-only outcomes with lossless original turns.
 
-The inference callback sees only the original prompt and drawings. The second
-draw is scheduled before scoring the first, even for a correct first answer.
-Neither model sees the other answer or receives feedback. The local verifier
-reconstructs targets from the original training series. A miss may produce
-an independently reverified reference, never a sampled reasoning trace.
+For native jobs, sample and complete_native never send a judgment or any
+previous draw to the next solver. restore_native reconstructs every outcome
+before a learning slot can be spent. The earlier restore reader authenticates
+old forecast receipts only and is not used for native collections.
 """
 
 from __future__ import annotations
@@ -20,15 +19,12 @@ from .inference import validate_key
 from .partial_evidence import (
     STEP_VERIFIER,
     project_steps,
-    verified_projection,
     verify_steps,
 )
 from .tasks import unique
 from .train import Example
 from .turns import (
-    EVIDENCE_VERSION,
     evidence_matches,
-    forecast_evidence,
     forecast_verdict,
 )
 
@@ -220,210 +216,6 @@ def _trace_check(task, turn, answer, seed):
     return (count, None) if count > 0 else (None, reason)
 
 
-def _pick_trace(task, job, pair, result, reply, effort, policy):
-    """One verified original response per pair. No stitching or relabelling."""
-    if effort != "low":
-        return None, "effort"
-    reason = "unverified"
-    eligible = []
-    for i, role in enumerate(("student", "teacher")):
-        if not result[role + "_passed"] or not policy[role]:
-            continue
-        source = pair["specialist_role"] if i else "student"
-        key = pair["specialist"] if i else job["student"]
-        question = task.model_copy(update={"proposer_ckpt": key})
-        seed = pair["seeds"][i]
-        answer = pair["specialist_answer" if i else "student_answer"]
-        turn = job.get("blind_student_turn") if not i else None
-        if i and st._has_reasoning(reply):
-            turn = st._with_turn({}, question, reply, seed)["turn"]
-        count, reason = _trace_check(question, turn, answer, seed)
-        if count:
-            turn = dict(
-                turn,
-                source=source,
-                evidence_count=count,
-                evidence_version=EVIDENCE_VERSION,
-            )
-            # Receipt counts authenticate the historical record only. Prefer a
-            # substantive explanation and grounded operations. Resolve equal
-            # utility by a precommitted draw, independent of length or role.
-            quality = structured_evidence.comparison_key(question, turn["reasoning"])
-            tie = derive_seed(job["seed"], "forecast-pair", i)
-            eligible.append((quality, tie, i, turn))
-    return (max(eligible)[-1], None) if eligible else (None, reason)
-
-
-def finish(task, job, cfg, ask, publish, recipe):
-    """Complete a precommitted pair. The first answer stays outside inference."""
-    if not st._hidden(task) or job["blind_policy"] != POLICY or "failed" in job:
-        raise ValueError("invalid independent forecast")
-    draws = seeds(job["seed"])
-    who = _specialist(job.get("blind_specialist", "specialist"))
-    key, reply = ask(who, task.verifier_spec["family"], (view(task), draws[1], ""))
-    a = job["blind_first"]
-    b = reply["answer"] if st._complete(reply) else ""
-    components = job.get("component_recovery", False)
-    # The policy recorded on a v3 job takes precedence over process defaults.
-    recover = components or (
-        job["recover_forecasts"]
-        if job.get("learning_v3")
-        else job.get("recover_forecasts") or cfg.get("recover_forecasts", False)
-    )
-    first, second, agreement, role, target = _outcome(task, a, b, recover=recover)
-    result = _assessment(task, first, second, (a, b) if components else None)
-    stats = {
-        "blind_attempted": 1,
-        "blind_passed": int(second.passed),
-        "blind_recovered": int(second.passed and not first.passed),
-        "blind_agreement": int(agreement),
-        "blind_reference": int(role == "reference"),
-        "blind_historical": int(who == "historical"),
-        "blind_historical_passed": int(who == "historical" and second.passed),
-    }
-    if job.get("learning_v3"):
-        primary = task.verifier_spec["skills"][0]
-        stats["blind_primary_gain"] = (
-            second.component_scores[primary] - first.component_scores[primary]
-        )
-    structured = "evidence_format" in task.verifier_spec
-    if structured:
-        stats["blind_structured_attempted"] = 1
-    outcome = (
-        ("both" if second.passed else "student_only")
-        if first.passed
-        else ("teacher_only" if second.passed else "neither")
-    )
-    stats["blind_" + outcome] = 1
-    stats["blind_student_passed"] = int(first.passed)
-    stats["blind_student_primary"] = int(result["student_primary"])
-    stats["blind_teacher_primary"] = int(result["teacher_primary"])
-    stats["blind_composite"] = int(result["student_auxiliary"] is not None)
-    for role_name in ("student", "teacher"):
-        stats[f"blind_{role_name}_auxiliary"] = int(
-            result[role_name + "_auxiliary"] or 0
-        )
-        stats[f"blind_{role_name}_invalid"] = int(result[role_name + "_invalid"])
-    if recover and result["trigger"]:
-        stats["blind_" + result["trigger"]] = 1
-        stats["blind_primary_only"] = int(result["recovery"] == "primary_only")
-    if role is None:
-        return stats
-    reference = role == "reference"
-    pair = {
-        "policy": POLICY,
-        "seeds": draws,
-        "student_answer": a,
-        "specialist_answer": b,
-        "specialist": key,
-        "specialist_role": who,
-        "reference": reference,
-    }
-    recipe = dict(recipe, blind=pair)
-    if components:
-        recipe["component_recovery"] = True
-    policy = {
-        "student": job.get("retain_student_turns", False),
-        "teacher": job.get("retain_teacher_turns", False),
-    }
-    if recover or any(policy.values()):
-        recipe["forecast_result"] = result
-    derived = dict(recipe)
-    if any(policy.values()):
-        recipe["trace_policy"] = policy
-        turn, reason = _pick_trace(
-            task, job, pair, result, reply, cfg["effort"], policy
-        )
-        if turn is not None:
-            if structured:
-                stats["blind_structured_trace"] = 1
-            recipe["turn"] = turn
-            role = "student" if turn["source"] == "student" else "specialist"
-            target = turn["answer"]
-            stats["blind_trace_" + turn["source"]] = 1
-        else:
-            recipe["trace_rejection"] = reason
-            stats["blind_trace_rejected_" + reason] = 1
-    parent = _parent(role, job["student"], key)
-    task = task.model_copy(update={"proposer_ckpt": parent})
-    clean = st._verified(task, target)
-    recipe["role"] = who if role == "specialist" else role
-    # Reproduce the original agreement policy for legacy tasks.
-    if (
-        not any(policy.values())
-        and role == "specialist"
-        and agreement
-        and cfg["effort"] == "low"
-        and st._has_reasoning(reply)
-    ):
-        recipe = st._with_turn(recipe, task, reply, draws[1])
-
-    def emit(origin, body):
-        publish(
-            st._record(
-                task,
-                body,
-                origin,
-                clean.answer,
-                first,
-                2,
-                job["blind_tokens"] + reply["tokens"],
-                cfg["effort"],
-            )
-        )
-
-    emit("reference" if reference else "self", recipe)
-    if components:
-        derived["role"] = recipe["role"]
-        if reference and job.get("learning_v3") and job.get("partial_evidence"):
-            # The task and first answer are already fixed. Never consult a
-            # hidden value to decide which intermediate statements to reuse.
-            options = []
-            for source, raw, enabled in (
-                ("student", job.get("blind_student_turn"), policy["student"]),
-                (who, reply, policy["teacher"]),
-            ):
-                if (
-                    not enabled
-                    or not raw
-                    or not st._complete(raw)
-                    or not st._has_reasoning(raw)
-                ):
-                    continue
-                steps, payload = verified_projection(task, raw["reasoning"])
-                if steps:
-                    keys = sorted(s.key for s in steps)
-                    skills = structured_evidence.signals_for_keys(keys)
-                    quality = structured_evidence.skill_priority(skills)
-                    tie = derive_seed(job["seed"], "partial", source)
-                    options.append((quality, tie, source, keys, payload))
-            if options:
-                _, _, source, keys, payload = max(options)
-                n = len(keys)
-                emit(
-                    "reference",
-                    dict(
-                        derived,
-                        projection="visible_steps",
-                        step_verifier=STEP_VERIFIER,
-                        step_keys=keys,
-                        step_source=source,
-                        **({"step_proof": payload} if payload is not None else {}),
-                    ),
-                )
-                stats["blind_visible_steps"] = n
-                if structured:
-                    stats["blind_structured_projection"] = 1
-        if reference and result["student_auxiliary"] is not None:
-            _structure_only(task, pair, result)
-            emit("reference", dict(derived, projection="structure"))
-            stats["blind_structure_recovery"] = 1
-        if "plan" in recipe and second.passed and not first.passed:
-            emit("proposal", derived)
-            stats["blind_proposal"] = 1
-    return stats
-
-
 def restore(task, row, example, effort, *, components_enabled=None, forecast=None):
     """Re-score both answers from the training source before accepting a turn."""
     recipe = row["recipe"]
@@ -595,10 +387,412 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
         or not st._has_reasoning(turn)
     ):
         raise ValueError("invalid blind turn")
-    if not traced and forecast_evidence(task, turn["reasoning"]) < 0:
-        return example
     if row["effort"] == effort == "low":
         return Example(
             task, target, reasoning=turn["reasoning"], sampled_ids=turn["ids"]
         )
     return example
+
+
+def _contract(value, expected):
+    """Check the answer shape for comparison eligibility, never its prose."""
+    if isinstance(expected, dict):
+        return (
+            isinstance(value, dict)
+            and value.keys() == expected.keys()
+            and all(_contract(value[k], v) for k, v in expected.items())
+        )
+    if isinstance(expected, list):
+        return isinstance(value, list)
+    if type(expected) in (float, int):
+        from .tasks import number
+
+        return number(value)
+    return type(value) is type(expected)
+
+
+def _valid_format(spec, raw):
+    from .tasks import canonical
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique)
+        if not _contract(obj, spec["expected"]):
+            return False
+        if "smiles" in obj and canonical(obj["smiles"]) is None:
+            return False
+        if spec["family"] == "ranking":
+            valid = set(spec["labels"])
+            if "selected" in obj:
+                return (
+                    len(set(obj["selected"])) == len(obj["selected"])
+                    and set(obj["selected"]) <= valid
+                )
+            items = obj["order"]
+            flat = [
+                x
+                for group in items
+                for x in (group if isinstance(group, list) else [group])
+            ]
+            return [] not in items and len(flat) == len(valid) and set(flat) == valid
+        return True
+    except st._INVALID:
+        return False
+
+
+def sample(task, checkpoint, role, seed, reply, cfg):
+    """Bind the full response before inspecting the result or applying any quota."""
+    from . import native_io
+
+    validate_key(checkpoint)
+    q = native_io.question(task, native_io.policy_hash(cfg, task.kind))
+    # A callback may be local (e.g. CPU tests). Never overwrite a mismatched
+    # wire receipt, and never fabricate missing sampling IDs.
+    row = {
+        "reasoning": "",
+        "ids": None,
+        "truncated": False,
+        "finish_reason": "stop",
+        "tool_calls": [],
+        **reply,
+    }
+    binding = native_io.bind(q, checkpoint, seed, row)
+    if any(k in row and row[k] != value for k, value in binding.items()):
+        raise ValueError("independent draw does not match the fixed question")
+    outcome = native_io.score(task.verifier_spec, row)
+    return {
+        **binding,
+        "role": role,
+        "confirmed": role == "specialist"
+        and checkpoint != "M0"
+        and reply.get("confirmed_specialist") == checkpoint,
+        "reasoning": row["reasoning"],
+        "answer": row["answer"],
+        "sampled_ids": row["ids"],
+        "finish_reason": row["finish_reason"],
+        "tool_calls": row["tool_calls"],
+        "truncated": row["truncated"],
+        "tokens": row["tokens"],
+        "credit": outcome.credit,
+        "exact": outcome.exact,
+        "valid": native_io.complete(row)
+        and _valid_format(task.verifier_spec, row["answer"]),
+    }
+
+
+def trial_valid(task, trial):
+    """Regrade the original turn under the reconstructed verifier, including misses."""
+    from . import native_io
+
+    try:
+        validate_key(trial["checkpoint"])
+        if (
+            type(trial["seed"]) is not int
+            or type(trial["tokens"]) is not int
+            or trial["tokens"] < 0
+            or type(trial["truncated"]) is not bool
+            or type(trial["exact"]) is not bool
+            or type(trial["valid"]) is not bool
+            or type(trial["confirmed"]) is not bool
+            or (
+                trial["confirmed"]
+                and (trial["role"] != "specialist" or trial["checkpoint"] == "M0")
+            )
+            or type(trial["credit"]) not in (float, int)
+            or not isinstance(trial["tool_calls"], list)
+            or trial["role"]
+            not in ("student", "specialist", "historical", "teaching", "general")
+        ):
+            return False
+        row = dict(trial, ids=trial["sampled_ids"])
+        q = native_io.question(task, trial["inference_config_hash"])
+        native_io.verify(q, trial["checkpoint"], trial["seed"], row)
+        outcome = native_io.score(task.verifier_spec, row)
+        valid = native_io.complete(row) and _valid_format(
+            task.verifier_spec, row["answer"]
+        )
+        return (
+            trial["credit"] == outcome.credit
+            and trial["exact"] == outcome.exact
+            and trial["valid"] == valid
+        )
+    except st._INVALID:
+        return False
+
+
+def draw_seed(seed, index):
+    """A fixed permutation prefix gives distinct 31-bit seeds even at M0."""
+    first = seeds(seed)[0]
+    return first ^ ((index % 2) << 30) ^ (index // 2)
+
+
+def _result(task, samples):
+    """One CE target per question. Preserve a correct original final verbatim."""
+    from . import native_io
+
+    verdicts = [
+        st._SCORER.score(
+            task.verifier_spec,
+            x["answer"],
+            tool_calls=() if native_io.complete(x) else ({"invalid": True},),
+        )
+        for x in samples
+    ]
+    chosen = next((i for i, x in enumerate(samples) if x["exact"]), None)
+    first = verdicts[0]
+    if chosen is None:
+        # This is a new supervised example built from the source. None of
+        # the failed responses are edited or used as CE targets.
+        target = dumps(task.verifier_spec["expected"])
+        origin, role, key = "reference", "reference", "M0"
+    else:
+        result = samples[chosen]
+        target = result["answer"]
+        origin, role, key = "self", result["role"], result["checkpoint"]
+    return verdicts, first, chosen, target, origin, role, key
+
+
+def _role(i, who, hidden):
+    if i % 2 == 0:
+        return "student"
+    if i == 1:
+        return who
+    return "specialist" if hidden or who == "historical" else "teaching"
+
+
+def complete_native(task, job, cfg, ask, publish, recipe):
+    """A precommitted draw budget with strictly independent calls and supervision."""
+    from .curriculum_controller import budget
+
+    count = budget(job["score"], job["exploration"])
+    samples = [job["initial"]]
+    if not trial_valid(task, samples[0]) or samples[0]["seed"] != draw_seed(
+        job["seed"], 0
+    ):
+        raise ValueError("wrong initial student response")
+    hidden = st._hidden(task)
+    skill = task.verifier_spec["skills"][0]
+    teacher_key = None
+    who = _specialist(job.get("blind_specialist", "specialist"))
+    recipe = dict(recipe, draw_policy=who)
+    for i in range(1, count):
+        role = _role(i, who, hidden)
+        seed = draw_seed(job["seed"], i)
+        key, reply = ask(role, skill, (view(task), seed, ""))
+        item = sample(task, key, role, seed, reply, cfg)
+        samples.append(item)
+        if item["confirmed"] and item["exact"] and item["valid"]:
+            teacher_key = key
+    judgments, first, picked, target, origin, role, parent = _result(task, samples)
+    task = task.model_copy(update={"proposer_ckpt": parent})
+    verified = st._verified(task, target)
+    recipe = dict(recipe, role=role, native={"teacher": teacher_key, "trials": samples})
+    stats = {
+        "independent_draws": count,
+        "independent_invalid": sum(not x["valid"] for x in samples),
+        "all_failed": int(picked is None),
+        "unresolved": int(picked is None),
+        "independent_truncated": sum(bool(x["truncated"]) for x in samples),
+    }
+    if count > 1:
+        second = judgments[1]
+        if hidden:
+            recipe["blind"] = {
+                "specialist": samples[1]["checkpoint"],
+                "specialist_role": who,
+                "seeds": [s["seed"] for s in samples[:2]],
+            }
+            result = recipe["forecast_result"] = _assessment(task, first, second)
+            category = (
+                ("both" if second.passed else "student_only")
+                if first.passed
+                else ("teacher_only" if second.passed else "neither")
+            )
+            stats.update(
+                blind_attempted=1,
+                blind_passed=int(second.passed),
+                blind_recovered=int(second.passed and not first.passed),
+                blind_primary_gain=second.component_scores[skill]
+                - first.component_scores[skill],
+                blind_agreement=int(
+                    result["student_primary"] and result["teacher_primary"]
+                ),
+                blind_reference=int(picked is None),
+                blind_historical=int(who == "historical"),
+                blind_historical_passed=int(who == "historical" and second.passed),
+                blind_composite=int(len(task.verifier_spec["skills"]) > 1),
+            )
+            stats["blind_" + category] = 1
+            for key in (
+                "student_passed",
+                "student_primary",
+                "teacher_primary",
+                "student_auxiliary",
+                "teacher_auxiliary",
+            ):
+                stats["blind_" + key] = int(bool(result[key]))
+        else:
+            stats.update(
+                teacher_attempted=1,
+                retries=count - 1,
+                recovered=int(
+                    not first.passed
+                    and any(x["exact"] for x in samples[1:] if x["role"] != "student")
+                ),
+            )
+        stats["independent_recovered"] = int(picked is not None and picked > 0)
+    tokens = sum(x["tokens"] for x in samples)
+    publish(
+        st._record(
+            task, recipe, origin, verified.answer, first, count, tokens, cfg["effort"]
+        )
+    )
+    if "plan" in recipe and picked is not None and picked > 0:
+        publish(
+            st._record(
+                task,
+                recipe,
+                "proposal",
+                verified.answer,
+                first,
+                count,
+                tokens,
+                cfg["effort"],
+            )
+        )
+        stats["blind_proposal" if hidden else "proposal"] = 1
+    return stats
+
+
+def restore_native(task, row, example, cfg):
+    from . import native_io
+    from .curriculum_controller import budget
+
+    recipe = row["recipe"]
+    native = recipe["native"]
+    trials = native["trials"]
+    count = budget(recipe["score"], recipe["exploration"])
+    policy_hash = native_io.policy_hash(cfg, task.kind)
+    if (
+        not isinstance(trials, list)
+        or len(trials) != count
+        or row["attempts"] != count
+        or trials[0]["role"] != "student"
+        or trials[0]["checkpoint"] != recipe["student"]
+        or row["effort"] != cfg["effort"]
+        or any(
+            not trial_valid(task, sample)
+            or sample["inference_config_hash"] != policy_hash
+            or sample["seed"] != draw_seed(recipe["seed"], i)
+            or sample["role"]
+            != _role(i, _specialist(recipe["draw_policy"]), st._hidden(task))
+            for i, sample in enumerate(trials)
+        )
+    ):
+        raise ValueError("native independent response mismatch")
+    verdicts, first, picked, target, origin, role, parent = _result(task, trials)
+    if row["origin"] == "proposal":
+        if "plan" not in recipe or picked in (0, None):
+            raise ValueError("unverified planner experience")
+        origin = "proposal"
+    if (
+        parent != row["teacher_key"]
+        or target != example.answer
+        or role != recipe["role"]
+        or row["origin"] != origin
+        or row["first_credit"] != first.credit
+        or row["tokens"] != sum(t["tokens"] for t in trials)
+    ):
+        raise ValueError("native source mismatch")
+    if st._hidden(task) and count > 1:
+        pair = recipe["blind"]
+        if (
+            pair["specialist_role"] not in ("historical", "specialist")
+            or pair["specialist_role"] != trials[1]["role"]
+            or pair["specialist"] != trials[1]["checkpoint"]
+            or pair["seeds"] != [t["seed"] for t in trials[:2]]
+            or recipe["forecast_result"] != _assessment(task, *verdicts[:2])
+        ):
+            raise ValueError("native pair mismatch")
+    elif "blind" in recipe or "forecast_result" in recipe:
+        raise ValueError("unexpected independent pair")
+    key = native["teacher"]
+    if key is not None and (
+        key == "M0"
+        or not any(
+            t["role"] == "specialist"
+            and t["confirmed"]
+            and t["checkpoint"] == key
+            and t["valid"]
+            and t["exact"]
+            for t in trials
+        )
+    ):
+        raise ValueError("ineligible distillation teacher")
+    return Example(task, example.answer, native=native)
+
+
+def finish(task, job, cfg, ask, publish, recipe):
+    """Compatibility for plain, unassisted pairs, with no prose supervision."""
+    if not st._hidden(task) or job["blind_policy"] != POLICY or "failed" in job:
+        raise ValueError("invalid independent forecast")
+    draws = seeds(job["seed"])
+    who = _specialist(job.get("blind_specialist", "specialist"))
+    key, reply = ask(who, task.verifier_spec["family"], (view(task), draws[1], ""))
+    a, b = job["blind_first"], reply["answer"] if st._complete(reply) else ""
+    recover = job.get("recover_forecasts", cfg.get("recover_forecasts", False))
+    first, second, agree, role, target = _outcome(task, a, b, recover=recover)
+    stats = {
+        "blind_attempted": 1,
+        "blind_passed": int(second.passed),
+        "blind_recovered": int(second.passed and not first.passed),
+        "blind_agreement": int(agree),
+        "blind_reference": int(role == "reference"),
+        "blind_historical": int(who == "historical"),
+        "blind_historical_passed": int(who == "historical" and second.passed),
+    }
+    stats[
+        "blind_"
+        + (
+            ("both" if second.passed else "student_only")
+            if first.passed
+            else ("teacher_only" if second.passed else "neither")
+        )
+    ] = 1
+    if role is None:
+        return stats
+    pair = {
+        "policy": POLICY,
+        "seeds": draws,
+        "student_answer": a,
+        "specialist_answer": b,
+        "specialist": key,
+        "specialist_role": who,
+        "reference": role == "reference",
+    }
+    recipe = dict(recipe, blind=pair, role=who if role == "specialist" else role)
+    if recover:
+        recipe["forecast_result"] = _assessment(task, first, second)
+        if trigger := recipe["forecast_result"]["trigger"]:
+            stats["blind_" + trigger] = 1
+    task = task.model_copy(update={"proposer_ckpt": _parent(role, job["student"], key)})
+    clean = st._verified(task, target)
+    if (
+        role == "specialist"
+        and agree
+        and cfg["effort"] == "low"
+        and st._has_reasoning(reply)
+    ):
+        recipe = st._with_turn(recipe, task, reply, draws[1])
+    publish(
+        st._record(
+            task,
+            recipe,
+            "reference" if role == "reference" else "self",
+            clean.answer,
+            first,
+            2,
+            job["blind_tokens"] + reply["tokens"],
+            cfg["effort"],
+        )
+    )
+    return stats

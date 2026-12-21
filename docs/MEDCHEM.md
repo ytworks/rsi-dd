@@ -1,6 +1,8 @@
 # Inkling 2 Mini の MedChem 実験
 
-新規 M0 系統の学習設定と比較手順は[構造認識と未知値予測の同時学習](medchem-v3-learning.md)を参照。既存の学習台帳は開始時の系統を維持する。
+**新しい学習系統は v4 を使用する。** [学習設計](medchem-learning-design-v4.md)と[移行手順](medchem-migration-v4.md)を優先する。旧 main は保存し、新しい名前で M0 から始める。旧版の指示追加・修正依頼・出力変換・推論の文章判定を使用しない。
+
+[変更監査](medchem-native-audit.md) · [課題と回帰テスト](medchem-issue-register.md) · [比較計画](medchem-experiment-plan-v4.md) · [旧 v3 学習設計](medchem-v3-learning.md)
 
 **目的は、通常の推論設定で未見の医薬化学の問題を解けるようにすること。** 本線は手動停止まで学習し、独立評価の平均点と完全正解率を世代別に記録する。外部の教師・採点用 LLM は使わない。
 
@@ -32,7 +34,11 @@
 - `diagnostics.median_prediction_credit` は提示された実測値の中央値で予測する単純な基準で、`families.prediction.primary_credit` と比べる。二値問題では中央値を同じ境界と比較する。`empty_partner_fraction` は局所ペアが存在しない出題の割合で、空配列を返すだけでペア欄を当てられる頻度を表す。
 - `diagnostics.by_model` に出題内容別・類似度別の件数と得点を示す。出典が3未満の内容別得点、8未満の類似度別得点は非表示とする。該当する問題がない区分は出力されない。総合点が上昇しても、実測値の予測や自由記述の説明が改善したとは限らない。
 
-## 8 GPU ホストで起動する
+## 旧系統の運用記録
+
+以下は過去の結果と処理を追うための記録。v4 の運転手順は[移行手順](medchem-migration-v4.md)を参照する。旧 main に対する上書き、再開、HF登録は行わない。
+
+### 8 GPU ホストでの旧起動例
 
 Linux x86_64、ホストの Python 3.11 以上、RTX PRO 6000 Blackwell 96 GB × 8、NVIDIA ドライバ、NVIDIA Container Toolkit、Docker Compose、GNU make と Bash を使用する。Python の学習・推論依存はコンテナ内に置く。汎用実験の `make serve` や `make lineage` で同じ GPU を同時に使わない。
 

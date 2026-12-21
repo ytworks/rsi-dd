@@ -331,6 +331,11 @@ def test_pending_objective_is_durable_on_upgrade(run, monkeypatch, legacy):
         b.pop("dedicated_queues")
         b["key"] = digest({k: v for k, v in b.items() if k not in ("key", "examples")})
     ctrl.ledger.reserve(b)
+    if legacy:
+        with pytest.raises(ValueError, match="loss profile"):
+            ctrl.tick(active)
+        assert ctrl.ledger.pending() == b and not run.trainer.updates
+        return
     update = run.trainer.train_step
 
     def check(examples, lr, **kwargs):
@@ -607,7 +612,7 @@ def test_shadow_replays_absolute_freshness_and_curriculum_separately(run, monkey
     [
         (4, 8, 1, False),
         (4, 8, 5, True),
-        (8, 4, 5, True),
+        (8, 4, 5, False),
     ],
 )
 def test_e8_teacher_requires_verified_material_in_committed_batch(
@@ -651,20 +656,26 @@ def test_e8_teacher_requires_verified_material_in_committed_batch(
     jobs = teacher.assignments(run.sources, cfg, after, recipe, live.latest_weak(), 1)
     job = next(j for j in jobs if j["slot"]["family"] == "rationale")
     job.update(student="M0", failed="{}")
+    case = next(c for c in run.sources if c["group"] == job["source"])
+    expected = teacher.build(job, case, "M0").verifier_spec["expected"]
     count = 0
 
     def ask_one(selector, query, *, follow_latest):
         nonlocal count
         count += 1
-        answer = (
-            query[0].verifier_spec["expected"] if count == success else {"miss": count}
-        )
+        answer = expected if count == success else {"miss": count}
         return "M0", {"answer": dumps(answer), "tokens": 10}
 
     worker = online.Worker(
         1, cfg, SimpleNamespace(ask_one=ask_one), None, run.sources, None
     )
-    assert worker.solve("rescue", job)["recovered"]
+    result = worker.solve("rescue", job)
+    if success > limit:
+        assert result["unresolved"] and count == limit
+        assert not list(live.ingest(ctrl.ledger))
+        assert "strategy_applied" not in ctrl.ledger.state()
+        return
+    assert result["recovered"]
     (row,) = list(live.ingest(ctrl.ledger))
     assert ("retry_exposure" in row["recipe"]) == exposed
     pending = ctrl.provider.reserve(after, set())

@@ -12,6 +12,7 @@ from .controller import end_generation
 from .experiments import (
     DEFAULT_PROSE_SHARE,
     TRAINING_FIELDS,
+    exploration_receipt,
     fingerprint,
     has_strategy_evidence,
     observed_change,
@@ -145,6 +146,12 @@ class Ledger:
                 raise ValueError("mismatched checkpoint commit")
             g = b["generation"]
             ended = s["within"] + 1 == limit
+            if b["recipe"].get("native_learning"):
+                expected_ref = (
+                    b["parent"] if s["within"] == 0 else s["generation_start"]
+                )
+                if b.get("reference_key") != expected_ref:
+                    raise ValueError("generation reference changed")
             old_recipe = s["recipe"]
             # Compare a pre-distillation recipe to its migrated view without
             # rewriting any old pending request, receipt or checkpoint hash.
@@ -171,6 +178,11 @@ class Ledger:
                 metrics=result,
                 updated=time.time(),
             )
+            if b["recipe"].get("native_learning"):
+                from rsi.medchem.exposure_history import commit
+
+                s["generation_start"] = b["key"] if ended else b["reference_key"]
+                s["cursor"] = commit(b["cursor"], result)
             for k, n in b.get("counts", {}).items():
                 for group in ("totals", "counts"):
                     s[group][k] = s[group].get(k, 0) + n
@@ -199,7 +211,12 @@ class Ledger:
                     or not has_strategy_evidence(receipt, config)
                 ):
                     raise ValueError("missing committed E8 strategy evidence")
-                if receipt["field"] == "teacher":
+                if receipt["field"] == "exploration":
+                    if not b["recipe"].get(
+                        "native_learning"
+                    ) or receipt != exploration_receipt(config, b):
+                        raise ValueError("missing committed exploration material")
+                elif receipt["field"] == "teacher":
                     if config["configured_step"] >= b["step"] or not set(
                         receipt["row_ids"]
                     ).issubset(b["used"]):
@@ -218,7 +235,14 @@ class Ledger:
                 s["strategy_applied"] = receipt
                 if adaptive:
                     s["strategy_changes"] = s.get("strategy_changes", 0) + 1
-            s["history"] = b.get("history", s["history"])
+            s["history"] = json.loads(encode(b.get("history", s["history"])))
+            if b["recipe"].get("native_learning") and s["history"]:
+                traces = s["history"][-1]["collection"].setdefault("thought_topics", {})
+                learned = set(result.get("native_learned", ()))
+                for row in b["cursor"]["last"]["admissions"]:
+                    if row["source_id"] in learned:
+                        topic = row["topic"]
+                        traces[topic] = traces.get(topic, 0) + 1
             # File offsets, pending joins and consumed draw IDs advance only
             # with their training step. Abandoning a reservation loses no logs.
             if "observation_delta" in b:

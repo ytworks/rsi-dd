@@ -1,4 +1,4 @@
-"""Older measurement evidence must pass today's verifier before supervision."""
+"""Audit historical receipts without reintroducing them into native reasoning loss."""
 
 import json
 from dataclasses import replace
@@ -44,16 +44,18 @@ def regraded_v7(monkeypatch):
     return task, answer, row, live.dump_example(reserved)
 
 
-def test_stricter_narrative_rule_keeps_the_verified_v7_final_in_both_paths(regraded_v7):
+def test_retired_assisted_question_remains_auditable_and_cannot_be_supervised(
+    regraded_v7,
+):
     task, answer, row, pending = regraded_v7
     before = dumps([row, pending])
     queued = structured_cases._reserve(structured_cases.ASSAY, row)
     assert queued.reasoning is None and queued.sampled_ids is None
     for source in (queued, live.load_example(pending)):
-        target, count = structured_cases._supervise(source)
-        assert json.loads(target.answer) == json.loads(answer)
-        assert target.task == structured_evidence.original(task)
-        assert count == 0 and target.reasoning is None and target.sampled_ids is None
+        assert json.loads(source.answer) == json.loads(answer)
+        assert source.task == task
+        with pytest.raises(ValueError, match="assisted"):
+            _target(source, keep_turn=True)
     assert dumps([row, pending]) == before
 
 
@@ -127,9 +129,9 @@ def test_full_turn_is_rechecked_in_queue_and_existing_reservation(
     for ex in (restored, live.load_example(live.dump_example(pending))):
         target, count = reasoning.target(PROC, _target(ex, keep_turn=True))
         assert json.loads(target.answer) == {"value": 3, "unit": "nM"}
-        assert count == (len(trace.encode()) if keep else 0)
-        assert target.reasoning == (trace if keep else None)
-        assert target.sampled_ids == (turn["ids"] if keep else None)
+        assert count == 0 and target.reasoning is None and target.sampled_ids is None
+    assert restored.sampled_ids == (turn["ids"] if keep else None)
+    assert pending.reasoning == trace and pending.sampled_ids == turn["ids"]
     assert dumps(row) == before
 
 
@@ -179,9 +181,9 @@ def test_historical_renderers_keep_the_same_final_as_pending_reservations(
     for source in (restored, live.load_example(live.dump_example(pending))):
         target, count = reasoning.target(PROC, _target(source, keep_turn=True))
         assert json.loads(target.answer) == {"value": 3, "unit": "nM"}
-        assert target.reasoning == (trace if keep else None)
-        assert target.sampled_ids == (ids if keep else None)
-        assert count == (len(trace.encode()) if keep else 0)
+        assert count == 0 and target.reasoning is None and target.sampled_ids is None
+    assert restored.sampled_ids == (ids if keep else None)
+    assert pending.reasoning == trace and pending.sampled_ids == ids
     assert dumps(row) == original
 
 
@@ -240,9 +242,9 @@ def test_pre_v5_difference_tally_does_not_decide_supervision(
     for source in (restored, live.load_example(raw)):
         target, count = reasoning.target(PROC, _target(source, keep_turn=True))
         assert json.loads(target.answer) == {"value": 3, "unit": "nM"}
-        assert target.reasoning == (trace if reading else None)
-        assert target.sampled_ids == (ids if reading else None)
-        assert count == (len(trace.encode()) if reading else 0)
+        assert count == 0 and target.reasoning is None and target.sampled_ids is None
+    assert restored.sampled_ids == (ids if reading else None)
+    assert pending.reasoning == trace and pending.sampled_ids == ids
     assert live.dump_example(pending) == raw
     assert dumps(row) == before
 

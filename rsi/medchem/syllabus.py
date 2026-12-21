@@ -482,28 +482,3 @@ def assign(cases, slots, gen=1, *, appearances=None):
         available.remove(j)
         cases[i], cases[j] = cases[j], cases[i]
     return cases
-
-
-# Static method reminders. No data-dependent answers or grader internals.
-REMINDERS = {
-    "transcription": "Trace connectivity and ring closures before checking charge, isotope and specified stereochemistry.",
-    "reassembly": "Identify the neighbour of each star, remove both marks and connect those neighbours. Check the remaining stereochemistry.",
-    "identity": "Match by connectivity, not SMILES traversal order. Check the displayed drawing ID before counting.",
-    "local_pairs": "Check a single attachment position on the retained core and use the measurement of the matching record ID.",
-    "observation": "Map the two drawing IDs to their evidence rows. Keep the sign of the stated subtraction and its unit.",
-    "cross_check": "Orient each comparison by the sign of its structural change before comparing measurement directions.",
-    "measurement_bounds": "For [a,b] minus [c,d] consider the full interval [a-d,b-c]. A bound touching zero permits a tie.",
-    "reporting_limits": "Separate strict from inclusive bounds. Check whether two different orderings could both satisfy the report.",
-    "comparability": "Check quantity first, then whether both conditions are documented and match, then compare values.",
-    "censored_comparability": "Check the quantity and conditions before interpreting an inequality. A permitted tie can block strict ordering.",
-    "ordering": "Track just the candidate IDs. Group ties and check that every candidate appears exactly once.",
-    "subset": "Test each candidate against every stated constraint, including whether equality is allowed.",
-    "measured_vs_size": "Use the displayed scale and non-hydrogen atom counts. Recompute dominance after withdrawal with the original reference fixed.",
-    "paired_endpoints": "Keep each panel's scale and reference separate. Dominance needs no worse cost on either axis and improvement on at least one.",
-    "classification": "Locate the target and threshold. Use only the visible observations as evidence and check whether equality counts.",
-    "estimation": "Identify which observation is missing. Keep the reported scale and unit, and check which values are admissible.",
-    "log_fold": "On a common log10 scale subtract the entries. For linear values subtract their base-ten logarithms.",
-    "ionization": "For a monoprotic acid the neutral fraction is 1/(1+10^(pH-pKa)). Reverse the exponent for a base.",
-    "log_distribution": "When only the neutral form partitions, logD equals logP plus log10 of the neutral fraction at that pH.",
-    "pk_decay": "Convert clearance to L/h before dividing by the apparent volume. In the stated model the remaining fraction is exp(-kt).",
-}

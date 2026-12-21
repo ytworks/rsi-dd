@@ -187,24 +187,7 @@ class Lineage:
                         "trained_topics"
                     ]
                 collection["trained_topics"] = applied
-        if not strategy.opsd:
-            return sft
-        with charge("generation", 5):
-            self.budget.note("OPSD 用の解答生成")
-            rollouts = self.curr.rollouts(
-                sft, examples, check, revision=strategy.revision
-            )
-            if collection is not None:
-                collection["distillation"] = self.curr.rollout_usage
-            if not rollouts:
-                raise ValueError("no complete on-policy student tokens")
-        with charge("train", 1):
-            self.budget.note(f"OPSD 学習 {len(rollouts)} 件")
-            key = self.trainer.train(rollouts, sft, strategy.lr * 0.5, seed, check)
-            self.trainer.adapter(key)
-            if key in (sft, start):
-                raise ValueError("invalid no-op distillation")
-            return key
+        return sft
 
     def calibrate(self):
         if "calibration" in self.state:
@@ -263,11 +246,6 @@ class Lineage:
                 raise ValueError("reload non-inferiority not established")
             if summary(before)["invalid"] == 1:
                 raise ValueError("no valid structured response in calibration")
-            self.budget.note("蒸留用の生成トークン検査")
-            if not self.curr.rollouts(candidate, samples, check):
-                raise ValueError(
-                    "calibration needs completed student responses with token IDs"
-                )
             self.budget.note("ベースモデルの開発用評価")
             self.state["calibration"] = {
                 "candidate": candidate,

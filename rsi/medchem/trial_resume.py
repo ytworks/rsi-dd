@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import native_io
 from .common import digest, read, version, write
+from .inference import validate_unassisted
 
 
 class IncompatibleTrial(ValueError):
@@ -71,17 +73,34 @@ class ReplayFleet:
         self.path = journal.path / "replies"
 
     def ask(self, key, queries, check, *, fresh):
+        queries = list(queries)
+        for task, _, extra in queries:
+            validate_unassisted(task, extra, training=True)
         paths = [
-            self.path / (digest([key, task.digest(), seed, extra]) + ".json")
+            self.path
+            / (digest([native_io.PROTOCOL, key, task.digest(), seed, extra]) + ".json")
             for task, seed, extra in queries
         ]
         missing = [i for i, path in enumerate(paths) if not path.exists()]
         if missing:
 
             def persist(index, _query, reply):
-                write(paths[missing[index]], reply)
+                path = paths[missing[index]]
+                write(path, {"response": reply, "binding": digest([path.name, reply])})
 
             self.fleet.ask(
                 key, [queries[i] for i in missing], check, fresh=fresh, on_reply=persist
             )
-        return [read(path) for path in paths]
+        results = []
+        for (task, seed, _), path in zip(queries, paths, strict=True):
+            envelope = read(path)
+            row = envelope["response"]
+            if envelope["binding"] != digest([path.name, row]):
+                raise ValueError("replayed trial response changed")
+            if "question_id" in row:
+                q = native_io.question(
+                    task, native_io.policy_hash(self.fleet.cfg, task.kind)
+                )
+                native_io.verify(q, key, seed, row)
+            results.append(row)
+        return results

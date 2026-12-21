@@ -45,6 +45,7 @@ services:
     shm_size: 8gb
     volumes:
       - ${MC_INPUT}/hf:/hf:ro
+      - ${MC_ROOT}/archive-lora:/archive-lora:ro
       - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
       - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
       - ${MC_ROOT}/ckpt:/ckpt
@@ -75,6 +76,7 @@ services:
     networks: [rollout]
     volumes:
       - ${MC_INPUT}/hf:/hf:ro
+      - ${MC_ROOT}/archive-lora:/archive-lora:ro
       - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
       - ${MC_INPUT}/public/train.jsonl:/public/train.jsonl:ro
       - ${MC_INPUT}/public/meta_dev.jsonl:/public/meta_dev.jsonl:ro

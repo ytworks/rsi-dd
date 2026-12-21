@@ -331,17 +331,27 @@ _NARRATIVE = (
     ("narrative_unmapped", "トークンの対応が不明で回答のみ", "例"),
     ("narrative_prompt_too_long", "入力長超過で回答のみ", "例"),
 )
+_NATIVE = (
+    ("pair_examples", "結果比較", "例"),
+    ("pair_tokens", "比較した推論", "トークン"),
+    ("kd_examples", "同一入力の蒸留", "例"),
+    ("kd_tokens", "蒸留した推論", "トークン"),
+    ("kd_same_weights", "同じ重みで除外", "例"),
+    ("kd_unavailable", "教師未取得", "例"),
+    ("pair_oom_fallback", "比較のメモリ不足", "例"),
+    ("kd_oom_fallback", "蒸留のメモリ不足", "例"),
+)
 _TRACE_PARTS = (
     ("prose", "説明文"),
     ("step", "検証済みの事実"),
     ("protocol", "書式・終了記号"),
 )
-_TRACE_COUNTS = tuple(k for k, _, _ in _STRUCTURED + _NARRATIVE) + tuple(
+_TRACE_COUNTS = tuple(k for k, _, _ in _STRUCTURED + _NARRATIVE + _NATIVE) + tuple(
     f"trace_{part}_tokens" for part, _ in _TRACE_PARTS
 )
 _TRACE_CONTRIBUTIONS = tuple(
     f"trace_{part}_{key}" for part, _ in _TRACE_PARTS for key in ("weight", "loss")
-)
+) + ("pair_weight", "kd_weight", "pair_loss", "kd_loss")
 
 
 def _trace_metrics(metrics):
@@ -987,6 +997,12 @@ def _trace_lines(metrics, label):
         if items:
             lines.append(f"  {label} {title}  " + "  ".join(items))
 
+    counts("推論の学習内訳（併用あり）", _NATIVE)
+    for component, title in (("pair", "結果比較"), ("kd", "同一入力の蒸留")):
+        key = component + "_weight"
+        if key in measured:
+            share = measured[key] / updates.get(key, 1)
+            lines.append(f"  {label} {title}の損失配分（記録更新の平均） {share:.2%}")
     counts("構造化した推論の教材", _STRUCTURED)
     parts = []
     for part, name in _TRACE_PARTS:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from dataclasses import replace
 
 # A fixed treatment for the loss experiment, not a fitted optimum.
 SYNTAX_SHARE = 0.20
@@ -49,48 +48,15 @@ def _members(text):
 
 
 def primary_first(ex):
-    """Move the auxiliary member last, preserving even the exact numerical literals."""
-    if (
-        ex.task.kind != "medchem"
-        or ex.sampled_ids is not None
-        or ex.reasoning is not None
-        or ex.supervision != "sft"
-    ):
-        return ex
-    spec = ex.task.verifier_spec
-    if spec.get("paired_smiles_first"):
-        return ex
-    aux = set()
-    if spec.get("stage_aux"):
-        aux.update(("calculation", "graph"))
-    if spec.get("graph_aux"):
-        aux.add("graph")
-    if spec.get("numeric_aux"):
-        aux.update(("magnitude", "abstain"))
-    if "structure" in spec.get("skills", [])[1:]:
-        aux.add("smiles")
-    analogue = spec.get("family") == "analogue"
-    if not aux and not analogue:
-        return ex
-    members = list(_members(ex.answer))
-    if analogue:
-        # Identify the drawing before learning any conditional attributes.
-        # The directions mapping also depends on the partner identities.
-        order = {"record": -1, "directions": 1}
-        ordered = sorted(members, key=lambda item: order.get(item[0], 0))
-    else:
-        ordered = sorted(members, key=lambda item: item[0] in aux)
-    if members == ordered:
-        return ex
-    body = ",".join(ex.answer[a:b] for _, a, _, b in ordered)
-    return replace(ex, answer="{" + body + "}")
+    """Retired recipe switch retained for readers of archived manifests."""
+    return ex
 
 
 def _payload_fields(tokenizer, ids, answer):
     text = tokenizer.decode(
         ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
     )
-    if text.strip() != answer.strip():
+    if text != answer:
         raise ValueError("payload mismatch")
     encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     offsets = encoding["offset_mapping"]

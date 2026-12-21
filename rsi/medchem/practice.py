@@ -14,7 +14,6 @@ from rdkit.Chem import rdMolDescriptors
 
 from rsi.store.schemas import derive_seed
 
-from . import structured_evidence
 from .common import digest, dumps
 from .data import LOGS
 from .tasks import (
@@ -30,14 +29,14 @@ from .turns import forecast_drawings
 _LIMIT = re.compile(r"and with at most ([0-9]+) non-hydrogen atoms")
 _GRAPH = "structure-practice-v1"
 _NUMERIC = "scale-and-abstention-v1"
-CAUSAL = "causal-skills-v3"
+CAUSAL = "causal-skills-v4"
 
 
 def short_case(case, seed, target, *, force=False):
     """Sample short contexts without choosing a target by the measured value.
 
-    One third of seeds are short. Retain natural ties in half the short
-    contexts. The rest sample distinct measurements when the series allows.
+    One third of seeds are short unless requested explicitly. Retain all
+    natural ties. The membership of a short series is independent of values.
     """
     if any(case.get(k, "train") != "train" for k in ("split", "role")):
         raise ValueError("short series require train sources")
@@ -48,12 +47,6 @@ def short_case(case, seed, target, *, force=False):
     rng.shuffle(compounds)
     if target is not None:
         compounds.sort(key=lambda x: x["smiles"] != target)
-    if not force and rng.randrange(2):
-        distinct = {}
-        for compound in compounds:
-            distinct.setdefault(compound["value"], compound)
-        if len(distinct) >= 3:
-            compounds = list(distinct.values())
     if len(compounds) < 3:
         raise ValueError("incomplete training series")
     return dict(case, compounds=compounds[:3])
@@ -68,37 +61,6 @@ def _sizes(spec, *, drawings=None):
         for k, s in drawings.items()
         if k in spec["labels"]
     }
-
-
-def active_constraint(task):
-    """Vary a vacuous upper bound only for short training subset exercises."""
-    spec = task.verifier_spec
-    if (
-        spec["topic"] != "subset"
-        or len(spec["values"]) != 3
-        or task.est_difficulty < 1
-        or derive_seed(task.seed, "active-limit") % 2
-    ):
-        return task
-    sizes = _sizes(spec, drawings=forecast_drawings(task))
-    if len(set(sizes.values())) == 1:
-        return task
-    limit = min(sizes.values())
-    prompt, count = _LIMIT.subn(
-        f"and with at most {limit} non-hydrogen atoms", task.prompt
-    )
-    if count != 1:
-        raise ValueError("missing training subset constraint")
-    # The criterion on the observed measurement is unchanged.
-    allowed = [k for k in spec["expected"]["selected"] if sizes[k] <= limit]
-    expected = dict(spec["expected"], selected=allowed)
-    return task.model_copy(
-        update={
-            "task_id": digest(["active-limit-v1", task.task_id, prompt]),
-            "prompt": prompt,
-            "verifier_spec": dict(spec, expected=expected),
-        }
-    )
 
 
 def _graph(smiles, drawings):
@@ -688,34 +650,6 @@ def verify_staged(task, answer):
         RecursionError,
     ):
         return False
-
-
-def reasoning_priority(skills, covered, estimates):
-    """Prefer a new verified operation, then revisit useful combinations.
-
-    Compare like operations using train-side mastery and review demand only
-    on the adaptive schedule. Repeating a fact never adds another skill.
-    """
-    if not skills:
-        return 0, 0.0, 0
-    fresh = tuple(skill for skill in skills if skill not in covered)
-    need = 0.0
-    if estimates is not None:
-        # These are the corresponding foundation exercises in the syllabus.
-        for skill, topics in (
-            ("structure", ("transcription", "reassembly")),
-            ("contrast", ("observation", "ordering")),
-            ("transfer", ("local_pairs", "cross_check")),
-        ):
-            if skill in fresh:
-                for topic in topics:
-                    signal = estimates[topic]
-                    need = max(need, 1 - signal["estimate"] + signal["review"])
-    return (
-        structured_evidence.skill_priority(fresh),
-        need,
-        structured_evidence.skill_priority(skills),
-    )
 
 
 def priority(row, strategy, step, has_turn):

@@ -3,6 +3,7 @@
 import json
 from dataclasses import asdict
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -42,7 +43,7 @@ def sample(family, *, planned=False, short=False, structured=False):
             evidence_format=structured_evidence.FORMAT, retain_teacher_turns=True
         )
     key = digest("past-teacher")
-    task = teacher.build(job, CASE, key)
+    task = (archive_forecast.build if structured else teacher.build)(job, CASE, key)
     answer = dumps(task.verifier_spec["expected"])
     reply = {
         "answer": answer,
@@ -61,13 +62,17 @@ def sample(family, *, planned=False, short=False, structured=False):
     rows = []
     if stream._hidden(task):
         job.update(student=digest("old-student"), blind_first=answer, blind_tokens=5)
-        blind.finish(
+        make_receipt = archive_forecast.finish if structured else blind.finish
+        make_receipt(
             task,
             job,
             config(),
             lambda *_: (key, reply),
             rows.append,
-            teacher._recipe(job),
+            {
+                **teacher._recipe(job),
+                **({"evidence_format": job["evidence_format"]} if structured else {}),
+            },
         )
     else:
         first = stream._SCORER.score(task.verifier_spec, answer)
@@ -213,3 +218,31 @@ def test_paired_rehearsal_asks_retained_teacher_once_without_the_answer():
             )
             is None
         )
+
+
+def test_native_short_receipt_preserves_panel_even_on_ordinary_full_length_seed():
+    from test_online_teacher import job
+    from test_verified_experience import reply
+
+    for seed in range(100):
+        spec = dict(job("prediction", seed), source=CASE["group"], short_series=True)
+        if len(teacher.build(spec, CASE, "M0").image_refs) > 3:
+            break
+    else:
+        pytest.fail("missing full-length control")
+    spec.update(native_learning=True, learning_v3=True, exploration=1)
+    task = teacher.build(spec, CASE, "M0")
+    assert len(task.image_refs) == 3
+    rows = []
+    answer = dumps(task.verifier_spec["expected"])
+    teacher.student(
+        spec,
+        CASE,
+        config(),
+        lambda *_: ("M0", reply(answer, "sample")),
+        rows.append,
+        lambda *_: False,
+    )
+    receipt = control.capture(CASE, rows[0])
+    assert receipt["format"] == control.SHORT_FORMAT
+    assert control.replay(CASE, receipt, generation=10).task == task

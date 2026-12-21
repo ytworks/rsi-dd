@@ -168,9 +168,9 @@ def test_clean_m0_arms_and_protocol_identity(tmp_path, monkeypatch):
         assert not (tmp_path / "continuous" / arm.lower() / "state/ledger.db").exists()
         policy = live.branch_recipe(initial, branch)
         assert policy.enhanced and policy.learning_v2 and policy.upgraded() == policy
-        assert policy.retain_student_turns == (arm in ("E1", "E10"))
+        assert policy.retain_student_turns == (arm in ("E1", "E4", "E10"))
         assert policy.numeric_curriculum == (arm in ("E2", "E10"))
-        assert policy.retain_revision_context == (arm in ("E4", "E10"))
+        assert not policy.retain_revision_context
         with pytest.raises(ValueError):
             validate(dict(branch, updates=24))
     with pytest.raises(ValueError):
@@ -196,7 +196,7 @@ def test_clean_m0_arms_and_protocol_identity(tmp_path, monkeypatch):
     }
     assert live.identity(cfg) == digest(
         [
-            "continuous-v1",
+            "continuous-native-v4",
             live.MODEL_REV,
             live.TRAIN_REV,
             {},

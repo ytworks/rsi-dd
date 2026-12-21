@@ -49,7 +49,7 @@ def row(built="G1", parent="M0", credit=0.8, trained=True):
 
 def test_prerequisites_are_complete_and_acyclic():
     assert len(sy.FAMILY) == 20
-    assert set(sy.FAMILY) == set(sy.PREREQUISITES) == set(sy.REMINDERS)
+    assert set(sy.FAMILY) == set(sy.PREREQUISITES)
     assert set(TopologicalSorter(sy.PREREQUISITES).static_order()) == set(sy.FAMILY)
     assert sy.PREREQUISITES["log_distribution"] == ("ionization", "log_fold")
 
@@ -166,7 +166,6 @@ class Simulated:
     def __init__(self):
         self.correct = None
         self.prompts = []
-        self.reject_revision = False
 
     def ask(self, key, queries, check):
         results = []
@@ -174,11 +173,7 @@ class Simulated:
             self.prompts.append((task.task_id, extra))
             if task.kind == "medchem_plan":
                 a = dumps({"target": 0, "difficulty": 1, "variant": 0})
-            elif (
-                self.correct is None
-                or task.task_id in self.correct
-                or (extra and not self.reject_revision)
-            ):
+            elif self.correct is None or task.task_id in self.correct:
                 a = dumps(task.verifier_spec["expected"])
             else:
                 a = "invalid"
@@ -231,7 +226,7 @@ def test_auxiliaries_cannot_displace_retention_or_focus(focus):
     curr.fleet.correct = {x.task_id for x in tasks[8:12]}
     pool, stats = curr.collect("M0", tasks, st, lambda: None)
     batch = curr.select(pool, st, 12)
-    assert len(batch) == 12 and stats["corrected"] == 12
+    assert len(batch) == 12 and stats["reference_labels"] == 12
     assert sum(x.task.task_id in curr.fleet.correct for x in batch) == 2
     assert curr.selection["retained"] == 2
     assert (
@@ -244,30 +239,22 @@ def test_auxiliaries_cannot_displace_retention_or_focus(focus):
     assert {x.task.task_id for x in batch} >= curr.coverage
 
 
-@pytest.mark.parametrize("gen,reminder_index", [(1, 2), (3, 3), (6, None)])
-def test_only_training_revisions_get_fading_hints(gen, reminder_index):
+@pytest.mark.parametrize("gen", [1, 3, 6])
+def test_training_across_generations_never_injects_hints(gen):
     curr = create()
     tasks = curr.propose("M0", gen, Strategy(), weak(), 16, lambda: None)
     curr.fleet.prompts.clear()
     curr.fleet.correct = set()
-    curr.fleet.reject_revision = True
     pool, col = curr.collect("M0", tasks, Strategy(), lambda: None)
     assert col["verified"] == 0 and col["reference_labels"] == 16
     assert all(
         v["first_primary"] == 0 and not v["recovered"] for v in col["by_topic"].values()
     )
-    assert col["reminders"] == (16 if gen < 5 else 0)
-    assert all("Method reminder" not in x.task.prompt for x, _ in pool)
+    assert col["reminders"] == col["revision_tasks"] == 0
+    assert [x.task for x, _ in pool] == tasks
     for task in tasks:
         prompts = [p for k, p in curr.fleet.prompts if k == task.task_id]
-        assert len(prompts) == 4
-        assert [i for i, p in enumerate(prompts) if "Method reminder" in p] == (
-            [] if reminder_index is None else [reminder_index]
-        )
-        if reminder_index is not None:
-            assert prompts[reminder_index].endswith(
-                sy.REMINDERS[task.verifier_spec["topic"]]
-            )
+        assert prompts == ["", ""]
 
 
 def test_budget_includes_planning_and_distillation_generations():
@@ -348,11 +335,11 @@ def test_truncated_predictions_are_not_counted_as_success(monkeypatch):
     pool, col = curr.collect("M0", tasks, Strategy(), lambda: None)
     assert col["proposal_valid"] == col["first_pass"] == col["verified"] == 0
     assert col["reference_labels"] == len(pool)
-    assert not curr.recovered and not curr.revisions
+    assert not curr.recovered
 
 
 @pytest.mark.parametrize("adaptive", [True, False])
-def test_only_a_cut_off_first_answer_changes_the_second_draw(monkeypatch, adaptive):
+def test_cut_off_first_answer_preserves_the_second_draw(monkeypatch, adaptive):
     curr = create()
     curr.cfg["sampling"] = "adaptive" if adaptive else "fixed"
     tasks = curr.propose("M0", 1, Strategy(), weak(), 16, lambda: None)
@@ -379,16 +366,13 @@ def test_only_a_cut_off_first_answer_changes_the_second_draw(monkeypatch, adapti
     pool, stats = curr.collect("M0", tasks, Strategy(), lambda: None)
     assert stats["first_truncated"] == 1
     assert stats["truncation_retries"] == {
-        "effort": "minimal",
-        "requests": int(adaptive),
-        "verified": int(adaptive),
-        "tokens": 10 * int(adaptive),
+        "effort": curr.cfg["effort"],
+        "requests": 1,
+        "verified": 1,
+        "tokens": 10,
     }
-    assert seen[tasks[0].task_id][:2] == [
-        "medchem",
-        "medchem_retry" if adaptive else "medchem",
-    ]
+    assert seen[tasks[0].task_id][:2] == ["medchem", "medchem"]
     assert seen[tasks[1].task_id][:2] == ["medchem", "medchem"]
     assert pool[0][0].task.kind == "medchem"
-    assert pool[0][0].reasoning == (None if adaptive else "trace")
+    assert pool[0][0].reasoning == "trace"
     assert pool[1][0].reasoning == "trace"

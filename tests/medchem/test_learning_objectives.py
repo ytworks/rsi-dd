@@ -45,17 +45,18 @@ def test_causal_centers_exclude_self_and_other_endpoints_and_units():
     extra = [_case("log", endpoint="LogP"), _case("other_unit", unit="mM")]
     obj = numeric_loss.NumericObjective([first, second] + extra)
     revised = numeric_loss.NumericObjective([changed, second])
-    q1, centers, y1 = obj.question(_example(first).task)
-    q2, other, y2 = revised.question(_example(changed).task)
-    assert centers == other == pytest.approx(torch.tensor([2, 3, 10]).log10().tolist())
-    assert y1 != y2 and q1.prompt == q2.prompt and q1.task_id == q2.task_id
-    assert "777" not in q1.prompt and "smiles" not in q1.prompt
-    assert q1.verifier_spec.keys() == {"draw", "style"}
+    task, other_task = _example(first).task, _example(changed).task
+    centers = obj.centers(task.group_id)
+    assert centers == revised.centers(task.group_id)
+    assert centers == pytest.approx(torch.tensor([2, 3, 10]).log10().tolist())
+    assert obj.targets(task) != revised.targets(other_task)
+    assert task.prompt == other_task.prompt and task.task_id == other_task.task_id
+    assert not hasattr(obj, "question")  # no alternate model-facing query
     assert numeric_loss.log_value(-1.5, "LogP") == -1.5
     with pytest.raises(ValueError, match="match training source"):
-        obj.question(_example(changed).task)
+        obj.targets(_example(changed).task)
     with pytest.raises(ValueError, match="training split"):
-        obj.question(_example(_case("other_doc")).task)
+        obj.targets(_example(_case("other_doc")).task)
     for row in (dict(first, role="gate"), dict(first, split="skills-dev-v1")):
         with pytest.raises(ValueError, match="distinct training"):
             numeric_loss.NumericObjective([row])
@@ -92,7 +93,7 @@ def test_v3_primary_budgets_are_independent_of_payload_lengths():
     ex.task.verifier_spec["paired_smiles_first"] = True
     assert field_loss.primary_first(ex) is ex
     ex.task.verifier_spec["paired_smiles_first"] = False
-    assert field_loss.primary_first(ex).answer != ex.answer
+    assert field_loss.primary_first(ex) is ex
 
 
 def test_full_gradient_audit_separates_cancellation_and_optimizer_direction():
@@ -187,19 +188,24 @@ def test_auxiliary_forward_has_no_answer_prefix_and_no_label_aliasing():
     case, proc = _case(), TinyProcessor()
     objective = numeric_loss.NumericObjective([case, _case("other", 10.0)])
     task = _example(case).task
-    exercise, status = objective.prepare(task, proc, CFG)
+    encoded = train.encode(proc, _example(case), CFG, allow_windows=True)
+    exercise, status = objective.prepare(task, proc, CFG, encoded=encoded)
     assert status == "examples"
-    assert exercise.batch["ids"].tolist() == [[8, 127, 127, 127, 1, 2]]
-    assert exercise.batch["cols"].tolist() == [5]
-    assert exercise.candidates == tuple(map(ord, "012"))
+    assert exercise.batch["ids"].tolist() == [[8, 127, 127, 127]]
+    assert exercise.batch["cols"].tolist() == [3]
+    assert not hasattr(exercise, "candidates")
     unavailable = numeric_loss.NumericObjective([case])
-    assert unavailable.prepare(task, proc, CFG) == (None, "insufficient_centers")
-    assert objective.prepare(task, proc, dict(CFG, max_seq_len=5)) == (
+    assert unavailable.prepare(task, proc, CFG, encoded=encoded) == (
+        None,
+        "insufficient_centers",
+    )
+    assert objective.prepare(task, proc, dict(CFG, max_seq_len=3), encoded=encoded) == (
         None,
         "prompt_overflow",
     )
-    proc.encode = lambda *a, **kw: [1, 2, 20, 3, 4]
-    assert objective.prepare(task, proc, CFG) == (None, "unsupported_tokenizer")
+    # Neither digit tokenization nor an extra template call may be required.
+    proc.encode = lambda *a, **kw: pytest.fail("retokenized numeric exercise")
+    assert objective.prepare(task, proc, CFG, encoded=encoded)[1] == "examples"
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -273,10 +279,7 @@ def test_successful_retry_measures_topic_and_all_panel_views(tmp_path, monkeypat
     case = _case()
     trainer = _audit_session(tmp_path, monkeypatch, [case])
     task = _example(case).task
-    tasks = [
-        paired_view(task, view)
-        for view in ("full", "prediction", "structure", "reverse")
-    ]
+    tasks = [paired_view(task, view) for view in ("full", "prediction", "structure")]
     tasks.append(MedChemFamily().make(case, "prediction", 23, variant=1))
     examples = [train.Example(t, dumps(t.verifier_spec["expected"])) for t in tasks]
     original = reasoning.opening_policy
@@ -300,20 +303,19 @@ def test_successful_retry_measures_topic_and_all_panel_views(tmp_path, monkeypat
             "recipe": {"learning_v3": True, "gradient_audit": True},
         },
     )
-    assert metrics["oom_retry_index"] == 1 and calls == 7
+    assert metrics["oom_retry_index"] == 1 and calls == 6
     audit = metrics["gradient_audit"]
     assert audit["norm"] == pytest.approx(metrics["grad_norm"])
-    assert audit["families"]["prediction"]["examples"] == 4
+    assert audit["families"]["prediction"]["examples"] == 3
     assert audit["families"]["structure"]["examples"] == 1
     assert set(audit["formats"]) == {
         "prediction:estimation:full",
         "prediction:estimation:prediction",
-        "prediction:estimation:reverse",
         "structure:transcription:structure",
         "prediction:classification:single",
     }
     assert all(x["examples"] == 1 for x in audit["formats"].values())
-    assert len(audit["format_pairs"]) == 10
+    assert len(audit["format_pairs"]) == 6
     assert all(v is not None for v in audit["format_pairs"].values())
 
 
@@ -342,20 +344,20 @@ def test_numeric_only_oom_replays_exact_unreserved_batch(
     original = trainer.numeric_objective.prepare
     failed = []
 
-    def skip(task, *args):
+    def skip(task, *args, **kwargs):
         if task.group_id in affected:
             return None, "insufficient_centers"
-        return reference_prepare(task, *args)
+        return reference_prepare(task, *args, **kwargs)
 
-    def fail(task, *args):
+    def fail(task, *args, **kwargs):
         if task.group_id not in affected:
-            return original(task, *args)
+            return original(task, *args, **kwargs)
         failed.append(task.group_id)
         if failure == "prepare":
             torch.rand(3)
             raise torch.cuda.OutOfMemoryError("simulated auxiliary preparation")
 
-        def loss(model):
+        def loss(model, head):
             # Mimic a failure after accumulating a partial auxiliary gradient.
             (model.delta * torch.rand(2)).sum().backward()
             raise torch.cuda.OutOfMemoryError("simulated auxiliary backpropagation")

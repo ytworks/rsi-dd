@@ -40,19 +40,19 @@ def test_search_compares_real_changes_and_rotates_new_fields():
     recipe = live.Recipe()
     prev = {}
     for field in ("trace_mass", "thought_slots", "objective", "targets", None):
-        ready = [{"origin": "self", "recipe": {"turn": True}}]
+        ready = [{"origin": "self", "recipe": {"native": {"trials": [1]}}}]
         index, options = shadow.experiment_options(recipe, ready, prev)
         assert (list(options) == [field]) if field else len(options) > 1
         prev = {"experiment_index": index}
     assert "trace_mass" not in shadow.alternatives(recipe, [])
-    item = SimpleNamespace(key=lambda: "example", sampled_ids=None)
+    item = SimpleNamespace(key=lambda: "example", native=None)
 
     def variant(**kw):
         return shadow.trial_fingerprint([[item]], replace(recipe, **kw))
 
     assert variant() == variant(trace_mass=0.6) == variant(thought_slots=6)
     assert variant() != variant(targets="qv")
-    item.sampled_ids = [1]
+    item.native = {"trials": [1]}
     assert variant() != variant(trace_mass=0.6)
 
 

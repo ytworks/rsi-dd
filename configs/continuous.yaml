@@ -17,7 +17,6 @@ meta:
 learning:
   retain_student_turns: true
   retain_teacher_turns: true
-  retain_revision_context: true
   component_recovery: true
   numeric_curriculum: true
   structure_curriculum: true

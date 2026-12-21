@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections import Counter, defaultdict
@@ -10,22 +9,11 @@ from statistics import mean
 
 from rdkit import Chem
 
-from rsi.store.schemas import derive_seed
-
-from .common import digest, dumps
-from .tasks import MedChemScorer, canonical, draw, unique
+from .common import dumps
+from .tasks import canonical, unique
 
 BLIND = ("ordering", "subset", "classification", "estimation")
 DIRECT = ("transcription", "reassembly")
-CONTROLS = (
-    "original",
-    "permuted",
-    "images_only",
-    "redrawn",
-    "redrawn_permuted",
-    "text",
-)
-CONTROL_BATCH = 2 * len(CONTROLS)
 
 
 def _answer(spec, text):
@@ -279,145 +267,3 @@ def summarize(rows):
             name: {"n": len(xs), "credit": mean(xs)} for name, xs in buckets.items()
         }
     return report
-
-
-def controls(task):
-    """Change one variable at a time. Never supply reference measurements."""
-    spec = task.verifier_spec
-    if (
-        spec.get("max_public_similarity") is not None
-        or spec["family"] not in ("ranking", "prediction", "analogue")
-        or "smiles" in spec["expected"]
-    ):
-        raise ValueError("controls only for standalone forecasts and record matching")
-    top, rest = task.prompt.split("\n", 1)
-    prefix = "Images in order: "
-    ids, suffix = top.removeprefix(prefix).split(".", 1)
-    labels = ids.split(", ")
-    drawings = spec["draw"]
-    if not top.startswith(prefix) or len(labels) != len(drawings) or len(labels) < 2:
-        raise ValueError("invalid development image labels")
-    altered = {}
-    for arm in CONTROLS:
-        prompt, updated = task.prompt, dict(spec)
-        if arm in ("permuted", "images_only", "redrawn_permuted"):
-            updated["draw"] = drawings[1:] + drawings[:1]
-        if arm in ("permuted", "redrawn_permuted"):
-            prompt = (
-                prefix + ", ".join(labels[1:] + labels[:1]) + "." + suffix + "\n" + rest
-            )
-        if arm in ("redrawn", "redrawn_permuted"):
-            updated["style"] = 4 + derive_seed("dev-style", task.task_id) % 4
-        if arm == "text":
-            prompt += "\nReference drawing identities (SMILES):\n" + "\n".join(
-                f"{k}: {s}" for k, s in zip(labels, drawings, strict=True)
-            )
-        refs = tuple(
-            hashlib.sha256(draw(s, updated["style"])).hexdigest()
-            for s in updated["draw"]
-        )
-        altered[arm] = task.model_copy(
-            update={
-                "task_id": digest(["train-dev-control", task.task_id, arm]),
-                "verifier_spec": updated,
-                "image_refs": refs,
-                "prompt": prompt,
-            }
-        )
-    return altered
-
-
-def direct_controls(task):
-    """Hold the user text fixed. Never put a transcription answer in a control prompt."""
-    spec = task.verifier_spec
-    if (
-        spec.get("max_public_similarity") is not None
-        or spec["family"] != "structure"
-        or spec["topic"] not in DIRECT
-    ):
-        raise ValueError("requires a public direct drawing task")
-    style = 4 + derive_seed("dev-style", task.task_id) % 4
-    if style == spec["style"]:
-        style = 4 + (style - 3) % 4
-    refs = tuple(hashlib.sha256(draw(s, style)).hexdigest() for s in spec["draw"])
-    changed = task.model_copy(
-        update={
-            "task_id": digest(["redrawn", task.task_id]),
-            "image_refs": refs,
-            "verifier_spec": dict(spec, style=style),
-        }
-    )
-    return {"redrawn": changed, "no_image": no_image(task)}
-
-
-def no_image(task):
-    """Remove image tokens as well as pixels. Never give the target SMILES for direct tasks."""
-    spec = task.verifier_spec
-    return task.model_copy(
-        update={
-            "image_refs": (),
-            "verifier_spec": dict(spec, draw=[]),
-            "task_id": digest(["no-image", task.task_id]),
-        }
-    )
-
-
-def ablate(key, tasks, ask, offset):
-    """Rotate two of three families. Image-only swaps measure sensitivity, never accuracy."""
-    eligible = [
-        t
-        for t in tasks
-        if t.verifier_spec["family"] in ("ranking", "prediction", "analogue")
-        and "smiles" not in t.verifier_spec["expected"]
-    ]
-    sample = []
-    for family in ("analogue", ("ranking", "prediction")[offset % 2]):
-        choices = [t for t in eligible if t.verifier_spec["family"] == family]
-        position = offset if family == "analogue" else offset // 2
-        sample.append(choices[position % len(choices)])
-    queries = [
-        (
-            no_image(probe) if arm == "text" else probe,
-            derive_seed("dev-ablation", task.task_id),
-            "",
-        )
-        for task in sample
-        for arm, probe in controls(task).items()
-    ]
-    replies = iter(ask(key, queries))
-    result = {}
-    for task in sample:
-        group = {}
-        spec = task.verifier_spec
-        for arm in CONTROLS:
-            reply = next(replies)
-            text = "" if reply["truncated"] else reply["answer"]
-            parsed = _answer(spec, text)
-            if parsed is not None:
-                # Verifier-equivalent permutations are not a changed decision.
-                for name in ("selected", "partners"):
-                    values = parsed.get(name)
-                    if isinstance(values, list) and all(
-                        isinstance(v, str) for v in values
-                    ):
-                        parsed[name] = sorted(values)
-                if isinstance(parsed.get("order"), list):
-                    parsed["order"] = [
-                        sorted(g)
-                        if isinstance(g, list) and all(isinstance(v, str) for v in g)
-                        else [g]
-                        for g in parsed["order"]
-                    ]
-            if arm == "original":
-                baseline = parsed
-            # Do not treat two failed parses as invariance.
-            group[arm] = {
-                "changed": parsed != baseline
-                if parsed is not None and baseline is not None
-                else None,
-                "valid_json": parsed is not None,
-            }
-            if arm != "images_only":
-                group[arm]["credit"] = MedChemScorer().score(spec, text).credit
-        result[spec["topic"]] = group
-    return result

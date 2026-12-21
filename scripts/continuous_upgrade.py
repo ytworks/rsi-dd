@@ -25,6 +25,7 @@ def services_to_upgrade(running, trial):
 
 def handover(assets, timeout=120):
     root = assets / "continuous/main"
+    host.bind_native_lineage(root, resume=True)
     command = root / "state/command.json"
     old = host.read(command)
     current = host.read(root / "state/current.json")

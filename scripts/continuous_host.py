@@ -53,6 +53,7 @@ def validate_start(root):
             "state",
             "incoming",
             "ckpt",
+            "archive-lora",
             "admitted",
             "reports",
             "requests",
@@ -62,7 +63,8 @@ def validate_start(root):
             "trials",
         ):
             if any(
-                p.is_file() or p.is_symlink() for p in (root / directory).rglob("*")
+                (p.is_file() or p.is_symlink()) and p != state / "native-lineage.json"
+                for p in (root / directory).rglob("*")
             ):
                 raise ValueError(
                     "existing training artifacts without a ledger, choose a fresh root for M0"
@@ -77,11 +79,32 @@ def validate_start(root):
         raise ValueError("choose a fresh root for M0 or resume the existing lineage")
 
 
+def bind_native_lineage(root, *, resume):
+    """Refuse any upgrade in place before starting services or changing stop state."""
+    state = root / "state"
+    marker = state / "native-lineage.json"
+    protocol = {"format": "native-outcome-and-kd-v4", "base": "M0"}
+    if marker.is_symlink() or (marker.exists() and read(marker) != protocol):
+        raise ValueError("incompatible lineage marker")
+    if (state / "ledger.db").exists():
+        if read(marker) != protocol:
+            raise ValueError(
+                "historical ledger is read-only, choose a fresh M0 run name"
+            )
+        return
+    if resume:
+        raise ValueError("no native ledger")
+    validate_start(root)
+    if not marker.exists():
+        write(marker, protocol)
+
+
 def setup(root):
     for name in (
         "state/jobs",
         "state/generations",
         "ckpt",
+        "archive-lora",
         "incoming",
         "admitted",
         "requests/continuous",
@@ -442,6 +465,9 @@ def trial_request(root):
         job["code"] = current["code"]
     if current["recipe"].get("learning_v3"):
         job["exposure"] = parent.get("trial_cursor", {}).get("exposure", {})
+        job["native_exposure"] = parent.get("trial_cursor", {}).get(
+            "native_exposure", {}
+        )
         job["applied_steps"] = parent["step"]
     champions = root / "incoming/champions"
     registry = read(champions / "registry.json")
@@ -682,6 +708,19 @@ def _observe_shadow(root, active, *, ended=False):
 def shadow_step(root, services):
     directory = root / "meta"
     active = read(directory / "active.json")
+    current = read(root / "state/current.json")
+    if current.get("recipe", {}).get("native_learning"):
+        supply = telemetry.supply(root, current, read, write)
+        if supply["shortage"]:
+            if active and "shadow" in services:
+                # Budget.check pauses the journal at a recoverable boundary.
+                if not (directory / "yield.json").exists():
+                    write(directory / "yield.json", {"time": time.time()})
+            elif not active:
+                (directory / "drain.json").unlink(missing_ok=True)
+                return False
+        if not active:
+            (directory / "yield.json").unlink(missing_ok=True)
     if active:
         if "shadow" in services:
             _observe_shadow(root, active)
@@ -716,7 +755,9 @@ def shadow_step(root, services):
             if any(read(path) != pending for path in acks):
                 return False
         else:
-            if current.get("recipe", {}).get("learning_v3"):
+            if current.get("recipe", {}).get("learning_v3") and not current[
+                "recipe"
+            ].get("native_learning"):
                 # Keep two rollout GPUs until a full queue allowance is available.
                 # A bounded delay prevents indefinite starvation of comparisons.
                 supply = sum(1 for _ in (root / "incoming").glob("[0-4]/ready/*.json"))
@@ -737,9 +778,11 @@ def shadow_step(root, services):
             write(directory / "request.json", job)
             # An initial M0 contest can be in flight before the registry is
             # first published. The selection owner already knows how to drain.
-            if (root / "incoming/champions/registry.json").is_file() or read(
-                root / "incoming/4/progress.json"
-            ).get("role") == "selection":
+            if (
+                current.get("recipe", {}).get("native_learning")
+                or (root / "incoming/champions/registry.json").is_file()
+                or read(root / "incoming/4/progress.json").get("role") == "selection"
+            ):
                 write(drain, {"generation": job["generation"], "id": uuid.uuid4().hex})
                 return False
         start = time.time()
@@ -1330,6 +1373,11 @@ def main():
             validate_start(root)
         except ValueError as exc:
             ap.error(str(exc))
+    if a.action in {"start", "resume", "control"} and not branch:
+        try:
+            bind_native_lineage(root, resume=a.action == "resume")
+        except ValueError as exc:
+            ap.error(str(exc))
     setup(root)
     build(assets)
     if a.action == "dev-score":
@@ -1351,7 +1399,8 @@ def main():
             "count": a.count,
             "resume": a.action == "resume",
             "fixed": name == "control",
-            "learning_v3": not branch and name != "control",
+            "learning_v3": not branch,
+            "native_learning": not branch,
             "requested": time.time(),
         },
     )

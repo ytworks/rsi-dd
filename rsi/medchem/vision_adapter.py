@@ -166,6 +166,28 @@ def check_trainable(trainer):
         raise Incompatible("trainable tensor set changed")
 
 
+def serving_check(layout):
+    """Probe the installed converter's actual key handling, without exporting.
+
+    Trial restoration cannot certify a production vLLM load. Missing vision
+    support is a reported incompatibility, never silent language-only serving.
+    """
+    from rsi.train.adapter_convert import UnsupportedAdapter, convert_key
+
+    for path in layout:
+        for branch in ("lora_A", "lora_B"):
+            try:
+                convert_key(f"{path}.{branch}.weight")
+            except UnsupportedAdapter:
+                return {"status": "unsupported", "projection": path, "restored": False}
+    return {"status": "unverified", "restored": False}
+
+
+def _head_state(trainer):
+    head = getattr(trainer, "numeric_head", None)
+    return rt._to_cpu(head.state_dict()) if head is not None else None
+
+
 def train_batch(trainer, examples, recipe):
     """No dispatcher, serving conversion or trainer checkpoint publication."""
     import torch
@@ -183,6 +205,12 @@ def train_batch(trainer, examples, recipe):
     norm = torch.nn.utils.clip_grad_norm_(
         trainer.params.values(), recipe.max_grad_norm, error_if_nonfinite=True
     )
+    if getattr(trainer, "numeric_head", None) is not None:
+        torch.nn.utils.clip_grad_norm_(
+            trainer.numeric_head.parameters(),
+            recipe.max_grad_norm,
+            error_if_nonfinite=True,
+        )
     if not math.isfinite(loss) or not float(norm):
         raise Incompatible("invalid training loss or gradient")
     # Neither weight decay nor restored Adam moments count as learning.
@@ -241,6 +269,7 @@ def save_state(out, trainer, trial, history):
             "step": trainer.step,
             "params": {k: p.detach().cpu() for k, p in trainer.params.items()},
             "optimizer": rt._to_cpu(trainer.optimizer.state_dict()),
+            "numeric_head": _head_state(trainer),
             "rng": session._rng_state(),
             "history": history,
         }
@@ -280,6 +309,13 @@ def restore_state(folder, trainer, trial):
             ):
                 raise Incompatible("invalid trial tensor")
             param.copy_(value)
+    head = getattr(trainer, "numeric_head", None)
+    if (head is None) != (state.get("numeric_head") is None):
+        raise Incompatible("numeric head mismatch")
+    if head is not None:
+        if any(not t.isfinite().all() for t in state["numeric_head"].values()):
+            raise Incompatible("nonfinite numeric head")
+        head.load_state_dict(state["numeric_head"])
     trainer.optimizer.load_state_dict(state["optimizer"])
     session._restore_rng(state["rng"])
     trainer.step = state["step"]

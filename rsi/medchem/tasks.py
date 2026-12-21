@@ -74,8 +74,8 @@ def images(task):
     return result
 
 
-def messages(task, extra=""):
-    parts = [{"type": "text", "text": task.prompt + extra}]
+def messages(task):
+    parts = [{"type": "text", "text": task.prompt}]
     for img in images(task):
         parts.append(
             {

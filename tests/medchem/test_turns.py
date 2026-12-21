@@ -58,10 +58,10 @@ def example(ids, reasoning="check", answer='{"x":1}'):
 
 
 @pytest.mark.parametrize("ids", [FULL, FULL[:-1], tuple(FULL)])
-def test_verified_turn_retains_exact_sampling_and_restores_only_eos(ids):
+def test_verified_turn_retains_exact_sampling_including_omitted_eos(ids):
     before = list(ids)
     result, count = verified_turn(PROC, example(ids))
-    assert result == FULL and count == len(THOUGHT)
+    assert result == before and count == len(THOUGHT)
     assert result is not ids and list(ids) == before
 
 
@@ -137,7 +137,7 @@ def test_official_processor_preserves_boundary_without_retokenizing():
     full = tok.encode(target, add_special_tokens=False)
     assert full[:2] == [200001, 200008] and full[-2:] == [200010, 200006]
     verified, count = verified_turn(proc, example(full[:-1], text.strip(), answer))
-    assert verified == full
+    assert verified == full[:-1]
     assert count == len(tok.encode(text, add_special_tokens=False))
     assert full[2 + count : 5 + count] == [200010, 200001, 200004]
     assert (

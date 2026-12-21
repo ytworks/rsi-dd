@@ -176,7 +176,7 @@ def test_projected_primary_reserves_no_hard_anchor_and_preserves_all_images():
     )
 
 
-def test_short_series_active_constraint_and_replay():
+def test_short_series_keeps_original_domain_constraint():
     slot = syllabus.Slot("ranking", 1, "anchor", "subset")
     outcomes = set()
     for seed in range(32):
@@ -189,7 +189,7 @@ def test_short_series_active_constraint_and_replay():
         assert MedChemScorer().score(spec, dumps(spec["expected"])).passed
         if len(sizes) == 2:
             assert len(spec["values"]) == 3
-    assert outcomes == {(2, False), (2, True), (3, True)}
+    assert outcomes == {(2, False), (3, True)}
     with pytest.raises(ValueError):
         stream._make(dict(CASE, role="gate"), slot, 1, 9, "M0", short_series=True)
 
@@ -309,7 +309,7 @@ def test_teacher_short_pair_rebuilds_original_render_and_blocks_flag_tampering()
         stream._restore(CASE, row)
 
 
-def test_critic_and_short_tiebreaker_are_independent_and_never_cut_a_turn():
+def test_legacy_critic_and_length_flags_no_longer_change_selection():
     rows = [sample(0), sample(1)]
     for i, row in enumerate(rows):
         row["recipe"]["turn"]["tokens"] = 5000 if not i else 18
@@ -321,7 +321,7 @@ def test_critic_and_short_tiebreaker_are_independent_and_never_cut_a_turn():
     )
     for policy, expected in [
         (full, rows[0]),
-        (replace(full, critic=False), rows[1]),
+        (replace(full, critic=False), rows[0]),
         (replace(full, critic=False, prefer_short=False), rows[0]),
     ]:
         batch, cursor, ids = trainer.reserve_batch(9, 0, {"gen": 9}, rows, policy)

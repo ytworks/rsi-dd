@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from dataclasses import replace
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -14,7 +15,7 @@ from test_stream_mix import CASES, sample
 from test_verified_experience import generate, reply
 
 from rsi.medchem import balanced_stream as balance
-from rsi.medchem import stream, teacher
+from rsi.medchem import stream
 from rsi.medchem.common import SKILLS, digest, dumps
 from rsi.medchem.live import Recipe
 
@@ -71,7 +72,7 @@ def test_v3_admissions_share_slots_with_panel_replay_and_references():
         sample(13, "rationale", "historical"),
         *[sample(i, "structure") for i in range(14, 24)],
     ]
-    for step, view in enumerate(("full", "prediction", "structure", "reverse")):
+    for step, view in enumerate(("full", "prediction", "structure")):
         _, cursor, used = trainer.reserve_batch(9, step, cursor, ready, policy)
         check_mix(cursor)
         info = cursor["last"]
@@ -106,20 +107,12 @@ def missed_pair(case):
         retain_teacher_turns=True,
         component_recovery=True,
     )
-    pending, ready = [], []
+    ready = []
 
     def ask(role, *_):
         return digest(role), reply("{}", "B = 2")
 
-    def enqueue(kind, item):
-        assert kind == "blind"
-        pending.append(item)
-        return True
-
-    teacher.student(spec, case, CFG, ask, ready.append, enqueue)
-    teacher.assist(
-        "blind", pending[0], case, CFG, ask, ready.append, Recipe().v3_policy()
-    )
+    archive_forecast.collect(spec, case, CFG, ask, ready.append)
     assert [r["recipe"].get("projection") for r in ready] == [None, "visible_steps"]
     return ready
 

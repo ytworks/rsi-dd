@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 
+from rsi.continuous.experiments import EVAL_SEEDS
 from rsi.store.schemas import derive_seed
 from rsi.train import _runtime as rt
 from rsi.train.data import (
@@ -23,7 +24,7 @@ from rsi.train.data import (
     MESSAGE_MODEL,
 )
 
-from . import dev_diagnostics, session, train
+from . import dev_diagnostics, development_split, native_io, session, train
 from .common import (
     MODEL_REV,
     TRAIN_REV,
@@ -37,9 +38,9 @@ from .common import (
 )
 from .data import keys, load
 from .evaluation import task_set
+from .inference import validate_unassisted
 from .live import Recipe, settings
 from .stream import TrainStream
-from .tasks import MedChemScorer
 from .vision_adapter import (
     ARMS,
     Incompatible,
@@ -47,6 +48,7 @@ from .vision_adapter import (
     require_updates,
     restore_state,
     save_state,
+    serving_check,
     train_batch,
 )
 
@@ -60,61 +62,48 @@ def decode_turn(tok, ids):
     if len(special) != 5 or eos != tok.eos_token_id:
         raise Incompatible("unsupported turn framing")
     special |= set(tok.all_special_ids) | set(tok.get_added_vocab().values())
-    answer = ""
+    raw = list(ids)
     truncated = not ids or ids[-1] != eos
     reasoning = []
     if ids[:2] == [m, think]:
         stop = ids.index(end) if end in ids else len(ids)
         reasoning = ids[2:stop]
         ids = ids[stop + 1 :]
-    if (
+    framed = (
         ids[:2] == [m, text]
         and ids[-2:] == [end, eos]
         and special.isdisjoint(ids[2:-2])
         and special.isdisjoint(reasoning)
-    ):
-        answer = tok.decode(ids[2:-2], skip_special_tokens=False)
+    )
+
+    def decode(tokens):
+        return tok.decode(
+            tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        )
+
     return {
-        "answer": answer,
+        "ids": raw,
+        "finish_reason": "length" if truncated else "stop" if framed else "malformed",
+        "answer": decode(ids[2:-2] if framed else ids),
         "truncated": truncated,
         "reasoning_tokens": len(reasoning),
-        "reasoning": tok.decode(reasoning, skip_special_tokens=False),
+        "reasoning": decode(reasoning),
     }
 
 
 def prompt(trainer, task):
-    """Render only user content. The SMILES control receives no image tokens."""
+    """Use the original development text and all its images, excluding labels."""
     import torch
 
-    proc = trainer.proc
-    if (
-        not task.image_refs
-        or "\nReference drawing identities (SMILES):\n" in task.prompt
-    ):
-        messages = [
-            {"role": "user", "content": [{"type": "text", "text": task.prompt}]}
-        ]
-        text = proc.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=trainer.cfg["effort"],
-        )
-        ids = proc.tokenizer(
-            text, return_tensors="pt", add_special_tokens=False
-        ).input_ids
-        if (ids == proc.image_token_id).any():
-            raise Incompatible("unexpected image in the text control")
-        return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
-    batch = train.encode(
-        trainer.proc, train.Example(task, "{}"), trainer.cfg, allow_windows=True
-    )
-    ids = batch["ids"][:, : -len(batch["labels"])]
+    if not task.image_refs:
+        raise Incompatible("vision trial requires the original drawings")
+    data = train.encode_prompt(trainer.proc, task, trainer.cfg)
+    ids = data.input_ids
     return {
         "input_ids": ids,
         "attention_mask": torch.ones_like(ids),
-        "pixel_values": batch["pixel_values"],
-        "image_grid_thw": batch["image_grid_thw"],
+        "pixel_values": data.pixel_values,
+        "image_grid_thw": data.image_grid_thw,
     }
 
 
@@ -159,7 +148,7 @@ def generate(trainer, task, seed, layout, check):
     if remaining <= 0:
         raise Incompatible("prompt exhausts native context")
     tok = trainer.proc.tokenizer
-    before = calls(model, layout) if "pixel_values" in batch else {}
+    before = calls(model, layout)
 
     def budget(*args, **kwargs):
         check()
@@ -187,66 +176,32 @@ def generate(trainer, task, seed, layout, check):
 
 
 def measure(tasks, seed, infer):
-    """Public development scores and image controls have separate denominators."""
-    scorer = MedChemScorer()
+    """Measure one unmodified turn per development task."""
     rows = []
     by_skill = {}
-    direct = {}
-    for task in tasks:
+    seeds = (seed,) if type(seed) is int else seed
+    for task, draw in ((task, draw) for task in tasks for draw in seeds):
+        validate_unassisted(task)
         spec = task.verifier_spec
-        reply = infer(task, derive_seed("vision-trial", seed, task.task_id))
-        answer = "" if reply["truncated"] else reply["answer"]
-        verdict = scorer.score(spec, answer)
+        reply = infer(task, derive_seed("medchem-inference", task.task_id, draw))
+        verdict = native_io.score(spec, reply)
         skill = spec["skills"][0]
-        primary = verdict.component_scores[skill]
+        primary = dict(verdict.component_scores)[skill]
         by_skill.setdefault(skill, []).append(primary)
-        if spec["family"] == "structure":
-            scores = direct.setdefault(
-                spec["topic"], {"original": [], "redrawn": [], "no_image": []}
-            )
-            scores["original"].append(primary)
-            for arm, control in dev_diagnostics.direct_controls(task).items():
-                probe_reply = infer(
-                    control, derive_seed("vision-trial", seed, task.task_id)
-                )
-                text = "" if probe_reply["truncated"] else probe_reply["answer"]
-                scores[arm].append(scorer.score(spec, text).component_scores[skill])
         rows.append(
             [
                 verdict.credit,
                 primary,
-                verdict.passed,
-                "parse_error" in verdict.flags,
+                verdict.exact,
+                "parse_error" in verdict.error_categories,
                 reply["truncated"],
                 reply["tokens"],
                 reply["reasoning_tokens"],
-                dev_diagnostics.cell(task, answer, reasoning=reply["reasoning"]),
+                dev_diagnostics.cell(
+                    task, reply["answer"], reasoning=reply["reasoning"]
+                ),
             ]
         )
-
-    def controls(offset):
-        absent = {}
-
-        def ask(key, queries):
-            replies = []
-            for i, (task, sample, _) in enumerate(queries):
-                trial_seed = derive_seed(seed, sample)
-                replies.append(infer(task, trial_seed))
-                if i % len(dev_diagnostics.CONTROLS) == 0:
-                    # Same exact text, no images and no replacement SMILES.
-                    reply = infer(dev_diagnostics.no_image(task), trial_seed)
-                    answer = "" if reply["truncated"] else reply["answer"]
-                    spec = task.verifier_spec
-                    absent[spec["topic"]] = scorer.score(spec, answer).credit
-            return replies
-
-        result = dev_diagnostics.ablate("trial", tasks, ask, offset)
-        for topic, group in result.items():
-            group["no_image"] = {
-                "credit": absent[topic],
-                "image_gain": group["original"]["credit"] - absent[topic],
-            }
-        return result
 
     return {
         "n": len(rows),
@@ -258,14 +213,6 @@ def measure(tasks, seed, infer):
         "tokens": mean(r[5] for r in rows),
         "reasoning_tokens": mean(r[6] for r in rows),
         "diagnostics": dev_diagnostics.summarize(rows),
-        "controls": [controls(offset) for offset in (0, 1)],
-        "direct_controls": {
-            topic: {
-                "n": len(scores["original"]),
-                **{k: mean(v) for k, v in scores.items()},
-            }
-            for topic, scores in direct.items()
-        },
     }
 
 
@@ -280,7 +227,8 @@ def cohorts(public, cfg):
         seen.update(identifiers)
     if len(dev) != cfg["sizes"]["train_dev"] or len(records) < cfg["min_train"]:
         raise ValueError("incomplete development cohorts")
-    return records, task_set(dev, "train_dev", cfg["seed"])
+    train_records, skills = development_split.partition(records)
+    return train_records, task_set(skills, development_split.VERSION, cfg["seed"])
 
 
 def train_arm(trainer, out, trial, records, recipe, check):
@@ -322,17 +270,12 @@ def experiment(args, check):
             "a fresh isolated process and trial-only settings are required"
         )
     cfg = config()
-    legacy = getattr(args, "legacy", False)
-    base = Recipe(lr=cfg["lr"])
-    recipe = base.main_policy() if legacy else base.v3_policy()
-    if not legacy and args.parent != "M0":
+    recipe = Recipe(lr=cfg["lr"]).v4_policy()
+    if args.parent != "M0":
         raise Incompatible("new vision trials must start from M0")
     records, tasks = cohorts(args.public, cfg)
-    from .development_split import training
-    from .numeric_loss import NumericObjective
+    from .numeric_objective import NumericObjective
 
-    if not legacy:
-        records = training(records)
     with tempfile.TemporaryDirectory() as tmp:
         stage_cache(args.hf, Path(tmp))
         check()
@@ -347,8 +290,7 @@ def experiment(args, check):
             args.ckpt, cfg, args.seed, hf=args.hf, lineage="vision"
         ).start(args.parent)
         check()
-        if not legacy:
-            trainer.numeric_objective = NumericObjective(records)
+        trainer.numeric_objective = NumericObjective(records)
         initial = probe(trainer, tasks[0], {})
         layout = attach(trainer, args.arm, args.seed)
         if probe(trainer, tasks[0], layout) != initial:
@@ -369,6 +311,7 @@ def experiment(args, check):
             "manifest": sha(args.public / "manifest.json"),
             "dev": digest([t.digest() for t in tasks]),
             "dev_size": len(tasks),
+            "eval_seeds": list(EVAL_SEEDS),
             "initial": initial,
             "backend": rt.versions(),
             "device": torch.cuda.get_device_name(),
@@ -392,7 +335,7 @@ def experiment(args, check):
         check()
         evaluation_start = time.monotonic()
         metrics = measure(
-            tasks, args.seed, lambda t, s: generate(trainer, t, s, layout, check)
+            tasks, EVAL_SEEDS, lambda t, s: generate(trainer, t, s, layout, check)
         )
         check()
         return {
@@ -408,6 +351,7 @@ def experiment(args, check):
             "last_attempt_train_seconds": training_seconds,
             "last_attempt_eval_seconds": time.monotonic() - evaluation_start,
             "promotion": False,
+            "serving": serving_check(layout),
             "probe_after_reload": trained,
             "metrics": metrics,
         }
@@ -505,7 +449,9 @@ def compare(paths):
             or arm != trial["arm"]
             or arm not in ARMS
             or arm in by_arm
-            or report["metrics"]["n"] != protocol["dev_size"]
+            or report["metrics"]["n"]
+            != protocol["dev_size"]
+            * len(protocol.get("eval_seeds", [protocol["seed"]]))
             or {v["group"] for v in trial["layout"].values()} != set(ARMS[arm])
             or report["updated"] != sorted({"language", *trial["layout"]})
         ):
@@ -513,7 +459,7 @@ def compare(paths):
         protocols.add(
             (digest(protocol), report["batches"], report["examples"], report["tokens"])
         )
-        by_arm[arm] = report
+        by_arm[arm] = dict(report, serving=serving_check(trial["layout"]))
     if len(protocols) != 1 or "V0" not in by_arm or len(by_arm) < 2:
         raise ValueError("matched V0 and at least one other arm required")
     base = by_arm["V0"]["metrics"]
@@ -521,6 +467,11 @@ def compare(paths):
         arm: {
             "credit_delta": value["metrics"]["credit"] - base["credit"],
             "exact_delta": value["metrics"]["exact"] - base["exact"],
+            "skill_delta": {
+                skill: row["credit"] - base["primary"][skill]["credit"]
+                for skill, row in value["metrics"].get("primary", {}).items()
+            },
+            "serving": value["serving"],
             "metrics": value["metrics"],
             "seconds": value["seconds"],
             "peak_allocated_bytes": value["peak_allocated_bytes"],
@@ -535,11 +486,6 @@ def main():
     run_parser = modes.add_parser("run")
     run_parser.add_argument("--arm", choices=ARMS, required=True)
     run_parser.add_argument("--parent", required=True)
-    run_parser.add_argument(
-        "--legacy",
-        action="store_true",
-        help="use the previous v2 policy and data partition",
-    )
     for name in ("ckpt", "hf", "public", "out"):
         run_parser.add_argument(
             "--" + name, type=lambda v: Path(v).resolve(), required=True

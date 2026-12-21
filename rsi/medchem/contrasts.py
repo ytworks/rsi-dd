@@ -15,7 +15,7 @@ from .common import digest
 
 FACTORS = {
     "forecast": ("recover_forecasts", "short_series"),
-    "answer": ("primary_first", "field_loss"),
+    "answer": ("component_recovery", "field_loss"),
 }
 
 

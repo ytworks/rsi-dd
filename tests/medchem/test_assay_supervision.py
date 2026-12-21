@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 
+import archive_forecast
 import pytest
 
 pytest.importorskip("rdkit")
@@ -11,10 +12,9 @@ pytest.importorskip("PIL")
 from test_blind import CASE, CFG, job
 from test_online_teacher import CASES
 from test_teacher_v3 import policy
-from test_turns import PROC
 from test_verified_experience import reply
 
-from rsi.medchem import live, reasoning, stream, teacher
+from rsi.medchem import live, stream
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.partial_evidence import STEP_VERIFIER
 from rsi.medchem.session import _target
@@ -43,7 +43,7 @@ def _pair(measurement, trace, *, solved):
         component_recovery=True,
         partial_evidence=True,
     )
-    pending, rows = [], []
+    rows = []
 
     def ask(role, skill, query):
         assert set(query[0].verifier_spec) == {"draw", "style"}
@@ -52,13 +52,7 @@ def _pair(measurement, trace, *, solved):
         answer = _FINAL if student and solved else {"value": 999, "unit": "nM"}
         return digest(role), reply(dumps(answer), trace if student else "No evidence.")
 
-    def enqueue(kind, item):
-        assert kind == "blind"
-        pending.append(item)
-        return True
-
-    teacher.student(spec, case, CFG, ask, rows.append, enqueue)
-    stats = teacher.assist("blind", pending[0], case, CFG, ask, rows.append, _POLICY)
+    stats = archive_forecast.collect(spec, case, CFG, ask, rows.append)
     assert stats["blind_student_only" if solved else "blind_neither"] == 1
     return case, json.loads(dumps(rows))
 
@@ -66,10 +60,14 @@ def _pair(measurement, trace, *, solved):
 def _reserve_target(case, row):
     trainer = stream.TrainStream(CFG, [case, *CASES[1:]])
     batch, _, used = trainer.reserve_batch(9, 1, {}, [row], _POLICY)
+    if {"turn", "trace_policy"} <= row["recipe"].keys():
+        assert not used
+        archived = stream._restore(case, row)
+        return archived, len((archived.reasoning or "").encode())
     assert used == [row["id"]]
     (example,) = [ex for ex in batch if ex.task.group_id == case["group"]]
     reserved = live.load_example(live.dump_example(example))
-    return reasoning.target(PROC, _target(reserved, keep_turn=True))
+    return reserved, len((reserved.reasoning or "").encode())
 
 
 _CASES = [

@@ -208,7 +208,7 @@ def test_receipt_does_not_request_a_final_or_change_the_main_trainer(
     assert sent == [(root, 18, control if role == "l2_holdout" else None)]
 
 
-def test_rephrasing_reuses_the_same_sources_and_rejects_duplicate_replies(monkeypatch):
+def test_one_fixed_question_per_source_and_rejects_duplicate_replies(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from rsi.medchem.data import keys
     from scripts import medchem_transfer_qa as qa
@@ -225,10 +225,8 @@ def test_rephrasing_reuses_the_same_sources_and_rejects_duplicate_replies(monkey
     selected = qa.reserve(cases, keys(cases[0]), 2)
     assert cases[0] not in selected
     queries = list(qa.pairs(selected))
-    assert len(queries) == 4
-    assert queries[0][1].prompt != queries[1][1].prompt
-    assert queries[0][1].image_refs == queries[1][1].image_refs
-    assert queries[0][1].seed == queries[1][1].seed
+    assert len(queries) == len(selected) == 2
+    assert {q.group_id for _, q in queries} == {c["group"] for c in selected}
     answers = [
         {
             "model": key,
@@ -243,7 +241,7 @@ def test_rephrasing_reuses_the_same_sources_and_rejects_duplicate_replies(monkey
     result = qa.summarize(selected, answers, digest(20))
     assert "task_id" not in dumps(result)
     assert result["sources"] == 2
-    assert result["results"]["candidate"]["rephrased"]["credit"] == 1
+    assert result["results"]["candidate"]["original"]["credit"] == 1
     assert result["results"]["base"]["original"]["judgments"]["required"] >= 2
     with pytest.raises(ValueError):
         qa.summarize(selected, answers[:-1], digest(20))

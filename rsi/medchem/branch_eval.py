@@ -125,6 +125,10 @@ def _skills_cohort(cfg, seeds, scorer):
 
 def _measure(directory, fleet, role, model, identity, cells, scorer):
     """Persist scored cells in completion order, return them in fixed panel order."""
+    from .inference import validate_unassisted
+
+    for task, _ in cells:
+        validate_unassisted(task)
     rows = [None] * len(cells)
     pending = []
     for i, (task, seed) in enumerate(cells):

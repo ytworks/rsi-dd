@@ -1,0 +1,144 @@
+"""Both KL passes must receive exactly the same multimodal rollout and history."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("rdkit")
+from test_reasoning_kl import CausalModel, batch
+from test_reasoning_preference import trace
+
+from rsi.medchem import native_distillation, outcome_learning
+from rsi.train import _runtime as rt
+from rsi.train import opsd
+
+
+@pytest.mark.parametrize("top_k", [3, 256])
+@pytest.mark.parametrize("limit", [14, 85, 220])
+def test_identical_input_distillation_matches_reverse_kl_and_gradients(top_k, limit):
+    model = CausalModel()
+    a = batch()
+    turn = trace(179, 4, 0.5)
+    value, windows = native_distillation.backward(
+        model, a, turn, limit, 0.4, top_k=top_k
+    )
+    assert len(model.calls) == windows * 2
+    expected = 0.0
+    for i, b in enumerate(outcome_learning.reasoning_windows(a, turn, limit)):
+        ref, live = model.calls[i * 2 : i * 2 + 2]
+        assert not ref[0] and ref[1] == rt.TEACHER_ADAPTER
+        assert live[0] and live[1] == rt.STUDENT_ADAPTER
+        assert torch.equal(ref[2], live[2]) and torch.equal(ref[3], live[3])
+        assert 10 not in ref[2]
+        with torch.no_grad(), rt.teacher_mode(model, True):
+            target = model.logits(b)
+        expected += (
+            opsd.kl_topk_tail(model.logits(b), target, top_k).sum()
+            * 0.4
+            / turn["thinking"]
+        )
+    assert expected.item() > 0
+    assert value == pytest.approx(expected.item(), abs=1e-6)
+    (expected_grad,) = torch.autograd.grad(expected, model.student)
+    torch.testing.assert_close(expected_grad, model.student.grad)
+    assert model.student.grad.abs().sum() > 0
+
+
+def test_checkpoint_alias_is_never_distilled():
+    from types import SimpleNamespace
+
+    from rsi.medchem.common import digest
+
+    parent, other = digest(1), digest(2)
+    trainer = SimpleNamespace(binding={"peft": digest(3)})
+    pool = native_distillation.FrozenAdapters(trainer, parent)
+    pool.verified[other] = (None, digest(3))
+    assert not pool.distinct(parent)
+    assert not pool.distinct(other)
+    assert not native_distillation.FrozenAdapters(None, "M0").distinct("M0")
+
+
+def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(tmp_path):
+    """Random local Inkling with true PEFT attention LoRAs. No pretrained artifacts."""
+    from dataclasses import replace
+
+    from test_outcome_learning import native_example
+    from test_trace_objective import Processor
+    from test_train import LocalProcessor, _tiny_model
+
+    peft = pytest.importorskip("peft")
+    LoraConfig, get_peft_model = peft.LoraConfig, peft.get_peft_model
+    from rsi.medchem import reasoning, session
+    from rsi.medchem.common import digest
+
+    class ImageProcessor(Processor):
+        def __call__(self, text, images=None, **kwargs):
+            if images is None:
+                return super().__call__(text, images, **kwargs)
+            return LocalProcessor.__call__(self, text=text, images=images, **kwargs)
+
+    class TinySession(session.TrainerSession):
+        def _load(self, key, seed):
+            self.proc = ImageProcessor()
+            torch.random.default_generator.manual_seed(seed)
+            model, _ = _tiny_model(263, 262)
+            proj = model.model.language_model.layers[1].self_attn.v_proj
+            proj.linear = proj.linear.base
+            del model.set_adapter
+            model = get_peft_model(
+                model,
+                LoraConfig(
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=["q_proj.linear", "k_proj.linear"],
+                    init_lora_weights=False,
+                ),
+            )
+            if key != "M0":
+                rt.load_adapter_weights(model, self.adapter(key), rt.STUDENT_ADAPTER)
+            return model, {}
+
+    cfg = {"rank": 2, "effort": "low", "max_seq_len": 1024, "top_k": 128}
+    recipe = {"learning_v3": True, "gradient_audit": True, "field_loss": True}
+    meta = {
+        "loss_profile": reasoning.PROFILE,
+        "recipe": recipe,
+        "identity": "native-system",
+    }
+    with torch.random.fork_rng(devices=[]):
+        trainer = TinySession(tmp_path, cfg, 14).start()
+        ex = native_example()
+        kw = {"lr": 0.03, "metadata": meta}
+        for i, k in enumerate(["best", "step2", "step3", "step4"]):
+            if i == 0:
+                item = replace(ex, native=None)
+            else:
+                item = ex
+            parent = trainer.key
+            if i == 3:
+                kw["metadata"] = dict(
+                    meta,
+                    recipe={**recipe, "comparison_reference": "generation"},
+                    reference_key=digest("step2"),
+                )
+            stats = trainer.train_step([item], key=digest(k), parent=parent, **kw)
+            if i == 1:
+                assert not stats.get("kd_examples") and stats["kd_same_weights"] == 1
+            if i >= 2:
+                assert stats["pair_examples"] == 1 and stats["kd_examples"] == 1
+                assert stats["kd_loss"] > 0 and stats["pair_loss"] > 0
+                frozen = [
+                    p
+                    for n, p in trainer.model.named_parameters()
+                    if f".{rt.TEACHER_ADAPTER}." in n
+                ]
+                assert frozen and all(
+                    not p.requires_grad and p.grad is None for p in frozen
+                )
+        replay = TinySession(tmp_path, cfg, 14).start(digest("step2"))
+        after = replay.train_step(
+            [ex], key=digest("replay"), parent=digest("step2"), lr=0.03, metadata=meta
+        )
+        assert (
+            after["peft"]
+            == session.read(tmp_path / digest("step3") / "train_binding.json")["peft"]
+        )

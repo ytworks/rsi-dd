@@ -2,8 +2,8 @@
 
 Only the tested role differs. For curriculum trials each planner chooses
 the question and the training source supplies the answer. For teaching
-trials both teachers see identical visible questions, and only complete
-native turns with objectively correct answers can replace a reference.
+trials both teachers see identical visible questions. A common student
+draw and each teacher's draw can supply a same-question preference.
 Hidden forecasts belong to the specialist and historical routes. Their
 reference labels are held fixed in both teaching arms.
 """
@@ -20,12 +20,11 @@ from statistics import mean
 from rsi.store.schemas import derive_seed
 from rsi.train.data import render_target
 
-from . import blind, live, reasoning, stream, syllabus
+from . import blind, live, numeric_loss, outcome_learning, reasoning, stream, syllabus
 from .common import digest, dumps
 from .curriculum import decode_plan, planner_prompt
 from .inference import validate_key
 from .tasks import unique
-from .turns import verified_turn
 
 ROLES = ("teaching", "curriculum")
 ARMS = ("incumbent", "candidate")
@@ -79,13 +78,12 @@ def matched_drafts(records, request, seed, block, recipe, weak):
 
                     draft = planning_panel(draft, case)
                 query = planner_prompt(draft, slot, weak[slot.skill], recipe.difficulty)
-                if recipe.learning_v3:
-                    query = blind.view(query)
+                query = blind.view(query)
             else:
                 draft = query = None
         else:
             draft = task
-            query = None if stream._hidden(task) else task
+            query = None if stream._hidden(task) else blind.view(task)
         drafts.append((reference, case, slot, sub, draft, query))
     return drafts
 
@@ -106,8 +104,8 @@ def materialize(
     allowance,
     cost,
     *,
-    reorder=False,
     recipe=None,
+    cfg=None,
 ):
     """Fixed steps, examples and supervised-token ceiling. Never truncate a turn."""
     selected = [
@@ -123,18 +121,33 @@ def materialize(
     budget.check()
     start = time.monotonic()
     replies = fleet.ask(key, queries, budget.check, fresh=True) if queries else []
+    baselines = {}
+    if (
+        role == "teaching"
+        and selected
+        and cfg
+        and getattr(recipe, "pair_learning", True)
+    ):
+        student = drafts[selected[0]][0].task.proposer_ckpt
+        second = [(q, seed ^ (1 << 30), "") for q, seed, _ in queries]
+        independent = fleet.ask(student, second, budget.check, fresh=True)
+        for i, (_, seed, _), row in zip(selected, second, independent, strict=True):
+            cost["generated_tokens"] += row["tokens"]
+            cost["requests"] += 1
+            baselines[i] = (student, seed, row)
     cost["generation_gpu_seconds"] += time.monotonic() - start
     budget.check()
     examples = [row[0] for row in drafts]
-    from .field_loss import primary_first
 
     # Any prediction slot can become an estimate after planning. Reserve
     # its one possible ordinal token before fitting turns to the budget.
     if v3 and recipe.numeric_distance:
-        allowance -= sum(draft[2].family == "prediction" for draft in drafts)
+        allowance -= sum(
+            draft[2].family in ("prediction", "ranking") for draft in drafts
+        )
 
     def tokens(ex):
-        return _reference_tokens(proc, primary_first(ex) if reorder else ex)
+        return _reference_tokens(proc, ex)
 
     lengths = [tokens(x) for x in examples]
     total = sum(lengths)
@@ -168,18 +181,18 @@ def materialize(
                     recipe.thought_slots if v3 else 2
                 ) or not stream._has_reasoning(reply):
                     continue
-                stream._verified(ref.task, reply["answer"])
-                proposed = replace(
-                    ref,
-                    answer=reply["answer"],
-                    reasoning=reply["reasoning"],
-                    sampled_ids=reply["ids"],
-                )
-                turn = verified_turn(proc, proposed)
-                if turn is None:
+                if i not in baselines:
                     continue
-                proposed = replace(proposed, sampled_ids=turn[0])
-                length = len(turn[0])
+                student, seed, draw = baselines[i]
+                trials = [
+                    blind.sample(ref.task, student, "student", seed, draw, cfg),
+                    blind.sample(ref.task, key, "teaching", sub, reply, cfg),
+                ]
+                proposed = replace(ref, native={"trials": trials, "teacher": None})
+                plan = outcome_learning.plan(proc, proposed)
+                if plan.winner is None:
+                    continue
+                length = lengths[i] + plan.winner["thinking"] + plan.loser["thinking"]
         except (
             ValueError,
             KeyError,
@@ -196,7 +209,7 @@ def materialize(
             total += length - lengths[i]
             examples[i] = proposed
             cost["applied"] += 1
-            turns += int(proposed.reasoning is not None)
+            turns += int(proposed.native is not None)
     return examples, total
 
 
@@ -204,11 +217,7 @@ def _check_tokens(metrics, examples, target_tokens, allowance):
     # Numeric labels may be unavailable for sparse endpoints or tokenizer
     # incompatibilities. Only actually applied auxiliary targets are charged.
     extra = metrics.get("numeric_distance_examples", 0)
-    eligible = sum(
-        ex.task.verifier_spec.get("topic") == "estimation"
-        and "value" in ex.task.verifier_spec["expected"]
-        for ex in examples
-    )
+    eligible = sum(numeric_loss.supports(ex.task) for ex in examples)
     if (
         type(extra) is not int
         or not 0 <= extra <= eligible
@@ -292,13 +301,25 @@ def compare_roles(
                     session.proc,
                     allowance,
                     cost,
-                    reorder=recipe.primary_first,
+                    cfg=cfg,
                     recipe=recipe,
                 )
                 for drafts in batches
             ]
+
+            # The adapter name alone must never count as an intervention.
+            def effective(ex):
+                if not ex.native:
+                    return ex
+                plan = outcome_learning.plan(session.proc, ex)
+                signature = [
+                    [t["sampled_ids"][2 : 2 + t["thinking"]], t["credit"]]
+                    for t in (plan.winner, plan.loser)
+                ]
+                return replace(ex, native={"comparison": signature})
+
             fingerprints[arm, seed] = shadow.trial_fingerprint(
-                [examples for examples, _ in prepared], recipe
+                [[effective(ex) for ex in examples] for examples, _ in prepared], recipe
             )
             # Generate first, then reset the training RNG for identical optimizer starts.
             shadow.train_runtime_seed(seed)
@@ -330,6 +351,7 @@ def compare_roles(
                         "role": role,
                         "arm": arm,
                         "teacher": teachers[arm],
+                        "reference_key": parent,
                         "train_seed": seed,
                     },
                 )

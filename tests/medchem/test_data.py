@@ -313,10 +313,12 @@ def test_images_are_bound_to_order_and_transport_contains_only_the_supplied_prom
     assert family.make(example(), "ranking", 55, role="sealed") == task
     assert family.make(example(), "ranking", 55, role="train").task_id != task.task_id
     assert task.verifier_spec["style"] == 3
-    (msg,) = tasks.messages(task, "\nAnswer now")
+    with pytest.raises(TypeError):
+        tasks.messages(task, "\nAnswer now")
+    (msg,) = tasks.messages(task)
     assert msg["role"] == "user"
     text, *parts = msg["content"]
-    assert text == {"type": "text", "text": task.prompt + "\nAnswer now"}
+    assert text == {"type": "text", "text": task.prompt}
     assert len(parts) == len(task.image_refs) == 4
     for part, expected in zip(parts, task.image_refs, strict=True):
         prefix, encoded = part["image_url"]["url"].split(",", 1)

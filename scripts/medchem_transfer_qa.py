@@ -1,9 +1,8 @@
 """Isolated, optional supplementary evidence check. Never a v3 grade.
 
 Prepare in an offline cohort environment after registering a future sealed
-generation, before issuing its request. Only private/transfer-qa-v1 receives
-the cases and questions. Its queries.jsonl contains prompt, image renderer
-inputs, seed and task ID, never the expected answer. To summarize an isolated
+generation, before issuing its request. Only private/transfer-qa-native-v2 receives
+the cases and questions. Its queries.jsonl contains prompt, rendered PNGs, seed and task ID, never the expected answer. To summarize an isolated
 evaluator's one-shot replies (model, task_id, seed, answer, truncated), place
 answers.jsonl in the same private folder. No engine or training process is
 started by this tool. Keep this separate from the reusable train_dev probes.
@@ -21,16 +20,17 @@ from rsi.medchem.common import digest, dumps, read, sha, write
 from rsi.medchem.data import keys
 from rsi.medchem.dev_diagnostics import cell
 from rsi.medchem.forecast import SUITE as FORECAST
-from rsi.medchem.tasks import MedChemFamily, MedChemScorer, unique
+from rsi.medchem.native_io import complete
+from rsi.medchem.tasks import MedChemFamily, MedChemScorer, messages, unique
 from rsi.store.schemas import derive_seed
 from scripts.medchem_final_plan import _plan
 from scripts.medchem_forecast_cohort import normalized, occupied_keys
 
-NAME = "transfer-qa-v1"
+NAME = "transfer-qa-native-v2"
 
 
 def pairs(cases):
-    """Same annotations, report order, render and sampling seed under both phrasings."""
+    """One immutable question per source. No paraphrased prompt or second chance."""
     for i, case in enumerate(cases):
         seed = derive_seed(NAME, case["group"])
         t = MedChemFamily().make(
@@ -42,20 +42,7 @@ def pairs(cases):
             difficulty=1 + i % 2,
             variant=1,
         )
-        old = "Reporting limits and metadata below are hypothetical teaching annotations. Reason from the displayed reports alone."
-        new = "Use only the reports shown here. Treat their reporting limits and contextual details as hypothetical annotations."
-        if old not in t.prompt:
-            raise ValueError("evidence protocol changed")
         yield "original", t
-        yield (
-            "rephrased",
-            t.model_copy(
-                update={
-                    "prompt": t.prompt.replace(old, new),
-                    "task_id": digest([NAME, t.task_id, new]),
-                }
-            ),
-        )
 
 
 def reserve(candidates, occupied, count):
@@ -117,15 +104,12 @@ def build(assets, candidates, receipt, count):
         write(folder / "cases.json", cases)
         with (folder / "queries.jsonl").open("x") as stream:
             for _, task in pairs(cases):
-                spec = task.verifier_spec
                 stream.write(
                     dumps(
                         {
                             "task_id": task.task_id,
                             "seed": task.seed,
-                            "prompt": task.prompt,
-                            "draw": spec["draw"],
-                            "style": spec["style"],
+                            "messages": messages(task),
                         }
                     )
                     + "\n"
@@ -154,33 +138,27 @@ def summarize(cases, answers, model):
         ):
             raise ValueError("invalid or duplicate response")
         pending[k] = row
-    corrections = {}
     totals = {}
     for name, key in (("base", "M0"), ("candidate", model)):
-        scores = {"original": [], "rephrased": []}
-        reasons = {"original": Counter(), "rephrased": Counter()}
+        scores = {"original": []}
+        reasons = {"original": Counter()}
         for arm, t in pairs(cases):
             row = pending.pop((key, t.task_id, t.seed), None)
             if row is None:
                 raise ValueError("missing paired response")
-            answer = "" if row["truncated"] else row["answer"]
+            answer = row["answer"] if complete(row) else ""
             scores[arm].append(MedChemScorer().score(t.verifier_spec, answer).credit)
             reasons[arm].update(cell(t, answer)["abstention"])
         totals[name] = {
             arm: {"credit": mean(s), "judgments": dict(reasons[arm])}
             for arm, s in scores.items()
         }
-        corrections[name] = mean(
-            abs(a - b)
-            for a, b in zip(scores["original"], scores["rephrased"], strict=True)
-        )
     if pending:
         raise ValueError("unplanned responses")
     return {
         "descriptive_only": True,
         "sources": len(cases),
         "results": totals,
-        "mean_abs_rephrasing_change": corrections,
     }
 
 

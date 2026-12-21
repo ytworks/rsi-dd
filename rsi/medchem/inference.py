@@ -13,9 +13,9 @@ import httpx
 from rsi.eval.adapter_check import AdapterSpec, admit
 from rsi.serve.client import Client
 from rsi.store.schemas import InferenceConfig
-from rsi.train.data import effort_value
 
-from .common import BASE, digest, read, sha, write
+from . import native_io
+from .common import BASE, VERSION, digest, read, sha, write
 from .tasks import messages
 
 
@@ -31,6 +31,22 @@ class ContextWindowInference(InferenceConfig):
 def validate_key(key):
     if key != "M0" and not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("invalid checkpoint key")
+
+
+def validate_unassisted(task, extra="", *, training=False):
+    """Accept the original question and drawings, never a repair or a hint."""
+    if extra != "":
+        raise ValueError("MedChem inference cannot append prompt text")
+    kinds = ("medchem", "medchem_plan") if training else ("medchem",)
+    if task.kind not in kinds or "evidence_format" in task.verifier_spec:
+        raise ValueError("expected an unassisted MedChem question")
+    # Solvers receive only questions minted by MedChemFamily.make.
+    # Planner instructions and independently supervised auxiliary exercises
+    # have separate domains. The latter are never sent to an online solver.
+    if task.kind == "medchem" and task.task_id != digest(
+        [VERSION, task.group_id, task.prompt, task.image_refs, task.seed]
+    ):
+        raise ValueError("MedChem question changed")
 
 
 def _remaining(deadline):
@@ -170,13 +186,17 @@ class Fleet:
     def ask(self, key, queries, check, *, fresh=False, on_reply=None, follow_up=None):
         """Publish completed replies immediately, retaining input order on return.
 
-        A rollout may replace a completed query with its revision in the same
-        concurrency slot. Evaluation only admits the original single turns.
+        A rollout worker can schedule another training question in the same
+        slot. Each question is validated independently before dispatch.
         """
-        if follow_up is not None and self.evaluation:
+        training = not (self.evaluation or self._calibrating)
+        if follow_up is not None and not training:
             raise ValueError("evaluation cannot request follow-up turns")
-        if not queries:
+        indexed = list(enumerate(queries))
+        if not indexed:
             return []
+        for _, (task, _seed, extra) in indexed:
+            validate_unassisted(task, extra, training=training)
         deadline = check()
         _remaining(deadline)
         self._activation_deadline = deadline
@@ -202,34 +222,18 @@ class Fleet:
 
                 async def one(query):
                     check()
-                    task, seed, extra = query
-                    if task.kind == "medchem_plan":
-                        effort = cfg["plan_effort"]
-                    elif task.kind == "medchem_retry" and not self.evaluation:
-                        effort = cfg["retry_effort"]
-                    else:
-                        effort = cfg["effort"]
-                    policy = ContextWindowInference(
-                        reasoning_effort=effort_value(effort)
-                    )
-                    cid = digest(
-                        [
-                            name,
-                            task.kind,
-                            task.task_id,
-                            seed,
-                            extra,
-                            policy.model_dump(mode="json"),
-                        ]
-                    )
+                    task, seed, _ = query
+                    policy = native_io.policy(cfg, task.kind)
+                    q = native_io.question(task, native_io.policy_hash(cfg, task.kind))
+                    cid = digest([native_io.PROTOCOL, name, key, q.question_id, seed])
                     path = self.cache / cid[:2] / (cid + ".json")
                     if not fresh and path.is_file():
-                        return read(path)
-                    parts = messages(task, extra)
+                        return native_io.verify(q, key, seed, read(path))
+                    parts = messages(task)
                     _remaining(deadline)
                     response = await client.complete_full(
                         task_id=task.task_id,
-                        prompt=task.prompt,
+                        prompt=q.prompt,
                         config=policy,
                         seed=seed,
                         ckpt=key,
@@ -241,10 +245,15 @@ class Fleet:
                         "stop",
                         "length",
                         "content_filter",
+                        "tool_calls",
                     ):
                         raise RuntimeError("incomplete or unsupported completion")
+                    # A malformed final remains malformed. No text from a tool,
+                    # unfinished generation or reasoning block can earn credit.
                     obj = {
-                        "answer": a.text if response.finish_reason == "stop" else "",
+                        "answer": a.text,
+                        "finish_reason": response.finish_reason,
+                        "tool_calls": list(a.tool_calls),
                         "reasoning": response.reasoning,
                         "ids": response.token_ids,
                         "tokens": a.out_tokens,
@@ -256,6 +265,7 @@ class Fleet:
                         "gpu_seconds": a.gpu_s,
                         "truncated": response.finish_reason == "length",
                     }
+                    obj.update(native_io.bind(q, key, seed, obj))
                     if not fresh:
                         check()
                         _remaining(deadline)
@@ -273,9 +283,10 @@ class Fleet:
                         query = follow_up(index, query, reply)
                         if query is None:
                             return reply
+                        validate_unassisted(query[0], query[2], training=training)
                         _remaining(deadline)
 
-                return await _ordered(list(enumerate(queries)), limit, chain, deadline)
+                return await _ordered(indexed, limit, chain, deadline)
 
         try:
             results = asyncio.run(run())

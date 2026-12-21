@@ -30,13 +30,18 @@ class GradientAudit:
 
     Keep per-format totals on CPU and derive the legacy family totals from
     them after accumulation. Compute summaries on the same
-    coordinates as clipping and the optimizer. Nothing is written to .grad.
+    coordinates as clipping and the optimizer. Only the explicit isolated
+    PCGrad arm can call project_conflicts to modify .grad.
     """
 
     def __init__(self, params, targets):
         active = active_subset(params, targets)
         self.active = {i: p for i, (k, p) in enumerate(params.items()) if k in active}
+        self.names = {i: k for i, k in enumerate(params) if k in active}
         self.previous = None
+        self.phase_cursor = None
+        self.phases = {}
+        self.projections = 0
         self.groups = {}
         self.counts = Counter()
 
@@ -53,6 +58,55 @@ class GradientAudit:
                 for p in self.active.values()
             ]
         )
+
+    def mark_phase(self, phase):
+        """Capture the increment of one loss block before the next backward."""
+        if phase not in ("answer", "reasoning"):
+            raise ValueError("unknown gradient phase")
+        current = self._gradient()
+        change = (
+            current.clone()
+            if self.phase_cursor is None
+            else current - self.phase_cursor
+        )
+        self.phase_cursor = current
+        if phase in self.phases:
+            self.phases[phase].add_(change)
+        else:
+            self.phases[phase] = change
+
+    def project_conflicts(self):
+        """Isolated PCGrad arm only. Project observed negative pairs before clipping."""
+        import torch
+
+        by_family = {}
+        for (family, _), delta in self.groups.items():
+            if family in by_family:
+                by_family[family].add_(delta)
+            else:
+                by_family[family] = delta.clone()
+        if not by_family:
+            return 0
+        total = torch.zeros_like(self.previous)
+        # Stable projection order for exact checkpoint replay.
+        for name, original in sorted(by_family.items()):
+            adjusted = original.clone()
+            for other, target in sorted(by_family.items()):
+                if name == other or torch.dot(original, target) >= 0:
+                    continue
+                dot = torch.dot(adjusted, target)
+                if dot < 0:
+                    adjusted.add_(target, alpha=-float(dot / torch.dot(target, target)))
+                    self.projections += 1
+            total.add_(adjusted)
+        if self.projections:
+            offset = 0
+            for param in self.active.values():
+                end = offset + param.numel()
+                if param.grad is not None:
+                    param.grad.copy_(total[offset:end].view_as(param))
+                offset = end
+        return self.projections
 
     def observe(self, family, form=None):
         current = self._gradient()
@@ -96,6 +150,7 @@ class GradientAudit:
         vectors = {
             **families,
             **formats,
+            **{"loss/" + name: v for name, v in self.phases.items()},
             "_sum": self.previous,
             "_clipped": clipped,
             "_descent": descent,
@@ -128,6 +183,15 @@ class GradientAudit:
 
         return {
             "coordinates": self.previous.numel(),
+            "layer_delta_l2": {
+                self.names[i]: norm(before[i].cpu().float() - p.detach().cpu().float())
+                for i, p in self.active.items()
+            },
+            "loss_norms": {k: norms["loss/" + k] for k in self.phases},
+            "reasoning_answer_cosine": cosine("loss/reasoning", "loss/answer")
+            if len(self.phases) == 2
+            else None,
+            "pcgrad_projections": self.projections,
             "norm": norms["_sum"],
             "post_clip_norm": norms["_clipped"],
             "parameter_delta_l2": norms["_descent"],

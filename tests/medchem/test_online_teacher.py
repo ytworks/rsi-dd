@@ -91,7 +91,8 @@ def test_student_discovery_keeps_new_key_and_rebuilds_override(mode):
         task, seed, extra = query
         assert not extra and seed == derive_seed(spec["seed"], "draw", 0)
         assert task.est_difficulty == 2
-        return digest("fresh"), solved(task)
+        assert set(task.verifier_spec) == {"draw", "style"}
+        return digest("fresh"), solved(teacher.build(spec, CASES[0], "M0"))
 
     stats = teacher.student(spec, CASES[0], CFG, ask, published.append, fail)
     assert stats["first_correct"] == 1
@@ -114,9 +115,9 @@ def test_new_key_per_student_attempt_and_separate_teacher_rescue():
         if len(calls) == 1:
             return digest("initial"), {"answer": "{}", "tokens": 3}
         if role == "student":
-            return digest("new"), solved(task)
+            return digest("new"), solved(teacher.build(original, CASES[0], "M0"))
         assert role == "specialist"
-        return digest("specialist"), solved(task)
+        return digest("specialist"), solved(teacher.build(original, CASES[0], "M0"))
 
     def enqueue(kind, spec):
         queue.append((kind, spec))
@@ -139,25 +140,20 @@ def test_new_key_per_student_attempt_and_separate_teacher_rescue():
     assert student["semantic_id"] == teacher_row["semantic_id"]
 
 
-def test_corrected_answer_cannot_relabel_privileged_trace():
+def test_failed_answers_never_enter_independent_attempts():
     work = dict(job(), student=digest("student"), failed="{}")
-    calls = []
-    rows = []
+    calls, rows = [], []
 
     def ask(role, skill, query):
-        task, _, extra = query
-        calls.append(role)
-        if role == "teaching":
-            assert "Previous answer" in extra
-            return digest(role), solved(task)
-        assert not extra
+        task, seed, extra = query
+        calls.append((role, seed, task))
+        assert not extra and set(task.verifier_spec) == {"draw", "style"}
         return digest(role), {"answer": "{}", "tokens": 10}
 
     result = teacher.assist("rescue", work, CASES[0], CFG, ask, rows.append, POLICY)
-    assert result["corrected"] == 1 and calls == ["specialist", "teaching"]
-    (row,) = rows
-    assert row["origin"] == "revision" and row["teacher_key"] == digest("teaching")
-    assert "turn" not in row["recipe"] and restore(row).sampled_ids is None
+    assert result["revisions"] == 0 and not rows
+    assert len(calls) == len({s for r, s, q in calls}) == POLICY.teacher
+    assert all(q == calls[0][2] for _, _, q in calls)
 
 
 def test_planner_draws_and_solver_are_separate_identities():
@@ -172,7 +168,7 @@ def test_planner_draws_and_solver_are_separate_identities():
             assert task.kind == "medchem_plan"
             return digest(role), {"answer": dumps(plan)}
         assert role == "specialist" and task.est_difficulty == 0
-        return digest(role), solved(task)
+        return digest(role), solved(teacher.build(spec, CASES[0], "M0"))
 
     spec = teacher.prepare(original, CASES[0], ask)
     assert spec["planner"] == digest("curriculum") and "plan" not in original
@@ -203,38 +199,17 @@ def test_bad_plan_falls_back_to_domain_task(invalid):
     assert teacher.prepare(original, CASES[0], lambda *_: ("M0", invalid)) == original
 
 
-@pytest.mark.parametrize(
-    "answer,supported",
-    [
-        ('{"supported":true,"consistent":true}', True),
-        ('{"supported":false,"consistent":true}', False),
-        ('{"supported":0,"consistent":true}', None),
-        ('{"supported":true,"supported":false,"consistent":true}', None),
-    ],
-)
-def test_review_is_advisory_preserves_student_discovery(answer, supported):
-    pending = []
+def test_review_does_not_receive_student_discovery():
+    spec = job(seed=100)
     rows = []
 
     def ask(role, skill, query):
-        if role == "student":
-            return digest("student"), solved(query[0])
-        assert role == "review" and query[0].kind == "medchem_plan"
-        return digest("review"), {"answer": answer}
+        assert role == "student" and not query[2]
+        return digest(role), solved(teacher.build(spec, CASES[0], "M0"))
 
-    def enqueue(kind, work):
-        pending.append((kind, work))
-        return True
-
-    stats = teacher.student(job(seed=100), CASES[0], CFG, ask, rows.append, enqueue)
-    assert stats["first_correct"] and not rows
-    ((kind, work),) = pending
-    assert kind == "review"
-    teacher.assist(kind, work, CASES[0], CFG, ask, rows.append, POLICY)
-    (row,) = rows
-    assert row["recipe"]["review"] == {"key": digest("review"), "supported": supported}
-    assert restore(row).task.proposer_ckpt == digest("student")
-    assert restore(row).reasoning
+    stats = teacher.student(spec, CASES[0], CFG, ask, rows.append, fail)
+    assert stats["first_correct"] and "review" not in rows[0]["recipe"]
+    assert restore(rows[0]).reasoning
 
 
 def test_model_cannot_approve_a_wrong_answer():
@@ -267,7 +242,9 @@ def test_hidden_value_no_retry_and_never_learn_guessed_trace(family, passed):
     def ask(role, skill, query):
         calls.append(role)
         assert role == "student"
-        return digest("student"), solved(query[0]) if passed else {
+        return digest("student"), solved(
+            teacher.build(spec, CASES[0], "M0")
+        ) if passed else {
             "answer": "{}",
             "tokens": 5,
         }
@@ -294,7 +271,7 @@ def test_hidden_value_no_retry_and_never_learn_guessed_trace(family, passed):
         )
 
 
-def test_review_affects_order_without_vetoing_a_verified_student():
+def test_review_cannot_affect_verified_result_order():
     rows = []
     for case, rating in zip(CASES[:2], [False, True], strict=True):
         spec = dict(
@@ -322,7 +299,7 @@ def test_review_affects_order_without_vetoing_a_verified_student():
         rows,
         Strategy(schedule="uniform", select="balanced"),
     )
-    assert used == [rows[1]["id"], rows[0]["id"]]
+    assert used == [rows[0]["id"], rows[1]["id"]]
 
 
 def test_specialist_miss_and_general_success_keep_general_as_source():
@@ -333,7 +310,9 @@ def test_specialist_miss_and_general_success_keep_general_as_source():
     def ask(role, skill, query):
         calls.append(role)
         assert not query[2]
-        return digest(role), solved(query[0]) if role == "general" else {
+        return digest(role), solved(
+            teacher.build(work, CASES[0], "M0")
+        ) if role == "general" else {
             "answer": '{"unknown":1}',
             "tokens": 6,
         }
@@ -352,7 +331,10 @@ def test_review_queue_full_does_not_drop_a_discovery():
         job(seed=100),
         CASES[0],
         CFG,
-        lambda role, skill, q: ("M0", solved(q[0])),
+        lambda role, skill, q: (
+            "M0",
+            solved(teacher.build(job(seed=100), CASES[0], "M0")),
+        ),
         rows.append,
         lambda *_: False,
     )
@@ -370,11 +352,11 @@ def test_unavailable_critic_cannot_drop_verified_turn():
     def unavailable(*args):
         raise TimeoutError
 
-    result = teacher.assist(
-        "review", work, CASES[0], CFG, unavailable, published.append, POLICY
-    )
-    assert result["review_failed"] == 1
-    assert restore(published[0]).reasoning
+    with pytest.raises(ValueError, match="retired"):
+        teacher.assist(
+            "review", work, CASES[0], CFG, unavailable, published.append, POLICY
+        )
+    assert not published
 
 
 def test_teaching_winner_can_supply_unassisted_training_turns():
@@ -383,7 +365,7 @@ def test_teaching_winner_can_supply_unassisted_training_turns():
 
     def ask(role, skill, query):
         assert role == "teaching" and not query[2]
-        return digest("winner"), solved(query[0])
+        return digest("winner"), solved(teacher.build(work, CASES[0], "M0"))
 
     result = teacher.assist("rescue", work, CASES[0], CFG, ask, rows.append, POLICY)
     assert result["recovered"] == 1 and restore(rows[0]).reasoning

@@ -125,30 +125,25 @@ def test_no_silent_fallback():
         adapter.require_updates(layout, [{"changed": ["language"]}])
 
 
-def test_prompt_excludes_labels_and_no_image_control(monkeypatch):
-    tokenizer = SimpleNamespace()
-    proc = SimpleNamespace(tokenizer=tokenizer)
-    t = SimpleNamespace(proc=proc, cfg={"effort": "low"})
+def test_prompt_excludes_labels_and_requires_drawings(monkeypatch):
+    t = SimpleNamespace(proc=object(), cfg={"effort": "low"})
     item = SimpleNamespace(prompt="user", image_refs=("abc",))
     monkeypatch.setattr(
         trial.train,
-        "encode",
-        lambda *a, **k: {
-            "ids": torch.tensor([[1, 2, 3, 99, 98]]),
-            "labels": torch.tensor([99, 98]),
-            "pixel_values": 1,
-            "image_grid_thw": 2,
-        },
+        "encode_prompt",
+        lambda *a, **k: SimpleNamespace(
+            input_ids=torch.tensor([[1, 2, 3]]), pixel_values=1, image_grid_thw=2
+        ),
     )
-    assert trial.prompt(t, item)["input_ids"].tolist() == [[1, 2, 3]]
-    proc.tokenizer = lambda *a, **k: SimpleNamespace(input_ids=torch.tensor([[1, 2]]))
-    proc.apply_chat_template = lambda *a, **k: ""
-    proc.image_token_id = 666
-    item.prompt += "\nReference drawing identities (SMILES):\n"
-    assert set(trial.prompt(t, item)) == {"input_ids", "attention_mask"}
+    prompt = trial.prompt(t, item)
+    assert prompt["input_ids"].tolist() == [[1, 2, 3]]
+    assert prompt["pixel_values"] == 1 and prompt["image_grid_thw"] == 2
+    item.image_refs = ()
+    with pytest.raises(adapter.Incompatible, match="drawings"):
+        trial.prompt(t, item)
 
 
-def test_metrics_only_count_public_dev_and_exclude_wrong_image_accuracy():
+def test_metrics_only_measure_the_original_public_dev_tasks_once():
     records = [
         {
             "group": f"source-{i}",
@@ -163,7 +158,10 @@ def test_metrics_only_count_public_dev_and_exclude_wrong_image_accuracy():
     ]
     tasks = trial.task_set(records, "train_dev", 4261)
 
+    seen = []
+
     def infer(task, seed):
+        seen.append((task, seed))
         return {
             "answer": dumps(task.verifier_spec["expected"]),
             "reasoning": "",
@@ -176,11 +174,24 @@ def test_metrics_only_count_public_dev_and_exclude_wrong_image_accuracy():
     assert result["n"] == result["exact"] == 64
     assert result["tokens"] == 21 and result["credit"] == 1
     assert result["diagnostics"]["measured"] == 64
-    for controls in result["controls"]:
-        for row in controls.values():
-            assert "credit" not in row["images_only"]
-            assert row["images_only"]["changed"] is False
-            assert row["no_image"]["image_gain"] == 0
+    assert "controls" not in result and "direct_controls" not in result
+    assert seen == [
+        (t, trial.derive_seed("medchem-inference", t.task_id, 12)) for t in tasks
+    ]
+    altered = tasks[0].model_copy(update={"image_refs": ()})
+    with pytest.raises(ValueError):
+        trial.measure([altered], 12, infer)
+    assert len(seen) == len(tasks)
+    for flags in (
+        {"finish_reason": "malformed"},
+        {"tool_calls": [1]},
+        {"truncated": True},
+    ):
+        failed = trial.measure(
+            tasks[:1], 12, lambda *a, flags=flags: dict(infer(*a), **flags)
+        )
+        assert failed["exact"] == failed["credit"] == 0
+        assert failed["invalid_rate"] == 1
 
 
 def test_token_framing_excludes_unfinished_and_thought_only():
@@ -193,14 +204,20 @@ def test_token_framing_excludes_unfinished_and_thought_only():
     )
     assert trial.decode_turn(tok, [1, 2, 9, 4, 1, 3, 8, 4, 5]) == {
         "answer": "8",
+        "ids": [1, 2, 9, 4, 1, 3, 8, 4, 5],
+        "finish_reason": "stop",
         "reasoning": "9",
         "reasoning_tokens": 1,
         "truncated": False,
     }
     assert trial.decode_turn(tok, [1, 3, 8, 4, 5])["answer"] == "8"
-    assert trial.decode_turn(tok, [1, 2, 9, 4, 5])["answer"] == ""
+    assert trial.decode_turn(tok, [1, 2, 9, 4, 5])["finish_reason"] == "malformed"
     assert trial.decode_turn(tok, [1, 3, 8, 4])["truncated"]
-    assert trial.decode_turn(tok, [1, 3, 8, 4, 1, 3, 9, 4, 5])["answer"] == ""
+    double = [1, 3, 8, 4, 1, 3, 9, 4, 5]
+    invalid = trial.decode_turn(tok, double)
+    assert invalid["finish_reason"] == "malformed"
+    assert invalid["ids"] == double
+    assert invalid["answer"] == "138413945"
 
 
 def test_compare_requires_same_training_data_and_supported_arms(tmp_path):
@@ -237,6 +254,12 @@ def test_compare_requires_same_training_data_and_supported_arms(tmp_path):
     base = save("V0")
     score = trial.compare([base, save("V1")])
     assert score["V1"]["credit_delta"] == pytest.approx(0.1)
+    assert score["V0"]["serving"]["status"] == "unverified"
+    assert score["V1"]["serving"] == {
+        "status": "unsupported",
+        "projection": "connector",
+        "restored": False,
+    }
     for pair in (
         [base],
         [base, base],
