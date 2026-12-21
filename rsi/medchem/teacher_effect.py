@@ -101,7 +101,7 @@ def _aggregate(rows):
 _OPS = {"question", "plan", "review", "rescue", "blind", "historical"}
 
 
-def _read_events(root, generation, lookup, delta):
+def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
@@ -118,6 +118,10 @@ def _read_events(root, generation, lookup, delta):
             try:
                 fcntl.flock(src, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
+                if migrating:
+                    # Do not commit a partial v1 index. Only observation import
+                    # is deferred, never the optimizer update.
+                    raise
                 continue  # One busy worker cannot block progress for the others.
             src.seek(offset if offset <= size else 0)
             while (line := src.readline()).endswith(b"\n"):
@@ -134,6 +138,7 @@ def _read_events(root, generation, lookup, delta):
                     mark = digest([gen, e["source"], e["seed"]])
                     # Retain only sufficient statistics while awaiting a pair.
                     event = {
+                        "gen": gen,
                         "op": op,
                         "source": e["source"],
                         "actual": e.get("actual"),
@@ -159,6 +164,75 @@ def _read_events(root, generation, lookup, delta):
     return draws
 
 
+def _legacy_receipts(blocks, incoming):
+    """A v1 timestamp bounds the search but cannot prove a draw was scored.
+
+    Match the original ordered ID digest, including its two-generation filter.
+    Unmatched windows are replaced by a replay of the available logs instead
+    of treating every earlier event as consumed.
+    """
+    verified = {}
+    matched = []
+    for block in blocks:
+        through = block["through"]
+        candidates = []
+        for mark, events in incoming.items():
+            student = events.get("question")
+            if not student or student["time"] > through:
+                continue
+            assistance = [
+                e
+                for op, e in events.items()
+                if op not in ("question", "historical") and e["time"] <= through
+            ]
+            row = estimate_recovery_gain(student, assistance)
+            if row and block["from"] <= row["time"]:
+                candidates.append(
+                    (
+                        row["time"],
+                        mark,
+                        student["gen"],
+                        {"question", *(e["op"] for e in assistance)},
+                    )
+                )
+        candidates.sort()
+        # A matching window must contain the last timestamp of the block.
+        latest = {
+            g for t, _, gen, _ in candidates if t == through for g in (gen, gen + 1)
+        }
+        for generation in sorted(latest):
+            active = [
+                (m, ops)
+                for _, m, g, ops in candidates
+                if g in (generation - 1, generation)
+            ]
+            if digest([m for m, _ in active]) == block["draws_hash"]:
+                # A late plan could already have produced a second legacy
+                # block for the same student. Rebuild that whole block from
+                # the still-unaccounted operations instead of keeping both.
+                if any(mark in verified for mark, _ in active):
+                    break
+                matched.append(digest(block))
+                for mark, ops in active:
+                    verified.setdefault(mark, set()).update(ops)
+                break
+    return verified, matched
+
+
+def migrated_history(history, delta):
+    """Replace unproven v1 aggregates only, retaining committed exposure counts."""
+    if "indexed" not in delta:
+        return history
+    return [
+        dict(h, collection=dict(h["collection"], by_topic={}))
+        if isinstance(h.get("block"), dict)
+        and h["block"].get("version") == "paired-training-observations-v1"
+        and digest(h["block"]) not in delta["indexed"]["matched"]
+        else h
+        for h in history
+    ]
+
+
 def observations_since(root, history, generation, *, ledger=None, updates=None):
     """Stage one receipt per (generation, source, seed, operation).
 
@@ -173,28 +247,26 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
                 offline.update(block.get("receipts", {}))
     lookup = ledger.observation if ledger is not None else offline.get
     delta = {}
+    legacy = (
+        [
+            h["block"]
+            for h in history
+            if isinstance(h.get("block"), dict)
+            and h["block"].get("version") == "paired-training-observations-v1"
+        ]
+        if not lookup("indexed")
+        else []
+    )
     try:
-        incoming = _read_events(root, generation, lookup, delta)
+        incoming = _read_events(root, generation, lookup, delta, migrating=bool(legacy))
     except OSError as exc:
         logging.getLogger(__name__).warning(
             "train observations unavailable: %s", type(exc).__name__
         )
         return []
-    # Import a v1 watermark once. Thereafter even an older timestamp can be
-    # a genuinely new attempt, and a newer timestamp can be a duplicate.
-    legacy = (
-        max(
-            (
-                h["block"]["through"]
-                for h in history
-                if isinstance(h.get("block"), dict)
-                and h["block"].get("version") == "paired-training-observations-v1"
-            ),
-            default=-1,
-        )
-        if not lookup("indexed")
-        else -1
-    )
+    verified, matched = _legacy_receipts(legacy, incoming)
+    if legacy:
+        delta["indexed"] = {"matched": matched}
     draws = []
     for mark, new in incoming.items():
         prior = lookup(mark) or {}
@@ -216,26 +288,12 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
                 continue
             topic = row["topic"]
             ops = sorted(events)
-            if legacy >= 0:
-                old_events = [
-                    e
-                    for op, e in events.items()
-                    if op not in ("question", "historical") and e["time"] <= legacy
-                ]
-                if student["time"] <= legacy and estimate_recovery_gain(
-                    student, old_events
-                ):
-                    extra = [
-                        e
-                        for e in events.values()
-                        if e["time"] > legacy or e["op"] == "historical"
-                    ]
-                    row = dict(_cost(extra), topic=student["actual"]) if extra else None
+            if mark in verified:
+                extra = [e for op, e in events.items() if op not in verified[mark]]
+                row = dict(_cost(extra), topic=topic) if extra else None
         delta[mark] = {"done": ops, "topic": topic}
         if row:
             draws.append((row["time"], mark, row))
-    if legacy >= 0:
-        delta["indexed"] = True
     if updates is not None:
         updates.update(delta)
     if not draws:

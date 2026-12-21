@@ -58,6 +58,7 @@ def run(tmp_path, monkeypatch):
         be.live.STATE / "current.json",
         {
             "latest": tip,
+            "identity": "training-assets",
             "step": 8,
             "experiment": branch["experiment"],
             "experiment_seed": 417,
@@ -235,6 +236,7 @@ def test_contrast_requires_matching_source_and_training_seeds(run, tmp_path):
                 "step": steps,
                 "experiment": policy["experiment"],
                 "experiment_code": "fixed-code",
+                "identity": "training-assets",
                 "latest": report["latest"],
                 "gpu_seconds": 10,
             },

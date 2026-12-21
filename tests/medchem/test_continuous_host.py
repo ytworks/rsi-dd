@@ -959,7 +959,7 @@ def test_continuous_budget_resumes_exact_job_then_rotates_without_generation_del
         host.trial_request(tmp_path)
 
 
-@pytest.mark.parametrize("phase", ["paused", "draining"])
+@pytest.mark.parametrize("phase", ["paused", "draining", "single-shot"])
 @pytest.mark.parametrize("old_code", [None, "earlier-build"])
 def test_legacy_trials_pin_all_models_before_any_reallocation(
     host, tmp_path, phase, old_code, monkeypatch
@@ -976,6 +976,9 @@ def test_legacy_trials_pin_all_models_before_any_reallocation(
     job.update(incumbent_key="8" * 64, candidate_key="9" * 64)
     if old_code:
         job["code"] = old_code
+    if phase == "single-shot":
+        job.pop("trial_id")
+        job.pop("slice_id")
     meta = tmp_path / "meta"
     host.write(meta / "request.json", job)
     if phase == "paused":
@@ -994,7 +997,10 @@ def test_legacy_trials_pin_all_models_before_any_reallocation(
     )
     assert not host.shadow_step(tmp_path, {"vllm3", "vllm4", "generate3", "generate4"})
     assert not (meta / "paused.json").exists() and not (meta / "drain.json").exists()
-    record = host.read(meta / "incompatible" / (job["trial_id"] + ".json"))
+    (quarantined,) = (meta / "incompatible").glob("*.json")
+    record = host.read(quarantined)
+    if phase != "single-shot":
+        assert quarantined.stem == job["trial_id"]
     assert record["reason"] == ("code_changed" if old_code else "unknown_code")
     pins = set()
     protected(tmp_path, pins)

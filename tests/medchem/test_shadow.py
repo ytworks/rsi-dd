@@ -64,6 +64,7 @@ def sandbox(tmp_path, monkeypatch):
     trials.mkdir()
     monkeypatch.setattr(shadow, "TRIALS", trials)
     request = {
+        "code": live.version(),
         "key": digest("G1"),
         "generation": 1,
         "recipe": asdict(live.Recipe()),
@@ -717,3 +718,17 @@ def test_retry_trial_uses_real_servable_draws_on_observable_sources(sandbox):
             assert stream._restore(sample, row)
         outcomes.append(stats["rescued"])
     assert outcomes == [0, 1]
+
+
+@pytest.mark.parametrize("wrong", [None, "other-build"])
+def test_single_shot_trial_requires_verified_trainer_build(sandbox, monkeypatch, wrong):
+    if wrong:
+        sandbox["code"] = wrong
+    else:
+        sandbox.pop("code")
+    write(live.META / "request.json", sandbox)
+    monkeypatch.setattr(
+        shadow, "_run", lambda *_: pytest.fail("wrong build entered worker")
+    )
+    out = shadow.compare()
+    assert out["status"] == "incomplete" and out["reason"] == "IncompatibleTrial"

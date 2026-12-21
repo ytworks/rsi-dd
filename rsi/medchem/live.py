@@ -576,11 +576,12 @@ class MedChemProvider:
             # examples. The first normal reservation reads all arrivals.
             windows = []
         elif recipe.learning_v3:
-            from .teacher_effect import observations_since
+            from .teacher_effect import migrated_history, observations_since
 
             windows = observations_since(
                 QUEUE, history, gen, ledger=self.ledger, updates=observation_delta
             )
+            history = migrated_history(history, observation_delta)
         else:
             windows = observations()
         for obs in windows:

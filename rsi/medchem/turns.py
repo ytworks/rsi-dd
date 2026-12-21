@@ -59,6 +59,15 @@ _SPLIT_NUMBER = re.compile(r",\s*\d|[eE]\s*[+−-]?\s*\d(?!\d*\s+[A-H]\s*=)")
 _UNIT_DECLARATION = re.compile(
     r"""\bunits?["']?\s*(?:=|:|is\b)\s*["']?""", re.IGNORECASE
 )
+_UNIT_INTRO = re.compile(
+    r"(?:[,;:]\s*)?(?:as\s+)?(?:(?:measured|reported|expressed|recorded|given|stated)"
+    r"\s+)?(?:in|as)\s+(?!(?:recorded|reported|measured|shown|given|expected)\b)"
+    r"(?:units?\s+of\s+)?",
+    re.IGNORECASE,
+)
+_SEPARATED_UNIT = re.compile(
+    r"[,;:]\s*(?=[%µμ]|[a-zA-Z]+/|[fpnumk]?M\b|[kmun]?g\b|[mun]?L\b)"
+)
 # A suffix must end the clause or introduce unambiguous prose / another
 # measurement. Treat unknown units as unverified, never as an omitted unit.
 _CLAUSE_END = re.compile(
@@ -148,18 +157,30 @@ def _decimal(literal):
 
 def _unit_end(text, start, unit):
     """Compare the complete literal in the series, including compound units."""
+    # Punctuation and conjunctions can introduce another explicit unit.
+    # Check it before accepting the end of a clause, also after a literal.
+    intro = _UNIT_INTRO.match(text, start) or _SEPARATED_UNIT.match(text, start)
+    if intro:
+        start = intro.end()
     for literal in (unit, f"({unit})"):
         if text.startswith(literal, start):
             end = start + len(literal)
             tail = _SPACE.match(text, end).end()
+            if _UNIT_INTRO.match(text, tail) or _SEPARATED_UNIT.match(text, tail):
+                raise ValueError("ambiguous measurement units")
             if _CLAUSE_END.match(text, tail) and not _SPLIT_NUMBER.match(text, tail):
                 return end
+    if intro:
+        raise ValueError("unverified measurement unit")
     return None
 
 
 def _unit_declarations(text, unit):
     for claim in _UNIT_DECLARATION.finditer(text):
-        yield _unit_end(text, claim.end(), unit) is not None
+        try:
+            yield _unit_end(text, claim.end(), unit) is not None
+        except ValueError:
+            yield False
 
 
 def _calculation(text, pos, *, standalone, unit=None):

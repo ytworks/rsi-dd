@@ -96,6 +96,13 @@ def test_projected_partial_answer_never_learns_the_failed_prediction():
         9, 1, {"offset": 1}, [projected], recipe
     )
     assert used == [projected["id"]]
+    old = json.loads(dumps(projected))
+    del old["recipe"]["step_verifier"]
+    old["id"] = digest({k: old[k] for k in stream._FIELDS})
+    _, _, legacy_used = stream.TrainStream(CFG, source).reserve_batch(
+        9, 1, {"offset": 1}, [old, original], recipe
+    )
+    assert legacy_used == [original["id"]]
     report = cur["last"]
     assert report["visible_steps"] == 1
     assert report["blind_references"] == 0
@@ -458,3 +465,105 @@ def test_attempt_receipts_advance_only_at_commit_and_survive_restart(tmp_path):
     ledger.commit(b, {"step": 3, "loss": 1}, 1)
     assert read(20) == ([], {})
     ledger.db.close()
+
+
+def test_v1_import_checks_old_membership_and_waits_for_busy_logs(tmp_path):
+    import fcntl
+
+    from rsi.continuous.ledger import Ledger
+
+    worker = tmp_path / "1"
+    worker.mkdir()
+    legacy = worker / "attempts-000000005.jsonl"
+    legacy.write_text(dumps(event("question", 40, credit=0.8)) + "\n")
+    old = worker / "attempts-000000001.jsonl"
+    old.write_text(
+        dumps(event("question", 1, credit=0.2, blind_requested=1))
+        + "\n"
+        + dumps(event("blind", 30, blind_recovered=1))
+        + "\n"
+    )
+    expected = digest([digest([5, "s", 1])])
+    history = [
+        {
+            "block": {
+                "version": "paired-training-observations-v1",
+                "from": 40,
+                "through": 40,
+                "draws_hash": expected,
+            }
+        }
+    ]
+    delta = {}
+    ledger = Ledger(tmp_path / "old.db", "id", {})
+    with legacy.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert not observations_since(
+            tmp_path, history, 6, ledger=ledger, updates=delta
+        )
+        assert not delta
+        print(dumps(event("plan", 45)), file=handle)
+    (obs,) = observations_since(tmp_path, history, 6, ledger=ledger, updates=delta)
+    item = obs["by_topic"]["estimation"]
+    assert (item["n"], item["first_primary"], item["teacher_recovered"]) == (1, 0.2, 1)
+    assert (item["tokens"], item["late_tokens"], item["calls"]) == (30, 10, 3)
+    assert delta["indexed"]["matched"] == [digest(history[0]["block"])]
+    ledger.db.close()
+
+
+def test_v1_unmatched_window_replaced_without_losing_exposure_counts(tmp_path):
+    from rsi.medchem.teacher_effect import migrated_history
+
+    path = tmp_path / "0/attempts-000000001.jsonl"
+    path.parent.mkdir()
+    path.write_text(dumps(event("question", 5, credit=0.5)) + "\n")
+    history = [
+        {
+            "block": {
+                "version": "paired-training-observations-v1",
+                "from": 5,
+                "through": 5,
+                "draws_hash": digest("missing"),
+            },
+            "collection": {
+                "by_topic": {"estimation": {"n": 1}},
+                "trained_topics": {"estimation": 7},
+            },
+        }
+    ]
+    delta = {}
+    (obs,) = observations_since(tmp_path, history, 6, updates=delta)
+    clean = migrated_history(history, delta)
+    assert clean[0]["collection"] == {
+        "by_topic": {},
+        "trained_topics": {"estimation": 7},
+    }
+    assert obs["by_topic"]["estimation"]["n"] == 1
+
+
+def test_legacy_double_count_already_in_history_keeps_only_first_score(tmp_path):
+    from rsi.medchem.teacher_effect import migrated_history
+
+    path = tmp_path / "0/attempts-000000001.jsonl"
+    path.parent.mkdir()
+    path.write_text(
+        dumps(event("question", 5, credit=0.5)) + "\n" + dumps(event("plan", 7)) + "\n"
+    )
+    history = [
+        {
+            "block": {
+                "version": "paired-training-observations-v1",
+                "from": t,
+                "through": t,
+                "draws_hash": digest([digest([1, "s", 1])]),
+            },
+            "collection": {"by_topic": {"estimation": {"n": 1}}, "trained_topics": {}},
+        }
+        for t in (5, 7)
+    ]
+    delta = {}
+    (obs,) = observations_since(tmp_path, history, 6, updates=delta)
+    clean = migrated_history(history, delta)
+    assert clean[0] == history[0] and not clean[1]["collection"]["by_topic"]
+    item = obs["by_topic"]["estimation"]
+    assert (item["n"], item["tokens"], item["calls"]) == (0, 10, 1)

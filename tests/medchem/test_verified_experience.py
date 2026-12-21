@@ -664,3 +664,22 @@ def test_expanded_turn_budget_always_keeps_all_anchors(size):
     assert len(batch) == len({ex.task.group_id for ex in batch}) == 16
     assert info["reference_slots"]["anchor"] == 8
     assert info["reasoning_examples"] == len(used) == size
+
+
+@pytest.mark.parametrize(
+    "intro",
+    [" as ", ", measured in ", " in ", ", expressed in ", ", ", " (reported in "],
+)
+def test_explicit_measurement_after_intro(intro):
+    task = teacher.build(
+        job("prediction"), dict(CASE, endpoint="IC50", unit="nM"), "M0"
+    )
+    spec = task.verifier_spec
+    name = next(iter(spec["values"].keys() - set(spec["labels"])))
+    raw = f"{name} = {spec['values'][name]}{intro}mg/kg"
+    assert not extract_verified_steps(task, raw)
+    assert forecast_evidence(task, raw) == -1
+    if "(" not in intro:
+        correct = raw.replace("mg/kg", "nM")
+        assert extract_verified_steps(task, correct)
+        assert forecast_evidence(task, correct) == 1

@@ -316,14 +316,18 @@ def _next_trial(root, current, cost, done, registry, job):
 
 
 def _incompatible_trial(job, current):
-    return bool(job.get("trial_id")) and (
-        not job.get("code") or job["code"] != current.get("code")
-    )
+    return bool(job) and (not job.get("code") or job["code"] != current.get("code"))
 
 
 def _quarantine_trial(directory, job, receipt):
     """Caller holds the retention lock. Pin every model before dropping any pin."""
-    trial_id = job["trial_id"]
+    trial_id = job.get("trial_id")
+    if not trial_id:
+        # Legacy single-shot trials have no journal ID. Give their pins a
+        # stable name so an interrupted quarantine can safely be repeated.
+        trial_id = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[
+            :32
+        ]
     if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
         raise ValueError("invalid paused trial id")
     write(
@@ -373,6 +377,7 @@ def trial_request(root):
         receipt = cost.get("trial", {})
         if (
             paused
+            and paused.get("trial_id")
             and receipt.get("trial_id") == paused["trial_id"]
             and _arm_exhausted(receipt)
         ):
@@ -644,8 +649,8 @@ def finish_trial(directory, active):
                     "arm_cost_complete": receipt["arm_cost_complete"],
                 },
             )
-        if resumable and decision.get("reason") == "IncompatibleTrial":
-            _quarantine_trial(directory, job, receipt)
+        if decision.get("reason") == "IncompatibleTrial":
+            _quarantine_trial(directory, job, receipt if resumable else None)
         if decision["status"] == "paused":
             write(directory / "paused.json", job)
         else:

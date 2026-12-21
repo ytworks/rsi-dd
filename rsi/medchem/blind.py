@@ -23,6 +23,7 @@ from .turns import EVIDENCE_VERSION, evidence_matches, forecast_evidence
 
 POLICY = "independent-v1"
 RECOVERY = "forecast-recovery-v2"
+STEP_VERIFIER = "visible-claims-v2"
 
 
 def view(task):
@@ -381,6 +382,7 @@ def finish(task, job, cfg, ask, publish, recipe):
                     dict(
                         derived,
                         projection="visible_steps",
+                        step_verifier=STEP_VERIFIER,
                         step_keys=keys,
                         step_source=source,
                     ),
@@ -530,6 +532,10 @@ def restore(task, row, example, effort, *, components_enabled=None, forecast=Non
     if forecast is not None and recover:
         forecast.update(result)
     if visible:
+        # Old projections retained selectors only. They cannot prove that
+        # the original claim used the same unit as the verified measurement.
+        if recipe.get("step_verifier") != STEP_VERIFIER:
+            raise ValueError("unverified legacy step selectors")
         if recipe["step_source"] not in ("student", who):
             raise ValueError("invalid evidence source")
         projected = project_steps(task, recipe["step_keys"])

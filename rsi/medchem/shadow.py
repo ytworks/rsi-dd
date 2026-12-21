@@ -34,7 +34,7 @@ from .stream import TrainStream, _complete, _hidden
 from .syllabus import PRIMARY
 from .tasks import MedChemFamily, MedChemScorer, unique
 from .teaching_effect import ROLES, compare_roles, role_keys
-from .trial_resume import Journal, ReplayFleet
+from .trial_resume import IncompatibleTrial, Journal, ReplayFleet
 
 TRIALS = Path("/trials")
 
@@ -1080,6 +1080,8 @@ def compare():
         )
     decision.update(budget.ids)
     try:
+        if request.get("code") != live.version():
+            raise IncompatibleTrial("unidentified or incompatible trial build")
         if request.get("trial_id"):
             budget.resume(Journal(TRIALS, request, opts))
             workspace = nullcontext(budget.journal.folder)
