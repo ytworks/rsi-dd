@@ -141,6 +141,13 @@ def test_only_unscored_cells_resume_and_arms_share_questions_and_draws(run):
     cell = output / "cells/latest-000.json"
     damaged = read(cell)
     assert damaged["scorer"] == report["scorer"] == be._scorer()
+    assert damaged["original"]["reply"]["reasoning"] == "raw-thought"
+    assert damaged["original"]["receipt"]["checkpoint"] == tip
+    damaged["original"]["reply"]["reasoning"] = "edited"
+    write(cell, damaged)
+    with pytest.raises(ValueError, match="cell provenance"):
+        be.evaluate()
+    damaged["original"]["reply"]["reasoning"] = "raw-thought"
     damaged["row"]["score"] = 0
     write(cell, damaged)
     with pytest.raises(ValueError, match="cell provenance"):
@@ -359,14 +366,17 @@ def test_skills_panel_resume_uses_only_reserved_sources(run):
                 for j in range(4)
             ],
         }
-        for i in range(300)
+        for i in range(556)
     ]
     panel.write_text("\n".join(dumps(r) for r in data))
     manifest = read(panel.parent / "manifest.json")
     manifest["files"]["train"] = sha(panel)
     write(panel.parent / "manifest.json", manifest)
-    train, held = be.development_split.partition(data)
-    write(be.live.STATE / "skills-dev.json", be.development_split.manifest(train, held))
+    train, held, confirmation = be.development_split.partition(data)
+    write(
+        be.live.STATE / "skills-dev.json",
+        be.development_split.manifest(train, held, confirmation),
+    )
     branch = spec("joint", 0, "M0", 32, 417)
     write(be.live.STATE / "branch.json", branch)
     write(be.live.SERVE / "development.json", branch)
@@ -385,6 +395,9 @@ def test_skills_panel_resume_uses_only_reserved_sources(run):
     assert {r["group"] for r in read(output / "rows.json")["latest"]} == {
         r["group"] for r in held
     }
+    assert not {r["group"] for r in read(output / "rows.json")["latest"]} & {
+        r["group"] for r in confirmation
+    }
     assert "raw-thought" not in dumps(report)
     # Identical held questions cannot make branches with different training
     # measurements comparable, even if each asset root is valid in isolation.
@@ -394,7 +407,10 @@ def test_skills_panel_resume_uses_only_reserved_sources(run):
     write(panel.parent / "manifest.json", manifest)
     with pytest.raises(ValueError, match="reservation"):
         be._skills_cohort(config(), EVAL_SEEDS, report["scorer"])
-    write(be.live.STATE / "skills-dev.json", be.development_split.manifest(train, held))
+    write(
+        be.live.STATE / "skills-dev.json",
+        be.development_split.manifest(train, held, confirmation),
+    )
     changed, _ = be._skills_cohort(config(), EVAL_SEEDS, report["scorer"])
     assert changed != report["suite"]
 

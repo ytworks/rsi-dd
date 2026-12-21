@@ -148,6 +148,11 @@ def protected(root, pins):
             )
             pins.update(row.get("specialists", {}).values())
     meta = root / "meta"
+    decision = read(meta / "decision.json") if (meta / "decision.json").exists() else {}
+    if decision.get("status") == "shortlisted":
+        # A shortlist is a live training consumer between GPU allocations.
+        # The next stage needs the original optimizer and RNG as well as LoRA.
+        pins.add(decision["parent"])
     for path in (meta / "incompatible").glob("*.json"):
         record = read(path)
         pins.update(record.get(k) for k in ("key", "incumbent_key", "candidate_key"))
@@ -156,9 +161,7 @@ def protected(root, pins):
         pins.update(paused.get(k) for k in ("key", "incumbent_key", "candidate_key"))
     if (meta / "request.json").exists():
         job = read(meta / "request.json")
-        result = (
-            read(meta / "decision.json") if (meta / "decision.json").exists() else {}
-        )
+        result = decision
         if job.get("role") in ("teaching", "curriculum"):
             role_path = meta / "role-decision.json"
             result = read(role_path) if role_path.exists() else {}

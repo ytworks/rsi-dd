@@ -28,8 +28,8 @@ from rsi.medchem.tasks import messages
 from scripts import continuous_progress, continuous_telemetry
 
 
-def pool():
-    data = records(336)
+def pool(n=592):
+    data = records(n)
     for i, r in enumerate(data):
         for j, c in enumerate(r["compounds"]):
             c.update(identity=f"id-{i}-{j}", series=f"series-{i}")
@@ -38,10 +38,12 @@ def pool():
 
 def test_dev_sources_locked_before_first_update(run, monkeypatch):  # noqa: F811
     rows = pool()
-    train, dev = development_split.partition(rows)
-    assert len(dev) == 256 and len(train) == 80
-    assert development_split.partition(rows[::-1])[1] == dev
-    assert not {r["group"] for r in train} & {r["group"] for r in dev}
+    train, dev, confirmation = development_split.partition(rows)
+    assert len(dev) == len(confirmation) == 256 and len(train) == 80
+    assert development_split.partition(rows[::-1])[1:] == (dev, confirmation)
+    assert len({r["group"] for r in train + dev + confirmation}) == len(rows)
+    with pytest.raises(ValueError, match="not enough"):
+        development_split.partition(rows[:527])
     monkeypatch.setattr(prepare, "stage_cache", lambda *args: None)
     monkeypatch.setattr(live, "TrainerSession", lambda *args: run.trainer)
     monkeypatch.setattr(live, "load", lambda *args: rows)
@@ -63,7 +65,7 @@ def test_dev_sources_locked_before_first_update(run, monkeypatch):  # noqa: F811
     state = read(live.STATE / "current.json")
     assert state["step"] == 8 and state["completed"] == 1
     assert read(live.STATE / "skills-dev.json") == development_split.manifest(
-        train, dev
+        train, dev, confirmation
     )
     assert live.rollout_training(rows) == train
     assert "exposure" in state["trial_cursor"] and "steer_best" in state
@@ -77,7 +79,7 @@ def test_dev_sources_locked_before_first_update(run, monkeypatch):  # noqa: F811
     with pytest.raises(ValueError):
         development_split.partition([*rows, dict(rows[0], group="other")])
     with pytest.raises(ValueError):
-        development_split.partition([*dev, *train])
+        development_split.partition([*dev, *train, *confirmation])
 
 
 def test_new_experiments_cannot_reuse_old_scores_or_ancestry():
@@ -302,6 +304,8 @@ def test_adaptive_counts_real_changes_not_just_adoptions(run):  # noqa: F811
                 "generation": i,
                 "parent_recipe": digest(before["recipe"]),
                 "steps": 128,
+                "evaluation_split": "meta-confirm-v1",
+                "evaluation_sources": 256,
                 "train_seeds": [417, 733],
                 "eval_seeds": [53, 97],
                 "arms": {

@@ -197,7 +197,7 @@ class ForecastAssessment(Assessment):
         for offset in range(0, len(tasks), BATCH):
             batch = tasks[offset : offset + BATCH]
             cache_id = digest([model, offset])
-            cached = self._rows(cache_id)
+            cached = self._rows(cache_id, tasks=batch, key=key)
             if {(r["t"], r["seed"]) for r in cached} != {
                 (t.task_id, seed) for t in batch
             }:
@@ -224,7 +224,9 @@ class ForecastAssessment(Assessment):
                     return
             rows.extend(cached)
             if key != "M0":
-                base.extend(self._rows(digest([baseline, offset])))
+                base.extend(
+                    self._rows(digest([baseline, offset]), tasks=batch, key="M0")
+                )
 
         result = dict(
             job,

@@ -6,6 +6,7 @@ import math
 from statistics import mean
 
 from .common import digest
+from .development_split import CONFIRMATION
 
 
 def effect(control, treatment):
@@ -15,8 +16,8 @@ def effect(control, treatment):
     group is the tuple (skill, difficulty, material, endpoint). Comparing
     individual training examples would require one optimizer run per row.
     """
-    if any(r["split"] != "skills-dev-v1" for r in (control, treatment)):
-        raise ValueError("only skills-dev-v1 can estimate curriculum effects")
+    if any(r["split"] != CONFIRMATION for r in (control, treatment)):
+        raise ValueError("only META confirmation can estimate curriculum effects")
     for field in ("parent", "train_seed", "eval_seed", "updates", "group"):
         if control[field] != treatment[field]:
             raise ValueError("unmatched curriculum arms")

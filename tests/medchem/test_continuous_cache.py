@@ -169,6 +169,18 @@ def test_boundary_needs_both_scores_then_can_release_admitted_and_optimizer(run)
     assert (folder(run, 16) / "optimizer.pt").exists()
 
 
+def test_shortlist_owns_the_training_parent_between_horizons(run):
+    report(run, "gate")
+    report(run, "steer")
+    receipt = {"generation": 1, "parent": key(8), "status": "shortlisted"}
+    for steps in (32, 64):
+        write(run / "meta/decision.json", dict(receipt, steps=steps))
+        assert 8 not in cache.sweep(run, apply=True)["steps"]
+        assert (folder(run, 8) / "optimizer.pt").is_file()
+    write(run / "meta/decision.json", dict(receipt, steps=128, status="unchanged"))
+    assert cache.sweep(run, apply=True)["steps"] == [8]
+
+
 def test_shared_admission_survives_retired_generation(run):
     src = folder(run, 8) / "vllm" / cache.WEIGHTS
     admitted = run / "admitted" / cache.sha(src)[:16]

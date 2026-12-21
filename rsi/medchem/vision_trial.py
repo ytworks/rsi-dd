@@ -227,7 +227,7 @@ def cohorts(public, cfg):
         seen.update(identifiers)
     if len(dev) != cfg["sizes"]["train_dev"] or len(records) < cfg["min_train"]:
         raise ValueError("incomplete development cohorts")
-    train_records, skills = development_split.partition(records)
+    train_records, skills, _ = development_split.partition(records)
     return train_records, task_set(skills, development_split.VERSION, cfg["seed"])
 
 

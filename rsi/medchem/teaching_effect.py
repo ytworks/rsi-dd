@@ -188,7 +188,12 @@ def materialize(
                     blind.sample(ref.task, student, "student", seed, draw, cfg),
                     blind.sample(ref.task, key, "teaching", sub, reply, cfg),
                 ]
-                proposed = replace(ref, native={"trials": trials, "teacher": None})
+                # Both arms retain the independent measured CE target. These
+                # trials supply the comparison alone, even when one is exact.
+                proposed = replace(
+                    ref,
+                    native={"trials": trials, "teacher": None, "comparison_only": True},
+                )
                 plan = outcome_learning.plan(proc, proposed)
                 if plan.winner is None:
                     continue

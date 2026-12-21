@@ -16,7 +16,7 @@ from rsi.medchem.common import VERSION, config, digest, dumps, read
 from scripts import continuous_host as host
 
 
-def _plan(assets, role, generation):
+def _plan(assets, role, generation, name="main"):
     if role not in FINAL or type(generation) is not int or generation < 1:
         raise ValueError("invalid final comparison")
     cfg = config()
@@ -24,9 +24,10 @@ def _plan(assets, role, generation):
     if manifest["config"] != digest(cfg) or manifest["benchmark"] != VERSION:
         raise ValueError("public suite changed")
     lineages = {}
-    for name in ("main", "control") if role == "l2_holdout" else ("main",):
-        state = read(assets / "continuous" / name / "state/current.json")
-        lineages[name] = digest([state["identity"], state["created"]])
+    host.final_root(assets, name, compare=role == "l2_holdout")
+    for run in (name, "control") if role == "l2_holdout" else (name,):
+        state = read(assets / "continuous" / run / "state/current.json")
+        lineages[run] = digest([state["identity"], state["created"]])
     return {
         "lineages": lineages,
         "generation": generation,
@@ -40,9 +41,9 @@ def _plan(assets, role, generation):
     }
 
 
-def register(assets, role, generation):
-    plan = _plan(assets, role, generation)
-    root = assets / "continuous/main"
+def register(assets, role, generation, name="main"):
+    plan = _plan(assets, role, generation, name)
+    root = assets / "continuous" / name
     folder = root / "precommit"
     with host.retention(root):
         states = [root]
@@ -73,9 +74,9 @@ def register(assets, role, generation):
     return {"plan": plan, "sha256": digest(plan)}
 
 
-def submit(assets, role, generation, sha256):
-    plan = _plan(assets, role, generation)
-    root = assets / "continuous/main"
+def submit(assets, role, generation, sha256, name="main"):
+    plan = _plan(assets, role, generation, name)
+    root = assets / "continuous" / name
     path = root / "precommit" / (role + ".json")
     registered = read(path)
     if (
@@ -98,13 +99,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("register", "submit"))
     parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--name", default="main")
     parser.add_argument("--role", choices=sorted(FINAL), required=True)
     parser.add_argument("--generation", type=int, required=True)
     parser.add_argument("--sha256")
     args = parser.parse_args()
     if args.action == "register":
-        print(dumps(register(args.assets, args.role, args.generation)))
+        print(dumps(register(args.assets, args.role, args.generation, args.name)))
     else:
         if not args.sha256:
             parser.error("supply precommitted SHA-256")
-        print(dumps(submit(args.assets, args.role, args.generation, args.sha256)))
+        print(
+            dumps(
+                submit(args.assets, args.role, args.generation, args.sha256, args.name)
+            )
+        )

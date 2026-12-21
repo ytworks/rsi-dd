@@ -357,6 +357,9 @@ def recipe_for(state, *, evidence=None):
             if (
                 decision
                 and "strategy_experiment" not in decision
+                # All horizons share the same generation. Only the terminal
+                # decision can consume it, even if the learner has moved on.
+                and decision.get("status") != "shortlisted"
                 and seen < decision["generation"] <= state["completed"]
             ):
                 seen = decision["generation"]
@@ -807,6 +810,12 @@ class MedChemProvider:
         examples = [load_example(raw) for raw in b["examples"]]
         if [x.key() for x in examples] != b["ordered_ids"]:
             raise ValueError("reservation checksum mismatch")
+        if recipe.native_learning and any(
+            x.task.kind == "medchem_plan" and not x.native for x in examples
+        ):
+            # Previous planner reservations retained only the parsed JSON.
+            # Unlike a measured label, a plan cannot be rebuilt from the source.
+            raise ValueError("missing native planner response")
         return recipe, examples
 
     def recover(self, b):
@@ -999,13 +1008,22 @@ def initialize_policy(ledger, state, branch):
 
 
 def mainline():
+    with (STATE / "trainer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        done = Event()
+        heartbeat = Thread(target=pulse, args=(done,), daemon=True)
+        heartbeat.start()
+        try:
+            return _run_lineage()
+        finally:
+            done.set()
+            heartbeat.join()
+
+
+def _run_lineage():
     from .prepare import stage_cache
     from .stream import TrainStream
 
-    lock = (STATE / "trainer.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    done = Event()
-    Thread(target=pulse, args=(done,), daemon=True).start()
     cfg = config()
     opts = settings()
     spec = read(STATE / "command.json")
@@ -1071,15 +1089,11 @@ def mainline():
     if s["recipe"].get("learning_v3"):
         from . import development_split
 
-        records, held = development_split.partition(records)
-        signature = development_split.manifest(records, held)
+        records, held, confirmation = development_split.partition(records)
+        signature = development_split.manifest(records, held, confirmation)
         path = STATE / "skills-dev.json"
         if path.exists() and read(path) != signature:
-            # A pre-content-hash mainline has already passed the immutable
-            # asset check in Ledger(). Never migrate a development comparison.
-            legacy = {k: v for k, v in signature.items() if not k.endswith("_content")}
-            if branch or read(path) != legacy:
-                raise ValueError("development partition changed during resume")
+            raise ValueError("development partition changed during resume")
         write(path, signature)
     stream = TrainStream(cfg, records)
     if branch:
@@ -1145,7 +1159,6 @@ def mainline():
             end=row["ended"],
             metrics=row["metrics"],
         )
-    done.set()
     status("stopped", step=s["step"], completed=s["completed"], manual=stopped())
 
 

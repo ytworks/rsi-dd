@@ -94,13 +94,16 @@ def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
         raise ValueError("private context is prohibited")
     data = encode_prompt(proc, ex.task, cfg)
     n = data.input_ids.shape[1]
-    target = (
-        ex.sampled_ids
-        if ex.sampled_ids is not None
-        else proc.tokenizer.encode(
+    if ex.native is not None:
+        from .outcome_learning import answer_ids
+
+        target = answer_ids(proc, ex, cfg)
+    else:
+        target = ex.sampled_ids
+    if target is None:
+        target = proc.tokenizer.encode(
             render_target(ex.answer, ex.reasoning), add_special_tokens=False
         )
-    )
     if (
         not target
         or proc.image_token_id in target

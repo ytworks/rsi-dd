@@ -193,7 +193,7 @@ def planning_panel(draft, case):
     )
 
 
-def prepare(job, case, ask):
+def prepare(job, case, ask, *, cfg=None):
     """The model chooses bounded parameters. The domain renders and scores."""
     _check_source(job, case)
     job = dict(job)
@@ -224,6 +224,12 @@ def prepare(job, case, ask):
     except st._INVALID:
         return job
     job.update(plan=reply["answer"], planner=key)
+    if job.get("native_learning"):
+        from .common import config
+
+        job["plan_trial"] = blind.sample(
+            query, key, "curriculum", job["seed"], reply, cfg or config()
+        )
     return job
 
 
@@ -264,6 +270,7 @@ def _recipe(job):
             "mode",
             "plan",
             "planner",
+            "plan_trial",
             "panel_plan",
             "short_series",
             "student",
@@ -323,10 +330,12 @@ def publish_answer(
         )
 
 
-def student(job, case, cfg, ask, publish, enqueue):
+def student(job, case, cfg, ask, publish, enqueue, *, route=None):
     """Fresh model at each draw. Always publish verified discoveries directly."""
     task = build(job, case, "M0")
     spec = task.verifier_spec
+    if route is not None:
+        route(spec["topic"])
     slot = sy.Slot(**job["slot"])
     paired = st._hidden(task) and job.get("blind_policy") == blind.POLICY
     query = blind.view(task)
@@ -479,8 +488,10 @@ def retry(job, case, cfg, ask, publish, first, answer, tokens, role, draws):
     return stats
 
 
-def assist(kind, job, case, cfg, ask, publish, strategy):
+def assist(kind, job, case, cfg, ask, publish, strategy, *, route=None):
     task = build(job, case, job["student"])
+    if route is not None:
+        route(task.verifier_spec["topic"])
     if job.get("native_learning"):
         if kind != ("blind" if st._hidden(task) else "rescue") or "initial" not in job:
             raise ValueError("invalid independent draw job")

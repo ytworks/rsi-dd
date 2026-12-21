@@ -182,9 +182,12 @@ class MedChemFamily:
         variant=0,
         target_smiles=None,
         extended=False,
+        native_training=False,
     ):
         if skill not in SKILLS:
             raise ValueError("unknown skill")
+        if native_training and role != "train":
+            raise ValueError("training curriculum on evaluation source")
         rng = random.Random(seed)
         compounds = list(case["compounds"])
         rng.shuffle(compounds)
@@ -255,6 +258,16 @@ class MedChemFamily:
             and (difficulty >= 1 or target_smiles is not None)
         ):
             candidates = ranking_candidates(labels, target, rng)
+            if native_training and difficulty >= 1 and variant % 2 and len(labels) == 3:
+                # Form a meaningful structural contrast before fixing the
+                # question. Use only the depicted graphs, never their values.
+                sizes = {
+                    k: feature_counts(rows[k]["smiles"])["heavy_atoms"] for k in labels
+                }
+                if len({sizes[k] for k in candidates}) == 1:
+                    other = next((k for k in labels if sizes[k] != sizes[target]), None)
+                    if other is not None:
+                        candidates = [k for k in labels if k in (target, other)]
             if difficulty >= 1:
                 hidden = candidates
         measurements = [k for k in labels if k not in hidden]
@@ -352,7 +365,10 @@ class MedChemFamily:
                         k: feature_counts(rows[k]["smiles"])["heavy_atoms"]
                         for k in candidates
                     }
-                    cutoff = sorted(sizes.values())[len(sizes) // 2]
+                    middle = (
+                        (len(sizes) - 1) // 2 if native_training else len(sizes) // 2
+                    )
+                    cutoff = sorted(sizes.values())[middle]
                     constraint = f" and with at most {cutoff} non-hydrogen atoms"
                     allowed = [k for k in candidates if sizes[k] <= cutoff]
                 text.append(

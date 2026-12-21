@@ -439,6 +439,21 @@ def _valid_format(spec, raw):
         return False
 
 
+def _grade(task, row):
+    from . import native_io
+
+    if task.kind == "medchem_plan":
+        from .curriculum import decode_plan
+
+        # A plan can only be a label for its own planning question. Its
+        # downstream success is checked separately on the solver trials.
+        decode_plan(task, row)
+        return 1.0, True, True
+    outcome = native_io.score(task.verifier_spec, row)
+    valid = native_io.complete(row) and _valid_format(task.verifier_spec, row["answer"])
+    return outcome.credit, outcome.exact, valid
+
+
 def sample(task, checkpoint, role, seed, reply, cfg):
     """Bind the full response before inspecting the result or applying any quota."""
     from . import native_io
@@ -458,7 +473,7 @@ def sample(task, checkpoint, role, seed, reply, cfg):
     binding = native_io.bind(q, checkpoint, seed, row)
     if any(k in row and row[k] != value for k, value in binding.items()):
         raise ValueError("independent draw does not match the fixed question")
-    outcome = native_io.score(task.verifier_spec, row)
+    credit, exact, valid = _grade(task, row)
     return {
         **binding,
         "role": role,
@@ -472,10 +487,9 @@ def sample(task, checkpoint, role, seed, reply, cfg):
         "tool_calls": row["tool_calls"],
         "truncated": row["truncated"],
         "tokens": row["tokens"],
-        "credit": outcome.credit,
-        "exact": outcome.exact,
-        "valid": native_io.complete(row)
-        and _valid_format(task.verifier_spec, row["answer"]),
+        "credit": credit,
+        "exact": exact,
+        "valid": valid,
     }
 
 
@@ -500,21 +514,17 @@ def trial_valid(task, trial):
             or type(trial["credit"]) not in (float, int)
             or not isinstance(trial["tool_calls"], list)
             or trial["role"]
-            not in ("student", "specialist", "historical", "teaching", "general")
+            not in (
+                ("curriculum",)
+                if task.kind == "medchem_plan"
+                else ("student", "specialist", "historical", "teaching", "general")
+            )
         ):
             return False
         row = dict(trial, ids=trial["sampled_ids"])
         q = native_io.question(task, trial["inference_config_hash"])
         native_io.verify(q, trial["checkpoint"], trial["seed"], row)
-        outcome = native_io.score(task.verifier_spec, row)
-        valid = native_io.complete(row) and _valid_format(
-            task.verifier_spec, row["answer"]
-        )
-        return (
-            trial["credit"] == outcome.credit
-            and trial["exact"] == outcome.exact
-            and trial["valid"] == valid
-        )
+        return (trial["credit"], trial["exact"], trial["valid"]) == _grade(task, row)
     except st._INVALID:
         return False
 
@@ -526,7 +536,7 @@ def draw_seed(seed, index):
 
 
 def _result(task, samples):
-    """One CE target per question. Preserve a correct original final verbatim."""
+    """Nominate a final verbatim. Admission still requires the pinned tokenizer."""
     from . import native_io
 
     verdicts = [
@@ -639,7 +649,15 @@ def complete_native(task, job, cfg, ask, publish, recipe):
                     and any(x["exact"] for x in samples[1:] if x["role"] != "student")
                 ),
             )
-        stats["independent_recovered"] = int(picked is not None and picked > 0)
+        # Preserve the two-draw comparison above. Count the full exploration
+        # once per problem and distinguish student recovery from teacher-only.
+        stats["independent_recovered"] = int(
+            not first.passed and any(x["exact"] for x in samples[1:])
+        )
+        stats["independent_student_recovered"] = int(
+            not first.passed
+            and any(x["exact"] for x in samples[1:] if x["role"] == "student")
+        )
     tokens = sum(x["tokens"] for x in samples)
     publish(
         st._record(
@@ -728,7 +746,8 @@ def restore_native(task, row, example, cfg):
         )
     ):
         raise ValueError("ineligible distillation teacher")
-    return Example(task, example.answer, native=native)
+    source = trials[picked]["response_hash"] if picked is not None else None
+    return Example(task, example.answer, native=dict(native, answer_source=source))
 
 
 def finish(task, job, cfg, ask, publish, recipe):

@@ -38,11 +38,45 @@ from .tasks import MedChemScorer, unique
 class InvalidExample(ValueError):
     """Zero-based index of a rejected example. No update was committed."""
 
-    def __init__(self, index, reason, *, numeric_aux=False, branch="answer"):
+    def __init__(
+        self, index, reason, *, numeric_aux=False, branch="answer", prompt=None
+    ):
         self.index = index
         self.numeric_aux = numeric_aux
         self.branch = branch
+        self.prompt = prompt
         super().__init__(f"example {index}: {reason}")
+
+
+class _WindowLimits:
+    """Keep independent context budgets across replays of one ordered batch."""
+
+    def __init__(self, base, extended=False):
+        self.base = base
+        self.default = max(base, train.SHADOW_WINDOW) if extended else base
+        self.reduced = {}
+
+    def get(self, index, branch):
+        return self.reduced.get((index, branch), self.default)
+
+    def shrink(self, failure):
+        if failure.prompt is None:
+            return False
+        # A thought needs both native header tokens plus a scored position.
+        minimum = failure.prompt + (1 if failure.branch == "answer" else 3)
+        limit = self.get(failure.index, failure.branch)
+        if limit <= minimum:
+            return False
+        if limit > self.base:
+            shorter = self.base
+        else:
+            shorter = limit // 2
+            if shorter <= minimum:
+                # For image-heavy prompts, halve the remaining room instead
+                # of jumping straight to one supervised token per forward.
+                shorter = (limit + minimum) // 2
+        self.reduced[failure.index, failure.branch] = max(shorter, minimum)
+        return True
 
 
 def _training_config(cfg):
@@ -331,8 +365,7 @@ class TrainerSession(train.Trainer):
         *,
         profile=None,
         recipe=None,
-        shrink=None,
-        extended=False,
+        limits=None,
         strategy_probe=None,
         gradient_audit=None,
         numeric_fallback=frozenset(),
@@ -346,6 +379,7 @@ class TrainerSession(train.Trainer):
         count = windowed = 0
         mean_loss = 0.0
         stats = Counter()
+        limits = limits or _WindowLimits(self.cfg["max_seq_len"])
         recipe = recipe or {}
         objective = recipe.get("objective", "example")
         masses = reasoning.example_masses(examples, objective)
@@ -365,19 +399,13 @@ class TrainerSession(train.Trainer):
         )
         for i, raw in enumerate(examples):
             numeric_aux, branch = False, "answer"
+            prompt = None
             try:
                 ex = _target(raw)
                 a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
-                limit = self.cfg["max_seq_len"]
-                if extended:
-                    # Both arms use the same prompt eligibility. Only the
-                    # amount of answer history in each training window changes.
-                    limit = max(limit, train.SHADOW_WINDOW)
-                # A failure on CE can shrink only that path. Earlier native
-                # comparisons keep their own original context and coefficients.
                 n = len(a["labels"])
                 prompt = a["ids"].shape[1] - n
-                answer_limit = max(limit // 2, prompt + 1) if i == shrink else limit
+                answer_limit = limits.get(i, "answer")
                 thinking = 0
                 native_windows = 0
                 native_fields = {}
@@ -425,7 +453,7 @@ class TrainerSession(train.Trainer):
                             stats["kd_unavailable"] += 1
                         else:
                             stats["kd_same_weights"] += int(not kd)
-                    if prompt + 2 >= limit:
+                    if prompt + 2 >= limits.default:
                         stats["native_prompt_too_long"] += int(pair or kd)
                         pair = kd = False
                     pair_mass, kd_mass = trace_objective.coefficients(
@@ -453,6 +481,7 @@ class TrainerSession(train.Trainer):
                         if not component:
                             continue
                         branch = name
+                        limit = limits.get(i, name)
                         scale = component * masses[i]
                         if name == "pair":
                             loss, windows = outcome_learning.backward(
@@ -484,6 +513,7 @@ class TrainerSession(train.Trainer):
                             max_omitted = max(max_omitted, length - limit)
                         native_fields[name] = {
                             "tokens": size,
+                            "windows": windows,
                             "loss": loss,
                             "weight": scale,
                         }
@@ -555,7 +585,8 @@ class TrainerSession(train.Trainer):
                     stats["branch_examples"] += 1
                     stats["thinking_examples"] += int(thinking > 0)
                     stats["thinking_tokens"] += thinking
-                    stats["answer_tokens"] += n - 4
+                    answer_tokens = field_loss.answer_size(self.proc, a["labels"])
+                    stats["answer_tokens"] += answer_tokens
                     stats["discarded_turns"] += int(
                         bool(raw.sampled_ids) and not thinking
                     )
@@ -655,7 +686,7 @@ class TrainerSession(train.Trainer):
                         or len(spec.get("skills", [])) > 1,
                         "mass": masses[i],
                         "thinking_tokens": thinking,
-                        "answer_tokens": n - 4,
+                        "answer_tokens": answer_tokens,
                         "windows": len(pieces)
                         + int(numeric is not None)
                         + native_windows,
@@ -687,6 +718,7 @@ class TrainerSession(train.Trainer):
                     str(exc) or type(exc).__name__,
                     numeric_aux=numeric_aux,
                     branch=branch,
+                    prompt=prompt,
                 ) from exc
         audit = {
             "per_example": details,
@@ -803,7 +835,7 @@ class TrainerSession(train.Trainer):
             retry = None
             requested = self.lineage == "shadow" and recipe.get("long_window", False)
             extended = requested and self.long_window_enabled
-            shrink = None
+            limits = _WindowLimits(self.cfg["max_seq_len"], extended)
             numeric_fallback = set()
             pair_fallback = set()
             kd_fallback = set()
@@ -824,8 +856,7 @@ class TrainerSession(train.Trainer):
                         mode,
                         profile=profile,
                         recipe=recipe,
-                        shrink=shrink,
-                        extended=extended,
+                        limits=limits,
                         strategy_probe=metadata.get("strategy_probe"),
                         gradient_audit=gradient_audit,
                         numeric_fallback=numeric_fallback,
@@ -843,16 +874,16 @@ class TrainerSession(train.Trainer):
                         # The ordinal input is independent of the answer window.
                         # Bound retries to one fallback per affected example.
                         numeric_fallback.add(retry)
-                    elif exc.branch == "pair" and retry not in pair_fallback:
-                        pair_fallback.add(retry)
-                    elif exc.branch == "kd" and retry not in kd_fallback:
-                        kd_fallback.add(retry)
-                    elif shrink is not None:
-                        raise
-                    elif extended:
-                        extended = False
-                    else:
-                        shrink = retry
+                    elif not limits.shrink(exc):
+                        # Reallocate mass only after the smallest legal native
+                        # window has failed. An answer is never optional.
+                        if exc.branch == "pair":
+                            pair_fallback.add(retry)
+                        elif exc.branch == "kd":
+                            kd_fallback.add(retry)
+                        else:
+                            _restore_rng(before_rng)
+                            raise
                 # Leave the exception scope to drop the failed graph, then
                 # replay the entire accumulation with no duplicated gradient.
                 del gradient_audit
@@ -867,7 +898,8 @@ class TrainerSession(train.Trainer):
                     active_tensors=reasoning.mask_gradients(self.params, targets),
                     objective=recipe.get("objective", "example"),
                     long_window_requested=requested,
-                    long_window_fallback=requested and not extended,
+                    long_window_fallback=requested
+                    and (not extended or bool(limits.reduced)),
                     mix=metadata.get("mix", {}),
                 )
             if project:

@@ -223,6 +223,64 @@ def test_oom_replays_entire_batch_once_and_retains_the_tail(
     assert trainer.step == 1
 
 
+def test_oom_shrinks_both_answers_until_the_accumulation_fits(
+    tmp_path, batch, monkeypatch
+):
+    control = session.TrainerSession(
+        tmp_path / "control", dict(CFG, max_seq_len=4), 42
+    ).start()
+    expected = advance(control, batch, 1)
+    draws = (random.random(), np.random.rand(), torch.rand(1).item())
+    trainer = session.TrainerSession(tmp_path / "retry", CFG, 42).start()
+    original = train.loss
+    failures = []
+
+    def loss(model, student, teacher, *, top_k):
+        result = original(model, student, teacher, top_k=top_k)
+        size = student["ids"].shape[1]
+        if size > 4:
+            failures.append(size)
+            result[0].backward()
+            raise torch.cuda.OutOfMemoryError("partial answer gradient")
+        return result
+
+    monkeypatch.setattr(train, "loss", loss)
+    actual = advance(trainer, batch, 1)
+    assert failures == [16, 8, 16, 8]
+    assert actual["oom_retry_index"] == 1
+    assert actual["examples"] == 2 and actual["tokens"] == 40
+    assert trainer.binding["dropped"] == 0 and trainer.step == 1
+    assert (random.random(), np.random.rand(), torch.rand(1).item()) == draws
+    for field in ("peft", "loss", "tokens", "grad_norm"):
+        assert actual[field] == expected[field]
+    for name, param in trainer.params.items():
+        for key, value in trainer.optimizer.state[param].items():
+            assert torch.equal(
+                value, control.optimizer.state[control.params[name]][key]
+            )
+
+
+def test_oom_at_minimum_answer_window_aborts_without_an_update(
+    tmp_path, batch, monkeypatch
+):
+    trainer = session.TrainerSession(tmp_path, CFG, 42).start()
+    before = torch.get_rng_state()
+    sizes = []
+
+    def loss(model, student, *args, **kwargs):
+        sizes.append(student["ids"].shape[1])
+        (model.a * torch.rand_like(model.a)).sum().backward()
+        raise torch.cuda.OutOfMemoryError("prompt too large")
+
+    monkeypatch.setattr(train, "loss", loss)
+    with pytest.raises(session.InvalidExample, match="prompt too large"):
+        advance(trainer, batch, 1)
+    assert sizes == [16, 8, 4, 3]
+    assert torch.equal(torch.get_rng_state(), before)
+    assert all(p.grad is None for p in trainer.params.values())
+    assert trainer.step == 0 and not (tmp_path / digest(1)).exists()
+
+
 def test_new_loss_updates_across_windows_and_resumes_old_moments(
     tmp_path, batch, monkeypatch
 ):
@@ -350,7 +408,7 @@ def test_profile_diagnostics_survive_splits_and_replayed_snapshot(
         ("shadow", True, True),
     ],
 )
-def test_shadow_window_does_not_change_main_and_replays_original_after_oom(
+def test_shadow_window_does_not_change_main_and_shrinks_only_failing_example(
     tmp_path, batch, monkeypatch, lineage, requested, oom
 ):
     from scripts.continuous_restore_check import _inspect
@@ -379,14 +437,14 @@ def test_shadow_window_does_not_change_main_and_replays_original_after_oom(
     stats = trainer.train_step(
         [batch[0]] * 2, 3e-5, parent="M0", key=digest(1), metadata=meta
     )
-    extended = lineage == "shadow" and requested and not oom
+    extended = lineage == "shadow" and requested
     assert stats["long_window_requested"] == (lineage == "shadow" and requested)
     assert stats["long_window_fallback"] == oom
-    assert stats["long_window_examples"] == (2 if extended else 0)
+    assert stats["long_window_examples"] == (2 - int(oom) if extended else 0)
     assert stats["max_window_tokens"] == (22 if extended else 16)
-    assert stats["windowed_examples"] == (0 if extended else 2)
+    assert stats["windowed_examples"] == (int(oom) if extended else 2)
     assert stats["tokens"] == 40 and len(stats["per_example"]) == 2
     if oom:
-        assert seen[:2] == [22, 22] and seen[2:] == [16] * 4
+        assert seen == [22, 22, 22, 16, 16]
         assert stats["oom_retry_index"] == 1
     _inspect(tmp_path / digest(1), trainer.binding)

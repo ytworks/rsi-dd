@@ -88,6 +88,7 @@ def _make(
         parent=key,
         extended=slot.extended,
         target_smiles=target,
+        native_training=native,
         difficulty=1 + slot.form // 2 if level is None else level,
         variant=slot.form % 2 if variant is None else variant,
     )
@@ -323,7 +324,15 @@ class _Duplicate(ValueError):
 
 
 def _restore(
-    case, row, *, effort="low", strategy=None, forecast=None, consumed=(), cfg=None
+    case,
+    row,
+    *,
+    effort="low",
+    strategy=None,
+    forecast=None,
+    consumed=(),
+    cfg=None,
+    proc=None,
 ):
     """Rebuild each prompt, image and verifier from the local training source.
 
@@ -378,7 +387,16 @@ def _restore(
     options = {}
     proposal = None
     if "plan" in recipe:
-        draft = _make(case, slot, seed, gen, parent, level=recipe["level"], variant=0)
+        draft = _make(
+            case,
+            slot,
+            seed,
+            gen,
+            parent,
+            level=recipe["level"],
+            variant=0,
+            native=native,
+        )
         if recipe.get("panel_plan"):
             from .teacher import planning_panel
 
@@ -423,15 +441,47 @@ def _restore(
         raise _Duplicate("already consumed forecast")
     example = _verified(task, row["answer"])
     if native:
-        from .blind import restore_native
+        from .blind import restore_native, trial_valid
+        from .outcome_learning import admit_answer
 
         restored = restore_native(
             task, row, example, cfg or {"effort": effort or row["effort"]}
         )
+        if proc is not None:
+            restored = admit_answer(proc, restored)
         if row["origin"] == "proposal":
-            if proposal is None:
+            from .common import config
+            from .native_io import policy_hash
+
+            trial = recipe.get("plan_trial")
+            if (
+                proposal is None
+                or not isinstance(trial, dict)
+                or not trial_valid(proposal.task, trial)
+                or trial["answer"] != proposal.answer
+                or trial["checkpoint"] != recipe["planner"]
+                or trial["seed"] != seed
+                or trial["inference_config_hash"]
+                != policy_hash(cfg or config(), "medchem_plan")
+            ):
                 raise ValueError("missing verified planning experience")
-            return proposal
+            proposal = replace(
+                proposal,
+                task=proposal.task.model_copy(
+                    update={"proposer_ckpt": recipe["planner"]}
+                ),
+                native={
+                    "trials": [trial],
+                    "teacher": None,
+                    "answer_source": trial["response_hash"],
+                    "solver": restored.native,
+                },
+            )
+            return admit_answer(proc, proposal) if proc is not None else proposal
+        if "plan_trial" in recipe:
+            restored = replace(
+                restored, native=dict(restored.native, plan_trial=recipe["plan_trial"])
+            )
         return restored
     if "blind" in recipe:
         from .blind import restore
@@ -494,10 +544,10 @@ def _restore(
     return example
 
 
-def _category(row):
+def _category(row, role=None):
     if row["origin"] != "self":
         return row["origin"]
-    if row["recipe"].get("role") == "historical":
+    if (role or row["recipe"].get("role")) == "historical":
         return "historical"
     if "blind" in row["recipe"]:
         return "blind"
@@ -648,6 +698,7 @@ class TrainStream:
         admissions, queue_events = {}, []
         prepared = {}
         learnable = {}
+        selected_roles = {}
 
         def event(row, reason):
             if isinstance(row, dict):
@@ -683,6 +734,8 @@ class TrainStream:
             if native and row and row["origin"] != "proposal":
                 receipt = admissions[ex.task.group_id]
                 trials = row["recipe"]["native"]["trials"]
+                if row["id"] in selected_roles:
+                    receipt["role"] = selected_roles[row["id"]]
                 receipt.update(
                     native_cost=experience_selection.cost(row),
                     native_skill=learnable.get(row["id"]),
@@ -735,7 +788,11 @@ class TrainStream:
                     from .retention_control import capture
 
                     try:
-                        receipt = capture(source, row)
+                        receipt = (
+                            capture(source, row)
+                            if row["id"] not in selected_roles
+                            else None
+                        )
                         if receipt:
                             admissions[ex.task.group_id]["receipt"] = receipt
                     except _INVALID:
@@ -758,6 +815,7 @@ class TrainStream:
                 strategy=strategy,
                 consumed=consumed,
                 cfg=self.cfg,
+                proc=self.proc,
             )
 
         def rank(row):
@@ -829,12 +887,25 @@ class TrainStream:
 
                     if row["id"] in prepared:
                         continue
+                    if self.proc is None and row["origin"] != "reference":
+                        event(row, "processor_unavailable")
+                        continue
                     ex = restore_candidate(row)
                     if blocked(ex):
                         event(row, "excluded")
                         rejected.append(row["id"])
                         continue
                     prepared[row["id"]] = ex
+                    if row["origin"] == "self":
+                        chosen = next(
+                            t
+                            for t in ex.native["trials"]
+                            if t["response_hash"] == ex.native["answer_source"]
+                        )
+                        if chosen is not next(
+                            t for t in ex.native["trials"] if t["exact"]
+                        ):
+                            selected_roles[row["id"]] = chosen["role"]
                     # Invalid IDs, equal scores, and format-only failures can
                     # never consume a reasoning slot. CE remains independent.
                     if (
@@ -969,7 +1040,7 @@ class TrainStream:
             )
         for priority, row in ranked:
             group, origin = row["source_id"], row["origin"]
-            kind = _category(row)
+            kind = _category(row, selected_roles.get(row["id"]))
             bucket = "self" if origin == "proposal" and not live_mix else origin
             if kind == "historical":
                 # A strategy can turn off the ordinary self-answer channel
@@ -1334,7 +1405,7 @@ class TrainStream:
             if i in drills:
                 admissions[case["group"]]["foundation_for"] = drills[i]
         random.Random(derive_seed(seed, "mix")).shuffle(selected)
-        if getattr(strategy, "direct_only", False):
+        if getattr(strategy, "direct_only", False) and not native:
             # Keep exactly the same examples and verified final strings across
             # ablation arms. Reserve using the original turn budget above.
             selected = [

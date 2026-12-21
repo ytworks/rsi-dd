@@ -29,17 +29,36 @@ class Journal:
             raise ValueError("invalid trial directory")
         self.folder.mkdir(exist_ok=True)
         self.path = self.folder / "journal"
+        self.material = self.path
+        self.continuation = False
         inputs = {k: v for k, v in request.items() if k not in {"budget", "slice_id"}}
         signature = digest(
             [build, inputs, opts["train_seeds"], opts["eval_seeds"], opts["steps"]]
         )
         if self.once("manifest", lambda: signature) != signature:
             raise IncompatibleTrial("trial inputs changed on resume")
+        if "strategy_id" in request:
+            origin = request["strategy_id"]
+            self.continuation = opts["steps"] != 32
+            if (
+                not re.fullmatch(r"[0-9a-f]{32}", origin)
+                or self.continuation
+                and origin == identity
+                or not self.continuation
+                and origin != identity
+            ):
+                raise IncompatibleTrial("invalid strategy identity")
+            self.material = root / ("strategy-" + origin)
+            if self.material.is_symlink():
+                raise IncompatibleTrial("invalid strategy workspace")
 
     def once(self, field, producer):
-        path = self.path / f"{field}.json"
+        shared = field in ("ready", "weak")
+        path = (self.material if shared else self.path) / f"{field}.json"
         if path.exists():
             return read(path)
+        if shared and self.continuation:
+            raise IncompatibleTrial("missing strategy input snapshot")
         value = producer()
         write(path, value)
         return value
@@ -68,9 +87,9 @@ class Journal:
 class ReplayFleet:
     """Save each reply as it arrives, then reissue only unfinished cells."""
 
-    def __init__(self, fleet, journal):
+    def __init__(self, fleet, journal, *, material=False):
         self.fleet = fleet
-        self.path = journal.path / "replies"
+        self.path = (journal.material if material else journal.path) / "replies"
 
     def ask(self, key, queries, check, *, fresh):
         queries = list(queries)

@@ -1,6 +1,6 @@
 """Validate the framing of a sampled Inkling turn, independently of scoring.
 
-The v4 learner calls verified_turn for sampled token integrity and
+The v4 learner calls verified_message for sampled token integrity and
 forecast_drawings for immutable panel metadata. The previous claim parser
 is restricted to forensic replay of old receipts. No claim, word count or
 regular expression is a signal for new training or queue selection.
@@ -35,8 +35,8 @@ def forecast_drawings(task):
     return dict(zip(labels, spec["draw"], strict=True))
 
 
-def verified_turn(proc, ex) -> tuple[list[int], int] | None:
-    """Match one thinking block and one text block to the parsed server fields.
+def verified_message(proc, ex) -> tuple[list[int], int] | None:
+    """Match an optional thinking block and one text block to the server fields.
 
     Keep the original tokenization, including whitespace inside each block.
     The server can strip outer whitespace in parsed text and omit the final
@@ -46,7 +46,12 @@ def verified_turn(proc, ex) -> tuple[list[int], int] | None:
     raw = ex.sampled_ids
     if not isinstance(raw, (list, tuple)) or not raw:
         return None
-    if any(not isinstance(s, str) or not s.strip() for s in (ex.reasoning, ex.answer)):
+    if (
+        not isinstance(ex.answer, str)
+        or not ex.answer.strip()
+        or not isinstance(ex.reasoning, str)
+        or (ex.reasoning and not ex.reasoning.strip())
+    ):
         return None
 
     tok = proc.tokenizer
@@ -62,15 +67,15 @@ def verified_turn(proc, ex) -> tuple[list[int], int] | None:
     # vLLM can consume the sampling stop ID. The sampled IDs must stay
     # byte-identical. Never append an unobserved token, even the stop token.
     stop = len(ids) - int(ids[-1] == eos)
-    if stop < 8 or ids[:2] != [model, thinking] or ids[stop - 1] != end:
-        return None
-    boundary = ids.index(end, 2)
-    if ids[boundary : boundary + 3] != [end, model, text]:
+    if stop < 4 or ids[stop - 1] != end:
         return None
 
     # Inkling's reserved and image IDs include added tokens absent from
     # all_special_ids. Neither block may contain any of them.
     special = set(tok.all_special_ids) | set(tok.get_added_vocab().values())
+    special.update(
+        (model, thinking, text, end, eos, getattr(proc, "image_token_id", None))
+    )
 
     def matches(tokens, parsed):
         if not tokens or not special.isdisjoint(tokens):
@@ -85,11 +90,25 @@ def verified_turn(proc, ex) -> tuple[list[int], int] | None:
             and (decoded == parsed or decoded.strip() == parsed)
         )
 
-    if not matches(ids[2:boundary], ex.reasoning):
+    start = count = 0
+    if ex.reasoning:
+        if stop < 8 or ids[:2] != [model, thinking]:
+            return None
+        boundary = ids.index(end, 2)
+        if not matches(ids[2:boundary], ex.reasoning):
+            return None
+        start, count = boundary + 1, boundary - 2
+    if ids[start : start + 2] != [model, text]:
         return None
-    if not matches(ids[boundary + 3 : stop - 1], ex.answer):
+    if not matches(ids[start + 2 : stop - 1], ex.answer):
         return None
-    return ids, boundary - 2
+    return ids, count
+
+
+def verified_turn(proc, ex) -> tuple[list[int], int] | None:
+    """Comparisons and distillation require an actual thinking block."""
+    turn = verified_message(proc, ex)
+    return turn if turn and turn[1] else None
 
 
 # Historical callers import these names from turns. Load the old text parser

@@ -53,6 +53,8 @@ def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeyp
         "role": "strategy",
         "status": "adopted",
         "steps": 128,
+        "evaluation_split": "meta-confirm-v1",
+        "evaluation_sources": 256,
         "intervention": "effective_lr",
         "train_seeds": [417, 733],
         "eval_seeds": [53, 97],
@@ -69,6 +71,8 @@ def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeyp
     }
     for bad in [
         {"steps": 64},
+        {"evaluation_split": "skills-dev-v1"},
+        {"evaluation_sources": 64},
         {"comparison": {}},
         {"train_seeds": [417, 417]},
         {"intervention": "primary_first"},

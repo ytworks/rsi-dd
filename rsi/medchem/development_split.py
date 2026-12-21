@@ -1,4 +1,4 @@
-"""A reproducible extra development panel inside the public asset pool.
+"""Two disjoint development panels inside the public asset pool.
 
 Only the training remainder may reach generators, replay, auxiliary statistics
 or the optimizer.  No selection by label, model output or legacy run state.
@@ -9,12 +9,14 @@ from .data import keys
 
 SIZE = 256
 VERSION = "skills-dev-v1"
+CONFIRMATION = "meta-confirm-v1"
 
 
 def partition(records):
-    if len(records) < SIZE + 16:
+    """Return training, external branch comparison and META confirmation sources."""
+    if len(records) < 2 * SIZE + 16:
         raise ValueError(
-            "not enough training sources for the independent development panel"
+            "not enough training sources for two independent development panels"
         )
     seen = set()
     for row in records:
@@ -27,18 +29,22 @@ def partition(records):
         if seen & markers:
             raise ValueError("overlapping article, identity or series")
         seen.update(markers)
-    held = sorted(records, key=lambda r: digest([VERSION, r["group"]]))[:SIZE]
-    groups = {r["group"] for r in held}
-    return [r for r in records if r["group"] not in groups], [
-        dict(r, split=VERSION, role=VERSION) for r in held
-    ]
+    # Preserve the original skills-dev ordering. Select the META panel only
+    # from the remainder, before any training or statistics are computed.
+    panels = []
+    for role in (VERSION, CONFIRMATION):
+        held = sorted(records, key=lambda r: digest([role, r["group"]]))[:SIZE]
+        groups = {r["group"] for r in held}
+        panels.append([dict(r, split=role, role=role) for r in held])
+        records = [r for r in records if r["group"] not in groups]
+    return records, *panels
 
 
 def training(records):
     return partition(records)[0]
 
 
-def manifest(records, held):
+def manifest(records, held, confirmation):
     return {
         "version": VERSION,
         "sources": len(records),
@@ -48,4 +54,7 @@ def manifest(records, held):
         # Group IDs alone do not identify the measurements used in training.
         "train_content": digest(records),
         "dev_content": digest(held),
+        "confirmation_version": CONFIRMATION,
+        "confirmation_reserved": len(confirmation),
+        "confirmation_content": digest(confirmation),
     }

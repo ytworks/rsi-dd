@@ -109,17 +109,34 @@ def trainer(tmp_path, monkeypatch):
     return session.TrainerSession(tmp_path, CFG, 417).start()
 
 
-@pytest.mark.parametrize("failure", [None, "answer", "pair", "kd"])
-def test_independent_oom_recovery_preserves_other_gradients_and_accounting(
-    trainer, monkeypatch, failure
-):
-    ex = native_example()
+@pytest.fixture
+def native_trainer(trainer, monkeypatch):
     monkeypatch.setattr(
         native_distillation.FrozenAdapters, "distinct", lambda *args: True
     )
     monkeypatch.setattr(
         native_distillation.FrozenAdapters, "select", lambda self, key: key != "M0"
     )
+    return trainer
+
+
+@pytest.mark.parametrize(
+    "failure,permanent",
+    [
+        (None, False),
+        ("answer", False),
+        ("pair", False),
+        ("kd", False),
+        ("pair", True),
+        ("kd", True),
+    ],
+)
+def test_independent_oom_recovery_preserves_other_gradients_and_accounting(
+    native_trainer, monkeypatch, failure, permanent
+):
+    trainer = native_trainer
+    ex = native_example()
+    dropped = failure if permanent else None
     if failure:
         module, name = {
             "answer": (reasoning, "window_loss"),
@@ -129,14 +146,14 @@ def test_independent_oom_recovery_preserves_other_gradients_and_accounting(
         orig = getattr(module, name)
         failed = []
 
-        def fail_once(*args, **kwargs):
-            if not failed:
+        def fail(*args, **kwargs):
+            if not failed or dropped:
                 failed.append(True)
                 (trainer.model.student * torch.rand(3)).sum().backward()
                 raise torch.cuda.OutOfMemoryError("synthetic")
             return orig(*args, **kwargs)
 
-        monkeypatch.setattr(module, name, fail_once)
+        monkeypatch.setattr(module, name, fail)
     stats = trainer.train_step([ex], 3e-5, key=digest(1), parent="M0", metadata=META)
     assert trainer.proc.prompt == ex.task.prompt
     assert stats["native_learned"] == [ex.task.group_id]
@@ -144,10 +161,10 @@ def test_independent_oom_recovery_preserves_other_gradients_and_accounting(
     assert stats["trace_weight"] == pytest.approx(0.4)
     assert stats["gradient_audit"]["loss_norms"]["reasoning"] > 0
     for name in ("pair", "kd"):
-        assert stats.get(name + "_examples", 0) == int(name != failure)
-        assert stats[name + "_oom_fallback"] == int(name == failure)
+        assert stats.get(name + "_examples", 0) == int(name != dropped)
+        assert stats[name + "_oom_fallback"] == int(name == dropped)
         assert stats.get(name + "_weight", 0) == pytest.approx(
-            0 if name == failure else 0.4 if failure in ("pair", "kd") else 0.2
+            0 if name == dropped else 0.4 if dropped else 0.2
         )
     detail = stats["per_example"][0]
     assert sum(x["weight"] for x in detail["fields"].values()) == pytest.approx(1)
@@ -157,6 +174,58 @@ def test_independent_oom_recovery_preserves_other_gradients_and_accounting(
     )
     assert stats["tokens"] == sum(x["tokens"] for x in detail["fields"].values())
     assert stats["oom_retry_index"] == (None if not failure else 0)
+
+
+def test_native_oom_replays_both_losses_at_shorter_context_only(
+    native_trainer, monkeypatch, tmp_path
+):
+    trainer = native_trainer
+    ex = native_example()
+    original = session.train.training_windows
+    kwargs = {"key": digest(1), "parent": "M0", "metadata": META}
+
+    def short_thoughts(encoded, teacher, limit):
+        if encoded["labels"][1].item() == 257:
+            limit = 11
+        return original(encoded, teacher, limit)
+
+    control = session.TrainerSession(tmp_path / "control", CFG, 417).start()
+    with monkeypatch.context() as patch:
+        patch.setattr(session.train, "training_windows", short_thoughts)
+        expected = control.train_step([ex], 3e-5, **kwargs)
+    rng = torch.get_rng_state()
+    failures = []
+    positions = session.train.positions
+
+    def bounded(model, window, *args, **kw):
+        ids = window["ids"]
+        if torch.is_grad_enabled() and 257 in ids and ids.shape[1] > 12:
+            failures.append(ids.shape[1])
+            (model.student * torch.rand_like(model.student)).sum().backward()
+            raise torch.cuda.OutOfMemoryError("reasoning window too long")
+        return positions(model, window, *args, **kw)
+
+    monkeypatch.setattr(session.train, "positions", bounded)
+    stats = trainer.train_step([ex], 3e-5, **kwargs)
+    assert len(failures) == 2
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert stats["max_window_tokens"] == 22  # Answer retained its full budget.
+    assert stats["pair_examples"] == stats["kd_examples"] == 1
+    assert stats["pair_oom_fallback"] == stats["kd_oom_fallback"] == 0
+    for field in (
+        "tokens",
+        "loss",
+        "peft",
+        "grad_norm",
+        "gradient_audit",
+        "native_learned",
+        "training_windows",
+    ):
+        assert stats[field] == expected[field]
+    actual = stats["per_example"][0]
+    reference = expected["per_example"][0]
+    assert actual["reasoning_components"] == reference["reasoning_components"]
+    assert actual["fields"] == reference["fields"]
 
 
 def test_fresh_pair_update_and_replay_keep_unchanged_source_and_aux_state(trainer):

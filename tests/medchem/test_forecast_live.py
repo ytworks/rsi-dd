@@ -106,6 +106,9 @@ class Fleet:
                 "answer": dumps(task.verifier_spec["expected"])
                 if key != "M0"
                 else "{}",
+                "reasoning": "private forecast trace\n",
+                "ids": [10, 11, 12],
+                "finish_reason": "stop",
                 "calls": 1,
                 "tokens": 700,
                 "seconds": 2,
@@ -189,6 +192,14 @@ def test_preserves_gate_resumes_private_cells_and_reports_separately(
         assert "4 出典  予測点 100.00" in output and "数値推定 100.00" in output
         assert "private failure" not in dumps(state) and "smiles" not in dumps(state)
         assert all(t[1] not in dumps(state) for t in fleet.calls)
+        assert "private forecast trace" not in dumps(state)
+        assert service.db.execute("SELECT COUNT(*) FROM completion").fetchone() == (8,)
+        with service.db:
+            service.db.execute("UPDATE completion SET payload = X'00'")
+        with pytest.raises(ValueError, match="invalid evaluation completion"):
+            service._sample(
+                {"key": key, "generation": 1}, directory, directory / "unused"
+            )
 
 
 def test_cohort_backfill_uses_a_verified_replay_before_latest_and_restores_fleet(

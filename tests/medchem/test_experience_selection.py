@@ -15,7 +15,7 @@ from rsi.medchem import (
     stream,
 )
 from rsi.medchem.common import digest
-from rsi.medchem.development_split import VERSION
+from rsi.medchem.development_split import CONFIRMATION, VERSION
 
 
 def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
@@ -24,7 +24,7 @@ def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
         "train_seed": 417,
         "eval_seed": 53,
         "updates": 32,
-        "split": VERSION,
+        "split": CONFIRMATION,
         "group": "estimation",
         "scores": {"a": 0.1, "b": 0.2},
     }
@@ -33,6 +33,7 @@ def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
     assert gain == pytest.approx(0.2)
     for changed in (
         {"split": "gate"},
+        {"split": VERSION},
         {"parent": "other"},
         {"scores": {"a": 0.5}},
         {"train_seed": 733},

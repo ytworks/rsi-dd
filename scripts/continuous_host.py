@@ -45,10 +45,54 @@ def write(path, body):
     os.replace(f.name, path)
 
 
+NATIVE_LINEAGE = {"format": "native-outcome-and-kd-v4", "base": "M0"}
+
+
+def interrupted_start(root):
+    """Only a fresh v4 start can leave a command before the first ledger."""
+    state = root / "state"
+    command = state / "command.json"
+    marker = state / "native-lineage.json"
+    if (
+        (state / "ledger.db").exists()
+        or marker.is_symlink()
+        or command.is_symlink()
+        or read(marker) != NATIVE_LINEAGE
+    ):
+        return None
+    spec = read(command)
+    if (
+        spec.get("native_learning") is True
+        and spec.get("learning_v3") is True
+        and spec.get("resume") is False
+        and spec.get("fixed") is (root.name == "control")
+        and re.fullmatch("[0-9a-f]{32}", str(spec.get("epoch")))
+        and (
+            spec.get("count") is None
+            or (type(spec["count"]) is int and spec["count"] > 0)
+        )
+    ):
+        return spec
+    return None
+
+
 def validate_start(root):
     """Never seed a new run with the scores or workers of a lost ledger."""
     state = root / "state"
     if not (state / "ledger.db").exists():
+        permitted = {state / "native-lineage.json"}
+        if interrupted_start(root):
+            permitted.update(
+                state / f
+                for f in (
+                    "command.json",
+                    "trainer.lock",
+                    "heartbeat.json",
+                    "policy.json",
+                )
+            )
+            if read(state / "status.json").get("stage") == "recovering":
+                permitted.add(state / "status.json")
         for directory in (
             "state",
             "incoming",
@@ -63,7 +107,7 @@ def validate_start(root):
             "trials",
         ):
             if any(
-                (p.is_file() or p.is_symlink()) and p != state / "native-lineage.json"
+                p.is_symlink() or (p.is_file() and p not in permitted)
                 for p in (root / directory).rglob("*")
             ):
                 raise ValueError(
@@ -83,7 +127,7 @@ def bind_native_lineage(root, *, resume):
     """Refuse any upgrade in place before starting services or changing stop state."""
     state = root / "state"
     marker = state / "native-lineage.json"
-    protocol = {"format": "native-outcome-and-kd-v4", "base": "M0"}
+    protocol = NATIVE_LINEAGE
     if marker.is_symlink() or (marker.exists() and read(marker) != protocol):
         raise ValueError("incompatible lineage marker")
     if (state / "ledger.db").exists():
@@ -427,6 +471,9 @@ def trial_request(root):
     last = max(done.get("generation", 0), cost.get("generation", 0))
     if not resumable and last and current["completed"] < last + policy["interval"]:
         return None
+    continuation = (
+        current["recipe"].get("learning_v3") and done.get("status") == "shortlisted"
+    )
     if e8:
         # One comparison from a fixed parent. No generation boundary is
         # needed between horizons, but the same GPU budget still applies.
@@ -445,9 +492,22 @@ def trial_request(root):
         ):
             return None
     else:
-        generation = current["completed"]
+        generation = done["generation"] if continuation else current["completed"]
         parent = read(root / "state/generations" / f"{generation:09}.json")
         if not parent or parent["recipe"] != current["recipe"]:
+            return None
+        if continuation and (
+            not resumable
+            or not re.fullmatch(r"[0-9a-f]{32}", done.get("strategy_id") or "")
+            or done.get("code") != current.get("code")
+            or done.get("role") != "strategy"
+            or done.get("steps") not in (32, 64)
+            or done.get("parent") != parent["key"]
+            or done.get("arms", {}).get("incumbent") != parent["recipe"]
+            or done["arms"].get("proposed") != done.get("shortlist")
+            or any(done.get(k) != policy[k] for k in ("train_seeds", "eval_seeds"))
+            or generation > current["completed"]
+        ):
             return None
     if not _available_model(root, parent["key"], teacher=False):
         return None
@@ -455,7 +515,7 @@ def trial_request(root):
         "generation": generation,
         "key": parent["key"],
         "recipe": current["recipe"],
-        "history": current["history"],
+        "history": done["history"] if continuation else current["history"],
         "budget": budget,
         "applied_steps": current.get("step", 0),
         "curriculum_steps": parent.get("trial_cursor", {}).get("curriculum_steps", {}),
@@ -477,9 +537,15 @@ def trial_request(root):
             trial_id=uuid.uuid4().hex,
             slice_id=uuid.uuid4().hex,
         )
+    elif continuation:
+        # The same generation may run all three horizons. A new trial ID
+        # gives each its own bounded allocation and resumable step journal.
+        job.update(trial_id=uuid.uuid4().hex, slice_id=uuid.uuid4().hex)
     elif resumable:
         if not _next_trial(root, current, cost, done, registry, job):
             return None
+        if current["recipe"].get("learning_v3") and "role" not in job:
+            job["strategy_id"] = job["trial_id"]
     elif registry:
         index = (ROLES.index(cost.get("last_role", "strategy")) + 1) % len(ROLES)
         role = ROLES[index]
@@ -609,6 +675,10 @@ def finish_trial(directory, active):
             and math.isfinite(seconds)
             and seconds >= 0
             and (
+                "strategy_id" not in job
+                or all(decision.get(k) == job[k] for k in ("strategy_id", "steps"))
+            )
+            and (
                 "strategy_experiment" not in job
                 or all(
                     decision.get(k) == job[k] for k in ("strategy_experiment", "steps")
@@ -653,6 +723,10 @@ def finish_trial(directory, active):
                 decision.update(
                     strategy_experiment=job["strategy_experiment"], steps=job["steps"]
                 )
+            if "strategy_id" in job and decision["status"] == "shortlisted":
+                # Store the history used by this trial while the learner's
+                # history, weak skills and queue continue to change.
+                decision.update(history=job["history"], code=job["code"])
         # Commit global spend and the corresponding trial receipt atomically.
         cost["status"] = decision["status"]
         write(directory / "cost.json", dict(cost, spent=active["prior"] + charged))
@@ -660,6 +734,8 @@ def finish_trial(directory, active):
             prefix = f"{role}-" if role in ("curriculum", "teaching") else ""
             if "strategy_experiment" in job:
                 prefix = f"e8-{int(job['steps'])}-"
+            elif "strategy_id" in job:
+                prefix = f"strategy-{int(job['steps'])}-"
             write(directory / f"trial-{prefix}{job['generation']:09}.json", decision)
             write(
                 directory / "progress.json",
@@ -693,6 +769,12 @@ def finish_trial(directory, active):
         folder = directory.parent / "trials" / ("trial-" + job["trial_id"])
         if folder.is_dir() and not folder.is_symlink():
             shutil.rmtree(folder)
+        if decision["status"] != "shortlisted" and re.fullmatch(
+            r"[0-9a-f]{32}", job.get("strategy_id", "")
+        ):
+            material = directory.parent / "trials" / ("strategy-" + job["strategy_id"])
+            if material.is_dir() and not material.is_symlink():
+                shutil.rmtree(material)
 
 
 def _observe_shadow(root, active, *, ended=False):
@@ -1009,6 +1091,42 @@ def saved(root, row, *, training=False):
     return folder
 
 
+def final_root(assets, name, *, compare=False):
+    """A named M0 mainline can use the same one-shot protocol as main."""
+    if not re.fullmatch("[a-z][a-z0-9_-]{0,60}", name) or name == "control":
+        raise ValueError("invalid final lineage")
+    root = assets / "continuous" / name
+    if (
+        root.is_symlink()
+        or (root / "state/branch.json").exists()
+        or (root / "serve/development.json").exists()
+    ):
+        raise ValueError("development runs cannot claim a final cohort")
+    if name == "main" and not (root / "state/native-lineage.json").exists():
+        return root
+    identity = None
+    for path in [root, *([root.parent / "control"] if compare else [])]:
+        state = path / "state"
+        current = read(state / "current.json")
+        if (
+            path.is_symlink()
+            or (state / "native-lineage.json").is_symlink()
+            or read(state / "native-lineage.json") != NATIVE_LINEAGE
+            or not (state / "ledger.db").is_file()
+            or (state / "branch.json").exists()
+            or (state / "fork.json").exists()
+            or (path / "serve/development.json").exists()
+            or current.get("experiment")
+            or not current.get("recipe", {}).get("native_learning")
+            or bool(current.get("fixed")) != (path != root)
+            or not current.get("identity")
+            or (identity is not None and current["identity"] != identity)
+        ):
+            raise ValueError("incompatible or uncommitted final lineage")
+        identity = current["identity"]
+    return root
+
+
 def submit_final(root, gen, control=None):
     if not gen or gen < 1:
         raise ValueError("GEN required")
@@ -1037,7 +1155,21 @@ def submit_final(root, gen, control=None):
                     shutil.copytree(source, Path(staging) / key)
                     os.rename(Path(staging) / key, target)
             saved(root, fixed)
-        write(path, data)
+        if root.parent.name != "continuous":
+            write(path, data)
+            return
+        # A second run name must not unlock the same protected cohort.
+        with retention(root.parent):
+            claim = root.parent / f".{role}-claim.json"
+            owner = {"lineage": root.name, "request": data}
+            if claim.exists() and read(claim) != owner:
+                raise ValueError("another final comparison was already requested")
+            for prior in root.parent.glob(f"*/requests/continuous/{role}-*.json"):
+                if prior != path:
+                    raise ValueError("another final comparison was already requested")
+            if not claim.exists():
+                write(claim, owner)
+            write(path, data)
 
 
 def fork(root, source, gen):
@@ -1316,10 +1448,9 @@ def main():
         print("Stop requested. The trainer will finish its current update.")
         return
     if a.action in ("final", "l2"):
-        if name != "main":
-            ap.error("the protected final cohort is only available on the main lineage")
         control = assets / "continuous/control" if a.action == "l2" else None
         try:
+            root = final_root(assets, name, compare=control is not None)
             submit_final(root, a.gen, control)
         except ValueError as exc:
             ap.error(str(exc))
@@ -1343,7 +1474,10 @@ def main():
     if a.count is not None and a.count < 1:
         ap.error("GENS must be positive")
     if a.action == "resume" and not (root / "state/ledger.db").exists():
-        ap.error("no prior training state")
+        interrupted = interrupted_start(root)
+        if not interrupted:
+            ap.error("no prior training state")
+        a.action, a.count = "start", interrupted["count"]
     if a.action == "control" and not a.count:
         ap.error("finite control needs GENS=N")
     if a.action == "fork":

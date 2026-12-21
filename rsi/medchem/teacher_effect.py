@@ -39,14 +39,25 @@ def estimate_recovery_gain(question, assistance=()):
     rescue = assist.get("rescue", {}).get("stats", {})
     helped = bool(paired.get("blind_recovered") or rescue.get("recovered"))
     independently_solved = bool(first.get("recovered") or first.get("first_correct"))
+    recovered = helped or bool(first.get("recovered"))
+    teacher_only = helped and not independently_solved
+    # When the assist queue is full, all draws are in the question event.
+    full = paired or rescue or first
+    if "independent_recovered" in full:
+        recovered = bool(full["independent_recovered"])
+        teacher_only = recovered and not full.get("independent_student_recovered")
+        if full.get("blind_attempted"):
+            paired = full
+        elif full.get("teacher_attempted"):
+            rescue = full
     events = [question, *assist.values()]
     return {
         "source": question["source"],
         "topic": topic,
         "first_primary": first["credit"],
-        "recovered": int(helped or bool(first.get("recovered"))),
+        "recovered": int(recovered),
         "teacher_attempted": int(bool(paired or rescue)),
-        "teacher_recovered": int(helped and not independently_solved),
+        "teacher_recovered": int(teacher_only),
         "blind_attempted": int(bool(paired)),
         "blind_recovered": int(bool(paired.get("blind_recovered"))),
         "paired_gain": paired.get("blind_primary_gain"),

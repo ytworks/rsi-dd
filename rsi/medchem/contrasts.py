@@ -59,8 +59,13 @@ def receipts(path, generation):
                     yield record
 
 
-def compare_review(request, train, opts, fleet, budget, sets, state, result):
+def compare_review(
+    request, train, opts, fleet, budget, sets, state, result, *, native_cfg=None
+):
     """Match one question per batch. Unusable pairs leave all arms unchanged."""
+    from .train import load_processor
+
+    proc = load_processor() if native_cfg is not None else None
     cases = {c["group"]: c for c in train}
     generation = request["generation"] + 1
     pool = {}
@@ -96,6 +101,8 @@ def compare_review(request, train, opts, fleet, budget, sets, state, result):
                             teacher_key=key,
                             seed=fresh,
                             ask=ask,
+                            proc=proc,
+                            cfg=native_cfg,
                         )
                     except (ValueError, KeyError, IndexError):
                         pair = None

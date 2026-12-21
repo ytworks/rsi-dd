@@ -6,6 +6,8 @@ import subprocess
 import time
 from statistics import mean
 
+from rsi.continuous.experiments import fingerprint
+
 
 def sample(root, shadow, read, write):
     path = root / "utilization.json"
@@ -94,6 +96,13 @@ def trial_plan(current, decision, role, policy):
             "shortlist": decision["shortlist"],
             "prior_trial": decision["generation"],
         }
+        if v3:
+            # Bind the exact previous receipt, including its parent, seed
+            # crossing and training prefix, not just the proposed policy.
+            proposal.update(
+                strategy_id=decision.get("strategy_id"),
+                prior_decision=fingerprint(decision),
+            )
     elif not v3 and role == "strategy" and not current.get("strategy_origin"):
         # Interleave non-promoting factorial and replay checks with regular proposals.
         index = decision.get("control_cycle", -1) + 1
@@ -179,8 +188,9 @@ def supply(root, current, read, write):
         "trainer_outside_step_s": max(0, elapsed - elapsed_train)
         if previous and steps
         else None,
-        "evaluation_waiting": len(
-            list((root / "requests/continuous").glob("gate-*.json"))
+        "evaluation_waiting": sum(
+            not (root / "reports/continuous" / request.name).is_file()
+            for request in (root / "requests/continuous").glob("gate-*.json")
         ),
         "trial_gpu_seconds": read(root / "meta/cost.json").get("spent", 0),
     }

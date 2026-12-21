@@ -8,7 +8,8 @@ from rsi.train import _runtime as rt
 from rsi.train import heads
 
 from . import train
-from .turns import verified_turn
+from .common import dumps
+from .turns import verified_message
 
 
 @dataclass(frozen=True)
@@ -19,16 +20,18 @@ class Plan:
     rollout: dict | None = None
 
 
-def validated_trials(proc, ex):
+def validated_trials(proc, ex, *, answers=False):
     """Bind sampled IDs to the exact answer, prompt, images and verifier result."""
     from .blind import trial_valid
 
     trials = []
-    if not ex.native or ex.task.kind != "medchem":
+    if not ex.native or (ex.task.kind != "medchem" and not answers):
         return trials
     seen = set()
     for trial in ex.native["trials"]:
         try:
+            if answers and not trial["exact"]:
+                continue
             if not trial["valid"] or not trial_valid(ex.task, trial):
                 continue
             proposed = replace(
@@ -38,13 +41,17 @@ def validated_trials(proc, ex):
                 sampled_ids=trial["sampled_ids"],
                 native=None,
             )
-            turn = verified_turn(proc, proposed)
+            turn = verified_message(proc, proposed)
             if turn is None or turn[0] != trial["sampled_ids"]:
+                continue
+            if not answers and not turn[1]:
                 continue
             if trial["seed"] in seen:
                 continue
             seen.add(trial["seed"])
             trials.append({**trial, "thinking": turn[1]})
+            if answers:
+                break
         except (
             AttributeError,
             KeyError,
@@ -55,6 +62,69 @@ def validated_trials(proc, ex):
         ):
             continue
     return trials
+
+
+def admit_answer(proc, ex):
+    """Select the first independently correct, token-verified response in draw order."""
+    if ex.native["answer_source"] is None:
+        return ex
+    trials = validated_trials(proc, ex, answers=True)
+    if not trials:
+        raise ValueError("no verifiable sampled answer")
+    trial = trials[0]
+    return replace(
+        ex,
+        task=ex.task.model_copy(update={"proposer_ckpt": trial["checkpoint"]}),
+        answer=trial["answer"],
+        native=dict(ex.native, answer_source=trial["response_hash"]),
+    )
+
+
+def answer_ids(proc, ex, cfg):
+    """Revalidate the reserved response and slice its sampled final message only."""
+    from .blind import trial_valid
+    from .native_io import policy_hash
+
+    native = ex.native
+    if (
+        not isinstance(native, dict)
+        or not isinstance(native.get("trials"), list)
+        or not native["trials"]
+        or any(not isinstance(t, dict) for t in native["trials"])
+    ):
+        raise ValueError("malformed native trial record")
+    # Older reservations nominated the first exact draw implicitly. A missing
+    # ID stream for that draw must never turn it into a rendered label.
+    trials = native["trials"]
+    first = next((t for t in trials if t.get("exact")), None)
+    comparison = native.get("comparison_only") is True
+    if first is None or comparison:
+        if (
+            ex.task.kind != "medchem"
+            or native.get("answer_source") is not None
+            or ex.answer != dumps(ex.task.verifier_spec["expected"])
+            or any(not trial_valid(ex.task, t) for t in trials)
+            or comparison
+            and [t["role"] for t in trials] != ["student", "teaching"]
+        ):
+            raise ValueError("non-reference native label")
+        return None
+    source = native.get("answer_source", first.get("response_hash"))
+    trials = validated_trials(proc, ex, answers=True)
+    if (
+        not trials
+        or trials[0]["response_hash"] != source
+        or trials[0]["answer"] != ex.answer
+        or (
+            "answer_source" in native
+            and trials[0]["checkpoint"] != ex.task.proposer_ckpt
+        )
+        or trials[0]["inference_config_hash"] != policy_hash(cfg, ex.task.kind)
+    ):
+        raise ValueError("unverified sampled answer")
+    trial = trials[0]
+    n = trial["thinking"]
+    return trial["sampled_ids"][n + 3 if n else 0 :]
 
 
 def plan(proc, ex):

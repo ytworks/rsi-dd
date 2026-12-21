@@ -52,16 +52,35 @@ def primary_first(ex):
     return ex
 
 
-def _payload_fields(tokenizer, ids, answer):
+def _payload_fields(tokenizer, ids, answer, *, sampled=False):
     text = tokenizer.decode(
         ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
     )
-    if text != answer:
+    if text != answer and not (sampled and text.strip() == answer):
         raise ValueError("payload mismatch")
-    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-    offsets = encoding["offset_mapping"]
-    if encoding["input_ids"] != ids or len(offsets) != len(ids):
-        raise ValueError("cannot map the sampled tokenization")
+    if sampled:
+        # Tokenizing decoded text could choose another BPE split. Attribute
+        # only when the original pieces give an exact character map.
+        pieces = [
+            tokenizer.decode(
+                [i], skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+            for i in ids
+        ]
+        if "".join(pieces) != text:
+            raise ValueError("token boundaries do not align to characters")
+        offsets = []
+        pos = 0
+        for piece in pieces:
+            offsets.append((pos, pos + len(piece)))
+            pos += len(piece)
+    else:
+        encoding = tokenizer(
+            text, add_special_tokens=False, return_offsets_mapping=True
+        )
+        offsets = encoding["offset_mapping"]
+        if encoding["input_ids"] != ids or len(offsets) != len(ids):
+            raise ValueError("cannot map the target tokenization")
 
     # Keep arrays (including the empty set) and nested objects together. A BPE
     # token spanning a delimiter and a value belongs to the value exactly once.
@@ -85,14 +104,27 @@ def _payload_fields(tokenizer, ids, answer):
     return result
 
 
+def _closing_size(proc, labels):
+    eos = getattr(getattr(proc, "tokenizer", None), "eos_token_id", None)
+    return 2 if eos is None or int(labels[-1]) == eos else 1
+
+
+def answer_size(proc, labels):
+    """Count the final text tokens without assuming a sampled stop ID."""
+    return len(labels) - 2 - _closing_size(proc, labels)
+
+
 def target_spans(proc, ex, labels, thinking):
     """One disjoint tag per original target ID, including all turn boundaries."""
     tags = ["opening"] * 2
     if thinking:
         tags += ["thinking"] * (thinking + 1) + ["syntax"] * 2
-    ids = labels[len(tags) : -2].tolist()
+    closing = _closing_size(proc, labels)
+    ids = labels[len(tags) : -closing].tolist()
     try:
-        payload = _payload_fields(proc.tokenizer, ids, ex.answer)
+        payload = _payload_fields(
+            proc.tokenizer, ids, ex.answer, sampled=bool(ex.native)
+        )
     except (
         AttributeError,
         IndexError,
@@ -105,7 +137,7 @@ def target_spans(proc, ex, labels, thinking):
         # Slow tokenizers and non-canonical sampled splits must keep their
         # original loss and IDs. Never retokenize them as a substitute target.
         payload = ["unmapped"] * len(ids)
-    return tags + payload + ["syntax"] * 2
+    return tags + payload + ["syntax"] * closing
 
 
 def normalized_weights(

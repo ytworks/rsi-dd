@@ -17,6 +17,7 @@ import traceback
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
+from itertools import islice
 from pathlib import Path
 from statistics import mean
 
@@ -26,7 +27,7 @@ from rsi.store.schemas import derive_seed
 from . import contrasts, development_split, live, strategy_experiment, teacher
 from .common import SKILLS, config, digest, dumps, read, write
 from .curriculum import proposal_task
-from .data import load
+from .data import keys, load
 from .evaluation import measure, paired, task_set
 from .inference import Fleet, validate_key, wait_for_servers
 from .prepare import stage_cache
@@ -460,7 +461,12 @@ def training_sets(request, cfg, opts, train, ready, weak, arms, *, rollout=None)
 
         proc = load_processor()
     for seed in opts["train_seeds"]:
-        batches = list(shared_batches(train, ready, seed, opts["steps"]))
+        # Shuffle one fixed-length schedule. Changing the size of a shuffled
+        # sample would silently change even the first batch of a longer trial.
+        horizon = 128 if request.get("strategy_id") else opts["steps"]
+        batches = list(
+            islice(shared_batches(train, ready, seed, horizon), opts["steps"])
+        )
         for name, recipe in arms.items():
             steps = []
             cursor = {}
@@ -668,36 +674,142 @@ def score(fleet, key, tasks, opts, budget):
     return rows
 
 
+def _strategy_prefix(request, cfg, opts, train, ready, weak, arms, sets, previous):
+    """Bind the exact ordered examples of both treatments across horizons."""
+    inputs = {
+        name: request[name]
+        for name in (
+            "strategy_id",
+            "key",
+            "generation",
+            "code",
+            "history",
+            "applied_steps",
+            "curriculum_steps",
+            "recent_drawings",
+            "exposure",
+            "native_exposure",
+        )
+    }
+    signature = digest(
+        [
+            inputs,
+            cfg,
+            opts["eval_seeds"],
+            digest(train),
+            digest(ready),
+            weak,
+            {name: asdict(arm) for name, arm in arms.items()},
+        ]
+    )
+
+    def prefix(n):
+        return digest(
+            [
+                signature,
+                [
+                    [
+                        name,
+                        seed,
+                        [[ex.key() for ex in batch] for batch in sets[name, seed][:n]],
+                    ]
+                    for name in arms
+                    for seed in opts["train_seeds"]
+                ],
+            ]
+        )
+
+    if opts["steps"] > 32 and previous.get("training_digest") != prefix(
+        previous["steps"]
+    ):
+        raise IncompatibleTrial("shortlisted training prefix changed")
+    return prefix(opts["steps"])
+
+
+def _panels(cfg, incumbent, role, steps):
+    """Only a terminal native strategy comparison may query META confirmation."""
+    train = load(live.INPUT, "train", cfg)
+    dev = load(live.INPUT, "meta_dev", cfg)
+    if {x["group"] for x in train} & {x["group"] for x in dev}:
+        raise ValueError("development cohort overlaps training data")
+    if incumbent.native_learning:
+        seen = {marker for record in train for marker in keys(record)}
+        for row in dev:
+            markers = keys(row)
+            if (
+                markers & seen
+                or any(row.get(k, "meta_dev") != "meta_dev" for k in ("split", "role"))
+                or "max_public_similarity" in row
+            ):
+                raise ValueError("invalid or overlapping META development source")
+            seen.update(markers)
+        train, held, confirmation = development_split.partition(train)
+        if read(live.STATE / "skills-dev.json") != development_split.manifest(
+            train, held, confirmation
+        ):
+            raise ValueError("native trial development panel changed")
+        if role == "strategy":
+            if steps == 128:
+                tasks = task_set(
+                    confirmation, development_split.CONFIRMATION, cfg["seed"]
+                )
+                return train, tasks, None, "B"
+            a, b = split_dev(dev, cfg["seed"])
+            return train, a + b, None, "A"
+    elif incumbent.learning_v3:
+        train = development_split.training(train)
+    dev_a, dev_b = split_dev(dev, cfg["seed"])
+    return train, dev_a, dev_b, "A"
+
+
 def _run(request, cfg, opts, budget, folder, result):
     parent = request["key"]
     validate_key(parent)
     incumbent = live.Recipe.parse(dumps(request["recipe"]))
     budget.phase("preparing")
-    train = load(live.INPUT, "train", cfg)
-    if incumbent.native_learning:
-        train, held = development_split.partition(train)
-        if read(live.STATE / "skills-dev.json") != development_split.manifest(
-            train, held
-        ):
-            raise ValueError("native trial development panel changed")
-    elif incumbent.learning_v3:
-        train = development_split.training(train)
-    dev = load(live.INPUT, "meta_dev", cfg)
-    if {x["group"] for x in train} & {x["group"] for x in dev}:
-        raise ValueError("development cohort overlaps training data")
-    dev_a, dev_b = split_dev(dev, cfg["seed"])
-    if incumbent.native_learning:
-        # Use the public 64 for screening only. The separate 256-source
-        # development panel never enters the queue, teacher, or numeric priors.
-        if {x["group"] for x in held} & {x["group"] for x in dev}:
-            raise ValueError("development panels overlap")
-        dev_a = dev_a + dev_b
-        dev_b = task_set(held, development_split.VERSION, cfg["seed"])
-    if len(set(opts["train_seeds"])) != 2 or len(set(opts["eval_seeds"])) != 2:
+    if any(
+        len(s) != 2 or len(set(s)) != 2
+        for s in (opts["train_seeds"], opts["eval_seeds"])
+    ):
         raise ValueError("expected two distinct training and evaluation seeds")
     role = request.get("role", "strategy")
     if role not in (*ROLES, "strategy"):
         raise ValueError("unknown trial role")
+    if incumbent.learning_v3 and role == "strategy" and not request.get("control"):
+        previous = budget.freeze(
+            "previous", lambda: live.optional(live.META / "decision.json", {})
+        )
+        steps = opts["steps"]
+        if (
+            not budget.journal
+            or not request.get("strategy_id")
+            or steps not in (32, 64, 128)
+            or ("shortlist" in request) != (steps > 32)
+            or steps > 32
+            and (
+                request.get("prior_decision") != digest(previous)
+                or previous.get("status") != "shortlisted"
+                or previous.get("steps") != steps // 2
+                or previous.get("parent") != parent
+                or previous.get("generation") != request["generation"]
+                or previous.get("strategy_id") != request["strategy_id"]
+                or previous.get("shortlist") != request["shortlist"]
+                or previous.get("arms", {}).get("incumbent") != request["recipe"]
+                or previous.get("train_seeds") != opts["train_seeds"]
+                or previous.get("eval_seeds") != opts["eval_seeds"]
+            )
+        ):
+            raise IncompatibleTrial("missing or incompatible strategy predecessor")
+        if steps > 32:
+            result["prior_decision"] = request["prior_decision"]
+    train, dev_a, dev_b, stage = _panels(cfg, incumbent, role, opts["steps"])
+    if incumbent.native_learning and role == "strategy":
+        result.update(
+            evaluation_split=development_split.CONFIRMATION
+            if stage == "B"
+            else "meta_dev",
+            evaluation_sources=len(dev_a),
+        )
     teachers = role_keys(request) if role in ROLES else {}
     for key in {parent, *teachers.values()} - {"M0"}:
         link = folder / key
@@ -711,7 +823,9 @@ def _run(request, cfg, opts, budget, folder, result):
     fleet.urls = ["http://vllm3:8000/v1"]
     fleet.limit = cfg["eval_concurrency"]
     wait_for_servers(fleet, timeout=min(1500, budget.check() - time.time()))
+    material_fleet = fleet
     if budget.journal:
+        material_fleet = ReplayFleet(fleet, budget.journal, material=True)
         fleet = ReplayFleet(fleet, budget.journal)
     if teachers:
         with ExitStack() as leases:
@@ -785,7 +899,16 @@ def _run(request, cfg, opts, budget, folder, result):
                 f"{name}/{seed}", {"calls": 0, "tokens": 0, "rescued": 0}
             )
             return retry_material(
-                request, cfg, records, seed, block, weak, recipe, fleet, budget, stats
+                request,
+                cfg,
+                records,
+                seed,
+                block,
+                weak,
+                recipe,
+                material_fleet,
+                budget,
+                stats,
             )
 
     if incumbent.native_learning:
@@ -796,9 +919,21 @@ def _run(request, cfg, opts, budget, folder, result):
         import unsloth  # noqa: F401
 
     sets = training_sets(request, cfg, opts, train, ready, weak, arms, rollout=rollout)
+    if "strategy_id" in request:
+        result["training_digest"] = _strategy_prefix(
+            request, cfg, opts, train, ready, weak, arms, sets, previous
+        )
     if control == "review":
         contrasts.compare_review(
-            request, train, opts, fleet, budget, sets, live.STATE, result
+            request,
+            train,
+            opts,
+            fleet,
+            budget,
+            sets,
+            live.STATE,
+            result,
+            native_cfg=cfg if incumbent.native_learning else None,
         )
     seeds = opts["train_seeds"]
     result.update(
@@ -845,10 +980,11 @@ def _run(request, cfg, opts, budget, folder, result):
     checkpoints = {}
     if incumbent.enhanced:
         budget.phase("parent_score")
-        parent_rows = score(fleet, parent, dev_b, opts, budget)
+        parent_rows = score(fleet, parent, dev_b or dev_a, opts, budget)
         result["parent_credit"] = mean(r["score"] for r in parent_rows)
         result["observed"] = {}
     costs, scores = defaultdict(float), defaultdict(list)
+    paired_rows = defaultdict(dict)
     for i, seed in enumerate(seeds):
         # Reverse the order on the second seed to reduce warm-up bias.
         for name in list(arms) if not i else list(reversed(arms)):
@@ -938,20 +1074,24 @@ def _run(request, cfg, opts, budget, folder, result):
                 budget.check()
             export_adapter(folder, key, cfg)
             checkpoints[name, seed] = key
-            budget.phase("screening", arm=name, seed=seed)
+            budget.phase(
+                "confirmation" if stage == "B" else "screening", arm=name, seed=seed
+            )
             paired_opts = (
                 opts
                 if incumbent.learning_v3
                 else dict(opts, eval_seeds=[opts["eval_seeds"][i]])
             )
             rows = score(fleet, key, dev_a, paired_opts, budget)
+            if dev_b is None:
+                paired_rows[name][seed] = rows
             scores[name].extend(rows)
             costs[name] += sum(row["tokens"] for row in rows)
             result["trials"].append(
                 {
                     "arm": name,
                     "seed": seed,
-                    "stage": "A",
+                    "stage": stage,
                     "key": key,
                     "score": mean(r["score"] for r in rows),
                     "cells": len(rows),
@@ -992,38 +1132,44 @@ def _run(request, cfg, opts, budget, folder, result):
                 if not observed:
                     result.update(status="unchanged", reason="intervention_unobserved")
                     return
-    ranking = {}
-    for name in arms:
-        changes = (detailed_deltas if incumbent.enhanced else skill_deltas)(
-            scores["incumbent"], scores[name]
+    if stage == "B":
+        # The challenger was chosen at 64 updates. No ranking, tie-break,
+        # or selection among treatments may inspect confirmation scores.
+        challenger = "proposed"
+    else:
+        ranking = {}
+        for name in arms:
+            changes = (detailed_deltas if incumbent.enhanced else skill_deltas)(
+                scores["incumbent"], scores[name]
+            )
+            utility = (
+                strategy_experiment.objectives(scores[name])["joint"]
+                if incumbent.learning_v3
+                else mean(row["score"] for row in scores[name])
+            )
+            ranking[name] = utility - regression_cost(changes)
+        result["screening_utility"] = ranking
+        if control:
+            result.update(
+                status="diagnostic",
+                control_means={
+                    k: mean(r["score"] for r in rows) for k, rows in scores.items()
+                },
+                control_deltas={
+                    k: detailed_deltas(scores["incumbent"], rows)
+                    for k, rows in scores.items()
+                },
+            )
+            if control in contrasts.FACTORS:
+                result["interaction"] = contrasts.interaction(scores)
+            return
+        challenger = max(
+            (n for n in arms if n != "incumbent"), key=lambda n: (ranking[n], -costs[n])
         )
-        utility = (
-            strategy_experiment.objectives(scores[name])["joint"]
-            if incumbent.learning_v3
-            else mean(row["score"] for row in scores[name])
-        )
-        ranking[name] = utility - regression_cost(changes)
-    result["screening_utility"] = ranking
-    if control:
-        result.update(
-            status="diagnostic",
-            control_means={
-                k: mean(r["score"] for r in rows) for k, rows in scores.items()
-            },
-            control_deltas={
-                k: detailed_deltas(scores["incumbent"], rows)
-                for k, rows in scores.items()
-            },
-        )
-        if control in contrasts.FACTORS:
-            result["interaction"] = contrasts.interaction(scores)
-        return
-    challenger = max(
-        (n for n in arms if n != "incumbent"), key=lambda n: (ranking[n], -costs[n])
-    )
-    result["screened"] = challenger
-    on_b = defaultdict(dict)
-    for i, seed in enumerate(seeds):
+        result["screened"] = challenger
+    # Native proposals have a single crossed panel at each horizon. Only
+    # legacy comparisons perform a second pass on the other 32 tasks.
+    for i, seed in enumerate(seeds if dev_b is not None else ()):
         for name in ("incumbent", challenger):
             budget.phase("confirmation", arm=name, seed=seed)
             key = checkpoints[name, seed]
@@ -1036,7 +1182,7 @@ def _run(request, cfg, opts, budget, folder, result):
                 else dict(opts, eval_seeds=[opts["eval_seeds"][i]]),
                 budget,
             )
-            on_b[name][seed] = rows
+            paired_rows[name][seed] = rows
             result["trials"].append(
                 {
                     "arm": name,
@@ -1047,10 +1193,10 @@ def _run(request, cfg, opts, budget, folder, result):
                     "cells": len(rows),
                 }
             )
-    comparison, accept = confirm(on_b["incumbent"], on_b[challenger])
+    comparison, accept = confirm(paired_rows["incumbent"], paired_rows[challenger])
     changes = skill_deltas(
-        [r for rows in on_b["incumbent"].values() for r in rows],
-        [r for rows in on_b[challenger].values() for r in rows],
+        [r for rows in paired_rows["incumbent"].values() for r in rows],
+        [r for rows in paired_rows[challenger].values() for r in rows],
     )
     comparison.update(
         skill_deltas=changes,
@@ -1059,7 +1205,7 @@ def _run(request, cfg, opts, budget, folder, result):
     if incumbent.enhanced:
         details = detailed_deltas(
             *(
-                [r for batch in on_b[name].values() for r in batch]
+                [r for batch in paired_rows[name].values() for r in batch]
                 for name in ("incumbent", challenger)
             )
         )
@@ -1068,9 +1214,9 @@ def _run(request, cfg, opts, budget, folder, result):
             retained_gain=comparison["delta"] - regression_cost(details),
         )
         result["credit_gain"] = {
-            name: mean(r["score"] for rows in on_b[name].values() for r in rows)
+            name: mean(r["score"] for rows in paired_rows[name].values() for r in rows)
             - result["parent_credit"]
-            for name in on_b
+            for name in paired_rows
         }
     reason = admission_reason(comparison) if incumbent.enhanced else None
     if reason:
@@ -1079,14 +1225,14 @@ def _run(request, cfg, opts, budget, folder, result):
     if incumbent.learning_v3:
         trial = strategy_experiment.PairedTrial(tuple(seeds), tuple(opts["eval_seeds"]))
         assessment = strategy_experiment.compare_strategies(
-            on_b["incumbent"], on_b[challenger], trial
+            paired_rows["incumbent"], paired_rows[challenger], trial
         )
         comparison["joint_objectives"] = assessment
-        if incumbent.native_learning:
+        if incumbent.native_learning and stage == "B":
             from .native_meta import effects
 
             result["learning_effects"] = effects(
-                parent, opts["steps"], train, sets, challenger, on_b, trial
+                parent, opts["steps"], train, sets, challenger, paired_rows, trial
             )
         # Reject or defer only the proposed policy. The online learner never waits.
         result.pop("reason", None)
@@ -1108,7 +1254,7 @@ def _run(request, cfg, opts, budget, folder, result):
                 "joint"
             ]
             - strategy_experiment.objectives(parent_rows)["joint"]
-            for name in on_b
+            for name in paired_rows
         }
     budget.check()
     result.update(
@@ -1184,6 +1330,8 @@ def compare():
         decision.update(
             strategy_experiment=request["strategy_experiment"], steps=request["steps"]
         )
+    if "strategy_id" in request:
+        decision.update(strategy_id=request["strategy_id"], steps=request["steps"])
     decision.update(budget.ids)
     try:
         if request.get("code") != live.version():
@@ -1239,6 +1387,8 @@ def compare():
     prefix = "" if is_strategy else f"{role}-" if role in ROLES else "invalid-"
     if "strategy_experiment" in request:
         prefix = f"e8-{request['steps']}-"
+    elif "strategy_id" in request:
+        prefix = f"strategy-{request['steps']}-"
     write(live.META / f"trial-{prefix}{generation:09}.json", decision)
     if read(live.META / "request.json") == request:
         name = "decision.json" if is_strategy else "role-decision.json"

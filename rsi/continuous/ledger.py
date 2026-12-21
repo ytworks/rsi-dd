@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
 import time
+import zlib
 from pathlib import Path
 
 from .controller import end_generation
@@ -37,6 +39,8 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS observation_index(id TEXT PRIMARY KEY, body TEXT NOT NULL)
                 WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS replay(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS training_history(
+                step INTEGER PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS events(t REAL, kind TEXT, body TEXT);
             CREATE INDEX IF NOT EXISTS boundaries ON steps(ended,step);
         """)
@@ -260,6 +264,21 @@ class Ledger:
             }
             if receipt:
                 row["strategy_applied"] = receipt
+            if b["recipe"].get("native_learning"):
+                # The most recent replay is replaceable, this history is not.
+                # The private payload and the audit hash commit with the same
+                # step and consumed IDs. Never include it in published status.
+                evidence = {
+                    "key": b["key"],
+                    "ordered_ids": b["ordered_ids"],
+                    "examples": b["examples"],
+                }
+                payload = encode(evidence).encode("utf-8")
+                row["training_history_hash"] = hashlib.sha256(payload).hexdigest()
+                self.db.execute(
+                    "INSERT INTO training_history VALUES(?,?)",
+                    (b["step"], zlib.compress(payload, level=3)),
+                )
             row.update(
                 metrics=result,
                 ended=ended,
@@ -297,6 +316,26 @@ class Ledger:
         batch = self.db.execute("SELECT body FROM replay").fetchone()
         return json.loads(batch[0]) if batch else None
 
+    def training_examples(self, step):
+        """Recover exact committed training draws without loading the optimizer."""
+        record = self.db.execute(
+            "SELECT body,payload FROM steps LEFT JOIN training_history USING(step) WHERE step=?",
+            (step,),
+        ).fetchone()
+        if record is None or record[1] is None:
+            raise ValueError("missing training history")
+        row = json.loads(record[0])
+        try:
+            payload = zlib.decompress(record[1])
+        except zlib.error as exc:
+            raise ValueError("corrupt training history") from exc
+        if hashlib.sha256(payload).hexdigest() != row.get("training_history_hash"):
+            raise ValueError("training history checksum mismatch")
+        data = json.loads(payload)
+        if data["key"] != row["key"] or data["ordered_ids"] != row["ordered_ids"]:
+            raise ValueError("training history belongs to a different reservation")
+        return data["examples"]
+
     def since(self, step):
         for (row,) in self.db.execute(
             "SELECT body FROM steps WHERE step>? ORDER BY step", (step,)
@@ -328,4 +367,14 @@ class Ledger:
                 "INSERT INTO consumed VALUES(?,?)",
                 source.db.execute("SELECT * FROM consumed WHERE step<=?", (s["step"],)),
             )
+            if source.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='training_history'"
+            ).fetchone():
+                self.db.executemany(
+                    "INSERT INTO training_history VALUES(?,?)",
+                    source.db.execute(
+                        "SELECT step,payload FROM training_history WHERE step<=?",
+                        (s["step"],),
+                    ),
+                )
             self.event("fork", {"generation": generation, "parent": s["latest"]})

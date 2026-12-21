@@ -103,8 +103,10 @@ def _cohort(cfg, seeds, scorer):
 
 
 def _skills_cohort(cfg, seeds, scorer):
-    train, held = development_split.partition(load(live.INPUT, "train", cfg))
-    reservation = development_split.manifest(train, held)
+    train, held, confirmation = development_split.partition(
+        load(live.INPUT, "train", cfg)
+    )
+    reservation = development_split.manifest(train, held, confirmation)
     if read(live.STATE / "skills-dev.json") != reservation:
         raise ValueError("development panel does not match the training reservation")
     tasks = task_set(held, development_split.VERSION, cfg["seed"])
@@ -129,6 +131,7 @@ def _measure(directory, fleet, role, model, identity, cells, scorer):
 
     for task, _ in cells:
         validate_unassisted(task)
+    cfg = fleet.cfg
     rows = [None] * len(cells)
     pending = []
     for i, (task, seed) in enumerate(cells):
@@ -139,12 +142,21 @@ def _measure(directory, fleet, role, model, identity, cells, scorer):
             if cached.get("scorer") != scorer:
                 raise ValueError("development scorer changed during resume")
             row = cached["row"]
-            if cached["checksum"] != digest([token, row]) or (
-                row["t"],
-                row["group"],
-                row["seed"],
-            ) != (task.task_id, task.group_id, seed):
+            original = cached.get("original")
+            if (
+                not original
+                or cached["checksum"] != digest([token, row, original])
+                or (
+                    row["t"],
+                    row["group"],
+                    row["seed"],
+                )
+                != (task.task_id, task.group_id, seed)
+            ):
                 raise ValueError("development cell provenance mismatch")
+            assessment.check_response(
+                cfg, task, model, seed, original, row, development=True
+            )
             rows[i] = row
         else:
             pending.append((i, path, token))
@@ -166,7 +178,16 @@ def _measure(directory, fleet, role, model, identity, cells, scorer):
         row = score_reply(task, seed, reply)
         assessment._prediction_details(task, reply, row)
         row["diagnostic"] = diagnostic_report.classify(task, reply)
-        write(path, {"scorer": scorer, "checksum": digest([token, row]), "row": row})
+        original = assessment.response_record(cfg, task, model, seed, reply)
+        write(
+            path,
+            {
+                "scorer": scorer,
+                "checksum": digest([token, row, original]),
+                "row": row,
+                "original": original,
+            },
+        )
         rows[i] = row
 
     if queries:

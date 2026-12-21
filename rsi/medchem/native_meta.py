@@ -5,7 +5,7 @@ from statistics import mean
 
 from . import learning_value
 from .common import digest
-from .development_split import VERSION
+from .development_split import CONFIRMATION, SIZE
 
 
 def effects(parent, steps, train, sets, challenger, on_b, trial):
@@ -63,7 +63,7 @@ def effects(parent, steps, train, sets, challenger, on_b, trial):
                 if not control:
                     continue
                 cell = {
-                    "split": VERSION,
+                    "split": CONFIRMATION,
                     "parent": parent,
                     "train_seed": seed,
                     "eval_seed": draw,
@@ -95,6 +95,8 @@ def witnessed(decision):
     return bool(
         decision.get("status") == "adopted"
         and decision.get("steps") == 128
+        and decision.get("evaluation_split") == CONFIRMATION
+        and decision.get("evaluation_sources") == SIZE
         and decision.get("train_seeds") == [417, 733]
         and decision.get("eval_seeds") == [53, 97]
         and decision.get("intervention")

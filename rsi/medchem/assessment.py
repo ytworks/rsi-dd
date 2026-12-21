@@ -15,12 +15,14 @@ import signal
 import sqlite3
 import time
 import traceback
+import zlib
 from contextlib import closing
 from pathlib import Path
 from statistics import mean
 
 from rsi.store.schemas import derive_seed
 
+from . import native_io
 from .common import (
     MODEL_REV,
     ROOT,
@@ -130,6 +132,34 @@ def _prediction_details(task, reply, row):
                 return
             if math.isfinite(error):
                 row["abs_log10_error"] = error
+
+
+def response_record(cfg, task, key, seed, reply):
+    """Bind the raw completion to the public question, outside all reports."""
+    q = native_io.question(task, native_io.policy_hash(cfg, task.kind))
+    issued = derive_seed("medchem-inference", task.task_id, seed)
+    # A local provider may omit usage/ID information. Keep the exact raw
+    # mapping in storage, including the distinction between absent and null.
+    wire = {"reasoning": "", "ids": None, "finish_reason": "stop", **reply}
+    receipt = native_io.bind(q, key, issued, wire)
+    if any(k in reply and reply[k] != v for k, v in receipt.items()):
+        raise ValueError("evaluation completion provenance mismatch")
+    return {"receipt": receipt, "reply": reply}
+
+
+def check_response(cfg, task, key, seed, record, row, *, development=False):
+    """Verify both the draw identity and the unmodified score on reuse."""
+    reply = record["reply"]
+    if response_record(cfg, task, key, seed, reply) != record:
+        raise ValueError("evaluation completion changed")
+    verified = score_reply(task, seed, reply)
+    _prediction_details(task, reply, verified)
+    if development:
+        from . import diagnostic_report
+
+        verified["diagnostic"] = diagnostic_report.classify(task, reply)
+    if dumps(verified) != dumps(row):
+        raise ValueError("cached score disagrees with original completion")
 
 
 def _stats(rows):
@@ -243,6 +273,10 @@ class Assessment:
             "CREATE TABLE IF NOT EXISTS cell (model TEXT, task TEXT, seed INTEGER, "
             "row TEXT NOT NULL, PRIMARY KEY(model, task, seed)) WITHOUT ROWID"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS completion (model TEXT, task TEXT, seed INTEGER, "
+            "payload BLOB NOT NULL, PRIMARY KEY(model, task, seed)) WITHOUT ROWID"
+        )
 
     def close(self):
         self.db.close()
@@ -279,12 +313,34 @@ class Assessment:
                 raise ValueError("invalid adapter")
         return digest([suite, key, served])
 
-    def _rows(self, model):
-        cursor = self.db.execute("SELECT row FROM cell WHERE model=?", (model,))
-        return [json.loads(r) for (r,) in cursor]
+    def _rows(self, model, *, tasks=None, key=None):
+        index = {t.task_id: t for t in tasks} if tasks is not None else None
+        cursor = self.db.execute(
+            "SELECT task,seed,row,payload FROM cell LEFT JOIN completion "
+            "USING(model,task,seed) WHERE model=?",
+            (model,),
+        )
+        rows = []
+        for task_id, seed, data, blob in cursor:
+            row = json.loads(data)
+            if blob is None or (task_id, seed) != (row["t"], row["seed"]):
+                raise ValueError("missing or mismatched evaluation completion")
+            try:
+                record = json.loads(zlib.decompress(blob))
+            except (zlib.error, ValueError) as exc:
+                raise ValueError("invalid evaluation completion") from exc
+            original = record["original"]
+            if record["checksum"] != digest([model, row, original]):
+                raise ValueError("evaluation completion checksum mismatch")
+            if index is not None:
+                if task_id not in index:
+                    raise ValueError("unexpected cached cells")
+                check_response(self.cfg, index[task_id], key, seed, original, row)
+            rows.append(row)
+        return rows
 
     def _measure(self, key, model, tasks, seeds, progress):
-        rows = self._rows(model)
+        rows = self._rows(model, tasks=tasks, key=key)
         seen = {(r["t"], r["seed"]) for r in rows}
         missing = [(t, s) for t in tasks for s in seeds if (t.task_id, s) not in seen]
         total = len(tasks) * len(seeds)
@@ -304,7 +360,18 @@ class Assessment:
                 raise ValueError("evaluation response mismatch")
             row = score_reply(task, seed, reply)
             _prediction_details(task, reply, row)
+            original = response_record(self.cfg, task, key, seed, reply)
+            record = {"original": original, "checksum": digest([model, row, original])}
             with self.db:
+                self.db.execute(
+                    "INSERT INTO completion VALUES(?,?,?,?)",
+                    (
+                        model,
+                        task.task_id,
+                        seed,
+                        zlib.compress(dumps(record).encode(), 3),
+                    ),
+                )
                 self.db.execute(
                     "INSERT INTO cell VALUES(?,?,?,?)",
                     (model, task.task_id, seed, dumps(row)),
@@ -312,7 +379,7 @@ class Assessment:
             rows.append(row)
             progress(len(rows), total)
 
-        # Only the evaluator's private scored rows survive. Never copy an
+        # Both tables stay on the private evaluation volume. Never copy an
         # answer, individual score, task ID or dataset path into a report.
         self.fleet.ask(key, queries, lambda: None, fresh=True, on_reply=score)
         if len(rows) != total:

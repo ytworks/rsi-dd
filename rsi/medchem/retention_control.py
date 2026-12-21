@@ -19,6 +19,9 @@ from .tasks import unique
 FORMAT = "medchem-train-replay-v1"
 PANEL_FORMAT = "medchem-panel-replay-v1"
 SHORT_FORMAT = "medchem-short-replay-v4"
+NATIVE_FORMAT = "medchem-native-replay-v4"
+NATIVE_PANEL_FORMAT = "medchem-native-panel-replay-v4"
+_NATIVE = (SHORT_FORMAT, NATIVE_FORMAT, NATIVE_PANEL_FORMAT)
 _FIELDS = {
     "format",
     "version",
@@ -92,12 +95,14 @@ def capture(case, row):
     slot = syllabus.Slot(**recipe["slot"])
     planned = "plan" in recipe
     plan = json.loads(recipe["plan"], object_pairs_hook=unique) if planned else {}
+    if planned and recipe.get("panel_plan"):
+        fmt = NATIVE_PANEL_FORMAT if recipe.get("native_learning") else PANEL_FORMAT
+    elif recipe.get("native_learning"):
+        fmt = SHORT_FORMAT if recipe.get("short_series") else NATIVE_FORMAT
+    else:
+        fmt = FORMAT
     body = {
-        "format": PANEL_FORMAT
-        if planned and recipe.get("panel_plan")
-        else SHORT_FORMAT
-        if recipe.get("native_learning") and recipe.get("short_series")
-        else FORMAT,
+        "format": fmt,
         "version": VERSION,
         "source_id": _source(case),
         "row_id": row["id"],
@@ -126,13 +131,13 @@ def _validate(case, record, generation):
     if (
         set(record) != _FIELDS | {"checksum"}
         or record["checksum"] != digest({k: record[k] for k in _FIELDS})
-        or record["format"] not in (FORMAT, PANEL_FORMAT, SHORT_FORMAT)
+        or record["format"] not in (FORMAT, PANEL_FORMAT, *_NATIVE)
         or record["format"] == SHORT_FORMAT
         and (
             record["family"] not in ("prediction", "ranking")
             or not record["short_series"]
         )
-        or record["format"] == PANEL_FORMAT
+        or record["format"] in (PANEL_FORMAT, NATIVE_PANEL_FORMAT)
         and (record["family"] != "structure" or record["target_index"] is None)
         or record["version"] != VERSION
         or record["source_id"] != _source(case)
@@ -171,9 +176,16 @@ def _build(case, record, generation, key, seed):
     target = None
     if record["target_index"] is not None:
         draft = stream._make(
-            case, slot, seed, generation, key, level=record["draft_level"], variant=0
+            case,
+            slot,
+            seed,
+            generation,
+            key,
+            level=record["draft_level"],
+            variant=0,
+            native=record["format"] in _NATIVE,
         )
-        if record["format"] == PANEL_FORMAT:
+        if record["format"] in (PANEL_FORMAT, NATIVE_PANEL_FORMAT):
             from .teacher import planning_panel
 
             draft = planning_panel(draft, case)
@@ -191,12 +203,12 @@ def _build(case, record, generation, key, seed):
         level=record["level"],
         variant=record["variant"],
         short_series=record["short_series"],
-        native=record["format"] == SHORT_FORMAT,
+        native=record["format"] in _NATIVE,
     )
 
 
 def replay(case, record, *, generation):
-    """Reconstruct the same training task and verify its exact past compact label."""
+    """Rebuild a measured reference. The receipt contains no sampled target IDs."""
     _validate(case, record, generation)
     task = _build(
         case, record, record["generation"], record["teacher_key"], record["seed"]
@@ -209,13 +221,15 @@ def replay(case, record, *, generation):
     return ex
 
 
-def paired(case, record, *, generation, teacher_key, seed, ask):
+def paired(case, record, *, generation, teacher_key, seed, ask, proc=None, cfg=None):
     """One matched pair for two separate arms, or None if either arm is unusable.
 
     Record the number of skipped pairs in the trial. The new draw is performed
     exactly once, without exposing the verifier, answer, or previous reasoning.
     """
     past = replay(case, record, generation=generation)
+    if record["format"] in _NATIVE and (cfg is None or proc is None):
+        return None
     validate_key(teacher_key)
     if type(seed) is not int or seed == record["seed"]:
         raise ValueError("fresh training seed required")
@@ -224,11 +238,24 @@ def paired(case, record, *, generation, teacher_key, seed, ask):
         "topic"
     ] or stream._identity(new, "self") == stream._identity(past.task, "self"):
         return None
-    reply = ask(teacher_key, (blind.view(new), derive_seed(seed, "historical", 0), ""))
+    draw = derive_seed(seed, "historical", 0)
+    reply = ask(teacher_key, (blind.view(new), draw, ""))
     if not stream._complete(reply):
         return None
     try:
         fresh = stream._verified(new, reply["answer"])
+        if cfg is not None:
+            from dataclasses import replace
+
+            from .outcome_learning import admit_answer
+
+            trial = blind.sample(new, teacher_key, "historical", draw, reply, cfg)
+            native = {
+                "trials": [trial],
+                "teacher": None,
+                "answer_source": trial["response_hash"],
+            }
+            fresh = admit_answer(proc, replace(fresh, native=native))
     except stream._INVALID:
         return None
     return {"past_verified": past, "historical_teacher": fresh}

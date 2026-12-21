@@ -190,10 +190,17 @@ class Worker:
 
         calls, published = [], []
         started = time.monotonic()
+        actual_topic = None
+
+        def route(topic):
+            # Routing stays outside the blinded question. Recompute on the
+            # completed task, also when the worker must finish a full queue inline.
+            nonlocal actual_topic
+            actual_topic = topic
 
         def ask(role, skill, query):
             topic = (
-                job.get("actual_topic")
+                actual_topic
                 or query[0].verifier_spec.get("topic")
                 or job["slot"]["topic"]
             )
@@ -286,7 +293,7 @@ class Worker:
                 raise ValueError("retired training prompt")
             case = self.data[job["source"]]
             if op == "plan":
-                question = teacher.prepare(job, case, ask)
+                question = teacher.prepare(job, case, ask, cfg=self.cfg)
                 family = question["slot"]["family"]
                 bank = (
                     read_registry(self.registry).get("review_bank", {})
@@ -326,7 +333,7 @@ class Worker:
                 stats.update(teacher.historical(job, case, self.cfg, ask, publish))
             elif op == "question":
                 result = teacher.student(
-                    job, case, self.cfg, ask, publish, self.work.put
+                    job, case, self.cfg, ask, publish, self.work.put, route=route
                 )
                 stats["topic"] = result.pop("topic")
                 stats.update(result)
@@ -344,7 +351,9 @@ class Worker:
                     # one current when the result eventually reaches the queue.
                     job = dict(job, retry_policy=configured, retry_step=state["step"])
                 stats.update(
-                    teacher.assist(op, job, case, self.cfg, ask, publish, strategy)
+                    teacher.assist(
+                        op, job, case, self.cfg, ask, publish, strategy, route=route
+                    )
                 )
             elapsed = time.monotonic() - started
             try:

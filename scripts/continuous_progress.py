@@ -507,11 +507,13 @@ def _trial_budget(root, current, rollout):
         roles = ("teaching", "curriculum", "strategy")
         last = _read(root / "meta/cost.json").get("last_role", "strategy")
         role = roles[(roles.index(last) + 1) % 3] if last in roles else "strategy"
-        if current.get("strategy_origin"):
+        decision = _read(root / "meta/decision.json")
+        if current.get("strategy_origin") or (
+            current["recipe"].get("learning_v3")
+            and decision.get("status") == "shortlisted"
+        ):
             role = "strategy"
-        plan = telemetry.trial_plan(
-            current, _read(root / "meta/decision.json"), role, policy
-        )
+        plan = telemetry.trial_plan(current, decision, role, policy)
         result.update(
             min_gpu_hours=plan["hours"],
             estimate_hours=plan.get("estimate_hours"),

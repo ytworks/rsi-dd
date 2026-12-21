@@ -4,6 +4,7 @@ import pytest
 
 pytest.importorskip("rdkit")
 from test_live import active, run  # noqa: F401
+from test_turns import PROC
 from test_verified_experience import reply
 
 from rsi.continuous.experiments import has_strategy_evidence, spec
@@ -13,6 +14,7 @@ from rsi.medchem.common import config, digest, dumps, write
 
 @pytest.mark.parametrize("limit,score", [(1, 0.5), (3, 0.5), (3, 0.95)])
 def test_exploration_waits_for_a_consumed_changed_budget(run, limit, score):  # noqa: F811
+    run.trainer.proc = PROC
     ctrl = run.connect()
     ledger = ctrl.ledger
     live.initialize_policy(ledger, ledger.state(), spec("adaptive", 0, "M0", 32, 417))
@@ -28,6 +30,8 @@ def test_exploration_waits_for_a_consumed_changed_budget(run, limit, score):  # 
             "trial_id": "draws",
             "intervention": "exploration",
             "steps": 128,
+            "evaluation_split": "meta-confirm-v1",
+            "evaluation_sources": 256,
             "train_seeds": [417, 733],
             "eval_seeds": [53, 97],
             "winner": winner,
