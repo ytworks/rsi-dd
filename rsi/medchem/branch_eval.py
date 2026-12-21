@@ -104,13 +104,15 @@ def _cohort(cfg, seeds, scorer):
 
 def _skills_cohort(cfg, seeds, scorer):
     train, held = development_split.partition(load(live.INPUT, "train", cfg))
-    if read(live.STATE / "skills-dev.json") != development_split.manifest(train, held):
+    reservation = development_split.manifest(train, held)
+    if read(live.STATE / "skills-dev.json") != reservation:
         raise ValueError("development panel does not match the training reservation")
     tasks = task_set(held, development_split.VERSION, cfg["seed"])
     cells = [(task, seed) for task in tasks for seed in seeds]
     suite = digest(
         [
             development_split.VERSION,
+            reservation,
             MODEL_REV,
             scorer,
             cfg,
@@ -212,6 +214,7 @@ def evaluate():
             "branch": branch,
             "experiment": branch["experiment"],
             "suite": suite,
+            "training_identity": read(live.STATE / "current.json").get("identity"),
             "scorer": scorer,
             "split": branch["split"],
             "diagnostics": {

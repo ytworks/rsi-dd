@@ -18,18 +18,15 @@ from .turns import (
     _CLAIM,
     _COUNT,
     _ORDER,
-    _UNIT_SUFFIX,
     _calculation,
     _claim_text,
+    _unit_declarations,
     forecast_drawings,
 )
 
 VERSION = "visible-facts-v1"
 _RECORDED = re.compile(r"Same assay\. Recorded .*? \((.+?)\): (.+)\.")
 _DIFFERENCE = re.compile(r"\b([A-H])\s*[-−]\s*([A-H])\s*=")
-_OBSERVED_UNIT = re.compile(
-    r"""\bunits?["']?\s*(?:=|:|is\b)\s*["']?([\w/%µμ-]+)""", re.IGNORECASE
-)
 _LIMIT = re.compile(r"at most (\d+) non-hydrogen atoms")
 _FEATURES = ("heavy_atoms", "nitrogens", "oxygens", "halogens")
 
@@ -77,8 +74,9 @@ def extract_verified_steps(task, reasoning):
     def check(step, ok):
         (accepted if ok else contradicted).add(step)
 
-    for declared in _OBSERVED_UNIT.findall(plain):
-        check(VerifiedStep("unit", ()), declared == unit)
+    unit_step = VerifiedStep("unit", ())
+    for valid in _unit_declarations(plain, unit):
+        check(unit_step, valid)
     differences = {c.start(2) for c in _DIFFERENCE.finditer(plain)}
     for claim in _CLAIM.finditer(plain):
         eid, label, _ = claim.groups()
@@ -86,12 +84,11 @@ def extract_verified_steps(task, reasoning):
             continue
         step = VerifiedStep("reading", (label,))
         try:
-            value, end = _calculation(plain, claim.end(), standalone=False)
-            suffix = _UNIT_SUFFIX.match(plain, end)
+            value, _ = _calculation(plain, claim.end(), standalone=False, unit=unit)
             check(
                 step,
                 value == Decimal(str(observed[label]))
-                and (not suffix or suffix[1] == unit)
+                and unit_step not in contradicted
                 and (not eid or f"E{eid} {label} = " in task.prompt),
             )
         except (ArithmeticError, ValueError):
@@ -116,12 +113,11 @@ def extract_verified_steps(task, reasoning):
             continue
         step = VerifiedStep("difference", (a, b))
         try:
-            value, end = _calculation(plain, claim.end(), standalone=False)
-            suffix = _UNIT_SUFFIX.match(plain, end)
+            value, _ = _calculation(plain, claim.end(), standalone=False, unit=unit)
             check(
                 step,
                 value == Decimal(str(observed[a])) - Decimal(str(observed[b]))
-                and (not suffix or suffix[1] == unit),
+                and unit_step not in contradicted,
             )
         except (ArithmeticError, ValueError):
             contradicted.add(step)

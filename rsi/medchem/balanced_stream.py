@@ -37,7 +37,11 @@ class ExposureLedger:
         self.views = Counter(state.get("views", {}))
         self.properties = Counter(state.get("properties", {}))
         self.exercises = Counter(state.get("exercises", {}))
+        self.next_visible = dict(state.get("next_visible", {}))
         if any(
+            topic not in sy.FAMILY or type(value) is not bool
+            for topic, value in self.next_visible.items()
+        ) or any(
             type(n) is not int or n < 0
             for stats in (
                 self.counts,
@@ -49,6 +53,9 @@ class ExposureLedger:
             for n in stats.values()
         ):
             raise ValueError("invalid training exposure")
+        # A planner prompt spends one physical slot, but is not a solved
+        # exercise and must not advance either curriculum.
+        self.occupied = Counter()
         self.batch = Counter()
         self.visible = Counter()
 
@@ -59,13 +66,17 @@ class ExposureLedger:
             "views": dict(self.views),
             "properties": dict(self.properties),
             "exercises": dict(self.exercises),
+            "next_visible": self.next_visible.copy(),
         }
 
     def spend(self, item, strategy):
+        self.occupied[bucket(item["topic"])] += 1
         if item["origin"] == "proposal":
             return
         t = item["topic"]
         self.batch[bucket(t)] += 1
+        if item["category"] in ("visible_steps", "blind_reference"):
+            self.next_visible[t] = item["category"] == "blind_reference"
         if item.get("projection") == "visible_steps":
             self.visible[t] += 1
             return
@@ -116,8 +127,8 @@ class ExposureLedger:
         )
 
 
-def allocate_batch(size, ledger, plan, estimates, adaptive):
-    """Return only the still-unfilled reference slots, including unsupported topics."""
+def batch_targets(ledger, estimates, adaptive):
+    """Freeze demand before any queue or panel admission for this update."""
     targets = TARGET.copy()
     if adaptive and sum(ledger.counts.values()) >= 16 * 8:
         # One flexible opportunity follows the largest observed skill deficit.
@@ -132,7 +143,14 @@ def allocate_batch(size, ledger, plan, estimates, adaptive):
         ):
             targets[low] -= 1
             targets[high] += 1
-    used = ledger.batch.copy()
+    return targets
+
+
+def allocate_batch(size, ledger, plan, estimates, adaptive, *, targets=None):
+    """Fill only slots left over by queued examples and the paired panel."""
+    if targets is None:
+        targets = batch_targets(ledger, estimates, adaptive)
+    used = ledger.occupied.copy()
     topics = ledger.counts.copy()
     anchors = {s.family: s for s in plan[:8]}
     result = []
@@ -151,7 +169,7 @@ def allocate_batch(size, ledger, plan, estimates, adaptive):
         if family == "prediction":
             form = int(b == "classification") + 2 * ledger.view(b)[0]
             # An additional value problem must exercise the other format.
-            if used[b] > ledger.batch[b] and (used[b] - ledger.batch[b]) % 2:
+            if (used[b] - ledger.occupied[b]) % 2:
                 form ^= 2
         elif family in ("structure", "analogue", "ranking", "rationale"):
             variants = list(dict.fromkeys(sy.FORMS[family]))

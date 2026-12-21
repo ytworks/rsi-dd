@@ -121,6 +121,11 @@ def _load(root):
     if policy["arm"] == "E8":
         cost["strategy"] = _strategy_exposure(root, policy, current)
     protocol = (report["suite"], report["scorer"], current["experiment_code"])
+    if policy["format"] == 2:
+        identity = current.get("identity")
+        if not identity or report.get("training_identity") != identity:
+            raise ValueError("missing or changed training identity")
+        protocol += (identity,)
     return policy, protocol, rows["latest"], cost
 
 

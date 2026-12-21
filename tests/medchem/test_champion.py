@@ -10,7 +10,7 @@ pytest.importorskip("PIL")
 
 from rsi.medchem import champion as c
 from rsi.medchem.common import SKILLS, config, digest, dumps, read, write
-from rsi.medchem.model_registry import read_registry
+from rsi.medchem.model_registry import read_registry, specialist_assignment
 
 
 @pytest.fixture(scope="module")
@@ -508,3 +508,166 @@ def test_recovered_decided_key_closes_gap_even_while_idle(pub):
     )
     assert pub.reg["boundary_gaps"] == [] and pub.reg["observed_generation"] == 2
     assert not pub.asked
+
+
+def test_v3_family_winner_supplies_topics_without_a_confirmed_override(pub):
+    tasks = c.task_set(pub.records, "train_dev", pub.cfg["seed"])
+    ordered = [tasks[i] for i in c.ORDER]
+    key = digest(12)
+    state = c._new("dev")
+    # Older v3 registries published M0 placeholders for these two topics.
+    state.update(
+        learning_v3=True,
+        candidate=key,
+        candidate_step=12,
+        family_teachers={"identity": "M0", "local_pairs": "M0"},
+    )
+    c._configure_families(state, ordered)
+
+    def scores(winner):
+        return {
+            str(i): [
+                0,
+                float(topic == winner),
+                False,
+                False,
+                False,
+                1,
+                0,
+                {"topic": topic, "level": 1},
+            ]
+            for i, topic in enumerate(state["forms"])
+        }
+
+    state["scores"] = {"M0": scores(None), key: scores("identity")}
+    state["confirm_scores"] = {"M0": scores(None), key: scores("local_pairs")}
+    assert c.confirm_specialist(state) is None
+    status = state["family_candidates"]
+    assert status["analogue"]["status"] == "confirmed"
+    assert status["identity"]["status"] == "unconfirmed"
+    assert status["local_pairs"]["status"] == "zero_tie"
+    for topic in ("identity", "local_pairs"):
+        assert specialist_assignment(state, "structure", "analogue", topic) == (
+            "analogue",
+            key,
+        )
+    previous = digest(14)
+    state["family_teachers"]["identity"] = previous
+    state["family_teachers"]["local_pairs"] = "M0"
+    c._save(pub.path / "registry.json", state)
+    assert specialist_assignment(pub.reg, "structure", "analogue", "identity") == (
+        "identity",
+        previous,
+    )
+    assert specialist_assignment(pub.reg, "structure", "analogue", "local_pairs") == (
+        "analogue",
+        key,
+    )
+    # Next challenger faces the actual active teacher for each topic.
+    state["scores"][previous] = scores("identity")
+    state["candidate"] = digest(16)
+    state["scores"][state["candidate"]] = scores(None)
+    subsequent = c.family_candidates(state)
+    assert subsequent["identity"]["previous"] == previous
+    assert subsequent["local_pairs"]["previous"] == key
+
+
+def test_v3_general_counts_secondary_smiles_and_refreshes_old_cells(pub):
+    tasks = c.task_set(pub.records, "train_dev", pub.cfg["seed"])
+    ordered = [tasks[i] for i in c.ORDER]
+    key = digest(12)
+
+    def ask(model, queries):
+        responses = []
+        for task, _, _ in queries:
+            spec = task.verifier_spec
+            answer = dict(spec["expected"])
+            if spec["family"] == "analogue" or (
+                model == "M0" and spec["family"] in ("structure", "evidence")
+            ):
+                answer = {}
+            elif model == key and len(spec["skills"]) > 1:
+                answer["smiles"] = "C"
+            responses.append({"answer": dumps(answer), "tokens": 20})
+        return responses
+
+    state = c._new("dev")
+    state.update(learning_v3=True, candidate=key, candidate_step=12)
+    for model in ("M0", key):
+        state["scores"][model] = c._measure(
+            model, ask, ordered, range(64), components=True
+        )
+    # Pre-upgrade cell in the durable registry and an interrupted slice.
+    stale = state["scores"]["M0"]["3"][:8]
+    state["scores"]["M0"]["3"] = stale
+    assert c._contest(state) == (("full", "M0", [3]), None)
+    cache = pub.path / "slice.json"
+    write(cache, {"3": stale})
+    state["scores"]["M0"].update(
+        c._measure("M0", ask, ordered, [3], cache=cache, components=True)
+    )
+    assert len(read(cache)["3"]) == 9
+    work, decision = c._contest(state)
+    assert work is None
+    general = decision["comparisons"]["general"]
+    assert general["delta"] > 0
+    assert general["objectives"]["structure"] == pytest.approx((8 - 12) / 28)
+    assert general["objectives"]["forecast"] == 0
+    assert general["status"] == "retained_objectives"
+    assert state["general"] == "M0"
+
+
+def test_v3_selection_can_promote_general_and_confirm_topic_teachers(pub):
+    key = digest(12)
+    latest = {"key": key, "step": 12, "learning_v3": True}
+    for _ in range(36):
+        if not c.run_once(
+            pub.path, latest, pub.records, pub.cfg, pub.ask, pub.pin, enhanced=True
+        ):
+            break
+    assert pub.reg["general"] == key
+    assert pub.reg["last_decision"]["comparisons"]["general"]["objectives"] == {
+        "structure": 1,
+        "forecast": 1,
+    }
+    for topic in ("identity", "local_pairs"):
+        assert specialist_assignment(pub.reg, "structure", "analogue", topic) == (
+            topic,
+            key,
+        )
+
+
+def test_v3_general_uses_the_same_objectives_on_a_tied_margin_retest(pub):
+    tasks = c.task_set(pub.records, "train_dev", pub.cfg["seed"])
+    ordered = [tasks[i] for i in c.ORDER]
+    key = digest(12)
+    state = c._new("dev")
+    state.update(learning_v3=True, candidate=key, candidate_step=12)
+    # A single first-draw win requires the matched second draw. Its higher
+    # overall credit comes from evidence while a structure score declines.
+    for model in ("M0", key):
+        rows = {}
+        for i in range(128):
+            spec = ordered[i % 64].verifier_spec
+            point = (
+                float(i == 0 or (i >= 64 and i % 8 == 5))
+                if model == key
+                else float(i == 64)
+            )
+            rows[str(i)] = [
+                point,
+                point,
+                bool(point),
+                False,
+                False,
+                1,
+                0,
+                {"topic": spec["topic"]},
+                dict.fromkeys(spec["skills"], point),
+            ]
+        state["scores"][model] = rows
+    _, decision = c._contest(state)
+    result = decision["comparisons"]["general"]
+    assert result["retest_delta"] > 0
+    assert result["retest_objectives"]["structure"] < 0
+    assert state["general"] == "M0"

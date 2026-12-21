@@ -45,4 +45,7 @@ def manifest(records, held):
         "reserved": len(held),
         "train_digest": digest([r["group"] for r in records]),
         "dev_digest": digest([r["group"] for r in held]),
+        # Group IDs alone do not identify the measurements used in training.
+        "train_content": digest(records),
+        "dev_content": digest(held),
     }

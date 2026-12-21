@@ -384,3 +384,58 @@ def test_skills_panel_resume_uses_only_reserved_sources(run):
         r["group"] for r in held
     }
     assert "raw-thought" not in dumps(report)
+    # Identical held questions cannot make branches with different training
+    # measurements comparable, even if each asset root is valid in isolation.
+    train[0]["compounds"][0]["value"] = 99
+    panel.write_text("\n".join(dumps(r) for r in data))
+    manifest["files"]["train"] = sha(panel)
+    write(panel.parent / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="reservation"):
+        be._skills_cohort(config(), EVAL_SEEDS, report["scorer"])
+    write(be.live.STATE / "skills-dev.json", be.development_split.manifest(train, held))
+    changed, _ = be._skills_cohort(config(), EVAL_SEEDS, report["scorer"])
+    assert changed != report["suite"]
+
+
+def test_four_way_comparison_rejects_different_training_identity(tmp_path):
+    from scripts.medchem_compare import compare
+
+    # Keep all controls identical apart from one branch's training assets.
+    samples = [{"group": str(i), "seed": s} for i in range(256) for s in EVAL_SEEDS]
+    rows = {"parent": samples, "latest": samples}
+    diagnostics = {key: {"objectives": {"joint": 0.5}} for key in rows}
+
+    def save(arm, seed, identity):
+        path = tmp_path / f"{arm}-{seed}"
+        policy = spec(arm, 0, "M0", 32, seed)
+        common = {"step": 32, "latest": "a" * 64, "experiment": policy["experiment"]}
+        write(path / "state/branch.json", policy)
+        write(
+            path / "state/current.json",
+            dict(common, experiment_code="code", gpu_seconds=10, identity=identity),
+        )
+        report = path / "incoming/branch-eval"
+        write(report / "rows.json", rows)
+        write(
+            report / "summary.json",
+            dict(
+                common,
+                branch=policy,
+                scorer="fixed",
+                split=policy["split"],
+                suite="fixed",
+                parent="M0",
+                rows_digest=digest(rows),
+                diagnostics=diagnostics,
+                training_identity=identity,
+            ),
+        )
+        return path
+
+    controls = [save("joint", s, "original") for s in (417, 733)]
+    arms = [save("no_graph", 417, "original"), save("no_graph", 733, "other")]
+    with pytest.raises(ValueError, match="match parent"):
+        compare(controls, arms)
+    save("no_graph", 733, None)
+    with pytest.raises(ValueError, match="training identity"):
+        compare(controls, arms)

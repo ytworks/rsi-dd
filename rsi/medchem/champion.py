@@ -20,6 +20,8 @@ from . import dev_diagnostics as diagnostics
 from .common import MODEL_REV, SKILLS, VERSION, digest, read, write
 from .evaluation import task_set
 from .inference import validate_key
+from .model_registry import confirmed_teachers
+from .strategy_experiment import objectives
 from .syllabus import FAMILIES, FAMILY, PRIMARY
 from .tasks import MedChemFamily, MedChemScorer, split_drawing
 
@@ -181,10 +183,20 @@ def _summary(rows):
     }
 
 
-def _measure(key, ask, tasks, indices, endpoints=None, cache=None):
+def _missing(rows, indices, components):
+    # Seven-column legacy cells and eight-column diagnostic cells lack
+    # the score for the secondary structure in a composite answer.
+    return [
+        i
+        for i in indices
+        if str(i) not in rows or (components and len(rows[str(i)]) < 9)
+    ]
+
+
+def _measure(key, ask, tasks, indices, endpoints=None, cache=None, *, components=False):
     queries = []
     rows = read(cache) if cache and cache.exists() else {}
-    missing = [i for i in indices if str(i) not in rows]
+    missing = _missing(rows, indices, components)
     for index in missing:
         task = tasks[index % SIZE]
         seed = derive_seed("champion", task.task_id, index // SIZE)
@@ -212,6 +224,8 @@ def _measure(key, ask, tasks, indices, endpoints=None, cache=None):
                 reasoning=reply.get("reasoning"),
             ),
         ]
+        if components:
+            rows[str(index)].append(verdict.component_scores)
         if cache:
             write(cache, rows)
 
@@ -240,6 +254,28 @@ def _paired(candidate, incumbent, role, indices):
         candidate[str(i)][column] - incumbent[str(i)][column] for i in indices
     ]
     return mean(differences), stdev(differences) / math.sqrt(len(indices))
+
+
+def _objective_gain(entry, field, candidate, incumbent, indices):
+    """Use the same components and denominators as the paired strategy trial."""
+
+    def measure(rows):
+        return objectives(
+            [
+                {
+                    "family": FAMILY[row[7]["topic"]],
+                    "topic": row[7]["topic"],
+                    "primary": row[1],
+                    "components": row[8],
+                }
+                for row in (rows[str(i)] for i in indices)
+            ]
+        )
+
+    new, old = measure(candidate), measure(incumbent)
+    changes = {k: new[k] - old[k] for k in ("structure", "forecast")}
+    entry[field] = changes
+    return min(changes.values()) >= 0 and max(changes.values()) > 0
 
 
 def _confirmation_tasks(records, ordered, seed):
@@ -288,15 +324,13 @@ def _configure_families(s, ordered):
         raise ValueError("changed development forms")
     # Snapshot the incumbent BEFORE adjudicating a legacy in-flight contest.
     # Its broad skill successor cannot acquire unconfirmed family roles.
-    incumbents = s.setdefault("family_teachers", {})
+    incumbents = s["family_teachers"] = confirmed_teachers(s)
     for family in FAMILIES:
         previous = s.get("review_bank", {}).get(family, {}).get("key")
         incumbents.setdefault(family, previous or s["specialists"][PRIMARY[family]])
-    topics = (*diagnostics.BLIND, *diagnostics.DIRECT)
-    if s.get("learning_v3"):
-        topics += ("identity", "local_pairs")
-    for topic in topics:
-        incumbents.setdefault(topic, incumbents[FAMILY[topic]])
+    if not s.get("learning_v3"):
+        for topic in (*diagnostics.BLIND, *diagnostics.DIRECT):
+            incumbents.setdefault(topic, incumbents[FAMILY[topic]])
     s.setdefault("confirm_scores", {})
 
 
@@ -309,7 +343,18 @@ def _positions(role, forms):
 def family_candidates(s):
     """Screen every full candidate independently of broad-skill promotions."""
     candidates = {}
-    for role, previous in s["family_teachers"].items():
+    incumbents = confirmed_teachers(s)
+    if s.get("learning_v3"):
+        # Snapshot the active fallback for the comparison only. Publishing
+        # this as an override would mask future family wins indefinitely.
+        for topic in (
+            *diagnostics.BLIND,
+            *diagnostics.DIRECT,
+            "identity",
+            "local_pairs",
+        ):
+            incumbents.setdefault(topic, incumbents[FAMILY[topic]])
+    for role, previous in incumbents.items():
         positions = _positions(role, s["forms"])
         x, y = s["scores"][s["candidate"]], s["scores"][previous]
         new = mean(x[str(i)][1] for i in positions) if positions else None
@@ -447,7 +492,10 @@ def _contest(s):
     for model in dict.fromkeys(
         [key, *roles.values(), *s.get("family_teachers", {}).values()]
     ):
-        missing = [i for i in range(SIZE) if str(i) not in s["scores"][model]]
+        # Pre-upgrade cells lack the composite component. Refresh only the
+        # missing general comparison data, with the original sources and seeds.
+        need_components = s.get("learning_v3") and model in (key, roles["general"])
+        missing = _missing(s["scores"][model], range(SIZE), need_components)
         if missing:
             return ("full", model, missing[:BATCH]), None
 
@@ -468,30 +516,20 @@ def _contest(s):
             "status": "retained",
         }
         deltas[role] = entry
-        if s.get("learning_v3") and role == "general":
-            # A large gain on easy evidence exercises can otherwise mask
-            # simultaneous losses in visual interpretation and prediction.
-            changes = {
-                name: mean(
-                    challenger[str(i)][1] - incumbent[str(i)][1]
-                    for i in indices
-                    if FAMILIES[i % len(FAMILIES)] in families
-                )
-                for name, families in (
-                    ("structure", ("structure", "analogue")),
-                    ("forecast", ("ranking", "prediction")),
-                )
-            }
-            entry["objectives"] = changes
-            if min(changes.values()) < 0 or max(changes.values()) <= 0:
-                entry["status"] = "retained_objectives"
-                continue
+        joint = s.get("learning_v3") and role == "general"
+        # A large gain on easy evidence exercises can otherwise mask
+        # simultaneous losses in visual interpretation and prediction.
+        if joint and not _objective_gain(
+            entry, "objectives", challenger, incumbent, indices
+        ):
+            entry["status"] = "retained_objectives"
+            continue
         if delta <= 0:
             continue
         if delta <= max(se, 1 / len(indices)):
             repeated = [SIZE + i for i in indices]
             for target in (key, model):
-                missing = [i for i in repeated if str(i) not in s["scores"][target]]
+                missing = _missing(s["scores"][target], repeated, joint)
                 if missing:
                     pending.append(("retest", target, missing[:BATCH]))
                     entry["status"] = "pending"
@@ -500,6 +538,11 @@ def _contest(s):
                 continue
             entry["retest_delta"] = _paired(challenger, incumbent, role, repeated)[0]
             if entry["retest_delta"] <= 0:
+                continue
+            if joint and not _objective_gain(
+                entry, "retest_objectives", challenger, incumbent, repeated
+            ):
+                entry["status"] = "retained_objectives"
                 continue
         promoted.append(role)
         entry["status"] = "confirmed"
@@ -777,6 +820,7 @@ def _slice(path, s, latest, records, cfg, ask, pin, enhanced=False):
                     indices,
                     {r["group"]: r["endpoint"] for r in records},
                     cache,
+                    components=s.get("learning_v3", False),
                 )
                 s["confirm_scores" if stage == "confirm" else "scores"].setdefault(
                     model, {}
@@ -835,6 +879,7 @@ def _probe_worker(path, s, latest, records, cfg, ask, pin):
             list(range(item["start"], item["start"] + BATCH)),
             {r["group"]: r["endpoint"] for r in records},
             path.with_name("parallel-cells.json"),
+            components=s.get("learning_v3", False),
         )
         write(inbox, dict(item, ready=True, rows=rows))
     return True

@@ -309,7 +309,11 @@ def _keep_context(strategy, recipe):
     return True
 
 
-def _restore(case, row, *, effort="low", strategy=None, forecast=None):
+class _Duplicate(ValueError):
+    """A reconstructed legacy or current queue key is already in the cursor."""
+
+
+def _restore(case, row, *, effort="low", strategy=None, forecast=None, consumed=()):
     """Rebuild each prompt, image and verifier from the local training source.
 
     Queued items never supply a verifier, free-form prompt or image. Even a
@@ -364,19 +368,19 @@ def _restore(case, row, *, effort="low", strategy=None, forecast=None):
         short_series=recipe.get("short_series", False),
         **options,
     )
+    identities = {_identity(task, row["origin"], recipe)}
+    if not getattr(strategy, "learning_v3", False) and _hidden(task):
+        # Pre-v3 cursors and live queues can contain either version of a
+        # forecast key. Check both on the original, unprojected task.
+        identities.add(_identity(task, row["origin"], recipe, legacy=True))
     if (
         task.task_id != row["task_id"]
         or task.verifier_spec["topic"] != row["topic"]
-        or (
-            _identity(task, row["origin"], recipe) != row["semantic_id"]
-            and (
-                getattr(strategy, "learning_v3", False)
-                or _identity(task, row["origin"], recipe, legacy=True)
-                != row["semantic_id"]
-            )
-        )
+        or row["semantic_id"] not in identities
     ):
         raise ValueError("training source mismatch")
+    if not identities.isdisjoint(consumed):
+        raise _Duplicate("already consumed forecast")
     example = _verified(task, row["answer"])
     if "blind" in recipe:
         from .blind import restore
@@ -490,7 +494,7 @@ def _category(row):
     return "self"
 
 
-def _prioritize(candidates, adaptive, admitted, topics, ledger=None):
+def _prioritize(candidates, adaptive, admitted, topics, ledger=None, targets=None):
     """Re-rank after each admission, never after a failed validation."""
     if not adaptive:
         yield from sorted(candidates, key=lambda pair: pair[0], reverse=True)
@@ -500,11 +504,11 @@ def _prioritize(candidates, adaptive, admitted, topics, ledger=None):
         (turn, value, generation, cost), row = pair
         kind = _category(row)
         need = ()
-        if ledger is not None:
+        if targets is not None:
             b = balance.bucket(row["topic"])
             need = (
-                ledger.batch[b] < balance.TARGET[b],
-                -ledger.batch[b] / balance.TARGET[b],
+                ledger.occupied[b] < targets[b],
+                -ledger.occupied[b] / targets[b],
             )
         # Spend the first two opportunities on a verified past teacher and
         # an independent forecast before repair, planning or ordinary draws.
@@ -611,6 +615,10 @@ class TrainStream:
             if family in sy.FAMILIES and weak.get("support", {}).get(family, 4) > 0:
                 best[family] = max(best.get(family, value), value)
         estimates = sy.signals(weak, history, best=best, strategy=strategy)
+        adaptive = strategy.schedule == "adaptive"
+        targets = (
+            balance.batch_targets(ledger, estimates, adaptive) if balanced else None
+        )
         live_mix = hasattr(strategy, "thought_slots")
         requested_turns = getattr(strategy, "thought_slots", 2)
         queue_cap = 16 - len(sy.FAMILIES) if requested_turns == 8 else _QUEUE_CAP
@@ -692,6 +700,11 @@ class TrainStream:
 
         def blocked(ex):
             return ex.task.task_id in excluded or ex.key() in excluded
+
+        def reject(row, exc):
+            duplicate = isinstance(exc, _Duplicate)
+            event(row, "duplicate" if duplicate else "reverification_failed")
+            rejected.append(row["id"])
 
         def rank(row):
             topic = row["topic"]
@@ -789,203 +802,11 @@ class TrainStream:
                 if isinstance(row, dict) and isinstance(row.get("id"), str):
                     rejected.append(row["id"])
 
-        slots_left = {
-            "self": min(queue_cap, getattr(strategy, "self_slots", 4)),
-            "revision": min(3, getattr(strategy, "repair_slots", 2)),
-            "review": min(2, round(strategy.retention * 16)),
-        }
-        if live_mix:
-            slots_left["proposal"] = int(slots_left["self"] > 0)
-        disabled = {k for k, quota in slots_left.items() if not quota}
-        admitted, trained = Counter(), Counter()
-        historical_blind = 0
-        for priority, row in _prioritize(
-            candidates, live_mix, admitted, trained, ledger if balanced else None
-        ):
-            group, origin = row["source_id"], row["origin"]
-            kind = _category(row)
-            bucket = "self" if origin == "proposal" and not live_mix else origin
-            if kind == "historical":
-                # A strategy can turn off the ordinary self-answer channel
-                # without losing skill-specific retention examples.
-                bucket = "review"
-            protected = live_mix and kind in _PROTECTED
-            reserved = protected and not admitted[kind]
-            if bucket in disabled and not reserved:
-                if protected:
-                    # A trial with no ordinary draws still gets one forecast
-                    # per update. Leave further valid pairs for the next batch.
-                    event(row, "protected_quota")
-                    continue
-                # A disabled category must not fill a replica's bounded inbox.
-                retired.append(row["id"])
-                event(row, "disabled")
-                continue
-            if len(selected) >= queue_cap:
-                event(row, "capacity")
-                continue
-            if group in sources or row["semantic_id"] in consumed:
-                event(row, "source_collision")
-                continue
-            if priority[0] and turns >= turn_cap:
-                # Leave the entire verified turn in the queue for a later batch.
-                event(row, "turn_quota")
-                continue
-            if origin == "proposal" and origins["proposal"]:
-                event(row, "proposal_quota")
-                continue
-            signal = estimates[row["topic"]]
-            if not slots_left[bucket] and not reserved:
-                if origin != "self" or (
-                    signal["change"] >= 0 and not signal["deficit"]
-                ):
-                    event(row, "category_quota")
-                    continue
-                bucket = "review"
-                if not slots_left[bucket]:
-                    event(row, "review_quota")
-                    continue
-            try:
-                ex = _restore(
-                    self.by_id[group],
-                    row,
-                    effort=self.cfg.get("effort"),
-                    strategy=strategy,
-                )
-                if diversity and kind not in _PROTECTED and origin == "self":
-                    spec = ex.task.verifier_spec
-                    # A repeated panel can ask a different question. In v3
-                    # require the same visible evidence and target before
-                    # discarding a reverified turn for lack of novelty.
-                    key = (
-                        _identity(ex.task, origin)
-                        if v3
-                        else digest([digest(sorted(spec["draw"])), spec["topic"]])
-                    )
-                    if key in seen_drawings:
-                        event(row, "recent_drawing")
-                        retired.append(row["id"])
-                        continue
-                if blocked(ex):
-                    event(row, "excluded")
-                    rejected.append(row["id"])
-                    continue
-            except _INVALID:
-                event(row, "reverification_failed")
-                rejected.append(row["id"])
-                continue
-            # Reservations count against the normal self/review budgets
-            # when available, never as additional sources or reasoning turns.
-            slots_left[bucket] = max(0, slots_left[bucket] - 1)
-            turns += int(ex.reasoning is not None)
-            sources.add(group)
-            used.append(row["id"])
-            selected.append(ex)
-            actual = "review" if bucket == "review" else origin
-            origins[actual] += 1
-            remember(ex, row, sy.Slot(**row["recipe"]["slot"]), actual, kind)
-            admitted[kind] += 1
-            historical_blind += int(kind == "historical" and "blind" in row["recipe"])
-            if origin != "proposal":
-                trained[row["topic"]] += 1
-            consumed.add(row["semantic_id"])
-            recent.append(row["semantic_id"])
-
-        # At most one replacement per rotating family anchor. Bound queue
-        # pressure per topic so a run of numerical misses cannot evict the
-        # other families. A pending item never acquires independent credit.
-        disabled_count = len(retired)
-        replacements = set()
-        visible_steps = 0
-        batches = defaultdict(list)
-        for row in measured:
-            topic = (
-                "transcription"
-                if row["recipe"].get("projection") == "structure"
-                else row["topic"]
-            )
-            batches[topic].append(row)
-        for topic, rows in batches.items():
-            family = sy.FAMILY[topic]
-            form = (
-                sy.anchor_form(gen, block, family)
-                if stagger
-                else sy.anchor_form(gen, block)
-            )
-            for row in rows[:-8]:
-                event(row, "reference_overflow")
-                retired.append(row["id"])
-            for row in rows[-8:]:
-                if not recover and "forecast_result" in row["recipe"]:
-                    event(row, "recovery_disabled")
-                    continue
-                if (
-                    not balanced and topic != sy.FORMS[family][form]
-                ) or family in replacements:
-                    event(row, "rotation")
-                    continue
-                group = row["source_id"]
-                if group in sources or row["semantic_id"] in consumed:
-                    event(row, "source_collision")
-                    continue
-                try:
-                    forecast = {}
-                    ex = _restore(
-                        self.by_id[group],
-                        row,
-                        effort=self.cfg.get("effort"),
-                        strategy=strategy,
-                        forecast=forecast,
-                    )
-                    if blocked(ex) or row["task_id"] in excluded:
-                        event(row, "excluded")
-                        rejected.append(row["id"])
-                        continue
-                    # A projected task no longer teaches SMILES. Reserve hard
-                    # anchors for intact multi-component training examples.
-                    level = 2 if "structure" in ex.task.verifier_spec["skills"] else 1
-                    if (
-                        not balanced
-                        and family != "structure"
-                        and level != 1 + form // 2
-                    ):
-                        event(row, "difficulty")
-                        continue
-                except _INVALID:
-                    event(row, "reverification_failed")
-                    rejected.append(row["id"])
-                    continue
-                selected.append(ex)
-                used.append(row["id"])
-                sources.add(group)
-                consumed.add(row["semantic_id"])
-                recent.append(row["semantic_id"])
-                origins["reference"] += 1
-                replacements.add(family)
-                visible_steps += int(row["recipe"].get("projection") == "visible_steps")
-                remember(
-                    ex,
-                    row,
-                    sy.Slot(
-                        family,
-                        sy.FORMS[family].index(topic) if balanced else form,
-                        "anchor",
-                        topic,
-                    ),
-                    "reference",
-                    "visible_steps"
-                    if row["recipe"].get("projection") == "visible_steps"
-                    else "structure_recovery"
-                    if family == "structure"
-                    else "blind_reference",
-                    forecast=forecast,
-                )
-
         # Replay the exact training panel once per view, never twice in one
         # batch. The cursor retains only a recipe; no answer is trusted on replay.
         pairing = balanced and strategy.forecast_steps and len(self.order) > 16
         pair = cursor.get("paired_panel") if pairing else None
-        if pair and pair["source"] not in sources and pair["source"] in self.by_id:
+        if pair and pair["source"] in self.by_id:
             case = self.by_id[pair["source"]]
             if pair["short"]:
                 case = practice.short_case(case, pair["seed"], None, force=True)
@@ -1012,6 +833,244 @@ class TrainStream:
                 "reverse": None,
             }[view]
             pair = dict(pair, next=following) if following else None
+
+        start_panel = pairing and not pair and sequence % 8 == 0
+        partial_waiting = {
+            balance.bucket(row["topic"])
+            for row in measured
+            if row["recipe"].get("projection") == "visible_steps"
+        }
+
+        def room(topic, *, generated=False):
+            if not balanced:
+                return True
+            b = balance.bucket(topic)
+            # Keep an actual measured panel for the scheduled four-view
+            # exercise. On alternating updates, let a pending recovery compete
+            # for the final slot even when the self-answer inbox is full.
+            remaining = targets[b] - ledger.occupied[b]
+            if start_panel and b == "estimation":
+                remaining -= 1
+            if generated and b in partial_waiting and sequence % 2 == 0:
+                remaining -= 1
+            return remaining > 0
+
+        slots_left = {
+            "self": min(queue_cap, getattr(strategy, "self_slots", 4)),
+            "revision": min(3, getattr(strategy, "repair_slots", 2)),
+            "review": min(2, round(strategy.retention * 16)),
+        }
+        if live_mix:
+            slots_left["proposal"] = int(slots_left["self"] > 0)
+        disabled = {k for k, quota in slots_left.items() if not quota}
+        admitted, trained = Counter(), Counter()
+        historical_blind = 0
+        for priority, row in _prioritize(
+            candidates, live_mix, admitted, trained, ledger, targets
+        ):
+            group, origin = row["source_id"], row["origin"]
+            kind = _category(row)
+            bucket = "self" if origin == "proposal" and not live_mix else origin
+            if kind == "historical":
+                # A strategy can turn off the ordinary self-answer channel
+                # without losing skill-specific retention examples.
+                bucket = "review"
+            protected = live_mix and kind in _PROTECTED
+            reserved = protected and not admitted[kind]
+            if bucket in disabled and not reserved:
+                if protected:
+                    # A trial with no ordinary draws still gets one forecast
+                    # per update. Leave further valid pairs for the next batch.
+                    event(row, "protected_quota")
+                    continue
+                # A disabled category must not fill a replica's bounded inbox.
+                retired.append(row["id"])
+                event(row, "disabled")
+                continue
+            if len(used) >= queue_cap:
+                event(row, "capacity")
+                continue
+            if group in sources or row["semantic_id"] in consumed:
+                event(row, "source_collision")
+                continue
+            if priority[0] and turns >= turn_cap:
+                # Leave the entire verified turn in the queue for a later batch.
+                event(row, "turn_quota")
+                continue
+            if origin == "proposal" and origins["proposal"]:
+                event(row, "proposal_quota")
+                continue
+            if origin != "proposal" and not room(row["topic"], generated=True):
+                event(row, "skill_quota")
+                continue
+            signal = estimates[row["topic"]]
+            if not slots_left[bucket] and not reserved:
+                if origin != "self" or (
+                    signal["change"] >= 0 and not signal["deficit"]
+                ):
+                    event(row, "category_quota")
+                    continue
+                bucket = "review"
+                if not slots_left[bucket]:
+                    event(row, "review_quota")
+                    continue
+            try:
+                ex = _restore(
+                    self.by_id[group],
+                    row,
+                    effort=self.cfg.get("effort"),
+                    strategy=strategy,
+                    consumed=consumed,
+                )
+                # A planner's input topic can differ from its proposed variant.
+                if origin == "proposal" and not room(
+                    ex.task.verifier_spec["topic"], generated=True
+                ):
+                    event(row, "skill_quota")
+                    continue
+                if diversity and kind not in _PROTECTED and origin == "self":
+                    spec = ex.task.verifier_spec
+                    # A repeated panel can ask a different question. In v3
+                    # require the same visible evidence and target before
+                    # discarding a reverified turn for lack of novelty.
+                    key = (
+                        _identity(ex.task, origin)
+                        if v3
+                        else digest([digest(sorted(spec["draw"])), spec["topic"]])
+                    )
+                    if key in seen_drawings:
+                        event(row, "recent_drawing")
+                        retired.append(row["id"])
+                        continue
+                if blocked(ex):
+                    event(row, "excluded")
+                    rejected.append(row["id"])
+                    continue
+            except _INVALID as exc:
+                reject(row, exc)
+                continue
+            # Reservations count against the normal self/review budgets
+            # when available, never as additional sources or reasoning turns.
+            slots_left[bucket] = max(0, slots_left[bucket] - 1)
+            turns += int(ex.reasoning is not None)
+            sources.add(group)
+            used.append(row["id"])
+            selected.append(ex)
+            actual = "review" if bucket == "review" else origin
+            origins[actual] += 1
+            remember(ex, row, sy.Slot(**row["recipe"]["slot"]), actual, kind)
+            admitted[kind] += 1
+            historical_blind += int(kind == "historical" and "blind" in row["recipe"])
+            if origin != "proposal":
+                trained[row["topic"]] += 1
+            consumed.add(row["semantic_id"])
+            recent.append(row["semantic_id"])
+
+        # Full references and verified intermediate observations arrive in
+        # pairs. Bound the two queues separately and alternate priority after
+        # each actual admission, including across generation boundaries.
+        disabled_count = len(retired)
+        replacements = set()
+        batches = defaultdict(list)
+        for row in measured:
+            topic = (
+                "transcription"
+                if row["recipe"].get("projection") == "structure"
+                else row["topic"]
+            )
+            partial = row["recipe"].get("projection") == "visible_steps"
+            batches[topic, partial].append(row)
+        lanes = list(batches)
+        if v3:
+            lanes.sort(
+                key=lambda x: (
+                    x[1] != ledger.next_visible.get(x[0], True),
+                    ledger.counts[x[0]],
+                )
+            )
+        for topic, partial in lanes:
+            rows = batches[topic, partial]
+            family = sy.FAMILY[topic]
+            replacement = (topic, partial) if balanced else family
+            form = (
+                sy.anchor_form(gen, block, family)
+                if stagger
+                else sy.anchor_form(gen, block)
+            )
+            for row in rows[:-8]:
+                event(row, "reference_overflow")
+                retired.append(row["id"])
+            for row in rows[-8:]:
+                if not recover and "forecast_result" in row["recipe"]:
+                    event(row, "recovery_disabled")
+                    continue
+                if (
+                    not balanced and topic != sy.FORMS[family][form]
+                ) or replacement in replacements:
+                    event(row, "rotation")
+                    continue
+                if not room(topic):
+                    event(row, "skill_quota")
+                    continue
+                group = row["source_id"]
+                if group in sources or row["semantic_id"] in consumed:
+                    event(row, "source_collision")
+                    continue
+                try:
+                    forecast = {}
+                    ex = _restore(
+                        self.by_id[group],
+                        row,
+                        effort=self.cfg.get("effort"),
+                        strategy=strategy,
+                        forecast=forecast,
+                        consumed=consumed,
+                    )
+                    if blocked(ex) or row["task_id"] in excluded:
+                        event(row, "excluded")
+                        rejected.append(row["id"])
+                        continue
+                    # A projected task no longer teaches SMILES. Reserve hard
+                    # anchors for intact multi-component training examples.
+                    level = 2 if "structure" in ex.task.verifier_spec["skills"] else 1
+                    if (
+                        not balanced
+                        and family != "structure"
+                        and level != 1 + form // 2
+                    ):
+                        event(row, "difficulty")
+                        continue
+                except _INVALID as exc:
+                    reject(row, exc)
+                    continue
+                selected.append(ex)
+                used.append(row["id"])
+                sources.add(group)
+                consumed.add(row["semantic_id"])
+                recent.append(row["semantic_id"])
+                origins["reference"] += 1
+                replacements.add(replacement)
+                category = (
+                    "visible_steps"
+                    if partial
+                    else "structure_recovery"
+                    if family == "structure"
+                    else "blind_reference"
+                )
+                admitted[category] += 1
+                remember(
+                    ex,
+                    row,
+                    sy.Slot(
+                        family,
+                        sy.FORMS[family].index(topic) if balanced else form,
+                        "anchor",
+                        topic,
+                    ),
+                    "reference",
+                    category,
+                    forecast=forecast,
+                )
 
         # A self-generated example may occupy a source near the reference
         # cursor. Defer it rather than silently removing it from the rotation.
@@ -1049,8 +1108,14 @@ class TrainStream:
         )
         if balanced:
             slots = balance.allocate_batch(
-                len(cases), ledger, slots, estimates, strategy.schedule == "adaptive"
+                len(cases), ledger, slots, estimates, adaptive, targets=targets
             )
+            if start_panel and not any(
+                s.topic == "estimation" and s.form == 2 for s in slots
+            ):
+                # Queue admissions may leave just a single easy value slot.
+                i = next(i for i, s in enumerate(slots) if s.topic == "estimation")
+                slots[i] = replace(slots[i], form=2)
         elif first:
             # Start from two train labels per family, including the eight anchors.
             for i, family in enumerate(sy.FAMILIES):
@@ -1083,7 +1148,7 @@ class TrainStream:
                             ledger,
                             estimates,
                             strategy,
-                            start_pair=pairing and not pair and sequence % 8 == 0,
+                            start_pair=start_panel and not pair,
                         )
                     else:
                         task = _reference(
@@ -1151,9 +1216,9 @@ class TrainStream:
             "historical_reviews": admitted["historical"],
             "blind_examples": admitted["blind"] + historical_blind,
             "historical_blind": historical_blind,
-            "blind_references": len(replacements - {"structure"}) - visible_steps,
-            **({"visible_steps": visible_steps} if v3 else {}),
-            "structure_recoveries": int("structure" in replacements),
+            "blind_references": admitted["blind_reference"],
+            **({"visible_steps": admitted["visible_steps"]} if v3 else {}),
+            "structure_recoveries": admitted["structure_recovery"],
             "admissions": [admissions[x.task.group_id] for x in selected],
             "queue_events": queue_events,
             "queue_reasons": dict(Counter(e["reason"] for e in queue_events)),

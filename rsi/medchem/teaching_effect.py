@@ -2,8 +2,10 @@
 
 Only the tested role differs. For curriculum trials each planner chooses
 the question and the training source supplies the answer. For teaching
-trials both teachers see identical questions, and only complete native
-turns with objectively correct answers can replace a reference.
+trials both teachers see identical visible questions, and only complete
+native turns with objectively correct answers can replace a reference.
+Hidden forecasts belong to the specialist and historical routes. Their
+reference labels are held fixed in both teaching arms.
 """
 
 from __future__ import annotations
@@ -22,9 +24,8 @@ from . import blind, live, reasoning, stream, syllabus
 from .common import digest, dumps
 from .curriculum import decode_plan, planner_prompt
 from .inference import validate_key
-from .partial_evidence import extract_verified_steps, project_steps, verify_steps
 from .tasks import unique
-from .turns import forecast_evidence, verified_turn
+from .turns import verified_turn
 
 ROLES = ("teaching", "curriculum")
 ARMS = ("incumbent", "candidate")
@@ -85,8 +86,6 @@ def matched_drafts(records, request, seed, block, recipe, weak):
         else:
             draft = task
             query = None if stream._hidden(task) else task
-            if recipe.learning_v3 and stream._hidden(task):
-                query = blind.view(task)
         drafts.append((reference, case, slot, sub, draft, query))
     return drafts
 
@@ -111,14 +110,19 @@ def materialize(
     recipe=None,
 ):
     """Fixed steps, examples and supervised-token ceiling. Never truncate a turn."""
-    selected = [i for i, row in enumerate(drafts) if row[-1] is not None]
+    selected = [
+        i
+        for i, row in enumerate(drafts)
+        if row[-1] is not None
+        and (role != "teaching" or not stream._hidden(row[0].task))
+    ]
     v3 = getattr(recipe, "learning_v3", False)
     if role == "teaching" and not v3:
         selected = selected[:8]  # Same source order and attempt count for each arm.
     queries = [(drafts[i][-1], drafts[i][3], "") for i in selected]
     budget.check()
     start = time.monotonic()
-    replies = fleet.ask(key, queries, budget.check, fresh=True)
+    replies = fleet.ask(key, queries, budget.check, fresh=True) if queries else []
     cost["generation_gpu_seconds"] += time.monotonic() - start
     budget.check()
     examples = [row[0] for row in drafts]
@@ -159,39 +163,12 @@ def materialize(
                 )
                 proposed = stream._verified(task, dumps(task.verifier_spec["expected"]))
                 length = tokens(proposed)
-            elif (
-                v3
-                and stream._hidden(ref.task)
-                and not stream._SCORER.score(
-                    ref.task.verifier_spec, reply["answer"]
-                ).passed
-            ):
-                if not (
-                    recipe.component_recovery
-                    and recipe.partial_evidence
-                    and stream._has_reasoning(reply)
-                ):
-                    continue
-                steps = extract_verified_steps(ref.task, reply["reasoning"])
-                if not steps:
-                    continue
-                task = project_steps(ref.task, sorted(x.key for x in steps))
-                target = dumps(task.verifier_spec["expected"])
-                if not verify_steps(task, target):
-                    continue
-                proposed = stream.Example(task, target)
-                length = tokens(proposed)
             else:
                 if turns >= (
                     recipe.thought_slots if v3 else 2
                 ) or not stream._has_reasoning(reply):
                     continue
                 stream._verified(ref.task, reply["answer"])
-                if (
-                    stream._hidden(ref.task)
-                    and forecast_evidence(ref.task, reply["reasoning"]) <= 0
-                ):
-                    continue
                 proposed = replace(
                     ref,
                     answer=reply["answer"],
@@ -220,10 +197,6 @@ def materialize(
             examples[i] = proposed
             cost["applied"] += 1
             turns += int(proposed.reasoning is not None)
-            if v3 and stream._hidden(ref.task) and role == "teaching":
-                cost[
-                    "independent_turns" if proposed.reasoning else "visible_exercises"
-                ] += 1
     return examples, total
 
 

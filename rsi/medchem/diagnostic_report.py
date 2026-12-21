@@ -11,10 +11,10 @@ from rsi.store.schemas import derive_seed
 
 from .common import dumps
 from .dev_diagnostics import structure_breakdown
-from .strategy_experiment import objectives
+from .strategy_experiment import axis, objectives
 from .tasks import unique
 
-VERSION = 1
+VERSION = 2
 
 
 def classify(task, reply):
@@ -46,7 +46,8 @@ def classify(task, reply):
     if "unit" in ref and isinstance(a["unit"], str):
         result["unit_error"] = a["unit"] != ref["unit"]
     if "smiles" in ref or spec["family"] == "analogue":
-        result["structure"] = structure_breakdown(spec, text)["error"]
+        detail = structure_breakdown(spec, text)
+        result.update(structure=detail["error"], structure_kind=detail["kind"])
     if spec["topic"] == "subset" and type(a["selected"]) is list:
         xs = a["selected"]
         if (
@@ -61,7 +62,18 @@ def classify(task, reply):
         else:
             result["format"] = "candidate_set"
     if spec["topic"] == "ordering" and isinstance(a["order"], list):
-        result["tie"] = any(type(x) is list and len(x) > 1 for x in a["order"])
+        # Mirror rank_score's contract without altering the sealed scorer.
+        groups = [x if type(x) is list else [x] for x in a["order"]]
+        labels = [x for group in groups for x in group]
+        if (
+            not all(groups)
+            or not all(type(x) is str for x in labels)
+            or len(labels) != len(set(labels))
+            or set(labels) != set(spec["labels"])
+        ):
+            result["format"] = "candidate_set"
+        elif result["format"] == "valid":
+            result["tie"] = any(len(group) > 1 for group in groups)
     if spec["topic"] == "estimation" and type(a["value"]) in (int, float):
         v = a["value"]
         result["nonpositive"] = not spec["log"] and v <= 0
@@ -161,6 +173,24 @@ def aggregate_failures(rows, data):
         return sum(d["tp"] for d in sets) / denom if denom else None
 
     numeric = [r for r in rows if r["topic"] == "estimation"]
+    formats = [
+        d["format"]
+        for r, d in pairs
+        if r["topic"] == "estimation" and d["format"] != "unclassified"
+    ]
+    structures = {}
+    for kind in ("direct", "secondary", "matching"):
+        # Include malformed responses in the right denominator even when
+        # parsing stopped before structure_breakdown could run.
+        details = [d for r, d in pairs if axis(r) == kind]
+        structures[kind] = {
+            "responses": sum(axis(r) == kind for r in rows),
+            "observed": len(details),
+            "errors": dict(Counter(d.get("structure", d["format"]) for d in details)),
+            "kinds": dict(
+                Counter(d["structure_kind"] for d in details if "structure_kind" in d)
+            ),
+        }
     # Fraction of complete replicate ranges bracketing the observation.
     # A descriptive statistic only, never a calibrated prediction interval.
     groups = Counter(r["t"] for r in numeric)
@@ -189,6 +219,7 @@ def aggregate_failures(rows, data):
         "objectives": objectives(rows),
         "excluding_evidence": mean(other) if other else None,
         "format": dict(Counter(d["format"] for _, d in pairs)),
+        "structure_by_kind": structures,
         "structure_errors": dict(
             Counter(d["structure"] for _, d in pairs if "structure" in d)
         ),
@@ -198,13 +229,16 @@ def aggregate_failures(rows, data):
             "log_mae": mean(errors) if errors else None,
             "log_median": median(errors) if errors else None,
             "order_of_magnitude_errors": sum(x >= 1 for x in errors),
-            "invalid": sum(r["invalid"] for r in numeric),
+            "format_checked": len(formats),
+            "invalid": sum(f != "valid" for f in formats),
+            "parse_errors": sum(r["invalid"] for r in numeric),
             "replicate_ranges": len(bracket),
             "replicate_bracket_rate": mean(bracket) if bracket else None,
             "unit_mismatch": sum(d["unit_error"] for d in checked_units),
             "unit_checked": len(checked_units),
         },
         "ordering_tie_rate": rate("tie"),
+        "ordering_checked": sum("tie" in d for _, d in pairs),
         "subset": {
             "valid_sets": len(sets),
             "precision": ratio("guessed"),

@@ -32,6 +32,8 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS steps(step INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE,
                 parent TEXT NOT NULL, generation INTEGER, ended INTEGER, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS consumed(id TEXT PRIMARY KEY, step INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS observation_index(id TEXT PRIMARY KEY, body TEXT NOT NULL)
+                WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS replay(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(t REAL, kind TEXT, body TEXT);
             CREATE INDEX IF NOT EXISTS boundaries ON steps(ended,step);
@@ -118,6 +120,12 @@ class Ledger:
         return bool(
             self.db.execute("SELECT 1 FROM consumed WHERE id=?", (item,)).fetchone()
         )
+
+    def observation(self, key):
+        row = self.db.execute(
+            "SELECT body FROM observation_index WHERE id=?", (key,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def commit(self, b, result, limit):
         if (
@@ -206,8 +214,20 @@ class Ledger:
                 if adaptive:
                     s["strategy_changes"] = s.get("strategy_changes", 0) + 1
             s["history"] = b.get("history", s["history"])
+            # File offsets, pending joins and consumed draw IDs advance only
+            # with their training step. Abandoning a reservation loses no logs.
+            if "observation_delta" in b:
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO observation_index VALUES(?,?)",
+                    (
+                        (key, encode(value))
+                        for key, value in b["observation_delta"].items()
+                    ),
+                )
             row = {
-                k: v for k, v in b.items() if k not in ("examples", "cursor", "history")
+                k: v
+                for k, v in b.items()
+                if k not in ("examples", "cursor", "history", "observation_delta")
             }
             if receipt:
                 row["strategy_applied"] = receipt

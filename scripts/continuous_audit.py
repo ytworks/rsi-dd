@@ -199,6 +199,7 @@ def _snapshot(root, db, current, generation):
             "prompt_overflow",
             "insufficient_centers",
             "unmapped",
+            "oom_fallback",
         ):
             metric = "numeric_distance_" + outcome
             if metric in metrics:
@@ -212,19 +213,21 @@ def _snapshot(root, db, current, generation):
                 "parameter_delta_l2",
             ):
                 observations["exact_gradient/" + field].append(full.get(field))
-            for family, measurement in full["families"].items():
-                for field in (
-                    "examples",
-                    "norm",
-                    "cosine",
-                    "post_clip_cosine",
-                    "descent_cosine",
-                ):
-                    observations[f"exact_gradient/{family}/{field}"].append(
-                        measurement.get(field)
-                    )
-            for pair, cosine in full.get("pairs", {}).items():
-                observations["exact_gradient/pair/" + pair].append(cosine)
+            for section, prefix in (("families", ""), ("formats", "format/")):
+                for key, measurement in full.get(section, {}).items():
+                    for field in (
+                        "examples",
+                        "norm",
+                        "cosine",
+                        "post_clip_cosine",
+                        "descent_cosine",
+                    ):
+                        observations[f"exact_gradient/{prefix}{key}/{field}"].append(
+                            measurement.get(field)
+                        )
+            for section in ("pairs", "format_pairs"):
+                for pair, cosine in full.get(section, {}).items():
+                    observations[f"exact_gradient/{section[:-1]}/{pair}"].append(cosine)
         probe = metrics.get("gradient_probe") or {}
         if probe:
             totals["gradient_probes"] += 1
@@ -674,9 +677,10 @@ def lines(audit):
     if any(k.startswith("numeric_distance_") for k in t):
         result.append(
             f"  数値距離損失を適用 {t['numeric_distance_examples']}例  "
-            f"未適用（トークン化/入力長/区間不足/位置特定不可） "
+            f"未適用（トークン化/入力長/区間不足/位置特定不可/メモリ不足） "
             f"{t['numeric_distance_unsupported_tokenizer']}/{t['numeric_distance_prompt_overflow']}/"
-            f"{t['numeric_distance_insufficient_centers']}/{t['numeric_distance_unmapped']}例"
+            f"{t['numeric_distance_insufficient_centers']}/{t['numeric_distance_unmapped']}/"
+            f"{t['numeric_distance_oom_fallback']}例"
         )
     if t["gradient_audits"]:
         result.append(

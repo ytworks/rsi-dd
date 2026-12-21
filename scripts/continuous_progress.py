@@ -1557,14 +1557,20 @@ def render(s, brief=False):
                 )
             )
             numeric = diag["numeric"]
+            checked = numeric.get("format_checked")
+            invalid = f"{numeric['invalid']}/{checked}" if checked else "未計測"
             mismatch = (
                 f"{numeric['unit_mismatch']}/{numeric['unit_checked']}"
                 if numeric["unit_checked"]
                 else "未計測"
             )
             lines.append(
-                f"       数値回答の形式不正 {numeric['invalid']}/{numeric['responses']}  単位不一致 {mismatch}  分類の均衡精度 {_credit(diag['classification']['balanced_accuracy'])}  証拠判定を除く平均 {_credit(diag['excluding_evidence'])}"
+                f"       数値回答の形式不正 {invalid}  単位不一致 {mismatch}  分類の均衡精度 {_credit(diag['classification']['balanced_accuracy'])}  証拠判定を除く平均 {_credit(diag['excluding_evidence'])}"
             )
+            if diag.get("ordering_checked"):
+                lines.append(
+                    f"       有効な順位回答の同順位率 {_credit(diag['ordering_tie_rate'])}（{diag['ordering_checked']}件）"
+                )
         if "stats" in ev and not brief:
             stats = ev["stats"]
             skills = stats.get("components", {})

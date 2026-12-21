@@ -315,6 +315,29 @@ def _next_trial(root, current, cost, done, registry, job):
     return None
 
 
+def _incompatible_trial(job, current):
+    return bool(job.get("trial_id")) and (
+        not job.get("code") or job["code"] != current.get("code")
+    )
+
+
+def _quarantine_trial(directory, job, receipt):
+    """Caller holds the retention lock. Pin every model before dropping any pin."""
+    trial_id = job["trial_id"]
+    if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
+        raise ValueError("invalid paused trial id")
+    write(
+        directory / "incompatible" / f"{trial_id}.json",
+        dict(
+            job,
+            reason="code_changed" if job.get("code") else "unknown_code",
+            receipt=receipt
+            if receipt and receipt.get("trial_id") == trial_id
+            else None,
+        ),
+    )
+
+
 def trial_request(root):
     branch = read(root / "state/branch.json")
     if not branch.get("meta_trials", True):
@@ -357,7 +380,7 @@ def trial_request(root):
             # that allocation even when a later slice has earned fresh budget.
             if e8:
                 return None
-        elif paused and paused.get("code") and paused["code"] != current.get("code"):
+        elif _incompatible_trial(paused, current):
             # A trial journal is immutable. Preserve its work and parent pins,
             # but never present it to the next build as a resumable slice.
             return None
@@ -410,9 +433,10 @@ def trial_request(root):
         "curriculum_steps": parent.get("trial_cursor", {}).get("curriculum_steps", {}),
         "recent_drawings": parent.get("trial_cursor", {}).get("recent_drawings", []),
     }
+    if current.get("code"):
+        job["code"] = current["code"]
     if current["recipe"].get("learning_v3"):
         job["exposure"] = parent.get("trial_cursor", {}).get("exposure", {})
-        job["code"] = current["code"]
         job["applied_steps"] = parent["step"]
     champions = root / "incoming/champions"
     registry = read(champions / "registry.json")
@@ -620,6 +644,8 @@ def finish_trial(directory, active):
                     "arm_cost_complete": receipt["arm_cost_complete"],
                 },
             )
+        if resumable and decision.get("reason") == "IncompatibleTrial":
+            _quarantine_trial(directory, job, receipt)
         if decision["status"] == "paused":
             write(directory / "paused.json", job)
         else:
@@ -665,29 +691,21 @@ def shadow_step(root, services):
     with retention(root):
         current = read(root / "state/current.json")
         paused = read(directory / "paused.json")
-        if (
-            paused.get("code")
-            and current.get("code")
-            and paused["code"] != current["code"]
-        ):
-            trial_id = paused["trial_id"]
-            if not re.fullmatch(r"[0-9a-f]{32}", trial_id):
-                raise ValueError("invalid paused trial id")
-            write(
-                directory / "incompatible" / f"{trial_id}.json",
-                dict(
-                    paused,
-                    reason="code_changed",
-                    receipt=read(directory / "cost.json").get("trial"),
-                ),
+        pending = read(drain)
+        request = read(directory / "request.json") if pending else {}
+        if _incompatible_trial(paused, current):
+            _quarantine_trial(
+                directory, paused, read(directory / "cost.json").get("trial")
             )
             (directory / "paused.json").unlink()
-            drain.unlink(missing_ok=True)
-        pending = read(drain)
         if pending:
-            if pending.get("generation") != read(directory / "request.json").get(
-                "generation"
-            ):
+            if _incompatible_trial(request, current):
+                _quarantine_trial(
+                    directory, request, read(directory / "cost.json").get("trial")
+                )
+                drain.unlink()
+                return False
+            if pending.get("generation") != request.get("generation"):
                 drain.unlink()
                 return False
             if any(read(path) != pending for path in acks):

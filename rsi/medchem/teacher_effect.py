@@ -2,7 +2,7 @@
 
 One question contributes one first-draw score even when several workers solve
 it, or a crash replays the same request. The immutable training ledger holds
-the consumed watermark. No side effects in this module.
+worker offsets and per-draw event receipts. No side effects in this module.
 """
 
 from __future__ import annotations
@@ -10,13 +10,13 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
-import time
+import math
 from collections import Counter, defaultdict
 from statistics import mean
 
 from .common import digest
 
-_VERSION = "paired-training-observations-v1"
+_VERSION = "paired-training-observations-v2"
 
 
 def estimate_recovery_gain(question, assistance=()):
@@ -40,10 +40,6 @@ def estimate_recovery_gain(question, assistance=()):
     helped = bool(paired.get("blind_recovered") or rescue.get("recovered"))
     independently_solved = bool(first.get("recovered") or first.get("first_correct"))
     events = [question, *assist.values()]
-    routes = Counter()
-    for event in events:
-        for call in event["calls"]:
-            routes[(call["role"], call["key"])] += call.get("calls", 1)
     return {
         "source": question["source"],
         "topic": topic,
@@ -54,6 +50,16 @@ def estimate_recovery_gain(question, assistance=()):
         "blind_attempted": int(bool(paired)),
         "blind_recovered": int(bool(paired.get("blind_recovered"))),
         "paired_gain": paired.get("blind_primary_gain"),
+        **_cost(events),
+    }
+
+
+def _cost(events):
+    routes = Counter()
+    for event in events:
+        for call in event["calls"]:
+            routes[(call["role"], call["key"])] += call.get("calls", 1)
+    return {
         "tokens": sum(r["stats"].get("tokens", 0) for r in events),
         "calls": sum(r["stats"].get("calls", 0) for r in events),
         "routing": routes,
@@ -62,21 +68,23 @@ def estimate_recovery_gain(question, assistance=()):
 
 
 def _aggregate(rows):
-    gain = [r["paired_gain"] for r in rows if r["paired_gain"] is not None]
+    scored = [r for r in rows if "first_primary" in r]
+    gain = [r["paired_gain"] for r in scored if r["paired_gain"] is not None]
     routes = Counter()
     for row in rows:
         routes.update(row["routing"])
     return {
-        "n": len(rows),
-        "sources": sorted({r["source"] for r in rows}),
-        "first_primary": mean(r["first_primary"] for r in rows),
+        "n": len(scored),
+        "late_tokens": sum(r["tokens"] for r in rows if "first_primary" not in r),
+        "sources": sorted({r["source"] for r in scored}),
+        "first_primary": mean(r["first_primary"] for r in scored) if scored else None,
         "paired_gain": mean(gain) if gain else None,
         "routing": [
             {"role": role, "key": key, "requests": count}
             for (role, key), count in sorted(routes.items())
         ],
         **{
-            k: sum(r[k] for r in rows)
+            k: sum(r.get(k, 0) for r in rows)
             for k in (
                 "recovered",
                 "teacher_attempted",
@@ -90,91 +98,158 @@ def _aggregate(rows):
     }
 
 
-def observations_since(root, history, generation):
-    """Replay recent complete pairs once. Keep the previous generation for late jobs.
+_OPS = {"question", "plan", "review", "rescue", "blind", "historical"}
 
-    Unlike last.json, the attempt logs retain all workers' observations. Only
-    completed pairs move the watermark. A single bounded history row per update
-    prevents busy replicas from pushing the other topics out of the window.
-    """
-    markers = [
-        r["block"]
-        for r in history
-        if isinstance(r.get("block"), dict) and r["block"].get("version") == _VERSION
-    ]
-    watermark = max((row["through"] for row in markers), default=-1)
-    # The producer stamps an event under its append lock. Exclude events
-    # written after the start of this pass, so later workers cannot leapfrog
-    # an earlier replica whose log has already been read.
-    cutoff = time.time()
-    recent = defaultdict(dict)
-    for gen in range(max(1, generation - 1), generation + 1):
-        for path in sorted(root.glob(f"[0-4]/attempts-{gen:09}.jsonl")):
+
+def _read_events(root, generation, lookup, delta):
+    """Read complete lines only, including files appended after a generation ended."""
+    draws = defaultdict(dict)
+    for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
+        number = path.stem.removeprefix("attempts-")
+        if not number.isdecimal() or not 1 <= int(number) <= generation:
+            continue
+        gen = int(number)
+        file_key = "file:" + str(path.relative_to(root))
+        offset = lookup(file_key) or 0
+        size = path.stat().st_size
+        if size == offset:
+            continue
+        with path.open("rb") as src:
             try:
-                with path.open(encoding="utf8") as src:
-                    # Read a complete file prefix. If another process is
-                    # committing, leave the marker unchanged until next update.
-                    fcntl.flock(src, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    lines = src.readlines()
-                for line in lines:
-                    try:
-                        event = json.loads(line)
-                        op = event["op"]
-                        if op not in (
-                            "question",
-                            "blind",
-                            "rescue",
-                            "review",
-                            "plan",
-                        ):
-                            continue
-                        key = (gen, event["source"], event["seed"])
-                        if not isinstance(event["stats"], dict) or not isinstance(
-                            event["calls"], list
-                        ):
-                            raise TypeError("invalid draw")
-                        if event["time"] > cutoff:
-                            continue
-                        if (
-                            op not in recent[key]
-                            or event["time"] < recent[key][op]["time"]
-                        ):
-                            recent[key][op] = event
-                    except (KeyError, TypeError, ValueError):
-                        continue  # The tail can still be in flight.
-            except OSError as exc:
-                if isinstance(exc, BlockingIOError):
-                    return []
-                logging.getLogger(__name__).warning(
-                    "train observations unavailable: %s", type(exc).__name__
-                )
-                return []
+                fcntl.flock(src, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # One busy worker cannot block progress for the others.
+            src.seek(offset if offset <= size else 0)
+            while (line := src.readline()).endswith(b"\n"):
+                delta[file_key] = src.tell()
+                try:
+                    e = json.loads(line)
+                    op = e["op"]
+                    if op not in _OPS or not math.isfinite(e["time"]):
+                        continue
+                    if not isinstance(e["stats"], dict) or not isinstance(
+                        e["calls"], list
+                    ):
+                        continue
+                    mark = digest([gen, e["source"], e["seed"]])
+                    # Retain only sufficient statistics while awaiting a pair.
+                    event = {
+                        "op": op,
+                        "source": e["source"],
+                        "actual": e.get("actual"),
+                        "time": e["time"],
+                        "stats": e["stats"],
+                        "calls": [
+                            {
+                                "role": c["role"],
+                                "key": c["key"],
+                                "calls": c.get("calls", 1),
+                            }
+                            for c in e["calls"]
+                        ],
+                    }
+                    if op == "question" and (
+                        not event["actual"] or "credit" not in event["stats"]
+                    ):
+                        continue
+                    if op not in draws[mark] or e["time"] < draws[mark][op]["time"]:
+                        draws[mark][op] = event
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+    return draws
+
+
+def observations_since(root, history, generation, *, ledger=None, updates=None):
+    """Stage one receipt per (generation, source, seed, operation).
+
+    The online path stores changes atomically with the optimizer step. Offline
+    callers can instead replay the returned blocks without a mutable database.
+    """
+    offline = {}
+    if ledger is None:
+        for h in history:
+            block = h.get("block")
+            if isinstance(block, dict):
+                offline.update(block.get("receipts", {}))
+    lookup = ledger.observation if ledger is not None else offline.get
+    delta = {}
+    try:
+        incoming = _read_events(root, generation, lookup, delta)
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "train observations unavailable: %s", type(exc).__name__
+        )
+        return []
+    # Import a v1 watermark once. Thereafter even an older timestamp can be
+    # a genuinely new attempt, and a newer timestamp can be a duplicate.
+    legacy = (
+        max(
+            (
+                h["block"]["through"]
+                for h in history
+                if isinstance(h.get("block"), dict)
+                and h["block"].get("version") == "paired-training-observations-v1"
+            ),
+            default=-1,
+        )
+        if not lookup("indexed")
+        else -1
+    )
     draws = []
-    for key, events in recent.items():
-        student = events.pop("question", None)
-        if not student:
-            continue
-        try:
-            mark = digest(key)
-            row = estimate_recovery_gain(student, events.values())
-            if row and row["time"] > watermark:
-                draws.append((row["time"], mark, row))
-        except (KeyError, TypeError, ValueError):
-            continue
+    for mark, new in incoming.items():
+        prior = lookup(mark) or {}
+        if "done" in prior:
+            extra = sorted(set(new) - set(prior["done"]))
+            if not extra:
+                continue
+            topic = prior["topic"]
+            row = dict(_cost([new[op] for op in extra]), topic=topic)
+            ops = sorted(set(prior["done"]) | set(extra))
+        else:
+            events = {**new, **prior.get("pending", {})}
+            student = events.get("question")
+            row = student and estimate_recovery_gain(
+                student, [e for op, e in events.items() if op != "question"]
+            )
+            if not row:
+                delta[mark] = {"pending": events}
+                continue
+            topic = row["topic"]
+            ops = sorted(events)
+            if legacy >= 0:
+                old_events = [
+                    e
+                    for op, e in events.items()
+                    if op not in ("question", "historical") and e["time"] <= legacy
+                ]
+                if student["time"] <= legacy and estimate_recovery_gain(
+                    student, old_events
+                ):
+                    extra = [
+                        e
+                        for e in events.values()
+                        if e["time"] > legacy or e["op"] == "historical"
+                    ]
+                    row = dict(_cost(extra), topic=student["actual"]) if extra else None
+        delta[mark] = {"done": ops, "topic": topic}
+        if row:
+            draws.append((row["time"], mark, row))
+    if legacy >= 0:
+        delta["indexed"] = True
+    if updates is not None:
+        updates.update(delta)
     if not draws:
         return []
     draws.sort()
     topics = defaultdict(list)
     for _, _, row in draws:
         topics[row["topic"]].append(row)
-    return [
-        {
-            "block": {
-                "version": _VERSION,
-                "from": draws[0][0],
-                "through": draws[-1][0],
-                "draws_hash": digest([mark for _, mark, _ in draws]),
-            },
-            "by_topic": {k: _aggregate(v) for k, v in topics.items()},
-        }
-    ]
+    block = {
+        "version": _VERSION,
+        "from": draws[0][0],
+        "through": draws[-1][0],
+        "draws_hash": digest([[mark, delta[mark]["done"]] for _, mark, _ in draws]),
+    }
+    if ledger is None:
+        block["receipts"] = {**offline, **delta}
+    return [{"block": block, "by_topic": {k: _aggregate(v) for k, v in topics.items()}}]

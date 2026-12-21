@@ -346,3 +346,91 @@ def test_m0_rejects_orphaned_scores_and_preserves_stopped_tip(tmp_path):
     assert (tmp_path / "state/stop").is_file()
     write(tmp_path / "state/current.json", {"target": 5, "completed": 5})
     host.validate_start(tmp_path)
+
+
+def test_no_v3_policy_leaks_from_an_inherited_tip():
+    from rsi.continuous.experiments import ARMS
+
+    initial = live.Recipe()
+    inherited = replace(initial.v3_policy(), trace_mass=0.60, targets="attention")
+    for arm in ARMS:
+        branch = spec(arm, 5, "a" * 64, 128, 417, state_digest="b" * 64)
+        policy = live.branch_recipe(inherited, branch)
+        assert policy == live.branch_recipe(initial, branch)
+        assert not any(getattr(policy, k) for k in live.V3_FIELDS)
+
+
+def test_diagnostic_denominators_and_types():
+    from types import SimpleNamespace
+
+    from rsi.medchem.diagnostic_report import aggregate_failures
+
+    def diagnostic(family, topic, expected, answer):
+        spec = {
+            "family": family,
+            "topic": topic,
+            "expected": expected,
+            "labels": ["A", "B"],
+            "log": False,
+        }
+        return classify(SimpleNamespace(verifier_spec=spec), {"answer": dumps(answer)})
+
+    def row(i, family, topic, **parts):
+        return {
+            "t": str(i),
+            "seed": 1,
+            "family": family,
+            "topic": topic,
+            "score": 0,
+            "primary": 0,
+            "components": parts,
+            "invalid": False,
+        }
+
+    rows = [row(i, "ranking", "ordering") for i in range(6)]
+    data = {}
+    for i, order in enumerate(
+        ([["A", "A"]], ["A"], ["A", "C"], ["A", "B", []], ["A", "B"], [["A", "B"]])
+    ):
+        d = diagnostic("ranking", "ordering", {"order": ["A", "B"]}, {"order": order})
+        data[str(i), 1] = d
+        assert ("tie" in d) == (i >= 4)
+        assert d["format"] == ("valid" if i >= 4 else "candidate_set")
+    rows.extend(
+        [row(6, "prediction", "estimation"), row(7, "prediction", "estimation")]
+    )
+    data["6", 1] = diagnostic(
+        "prediction",
+        "estimation",
+        {"value": 1, "unit": "nM"},
+        {"value": "bad", "unit": "nM"},
+    )
+    for i, (family, topic) in enumerate(
+        (
+            ("structure", "transcription"),
+            ("prediction", "classification"),
+            ("analogue", "identity"),
+        ),
+        8,
+    ):
+        rows.append(row(i, family, topic, structure=0))
+        if i == 10:
+            data[str(i), 1] = {"format": "missing_key"}
+        else:
+            data[str(i), 1] = diagnostic(
+                family, topic, {"smiles": "CC"}, {"smiles": "C=C"}
+            )
+    report = aggregate_failures(rows, data)
+    assert report["ordering_tie_rate"] == 0.5 and report["ordering_checked"] == 2
+    num = report["numeric"]
+    assert (
+        num["responses"],
+        num["format_checked"],
+        num["invalid"],
+        num["parse_errors"],
+    ) == (2, 1, 1, 0)
+    kinds = report["structure_by_kind"]
+    assert kinds["direct"]["kinds"] == {"transcription": 1}
+    assert kinds["secondary"]["errors"] == {"bond_order": 1}
+    assert kinds["matching"]["errors"] == {"missing_key": 1}
+    assert all(k["responses"] == k["observed"] == 1 for k in kinds.values())

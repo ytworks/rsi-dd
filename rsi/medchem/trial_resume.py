@@ -8,6 +8,10 @@ from pathlib import Path
 from .common import digest, read, version, write
 
 
+class IncompatibleTrial(ValueError):
+    """Preserve the old journal and model pins for offline recovery."""
+
+
 class Journal:
     """Bind every saved cell and update to one immutable parent and input snapshot."""
 
@@ -15,6 +19,9 @@ class Journal:
         identity = request["trial_id"]
         if not re.fullmatch(r"[0-9a-f]{32}", identity):
             raise ValueError("invalid trial identity")
+        build = version()
+        if "code" in request and request["code"] != build:
+            raise IncompatibleTrial("trial worker code differs from trainer")
         self.folder = root / ("trial-" + identity)
         if self.folder.is_symlink():
             raise ValueError("invalid trial directory")
@@ -22,10 +29,10 @@ class Journal:
         self.path = self.folder / "journal"
         inputs = {k: v for k, v in request.items() if k not in {"budget", "slice_id"}}
         signature = digest(
-            [version(), inputs, opts["train_seeds"], opts["eval_seeds"], opts["steps"]]
+            [build, inputs, opts["train_seeds"], opts["eval_seeds"], opts["steps"]]
         )
         if self.once("manifest", lambda: signature) != signature:
-            raise ValueError("trial inputs changed on resume")
+            raise IncompatibleTrial("trial inputs changed on resume")
 
     def once(self, field, producer):
         path = self.path / f"{field}.json"

@@ -138,6 +138,31 @@ def fixture(root, *, broken=None):
     return current
 
 
+def test_format_gradient_pairs_and_numeric_fallback_survive_aggregation(tmp_path):
+    pair = "prediction:estimation:full/prediction:estimation:reverse"
+
+    def update(row):
+        row["metrics"].update(
+            numeric_distance_oom_fallback=1,
+            gradient_audit={
+                "families": {"prediction": {"examples": 2}},
+                "formats": {"prediction:estimation:full": {"examples": 1}},
+                "format_pairs": {pair: -0.5},
+            },
+        )
+
+    result = audit.snapshot(tmp_path, fixture(tmp_path, broken=update))
+    assert result["totals"]["numeric_distance_oom_fallback"] == 1
+    stats = result["distributions"]
+    assert stats["exact_gradient/prediction/examples"]["median"] == 2
+    assert (
+        stats["exact_gradient/format/prediction:estimation:full/examples"]["median"]
+        == 1
+    )
+    assert stats["exact_gradient/format_pair/" + pair]["median"] == -0.5
+    assert "メモリ不足） 0/0/0/0/1例" in "\n".join(audit.lines(result))
+
+
 def test_audit_is_aggregate_only_and_joins_real_accepted_weight(tmp_path):
     state = fixture(tmp_path)
     result = audit.snapshot(tmp_path, state)

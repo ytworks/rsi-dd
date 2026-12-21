@@ -2,17 +2,34 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import combinations
 
 from .reasoning import active_subset
 
 
+def format_key(family, topic, spec):
+    """Keep the topic and intervention, without including any source or answer."""
+    if spec.get("panel_view"):
+        view = spec["panel_view"]
+    elif spec.get("stage_aux"):
+        view = f"stage{spec['stage']}"
+    elif spec.get("visible_steps"):
+        view = "visible_steps"
+    elif spec.get("graph_aux"):
+        view = "graph_aux"
+    elif spec.get("numeric_aux"):
+        view = "numeric_aux"
+    else:
+        view = "composite" if len(spec.get("skills", ())) > 1 else "single"
+    return f"{family}:{topic}:{view}"
+
+
 class GradientAudit:
     """Measure actual increments to the accumulation buffer without extra backprop.
 
-    Keep family totals on CPU to avoid retaining a copy of every active
-    gradient per family on the training GPU. Compute summaries on the same
+    Keep per-format totals on CPU and derive the legacy family totals from
+    them after accumulation. Compute summaries on the same
     coordinates as clipping and the optimizer. Nothing is written to .grad.
     """
 
@@ -37,15 +54,16 @@ class GradientAudit:
             ]
         )
 
-    def observe(self, family):
+    def observe(self, family, form=None):
         current = self._gradient()
         change = current.clone() if self.previous is None else current - self.previous
         self.previous = current
-        if family in self.groups:
-            self.groups[family].add_(change)
+        key = family, form or family
+        if key in self.groups:
+            self.groups[key].add_(change)
         else:
-            self.groups[family] = change
-        self.counts[family] += 1
+            self.groups[key] = change
+        self.counts[key] += 1
 
     def finish(self, before):
         """Call after AdamW, while gradients still contain the clipped values."""
@@ -63,8 +81,21 @@ class GradientAudit:
             ]
         )
         clipped = self._gradient()
+        by_family = defaultdict(list)
+        family_counts = Counter()
+        form_counts = Counter()
+        formats = {}
+        for (family, form), change in self.groups.items():
+            by_family[family].append(change)
+            family_counts[family] += self.counts[family, form]
+            form_counts[form] += self.counts[family, form]
+            formats[form] = change
+        families = {
+            family: sum(parts[1:], parts[0]) for family, parts in by_family.items()
+        }
         vectors = {
-            **self.groups,
+            **families,
+            **formats,
             "_sum": self.previous,
             "_clipped": clipped,
             "_descent": descent,
@@ -78,23 +109,30 @@ class GradientAudit:
             value = torch.dot(vectors[a], vectors[b]).item() / scale
             return min(1.0, max(-1.0, value))
 
-        return {
-            "coordinates": self.previous.numel(),
-            "norm": norms["_sum"],
-            "post_clip_norm": norms["_clipped"],
-            "parameter_delta_l2": norms["_descent"],
-            "families": {
+        def summaries(groups, counts):
+            return {
                 key: {
-                    "examples": self.counts[key],
+                    "examples": counts[key],
                     "norm": norms[key],
                     "cosine": cosine(key, "_sum"),
                     "post_clip_cosine": cosine(key, "_clipped"),
                     "descent_cosine": cosine(key, "_descent"),
                 }
-                for key in self.groups
-            },
-            "pairs": {
-                f"{a}/{b}": cosine(a, b)
-                for a, b in combinations(sorted(self.groups), 2)
-            },
+                for key in groups
+            }
+
+        def pairs(groups):
+            return {
+                f"{a}/{b}": cosine(a, b) for a, b in combinations(sorted(groups), 2)
+            }
+
+        return {
+            "coordinates": self.previous.numel(),
+            "norm": norms["_sum"],
+            "post_clip_norm": norms["_clipped"],
+            "parameter_delta_l2": norms["_descent"],
+            "families": summaries(families, family_counts),
+            "pairs": pairs(families),
+            "formats": summaries(formats, form_counts),
+            "format_pairs": pairs(formats),
         }

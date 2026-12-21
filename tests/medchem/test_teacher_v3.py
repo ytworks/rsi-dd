@@ -237,24 +237,29 @@ def test_late_pair_recovery_and_exact_cost_survive_overwritten_last_json(tmp_pat
     assert res["recovered"] == 1 and res["teacher_recovered"] == 0
 
 
-def test_teaching_draws_include_forecasts_with_isolated_inputs():
+def test_teaching_draws_only_change_material_owned_by_the_teaching_route():
     recipe = policy()
     req = {"generation": 3, "role": "teaching", "key": digest(9)}
     drafts = teaching_effect.matched_drafts(
         CASES[:16], req, 417, 0, recipe, dict.fromkeys(SKILLS, 0.5)
     )
+    visible = [row for row in drafts if not stream._hidden(row[0].task)]
+    hidden = [row for row in drafts if stream._hidden(row[0].task)]
+    assert visible and len(hidden) >= 2
+    assert all(row[-1] is None for row in hidden)
+    # Even stale drafts with a planning view attached cannot supply a
+    # hidden teaching turn or a partial exercise for this route.
+    drafts = [
+        (*row[:-1], blind.view(row[0].task)) if row[-1] is None else row
+        for row in drafts
+    ]
 
     class Fleet:
         def ask(self, key, queries, check, *, fresh):
             out = []
-            for (q, _, _), (base, *_) in zip(queries, drafts, strict=True):
-                if stream._hidden(base.task):
-                    assert q == blind.view(base.task)
-                    spec = base.task.verifier_spec
-                    label = next(k for k in spec["values"] if k not in spec["labels"])
-                    out.append(reply("{}", f"{label} = {spec['values'][label]}"))
-                else:
-                    out.append(reply("{}", "guess"))
+            for (q, _, _), (base, *_) in zip(queries, visible, strict=True):
+                assert q == base.task
+                out.append(reply("{}", "guess"))
             return out
 
     costs = Counter()
@@ -271,9 +276,8 @@ def test_teaching_draws_include_forecasts_with_isolated_inputs():
         costs,
         recipe=recipe,
     )
-    assert costs["requests"] == 16 and costs["independent_turns"] == 0
-    assert costs["visible_exercises"] >= 2
-    assert any(x.task.verifier_spec.get("visible_steps") for x in examples)
+    assert costs["requests"] == len(visible) and not costs["applied"]
+    assert examples == [row[0] for row in drafts]
 
 
 def test_single_evidence_gain_does_not_displace_both_teacher_objectives():
@@ -289,6 +293,8 @@ def test_single_evidence_gain_does_not_displace_both_teacher_objectives():
                 0,
                 5,
                 0,
+                {"topic": syllabus.FORMS[syllabus.FAMILIES[i % 8]][0]},
+                {SKILLS[i % 4]: 0.5 if old else float(i % 8 == 5)},
             ]
             for i in range(128)
         }
@@ -362,3 +368,93 @@ def test_sampling_under_material_shortage_yields_student_capacity_temporarily(
     assert not online.Worker.selecting(worker)
     worker.last_selection -= 31
     assert online.Worker.selecting(worker)
+
+
+def test_late_plan_and_history_are_cost_only_even_after_replay(tmp_path):
+    path = tmp_path / "0/attempts-000000001.jsonl"
+    path.parent.mkdir()
+    question = event("question", 1, credit=0.5)
+    plan = event("plan", 2)
+    historical = event("historical", 3)
+    historical["calls"] = [{"role": "historical", "key": "old"}]
+    path.write_text(dumps(question) + "\n")
+    (first,) = observations_since(tmp_path, [], 1)
+    with path.open("a") as f:
+        for e in (plan, historical, question, plan, historical):
+            print(dumps(e), file=f)
+    (late,) = observations_since(tmp_path, [first], 10)
+    item = late["by_topic"]["estimation"]
+    assert item["first_primary"] is None and item["n"] == 0 and not item["sources"]
+    assert item["tokens"] == item["late_tokens"] == 20 and item["calls"] == 2
+    assert {"role": "historical", "key": "old", "requests": 1} in item["routing"]
+    assert not observations_since(tmp_path, [first, late], 11)
+    history = [
+        {"weak": {}, "collection": {"by_topic": r["by_topic"], "trained_topics": {}}}
+        for r in (first, late)
+    ]
+    assert (
+        syllabus.signals(dict.fromkeys(SKILLS, 0.5), history, strategy=policy())[
+            "estimation"
+        ]["seen"]
+        == 1
+    )
+
+
+def test_attempt_receipts_advance_only_at_commit_and_survive_restart(tmp_path):
+    from rsi.continuous.ledger import Ledger
+
+    path = tmp_path / "1/attempts-000000001.jsonl"
+    path.parent.mkdir()
+    q = event("question", 10, blind_requested=1, credit=0.1)
+    path.write_text(dumps(q) + "\n")
+    db = tmp_path / "ledger.db"
+    ledger = Ledger(db, "id", {})
+
+    def read(gen):
+        changes = {}
+        windows = observations_since(tmp_path, [], gen, ledger=ledger, updates=changes)
+        return windows, changes
+
+    def reserve(delta):
+        state = ledger.state()
+        step = state["step"] + 1
+        b = {
+            "step": step,
+            "generation": state["completed"] + 1,
+            "key": str(step),
+            "parent": state["latest"],
+            "cursor": {},
+            "recipe": {},
+            "used": [],
+            "observation_delta": delta,
+        }
+        ledger.reserve(b)
+        return b
+
+    windows, delta = read(1)
+    assert not windows and delta
+    reserve(delta)
+    ledger.abandon("retry")
+    assert read(1) == (windows, delta)
+    b = reserve(delta)
+    ledger.commit(b, {"step": 1, "loss": 1}, 1)
+    ledger.db.close()
+    ledger = Ledger(db, "id", {})
+    # Simulate an archived question log. The missing assistant log arrives
+    # many generations later, even with an earlier worker timestamp.
+    path.unlink()
+    other = tmp_path / "2" / path.name
+    other.parent.mkdir()
+    other.write_text(dumps(event("blind", 2, blind_recovered=1)) + "\n")
+    windows, delta = read(14)
+    item = windows[0]["by_topic"]["estimation"]
+    assert (item["n"], item["teacher_recovered"], item["tokens"]) == (1, 1, 20)
+    b = reserve(delta)
+    ledger.commit(b, {"step": 2, "loss": 1}, 1)
+    path.write_text(dumps(q) + "\n" + dumps(event("plan", 99)) + "\n")
+    windows, delta = read(15)
+    assert windows[0]["by_topic"]["estimation"]["n"] == 0
+    b = reserve(delta)
+    ledger.commit(b, {"step": 3, "loss": 1}, 1)
+    assert read(20) == ([], {})
+    ledger.db.close()

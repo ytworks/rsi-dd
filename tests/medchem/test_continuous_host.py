@@ -633,6 +633,7 @@ def teacher_state(host, root, generation=7):
     settings = yaml.safe_load((ROOT / "configs/continuous.yaml").read_text())
     host.write(root / "state/policy.json", settings)
     current = {
+        "code": "test-build",
         "completed": generation,
         "recipe": {"lr": 1e-4},
         "gpu_seconds": 100_000,
@@ -956,3 +957,45 @@ def test_continuous_budget_resumes_exact_job_then_rotates_without_generation_del
     host.write(state / "policy.json", policy)
     with pytest.raises(ValueError, match="20%"):
         host.trial_request(tmp_path)
+
+
+@pytest.mark.parametrize("phase", ["paused", "draining"])
+@pytest.mark.parametrize("old_code", [None, "earlier-build"])
+def test_legacy_trials_pin_all_models_before_any_reallocation(
+    host, tmp_path, phase, old_code, monkeypatch
+):
+    from scripts.continuous_cache import protected
+
+    enhanced_state(host, tmp_path)
+    current = host.read(tmp_path / "state/current.json")
+    current.update(step=48)
+    host.write(tmp_path / "state/current.json", current)
+    host.write(tmp_path / "serve/latest.json", {"key": current["latest"], "step": 48})
+    job = host.trial_request(tmp_path)
+    assert job.pop("code") == current["code"]
+    job.update(incumbent_key="8" * 64, candidate_key="9" * 64)
+    if old_code:
+        job["code"] = old_code
+    meta = tmp_path / "meta"
+    host.write(meta / "request.json", job)
+    if phase == "paused":
+        host.write(meta / "paused.json", job)
+        assert host.trial_request(tmp_path) is None
+    else:
+        token = {"generation": job["generation"], "id": "ack"}
+        host.write(meta / "drain.json", token)
+        for worker in ("3", "4"):
+            host.write(tmp_path / "incoming" / worker / "drained.json", token)
+    # Simulate a same-generation result. Only quarantine should retain these keys.
+    host.write(meta / "role-decision.json", {"generation": job["generation"]})
+    monkeypatch.setattr(host, "trial_request", lambda root: None)
+    monkeypatch.setattr(
+        host, "compose", lambda *_: pytest.fail("dispatched incompatible job")
+    )
+    assert not host.shadow_step(tmp_path, {"vllm3", "vllm4", "generate3", "generate4"})
+    assert not (meta / "paused.json").exists() and not (meta / "drain.json").exists()
+    record = host.read(meta / "incompatible" / (job["trial_id"] + ".json"))
+    assert record["reason"] == ("code_changed" if old_code else "unknown_code")
+    pins = set()
+    protected(tmp_path, pins)
+    assert {job[k] for k in ("key", "candidate_key", "incumbent_key")} <= pins

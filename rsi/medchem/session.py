@@ -22,7 +22,7 @@ from rsi.train import _runtime as rt
 
 from . import field_loss, numeric_loss, reasoning, train
 from .common import MODEL_REV, TRAIN_REV, digest, read, sha, version, write
-from .gradient_audit import GradientAudit
+from .gradient_audit import GradientAudit, format_key
 from .gradient_probe import GradientProbe
 from .inference import validate_key
 from .tasks import MedChemScorer, unique
@@ -31,8 +31,9 @@ from .tasks import MedChemScorer, unique
 class InvalidExample(ValueError):
     """Zero-based index of a rejected example. No update was committed."""
 
-    def __init__(self, index, reason):
+    def __init__(self, index, reason, *, numeric_aux=False):
         self.index = index
+        self.numeric_aux = numeric_aux
         super().__init__(f"example {index}: {reason}")
 
 
@@ -314,6 +315,7 @@ class TrainerSession(train.Trainer):
         extended=False,
         strategy_probe=None,
         gradient_audit=None,
+        numeric_fallback=frozenset(),
     ):
         import torch
 
@@ -338,6 +340,7 @@ class TrainerSession(train.Trainer):
             else None
         )
         for i, raw in enumerate(examples):
+            numeric_aux = False
             try:
                 ex = _target(raw, keep_turn=bool(profile))
                 if profile:
@@ -386,10 +389,15 @@ class TrainerSession(train.Trainer):
                         and spec.get("topic") == "estimation"
                         and "value" in spec["expected"]
                     ):
-                        if "value" in tags:
+                        if i in numeric_fallback:
+                            # Replay from the original, unreserved weights.
+                            numeric_status = "oom_fallback"
+                        elif "value" in tags:
+                            numeric_aux = True
                             numeric, numeric_status = numeric_source.prepare(
                                 ex.task, self.proc, self.cfg
                             )
+                            numeric_aux = False
                         else:
                             numeric_status = "unmapped"
                         if distance_probe and numeric is not None:
@@ -401,9 +409,11 @@ class TrainerSession(train.Trainer):
                         else:
                             stats["numeric_distance_" + numeric_status] += 1
                             if numeric is not None:
+                                numeric_aux = True
                                 weights, numeric_mass = numeric_loss.reserve(
                                     weights, tags
                                 )
+                                numeric_aux = False
                     if strategy_probe and strategy_probe["field"] in (
                         "field_loss",
                         "numeric_weighting",
@@ -469,6 +479,7 @@ class TrainerSession(train.Trainer):
                 if profile:
                     planner = ex.task.kind == "medchem_plan"
                     family = "planner" if planner else spec["family"]
+                    topic = "planner" if planner else spec["topic"]
                     values = torch.cat(pieces).cpu().tolist()
                     coeffs = weights.tolist()
                     fields = field_loss.summarize(tags, coeffs, values, masses[i])
@@ -476,6 +487,7 @@ class TrainerSession(train.Trainer):
                         # This independent position has no gold measurement or
                         # answer prefix, and is supervised exactly once even
                         # for a multi-window trajectory.
+                        numeric_aux = True
                         ordinal, error = numeric.loss(self.model)
                         scale = numeric_mass * masses[i]
                         scaled = (ordinal + error) * (scale / 2)
@@ -494,13 +506,14 @@ class TrainerSession(train.Trainer):
                         max_window = max(max_window, numeric.batch["ids"].shape[1])
                         count += 1
                         del ordinal, error, scaled
+                        numeric_aux = False
                     if probe is not None:
                         probe.observe(family)
                     if gradient_audit is not None:
-                        gradient_audit.observe(family)
+                        gradient_audit.observe(family, format_key(family, topic, spec))
                     detail = {
                         "family": family,
-                        "topic": "planner" if planner else spec["topic"],
+                        "topic": topic,
                         "difficulty": ex.task.est_difficulty,
                         "turn_status": "trained"
                         if thinking
@@ -536,7 +549,9 @@ class TrainerSession(train.Trainer):
                     details.append(detail)
                 count += n
             except (ValueError, OverflowError, torch.cuda.OutOfMemoryError) as exc:
-                raise InvalidExample(i, str(exc) or type(exc).__name__) from exc
+                raise InvalidExample(
+                    i, str(exc) or type(exc).__name__, numeric_aux=numeric_aux
+                ) from exc
         audit = {
             "per_example": details,
             "max_window_tokens": max(
@@ -634,13 +649,13 @@ class TrainerSession(train.Trainer):
             requested = self.lineage == "shadow" and recipe.get("long_window", False)
             extended = requested and self.long_window_enabled
             shrink = None
+            numeric_fallback = set()
             while True:
                 gradient_audit = (
                     GradientAudit(self.params, recipe.get("targets", "all"))
                     if recipe.get("learning_v3")
                     and recipe.get("gradient_audit")
                     and self.step % 17 == 0
-                    and retry is None
                     else None
                 )
                 try:
@@ -653,20 +668,26 @@ class TrainerSession(train.Trainer):
                         extended=extended,
                         strategy_probe=metadata.get("strategy_probe"),
                         gradient_audit=gradient_audit,
+                        numeric_fallback=numeric_fallback,
                     )
                     break
                 except InvalidExample as exc:
-                    if shrink is not None or not isinstance(
-                        exc.__cause__, torch.cuda.OutOfMemoryError
-                    ):
+                    if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
                         raise
                     retry = exc.index
-                if extended:
-                    extended = False
-                else:
-                    shrink = retry
+                    if exc.numeric_aux and retry not in numeric_fallback:
+                        # The ordinal input is independent of the answer window.
+                        # Bound retries to one fallback per affected example.
+                        numeric_fallback.add(retry)
+                    elif shrink is not None:
+                        raise
+                    elif extended:
+                        extended = False
+                    else:
+                        shrink = retry
                 # Leave the exception scope to drop the failed graph, then
                 # replay the entire accumulation with no duplicated gradient.
+                del gradient_audit
                 opt.zero_grad(set_to_none=True)
                 if cuda:
                     torch.cuda.empty_cache()

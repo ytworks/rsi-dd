@@ -14,6 +14,7 @@ pytest.importorskip("PIL")
 safetensors = pytest.importorskip("safetensors.torch")
 
 from rsi.medchem import field_loss, numeric_loss, reasoning, session, train
+from rsi.medchem.balanced_stream import paired_view
 from rsi.medchem.common import digest, dumps, write
 from rsi.medchem.gradient_audit import GradientAudit
 from rsi.medchem.tasks import MedChemFamily
@@ -255,3 +256,129 @@ def test_optimizer_commits_numeric_position_once_across_windows(
     else:
         assert "numeric_distance" not in fields
     assert ex.answer not in dumps(metrics)
+
+
+def _audit_session(root, monkeypatch, cases):
+    def load(self, key, seed):
+        self.proc = TinyProcessor()
+        return TinyModel(), {}
+
+    monkeypatch.setattr(session.TrainerSession, "_load", load)
+    trainer = session.TrainerSession(root, CFG, 42).start()
+    trainer.numeric_objective = numeric_loss.NumericObjective(cases)
+    return trainer
+
+
+def test_successful_retry_measures_topic_and_all_panel_views(tmp_path, monkeypatch):
+    case = _case()
+    trainer = _audit_session(tmp_path, monkeypatch, [case])
+    task = _example(case).task
+    tasks = [
+        paired_view(task, view)
+        for view in ("full", "prediction", "structure", "reverse")
+    ]
+    tasks.append(MedChemFamily().make(case, "prediction", 23, variant=1))
+    examples = [train.Example(t, dumps(t.verifier_spec["expected"])) for t in tasks]
+    original = reasoning.opening_policy
+    calls = 0
+
+    def fail_second(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise torch.cuda.OutOfMemoryError("simulated ordinary window failure")
+        return original(*args)
+
+    monkeypatch.setattr(reasoning, "opening_policy", fail_second)
+    metrics = trainer.train_step(
+        examples,
+        3e-5,
+        key=digest(1),
+        parent="M0",
+        metadata={
+            "loss_profile": reasoning.PROFILE,
+            "recipe": {"learning_v3": True, "gradient_audit": True},
+        },
+    )
+    assert metrics["oom_retry_index"] == 1 and calls == 7
+    audit = metrics["gradient_audit"]
+    assert audit["norm"] == pytest.approx(metrics["grad_norm"])
+    assert audit["families"]["prediction"]["examples"] == 4
+    assert audit["families"]["structure"]["examples"] == 1
+    assert set(audit["formats"]) == {
+        "prediction:estimation:full",
+        "prediction:estimation:prediction",
+        "prediction:estimation:reverse",
+        "structure:transcription:structure",
+        "prediction:classification:single",
+    }
+    assert all(x["examples"] == 1 for x in audit["formats"].values())
+    assert len(audit["format_pairs"]) == 10
+    assert all(v is not None for v in audit["format_pairs"].values())
+
+
+@pytest.mark.parametrize("failure", ["prepare", "backward", "both_examples"])
+def test_numeric_only_oom_replays_exact_unreserved_batch(
+    tmp_path, monkeypatch, failure
+):
+    cases = [_case(), _case("other", 10.0)]
+    examples = [_example(case) for case in cases]
+    control = _audit_session(tmp_path / "control", monkeypatch, cases)
+    trainer = _audit_session(tmp_path / "replay", monkeypatch, cases)
+    affected = {cases[1]["group"]}
+    if failure == "both_examples":
+        affected.add(cases[0]["group"])
+    metadata = {
+        "loss_profile": reasoning.PROFILE,
+        "recipe": {
+            "learning_v3": True,
+            "field_loss": True,
+            "numeric_distance": True,
+            "gradient_audit": True,
+        },
+        "strategy_probe": {"field": "numeric_distance", "previous": False},
+    }
+    reference_prepare = control.numeric_objective.prepare
+    original = trainer.numeric_objective.prepare
+    failed = []
+
+    def skip(task, *args):
+        if task.group_id in affected:
+            return None, "insufficient_centers"
+        return reference_prepare(task, *args)
+
+    def fail(task, *args):
+        if task.group_id not in affected:
+            return original(task, *args)
+        failed.append(task.group_id)
+        if failure == "prepare":
+            torch.rand(3)
+            raise torch.cuda.OutOfMemoryError("simulated auxiliary preparation")
+
+        def loss(model):
+            # Mimic a failure after accumulating a partial auxiliary gradient.
+            (model.delta * torch.rand(2)).sum().backward()
+            raise torch.cuda.OutOfMemoryError("simulated auxiliary backpropagation")
+
+        return SimpleNamespace(loss=loss), "examples"
+
+    monkeypatch.setattr(control.numeric_objective, "prepare", skip)
+    monkeypatch.setattr(trainer.numeric_objective, "prepare", fail)
+    kwargs = {"key": digest(1), "parent": "M0", "metadata": metadata}
+    reference = control.train_step(examples, 3e-5, **kwargs)
+    rng = torch.get_rng_state()
+    metrics = trainer.train_step(examples, 3e-5, **kwargs)
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert set(failed) == affected and len(failed) == len(affected)
+    assert metrics["numeric_distance_oom_fallback"] == len(affected)
+    assert metrics.get("numeric_distance_examples", 0) == 2 - len(affected)
+    assert metrics.get("strategy_weight_changes", 0) == 2 - len(affected)
+    assert trainer.binding["dropped"] == 0 and trainer.step == 1
+    for field in ("tokens", "loss", "peft", "grad_norm", "gradient_audit"):
+        assert metrics[field] == reference[field]
+    for i, case in enumerate(cases):
+        actual = metrics["per_example"][i]
+        assert actual["fields"] == reference["per_example"][i]["fields"]
+        if case["group"] in affected:
+            assert actual["numeric_distance"] == "oom_fallback"
+            assert "numeric_distance" not in actual["fields"]

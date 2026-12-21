@@ -570,10 +570,17 @@ class MedChemProvider:
         gen, step = state["completed"] + 1, state["step"] + 1
         weak = latest_weak()
         history = state["history"]
-        if recipe.learning_v3:
+        observation_delta = {}
+        if recipe.learning_v3 and not state["step"]:
+            # M0 preparation runs off the ledger thread and uses only measured
+            # examples. The first normal reservation reads all arrivals.
+            windows = []
+        elif recipe.learning_v3:
             from .teacher_effect import observations_since
 
-            windows = observations_since(QUEUE, history, gen)
+            windows = observations_since(
+                QUEUE, history, gen, ledger=self.ledger, updates=observation_delta
+            )
         else:
             windows = observations()
         for obs in windows:
@@ -609,6 +616,8 @@ class MedChemProvider:
         if len(examples) != 16:
             raise ValueError("incomplete train batch")
         b = {"step": step, "used": used, "ordered_ids": [x.key() for x in examples]}
+        if observation_delta:
+            b["observation_delta"] = observation_delta
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
             _record_strategy(
@@ -799,6 +808,10 @@ def branch_recipe(recipe, branch):
     validate_branch(branch)
     if branch["split"] == "skills-dev-v1":
         return replace(recipe.v3_policy(), **branch["overrides"])
+    if any(getattr(recipe, name) for name in V3_FIELDS):
+        # A legacy arm may inherit weights and Adam state from a v3 tip.
+        # Rebuild its policy, including the pre-v3 slot and brevity defaults.
+        recipe = Recipe(lr=recipe.lr)
     baseline = replace(
         recipe.upgraded(),
         **dict.fromkeys(LEARNING_SWITCHES, False),
@@ -913,7 +926,11 @@ def mainline():
         signature = development_split.manifest(records, held)
         path = STATE / "skills-dev.json"
         if path.exists() and read(path) != signature:
-            raise ValueError("development partition changed during resume")
+            # A pre-content-hash mainline has already passed the immutable
+            # asset check in Ledger(). Never migrate a development comparison.
+            legacy = {k: v for k, v in signature.items() if not k.endswith("_content")}
+            if branch or read(path) != legacy:
+                raise ValueError("development partition changed during resume")
         write(path, signature)
     stream = TrainStream(cfg, records)
     if branch:

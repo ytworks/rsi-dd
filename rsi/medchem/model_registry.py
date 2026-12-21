@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from .common import SKILLS, read
+from .syllabus import FAMILY
 
 
 def _read(path):
@@ -27,9 +28,25 @@ def _key(value):
     return value
 
 
+def confirmed_teachers(reg):
+    """Read legacy v3 registries without routing through bootstrap placeholders.
+
+    M0 is only the initial benchmark. It never enters a candidate contest.
+    All later topic assignments were made by a successful confirmation.
+    """
+    assignments = reg.get("family_teachers", {})
+    if not reg.get("learning_v3"):
+        return dict(assignments)
+    return {
+        name: model
+        for name, model in assignments.items()
+        if name not in FAMILY or model != "M0"
+    }
+
+
 def specialist_assignment(reg, skill, family=None, topic=None):
     """Only confirmed assignments are routable. Historical draws remain separate."""
-    confirmed = reg.get("family_teachers", {})
+    confirmed = confirmed_teachers(reg)
     for name in (topic, family):
         if name in confirmed:
             return name, _key(confirmed[name])
@@ -54,7 +71,7 @@ def read_registry(directory: Path) -> dict:
     teachers = {
         name: _key(educators.get(name, fallback)) for name in ("teaching", "curriculum")
     }
-    family_teachers = {k: _key(v) for k, v in state.get("family_teachers", {}).items()}
+    family_teachers = {k: _key(v) for k, v in confirmed_teachers(state).items()}
     pins = {
         general,
         *specialists.values(),

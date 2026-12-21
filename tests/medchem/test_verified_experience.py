@@ -16,6 +16,7 @@ from test_turns import PROC
 from rsi.medchem import blind, live, reasoning, stream, teacher, train
 from rsi.medchem.common import digest, dumps
 from rsi.medchem.live import Recipe
+from rsi.medchem.partial_evidence import extract_verified_steps
 from rsi.medchem.session import _target
 from rsi.medchem.tasks import messages
 from rsi.medchem.turns import EVIDENCE_VERSION, forecast_evidence
@@ -142,6 +143,52 @@ def test_forecast_evidence_uses_complete_decimal_literal(observed, claim, count)
     task = teacher.build(job("prediction"), case, "M0")
     visible = task.prompt.partition("E1 ")[2][0]
     assert forecast_evidence(task, f"E1 {visible} = {claim}") == count
+
+
+@pytest.mark.parametrize(
+    "unit,claim,accepted",
+    [
+        ("nM", "", True),
+        ("nM", "nM", True),
+        ("nM", "(nM)", True),
+        ("nM", "mg/kg", False),
+        ("nM", "mL/min/kg", False),
+        ("nM", "nM/kg", False),
+        ("nM", '"mg/kg"', False),
+        ("nM", "nM,000", False),
+        ("nM", "nM / kg", False),
+        ("nM", "nM × 100", False),
+        ("nM", "nM min-1", False),
+        ("nM", r"\text{mg/kg}", False),
+        ("mg/kg", "mg/kg", True),
+        ("mg/kg", "mg/kg/day", False),
+        ("mL/min/kg", "mL/min/kg", True),
+        ("mL/min/kg", "mL/min", False),
+        ("%", "%", True),
+        ("µg min-1", "µg min-1", True),
+        ("µg min-1", "µg", False),
+    ],
+)
+def test_partial_and_full_evidence_check_entire_visible_unit(unit, claim, accepted):
+    case = dict(CASE, endpoint="IC50", unit=unit)
+    task = teacher.build(job("prediction"), case, "M0")
+    spec = task.verifier_spec
+    a, b = sorted(spec["values"].keys() - set(spec["labels"]))[:2]
+    x, y = (spec["values"][name] for name in (a, b))
+    reading = f"{a} = {x} {claim}"
+    difference = f"{a} - {b} = {x - y} {claim}"
+    keys = {s.key for s in extract_verified_steps(task, reading + "; " + difference)}
+    assert keys == ({f"reading.{a}", f"difference.{a}.{b}"} if accepted else set())
+    assert forecast_evidence(task, reading) == (1 if accepted else -1)
+    if claim and claim[0].isalpha():
+        compact = f"{a} = {x}{claim}"
+        assert bool(extract_verified_steps(task, compact)) is accepted
+        assert forecast_evidence(task, compact) == (1 if accepted else -1)
+    if claim and not claim.startswith("("):
+        declaration = f"{a} = {x}; unit = {claim}"
+        keys = {s.key for s in extract_verified_steps(task, declaration)}
+        assert keys == ({f"reading.{a}", "unit"} if accepted else set())
+        assert forecast_evidence(task, declaration) == (1 if accepted else -1)
 
 
 def test_implicit_hidden_predicates_may_contradict_but_never_support_a_turn():

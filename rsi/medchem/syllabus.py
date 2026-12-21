@@ -114,6 +114,12 @@ def signals(weak, history, *, best=None, strategy=None):
                 last = age
             if obs and age <= 3:
                 n = obs["n"]
+                # A late plan or historical draw can add cost without a new
+                # student answer. Never add a second score or denominator.
+                late = obs.get("late_tokens", 0)
+                tokens += late
+                if not n:
+                    continue
                 if enhanced and obs.get("sources"):
                     fresh = set(obs["sources"]) - observed_sources
                     observed_sources.update(fresh)
@@ -125,7 +131,7 @@ def signals(weak, history, *, best=None, strategy=None):
                 mass += weight
                 exposure += n
                 total += obs["recovered"] * n / obs["n"]
-                tokens += obs["tokens"] * n / obs["n"]
+                tokens += (obs["tokens"] - late) * n / obs["n"]
                 if getattr(strategy, "learning_v3", False):
                     fraction = n / obs["n"]
                     attempts += fraction * obs.get("teacher_attempted", 0)

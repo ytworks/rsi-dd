@@ -20,10 +20,12 @@ from rsi.train.data import (
 # Consume complete numeric literals. A comma followed by a digit is part
 # of the number, never punctuation after a shorter claimed measurement.
 EVIDENCE_VERSION = 4
-_NUMBER = (
+_NUMBER_BODY = (
     r"(?:(?:\d{1,3}(?:,\d{3}){1,8}|\d{1,25})(?:\.\d{0,25})?|\.\d{1,25})"
-    r"(?:[eE][+−-]?\d{1,3})?(?!\w|[.,]\d|,\s+\d|\.[eE][+−-]?\d)"
+    r"(?:[eE][+−-]?\d{1,3})?"
 )
+_NUMBER = _NUMBER_BODY + r"(?!\w|[.,]\d|,\s+\d|\.[eE][+−-]?\d)"
+_ATTACHED_NUMBER = re.compile(_NUMBER_BODY)
 _LINK = r"(?::|≈|≃|~=|~|\bis\b|\bshould\s+be\b|\bmust\s+be\b)\s*(?=[+−(.-]|\d)"
 _LABEL = rf"\b(?:E(\d{{1,2}})\s+)?([A-H])\s*(?:=\s*|(?i:{_LINK}))"
 # Scan a whole run once, including line breaks and arbitrary indentation.
@@ -54,7 +56,16 @@ _TOKEN = re.compile(rf"{_NUMBER}|\*\*|[=+*/×÷−^()-]")
 _PRIORITY = {"+": 1, "-": 1, "−": 1, "*": 2, "×": 2, "/": 2, "÷": 2, "^": 4, "**": 4}
 _SPACE = re.compile(r"\s*")
 _SPLIT_NUMBER = re.compile(r",\s*\d|[eE]\s*[+−-]?\s*\d(?!\d*\s+[A-H]\s*=)")
-_UNIT_SUFFIX = re.compile(r"\s*(log10|[kmpfnuµμ]?(?:M|g|mol)(?:/[dmuµμ]?L)?)(?![\w/])")
+_UNIT_DECLARATION = re.compile(
+    r"""\bunits?["']?\s*(?:=|:|is\b)\s*["']?""", re.IGNORECASE
+)
+# A suffix must end the clause or introduce unambiguous prose / another
+# measurement. Treat unknown units as unverified, never as an omitted unit.
+_CLAUSE_END = re.compile(
+    r"""$|[,;:?!\]}]|\.(?=\s|$)|["'](?=$|[\s,.;:!?\]}])"""
+    r"|(?i:and|or|but|so|therefore|whereas|while|as|for|which|from|is|was|suggests|indicates)\b"
+    rf"|{_LABEL}"
+)
 _WORDS = re.compile(
     r"x(?=\d)|(?:x|plus|minus|times|multiplied|divided|mod|over|to the power)\b"
     r"|\w+\s*\(",
@@ -135,16 +146,45 @@ def _decimal(literal):
     return Decimal(literal.replace(",", "").replace("−", "-"))
 
 
-def _calculation(text, pos, *, standalone):
+def _unit_end(text, start, unit):
+    """Compare the complete literal in the series, including compound units."""
+    for literal in (unit, f"({unit})"):
+        if text.startswith(literal, start):
+            end = start + len(literal)
+            tail = _SPACE.match(text, end).end()
+            if _CLAUSE_END.match(text, tail) and not _SPLIT_NUMBER.match(text, tail):
+                return end
+    return None
+
+
+def _unit_declarations(text, unit):
+    for claim in _UNIT_DECLARATION.finditer(text):
+        yield _unit_end(text, claim.end(), unit) is not None
+
+
+def _calculation(text, pos, *, standalone, unit=None):
     """Bounded arithmetic only. Check every equality, never just the first literal."""
     end = pos
     tokens = []
     while True:
         start = _SPACE.match(text, end).end()
+        if unit and tokens:
+            suffix_end = _unit_end(text, start, unit)
+            if suffix_end is not None:
+                end = suffix_end
+                break
         token = _TOKEN.match(text, start)
+        if not token and unit and unit[0].isalpha():
+            # Compact forms such as 5nM still require the entire suffix. Never
+            # relax the numeric boundary for an unrecognised continuation.
+            attached = _ATTACHED_NUMBER.match(text, start)
+            if attached and _unit_end(text, attached.end(), unit) is not None:
+                token = attached
         if not token:
             # Allow punctuation, units and ordinary prose. An unsupported
             # mathematical continuation must not certify a numeric prefix.
+            if unit and not _CLAUSE_END.match(text, start):
+                raise ValueError("unverified measurement unit")
             if _SPLIT_NUMBER.match(text, start) or (
                 start < len(text)
                 and text[start] not in ",.;:?]}\"'"
@@ -282,12 +322,10 @@ def forecast_evidence(task, reasoning):
     if "value" in final:
         comparable[spec["labels"][0]] = final["value"]
     evidence = set()
-    # Parenthesised units and prediction qualifiers are not multiplication.
-    # Remove only known annotations, then check *all* remaining arithmetic.
+    # Strip only known prediction qualifiers. Check units at the end of
+    # the expression so any following arithmetic is still visible.
     numeric = _QUALIFIER.sub(" ", plain)
     unit = re.search(r"Same assay\. Recorded .*? \((.+?)\): ", task.prompt)
-    if unit:
-        numeric = re.sub(rf"(?<=[\d)])\s*\({re.escape(unit[1])}\)", " ", numeric)
     end = 0
     while claim := _CLAIM.search(numeric, end):
         eid, label, conclusion = claim.groups()
@@ -299,14 +337,13 @@ def forecast_evidence(task, reasoning):
             continue  # a free number or expression, not an equality
         try:
             value, end = _calculation(
-                numeric, claim.start() if standalone else end, standalone=standalone
+                numeric,
+                claim.start() if standalone else end,
+                standalone=standalone,
+                unit=unit[1] if unit and not standalone else None,
             )
         except (ArithmeticError, ValueError):
             return -1
-        if unit and (label or conclusion):
-            suffix = _UNIT_SUFFIX.match(numeric, end)
-            if suffix and suffix[1] != unit[1]:
-                return -1
         if conclusion and value != Decimal(str(final["value"])):
             return -1
         if label is None:
@@ -374,14 +411,8 @@ def forecast_evidence(task, reasoning):
         if label not in drawings or feature_counts(drawings[label])[key] != int(raw):
             return -1
         evidence.add((key, label))
-    if unit:
-        for claim in re.findall(
-            r'\bunits?["\x27]?\s*(?:=|:|is\b)\s*["\x27]?([\w/%µμ-]+)',
-            plain,
-            re.IGNORECASE,
-        ):
-            if claim != unit[1]:
-                return -1
+    if unit and not all(_unit_declarations(plain, unit[1])):
+        return -1
     return len(evidence)
 
 
