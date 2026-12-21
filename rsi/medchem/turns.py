@@ -61,6 +61,7 @@ _WORDS = re.compile(
     re.IGNORECASE,
 )
 _SUPER = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
+_POWER_AFTER = re.compile(r"\s*(?:\^|\*\*|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])")
 _EMPHASIS = re.compile(r"(?<![\w)*])(\*\*|__|`)(?=\S)([^\n]{1,256}?)(?<!\s)\1(?!\w)")
 _V3_BOX = re.compile(r"\\+(?:boxed|fbox|mathbf|textbf|mathrm)\s*\{([^{}\n]{1,256})\}")
 _STYLE = r"\\+(?:display|text|script|scriptscript)style(?![a-zA-Z])"
@@ -86,9 +87,12 @@ def _unbox(match):
     body = re.sub(_STYLE, " ", match[1]).strip()
     # A style can cover just the mantissa, thousands group, or exponent.
     # Adding spaces here would turn \text{3}e3 into a certified prefix of 3.
-    # A leading sign belongs inside the group. Dropping it from the base of
-    # \boxed{-3}^2 would change (-3)^2 into -(3^2).
-    if re.fullmatch(r"[\d.,]+|[\d.,]*[eE][+−-]?\d*", body):
+    if re.fullmatch(r"[+−-]?(?:[\d.,]+|[\d.,]*[eE][+−-]?\d*)", body):
+        # Only exponentiation binds more tightly than a leading sign. Keep
+        # the base of \boxed{-3}^2 grouped, but let signed fragments join
+        # the rest of their literal in 3e\text{+0} and \text{-3},000.
+        if body[0] in "+−-" and _POWER_AFTER.match(match.string, match.end()):
+            return f"({body})"
         return body
     if re.fullmatch(_MATH, body) and re.search(r"\d", body):
         return f"({body})"
