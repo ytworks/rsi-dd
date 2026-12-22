@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import math
+import os
 from collections import Counter, defaultdict
 from statistics import mean
 
@@ -19,6 +20,7 @@ from .common import digest
 
 _VERSION = "paired-training-observations-v2"
 _BOUNDARY_VERSION = 3
+_WAITING = "legacy-scan-waiting"
 
 
 def estimate_recovery_gain(question, assistance=()):
@@ -28,9 +30,11 @@ def estimate_recovery_gain(question, assistance=()):
     # A single well-formed suffix is not evidence of a completed draw.
     # Require one unique continuation agreeing on the original issuance,
     # student, task, draw sequence and first outcome before any credit.
+    if any(e.get("conflict") for e in halves):
+        return None
     if any(e.get("fused_legacy") for e in halves) and (
         len(halves) != 2
-        or any(not e.get("proof") or e.get("conflict") for e in halves)
+        or any(not e.get("proof") for e in halves)
         or halves[0]["proof"][0] != halves[1]["proof"][0]
     ):
         return None
@@ -174,22 +178,30 @@ def _remember(events, event, *, committed=False):
     events[op] = selected
 
 
+def _stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
+    snapshots = defaultdict(dict)
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
         number = path.stem.removeprefix("attempts-")
         if not number.isdecimal() or not 1 <= int(number) <= generation:
             continue
         gen = int(number)
-        file_key = "file:" + str(path.relative_to(root))
+        name = str(path.relative_to(root))
+        file_key = "file:" + name
         offset = lookup(file_key) or 0
         checked_key = "boundary-v1:" + file_key
         # v2 discarded valid fused halves whose counterpart had not landed.
         # Recover their proofs once, even behind a committed v2 cursor.
-        revisit = offset and lookup(checked_key) != _BOUNDARY_VERSION
-        size = path.stat().st_size
-        if size == offset and not revisit:
+        unindexed = lookup(checked_key) != _BOUNDARY_VERSION
+        revisit = offset and unindexed
+        stat = path.stat()
+        if stat.st_size == offset and not revisit:
+            snapshots[gen][name] = _stamp(stat)
             continue
         with path.open("rb") as src:
             try:
@@ -199,10 +211,14 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                     # Do not commit a partial v1 index. Only observation import
                     # is deferred, never the optimizer update.
                     raise
-                continue  # One busy worker cannot block progress for the others.
-            if offset > size:
+                snapshots[gen][name] = None
+                continue
+            stat = os.fstat(src.fileno())
+            snapshots[gen][name] = _stamp(stat)
+            if offset > stat.st_size:
                 offset = 0
-            if not offset or revisit:
+                delta[file_key] = 0
+            if unindexed:
                 # Old observers advanced past malformed lines. A one-time
                 # scan stages suffixes and pre-journal proofs, under the same
                 # transaction as their per-dispatch receipts and file offsets.
@@ -262,7 +278,53 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                     _remember(draws[mark], event)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
-    return draws
+    return draws, snapshots
+
+
+def _defer_incomplete_scans(root, incoming, snapshots, lookup, delta, *, migrating):
+    """A pre-journal draw has no ticket. Any peer can hold a conflicting retry.
+
+    Keep partial observations with their file cursors, and wake them even if
+    the last file to unlock contains no matching event. Never wait on writers
+    or postpone unrelated ticketed work. No raw answers are indexed here.
+    """
+    prior = lookup(_WAITING) or {}
+    groups = defaultdict(set)
+    for mark, events in incoming.items():
+        event = next(iter(events.values()))
+        if event["dispatch_id"] is None:
+            groups[event["gen"]].add(mark)
+    for gen, pending in prior.items():
+        groups[int(gen)].update(pending["marks"])
+    waiting = {}
+    deferred = set()
+    for gen, marks in groups.items():
+        scanned = snapshots.get(gen, {})
+        # A file skipped under contention must actually be read. Its
+        # disappearance between reservations is not evidence of agreement.
+        missing = set(prior.get(str(gen), {}).get("files", ())) - scanned.keys()
+        missing.update(name for name, stamp in scanned.items() if stamp is None)
+        # Check for an append to an earlier worker or a new worker log while
+        # later logs were being scanned. The next pass only reads new bytes.
+        for replica in range(5):
+            name = f"{replica}/attempts-{gen:09d}.jsonl"
+            try:
+                stamp = _stamp((root / name).stat())
+            except FileNotFoundError:
+                continue
+            if scanned.get(name) != stamp:
+                missing.add(name)
+        if missing:
+            if migrating:
+                raise BlockingIOError("legacy observation scan changed")
+            waiting[str(gen)] = {"files": sorted(missing), "marks": sorted(marks)}
+            deferred.update(marks)
+        else:
+            for mark in sorted(marks):
+                incoming.setdefault(mark, {})
+    if waiting != prior:
+        delta[_WAITING] = waiting
+    return deferred
 
 
 def _legacy_receipts(blocks, incoming):
@@ -359,7 +421,12 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
         else []
     )
     try:
-        incoming = _read_events(root, generation, lookup, delta, migrating=bool(legacy))
+        incoming, snapshots = _read_events(
+            root, generation, lookup, delta, migrating=bool(legacy)
+        )
+        deferred = _defer_incomplete_scans(
+            root, incoming, snapshots, lookup, delta, migrating=bool(legacy)
+        )
     except OSError as exc:
         logging.getLogger(__name__).warning(
             "train observations unavailable: %s", type(exc).__name__
@@ -388,6 +455,9 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
             events = dict(prior.get("pending", {}))
             for event in new.values():
                 _remember(events, event, committed=True)
+            if mark in deferred:
+                delta[mark] = {"pending": events}
+                continue
             student = events.get("question")
             row = student and estimate_recovery_gain(
                 student, [e for op, e in events.items() if op != "question"]

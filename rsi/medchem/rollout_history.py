@@ -13,7 +13,7 @@ import os
 import sqlite3
 import uuid
 import zlib
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 
 from rsi.continuous import atomic
 from rsi.continuous.attempts import read_attempt
@@ -82,6 +82,9 @@ class Journal:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg
         self.queued_case = queued_case
+        self._queued_question = (
+            op == "question" and queued_case is not None and "dispatch_id" in job
+        )
         self.job = digest([op, job])
         self.ticket = job.get("dispatch_id")
         self.replaying = self.ticket is not None
@@ -128,6 +131,11 @@ class Journal:
                             job.get("blind_specialist") in _ROUTES
                             and digest(_routed(job, specialist)) == checksum
                         ):
+                            if self._queued_question and state != _CONSUMED:
+                                # The stale queue entry may be the only surviving
+                                # copy of the plan. Restore the proven route before
+                                # allowing the worker to retire this duplicate.
+                                self._publish_question(db, _routed(job, specialist))
                             raise SupersededQuestion("conflicting dispatched question")
                         raise ValueError("conflicting dispatched question")
                     # A producer can die between the durable rename and its
@@ -216,7 +224,9 @@ class Journal:
                 if delivery[2] == 1
                 else delivery[2] == 0 and outcome
             )
-            receipt = checksum, route, _CONSUMED if consumed else 1
+            # The teacher delivery proves the original route, not that the
+            # corresponding student queue entry survived an earlier upgrade.
+            receipt = checksum, route, _CONSUMED if consumed else 0
         else:
             # A single draw carries no specialist identity. Bind the plan
             # independent of that obsolete choice, and retire ALL its routes.
@@ -344,6 +354,33 @@ class Journal:
             atomic.sync_directory(directory)
         return original.stem, specialist, 1
 
+    def _publish_question(self, db, question, put=None):
+        """Reconcile the actual queue with a reserved route under its ticket lock."""
+        path = self.path.parent.parent / "work/question" / (digest(question) + ".json")
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            if put is None:
+                # A student replacing its own locked stale entry already owns
+                # a queue slot. Do not deadlock on a full queue of duplicates.
+                atomic.write(path, question)
+            elif not put("question", question):
+                raise BlockingIOError("question queue full")
+        else:
+            # A retry can see the rename even when the prior directory sync
+            # failed. Preserve any worker's locked inode and repeat the barrier.
+            try:
+                valid = digest(json.loads(raw)) == path.stem
+            except ValueError:
+                valid = False
+            if not valid:
+                # Work.take quarantines corrupt entries. Keep the plan alive.
+                raise OSError("invalid pending question")
+            atomic.sync_directory(path.parent)
+        with db:
+            db.execute("UPDATE questions SET queued=1 WHERE ticket=?", (self.ticket,))
+        return True
+
     def handoff(self, question, put):
         """Commit the original routing choice before publishing queue work.
 
@@ -367,13 +404,9 @@ class Journal:
                 question = _routed(question, specialist)
                 if digest(question) != checksum:
                     raise ValueError("question changed on redelivery")
-                if queued:
+                if queued == _CONSUMED:
                     return True
-            if not put("question", question):
-                # Keep the claimed plan on disk until capacity returns.
-                raise BlockingIOError("question queue full")
-            db.execute("UPDATE questions SET queued=1 WHERE ticket=?", (self.ticket,))
-            return True
+            return self._publish_question(db, question, put)
 
     def finish(self):
         with closing(self._connect()) as db, db:
@@ -382,15 +415,25 @@ class Journal:
             )
 
     def report(self, stats):
-        if "independent_draws" not in stats:
+        if not self._queued_question and "independent_draws" not in stats:
             return
-        recovered = bool(stats.get("independent_recovered"))
-        teacher = recovered and not stats["independent_student_recovered"]
-        with closing(self._connect()) as db, db:
-            db.execute(
-                "INSERT OR IGNORE INTO outcomes VALUES (?,?,?)",
-                (self.ticket, recovered, teacher),
-            )
+        # The student audit is durable. Serialize completion with the planner
+        # before unlinking the queue entry so a concurrent replay cannot see
+        # both a missing question and an uncommitted acknowledgment.
+        guard = self._exclusive("question") if self._queued_question else nullcontext()
+        with guard, closing(self._connect()) as db, db:
+            if "independent_draws" in stats:
+                recovered = bool(stats.get("independent_recovered"))
+                teacher = recovered and not stats["independent_student_recovered"]
+                db.execute(
+                    "INSERT OR IGNORE INTO outcomes VALUES (?,?,?)",
+                    (self.ticket, recovered, teacher),
+                )
+            if self._queued_question:
+                db.execute(
+                    "UPDATE questions SET queued=? WHERE ticket=?",
+                    (_CONSUMED, self.ticket),
+                )
 
     def dispatch(self, kind, payload, put):
         """Keep inline/queued ownership fixed across a mid-question restart."""

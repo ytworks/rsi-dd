@@ -33,7 +33,16 @@ def _worker(context, replica):
 @pytest.mark.parametrize("historical", [True, False])
 @pytest.mark.parametrize(
     "stop",
-    ["before", "published", "consumed", "audit", "full", "legacy", "legacy_done"],
+    [
+        "before",
+        "published",
+        "consumed",
+        "audit",
+        "lost",
+        "full",
+        "legacy",
+        "legacy_done",
+    ],
 )
 def test_frozen_question_handoff_survives_registry_switch(
     engine,  # noqa: F811
@@ -73,7 +82,7 @@ def test_frozen_question_handoff_survives_registry_switch(
             return False
         if stop != "before":
             assert put(kind, question)
-        if stop in ("audit", "legacy", "legacy_done"):
+        if stop in ("audit", "lost", "legacy", "legacy_done"):
             return True
         raise OSError("planner stopped")
 
@@ -85,7 +94,7 @@ def test_frozen_question_handoff_survives_registry_switch(
                 "handoff",
                 lambda self, question, put: put("question", question),
             )
-        if stop in ("audit", "legacy", "legacy_done"):
+        if stop in ("audit", "lost", "legacy", "legacy_done"):
 
             def fail(*args, **kw):
                 raise OSError("before plan audit")
@@ -98,6 +107,8 @@ def test_frozen_question_handoff_survives_registry_switch(
     [original] = expected
     assert (original.get("blind_specialist") == "historical") == historical
     student = _worker(engine, 0)
+    if stop == "lost":
+        (student.work.root / "question" / (digest(original) + ".json")).unlink()
     if stop in ("consumed", "legacy_done"):
         handle, item = student.work.take("question")
         assert item == original
@@ -675,3 +686,140 @@ def test_audit_without_inline_outcome_still_completes_the_budget(
         0,
     )
     assert not student.work.size("question") and not student.work.size("blind")
+
+
+@pytest.mark.parametrize(
+    "family,kind", [("prediction", "blind"), ("rationale", "rescue")]
+)
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize(
+    "resume", ["plan", "helper_first", "stale_only", "concurrent", "full", "sync"]
+)
+def test_lost_question_restores_exact_route_after_continuation_dispatch(
+    engine,  # noqa: F811
+    monkeypatch,
+    family,
+    kind,
+    historical,
+    resume,
+):
+    from test_online_teacher import job
+
+    planner, student, other, helper = (_worker(engine, i) for i in (3, 0, 1, 2))
+    spec = dict(
+        job(family, seed=102, planned=True, mode="planner"),
+        learning_v3=True,
+        native_learning=True,
+        exploration=3,
+    )
+    bank = {
+        "review_bank": {family: {"key": digest("past"), "probe_sources": 4, "gap": 0.2}}
+    }
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        assert not query[2] and set(query[0].verifier_spec) == {"draw", "style"}
+        calls.append(query[1])
+        return select(), reply("{}", f"unchanged response {len(calls)}")
+
+    def stop(*args, **kwargs):
+        raise OSError("interrupted before audit")
+
+    def solve(worker, op):
+        handle, payload = worker.work.take(op)
+        return worker.solve(op, payload, handle)
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    write(planner.registry / "registry.json", bank if historical else {})
+    assert planner.work.put("plan", spec)
+    with monkeypatch.context() as patch:
+        patch.setattr(online, "_append_attempt", stop)
+        with pytest.raises(OSError, match="before audit"):
+            solve(planner, "plan")
+        handle, original = student.work.take("question")
+        assert ("blind_specialist" in original) == historical
+        with pytest.raises(OSError, match="before audit"):
+            student.solve("question", original, handle)
+    assert helper.work.size(kind) == 1
+    assert len(calls) == 2
+    ticket = original["dispatch_id"]
+    draws = rollout_history.training_draws(live.QUEUE, spec["gen"], ticket)
+    # A prior upgrade elected an earlier, unconsumed route, deleted the
+    # question already forwarded to the teacher, and quarantined the loser.
+    # Only the pending plan, the exact initial draw and delivery survive.
+    directory = student.work.root / "question"
+    path = directory / (digest(original) + ".json")
+    path.unlink()
+    stale = rollout_history._routed(original, None if historical else "historical")
+    write(planner.registry / "registry.json", {} if historical else bank)
+    journal = rollout_history._path(live.QUEUE, spec["gen"])
+    with closing(sqlite3.connect(journal)) as db, db:
+        db.execute(
+            "UPDATE questions SET request=?,specialist=?,queued=1 WHERE ticket=?",
+            (digest(stale), stale.get("blind_specialist"), ticket),
+        )
+
+    if resume == "helper_first":
+        solve(helper, kind)
+    if resume == "sync":
+        real_sync = online.atomic.sync_directory
+
+        def fail(folder):
+            if folder == directory:
+                raise OSError("question sync")
+            return real_sync(folder)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(online.atomic, "sync_directory", fail)
+            for _ in range(2):
+                with pytest.raises(OSError, match="question sync"):
+                    solve(planner, "plan")
+                assert path.exists() and planner.work.size("plan") == 1
+    if resume == "full":
+        with monkeypatch.context() as patch:
+            patch.setattr(online, "WORK_LIMIT", 0)
+            with pytest.raises(BlockingIOError, match="queue full"):
+                solve(planner, "plan")
+            assert not path.exists() and planner.work.size("plan") == 1
+    if resume in ("concurrent", "stale_only"):
+        assert other.work.put("question", stale)
+        if resume == "concurrent":
+            held, stale_job = other.work.take("question")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a = pool.submit(other.solve, "question", stale_job, held)
+                b = pool.submit(solve, planner, "plan")
+                assert a.result() == {"superseded_questions": 1}
+                assert b.result()["planned"] == 1
+        else:
+            # Even before the planner resumes, a stale route must
+            # hand over its own slot before it can be acknowledged.
+            with monkeypatch.context() as patch:
+                patch.setattr(online, "WORK_LIMIT", 1)
+                assert solve(other, "question") == {"superseded_questions": 1}
+            assert path.exists()
+    if resume != "concurrent":
+        assert solve(planner, "plan")["planned"] == 1
+    assert not planner.work.size("plan") and student.work.size("question") == 1
+    assert rollout_history.training_draws(live.QUEUE, spec["gen"], ticket)[:2] == draws
+    handle, restored = student.work.take("question")
+    assert restored == original
+    before = list(calls)
+    stats = student.solve("question", restored, handle)
+    assert stats["blind_requested" if kind == "blind" else "teacher_requested"] == 1
+    assert calls == before
+    if resume != "helper_first":
+        solve(helper, kind)
+    assert not helper.work.size(kind)
+    assert not student.work.size("question")
+    assert len(_events(student, spec)) == len(_events(helper, spec)) == 1
+    [window] = teacher_effect.observations_since(live.QUEUE, [], spec["gen"])
+    [result] = window["by_topic"].values()
+    assert result["n"] == 1 and result["calls"] == len(calls)
+    # A late duplicate must not resurrect an already audited question.
+    with closing(sqlite3.connect(journal)) as db:
+        assert db.execute(
+            "SELECT queued FROM questions WHERE ticket=?", (ticket,)
+        ).fetchone() == (rollout_history._CONSUMED,)
+    assert other.work.put("question", stale)
+    assert solve(other, "question") == {"superseded_questions": 1}
+    assert not student.work.size("question") and not list(directory.glob("*.invalid"))

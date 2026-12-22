@@ -1,5 +1,6 @@
 """Accounting-only recovery of complete legacy events after torn writes."""
 
+import fcntl
 import json
 from collections import Counter
 from types import SimpleNamespace
@@ -369,3 +370,140 @@ def test_v2_pending_clean_receipt_and_same_operation_fused_retry(
         assert item["teacher_recovered"] == item["n"] == 1
         assert item["calls"] == 4
     assert not collect()
+
+
+def _retry_with_changed_outcome(event):
+    assert event["op"] == "blind" and event["stats"]["independent_recovered"] == 1
+    event["stats"].update(
+        independent_recovered=0,
+        independent_student_recovered=0,
+        all_failed=1,
+        blind_recovered=0,
+    )
+    return event
+
+
+def _poll(generation, index, *, commit=True):
+    delta = {}
+    result = teacher_effect.observations_since(
+        live.QUEUE,
+        [],
+        generation,
+        ledger=SimpleNamespace(observation=index.get),
+        updates=delta,
+    )
+    if commit:
+        index.update(json.loads(dumps(delta)))
+    return result, delta
+
+
+@pytest.mark.parametrize("locked", ["0", "4"])
+@pytest.mark.parametrize("torn", ["question", "blind", "retry", "none"])
+@pytest.mark.parametrize("prior_read", [False, True])
+def test_unread_conflict_cannot_seal_a_legacy_success(
+    old_pair, locked, torn, prior_read
+):
+    spec, paths = old_pair
+    gen = spec["gen"]
+    mark = digest([gen, spec["source"], spec["seed"]])
+    retry = live.QUEUE / locked / paths["blind"].name
+    write(retry, _retry_with_changed_outcome(read(paths["blind"])))
+    if torn != "none":
+        path = retry if torn == "retry" else paths[torn]
+        path.write_bytes(_TORN + path.read_bytes())
+    index = {}
+    if prior_read:
+        # A previous pass advanced the cursor on an unrecognized torn retry.
+        name = "file:" + str(retry.relative_to(live.QUEUE))
+        index[name] = retry.stat().st_size
+        index["boundary-v1:" + name] = 2
+    with retry.open("rb") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        assert not _poll(gen, index)[0]
+        assert set(index[mark]["pending"]) == {"question", "blind"}
+        assert _poll(gen, index) == ([], {})
+    # On restart both original halves can be archived. The late conflict
+    # alone must be enough to prevent charging costs or a teacher success.
+    for path in paths.values():
+        path.unlink()
+    result, staged = _poll(gen + 1, index, commit=False)
+    assert not result and staged[mark]["pending"]["blind"]["conflict"]
+    assert _poll(gen + 1, index) == (result, staged)
+    assert _poll(gen + 1, index) == ([], {})
+    assert "done" not in index[mark]
+
+
+@pytest.mark.parametrize("peer", ["unrelated", "identical", "archived", "incomplete"])
+def test_unlock_rechecks_pending_pair_and_allows_independent_progress(old_pair, peer):
+    spec, paths = old_pair
+    gen = spec["gen"]
+    mark = digest([gen, spec["source"], spec["seed"]])
+    question = read(paths["question"])
+    paths["question"].write_bytes(_TORN + paths["question"].read_bytes())
+    busy = live.QUEUE / "4" / paths["blind"].name
+    if peer == "identical":
+        busy.write_bytes(paths["blind"].read_bytes())
+    elif peer == "incomplete":
+        busy.write_bytes(b'{"actual":')
+    else:
+        busy.write_bytes(b"broken\n")
+
+    # A different generation's training observation and a current journaled
+    # event in the contested generation may still be counted immediately.
+    other = dict(question, source="other", stats={"credit": 1}, calls=[])
+    write(live.QUEUE / "0" / f"attempts-{gen - 1:09d}.jsonl", other)
+    write(
+        live.QUEUE / "0" / busy.name,
+        dict(other, dispatch_id="ticket", source="ticketed"),
+    )
+    index = {}
+    with busy.open("rb") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        first, changes = _poll(gen, index, commit=False)
+        assert _poll(gen, index) == (first, changes)
+        [stats] = first[0]["by_topic"].values()
+        assert stats["sources"] == ["other", "ticketed"] and stats["n"] == 2
+        assert "pending" in index[mark]
+        assert _poll(gen, index) == ([], {})
+
+    for path in paths.values():
+        path.unlink()
+    if peer == "archived":
+        moved = busy.rename(busy.with_suffix(".archived"))
+        assert _poll(gen, index) == ([], {})
+        moved.rename(busy)
+    [window], changes = _poll(gen + 2, index)
+    [stats] = window["by_topic"].values()
+    assert stats["sources"] == [spec["source"]]
+    assert stats["n"] == stats["teacher_recovered"] == 1
+    assert stats["calls"] == 4 and changes[mark]["done"] == ["blind", "question"]
+    assert _poll(gen + 2, index) == ([], {})
+
+
+@pytest.mark.parametrize("new_file", [False, True])
+def test_unseen_retry_published_during_generation_scan(old_pair, monkeypatch, new_file):
+    spec, paths = old_pair
+    generation = spec["gen"]
+    mark = digest([generation, spec["source"], spec["seed"]])
+    paths["question"].write_bytes(_TORN + paths["question"].read_bytes())
+    retry = live.QUEUE / "0" / paths["blind"].name
+    if not new_file:
+        retry.write_bytes(b"broken\n")
+    conflict = _retry_with_changed_outcome(read(paths["blind"]))
+    read_attempt = teacher_effect.read_attempt
+
+    def interleave(*args, **kwargs):
+        event, fused = read_attempt(*args, **kwargs)
+        if event and event["op"] == "question":
+            with retry.open("ab") as out:
+                out.write((dumps(conflict) + "\n").encode())
+        return event, fused
+
+    index = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(teacher_effect, "read_attempt", interleave)
+        assert not _poll(generation, index)[0]
+    assert "pending" in index[mark]
+    assert not _poll(generation, index)[0]
+    assert index[mark]["pending"]["blind"]["conflict"]
+    assert _poll(generation, index) == ([], {})
