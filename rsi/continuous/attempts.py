@@ -228,6 +228,17 @@ def _legacy_signature(event, generation):
     )
 
 
+def legacy_proof(event, generation):
+    """Compact evidence for a pre-journal half, safe to retain across commits."""
+    try:
+        signature = _legacy_signature(event, generation)
+        if signature:
+            return [signature, fingerprint([event["stats"], event["calls"]])]
+    except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def _suffix(line):
     start = line.rfind(_MARKER, 1)
     if start < 0 or not line.endswith(b"\n"):
@@ -274,11 +285,12 @@ def _legacy_pairs(root, generation):
                         continue
                     key = (event["source"], event["seed"])
                     signatures = pairs.setdefault(key, {})
-                    sig = _legacy_signature(event, generation)
                     # Matching task identities alone cannot disambiguate a
                     # retry that produced a different recovery or cost.
-                    evidence = fingerprint([event["stats"], event["calls"]])
-                    signatures.setdefault(event["op"], set()).add((sig, evidence))
+                    proof = legacy_proof(event, generation)
+                    signatures.setdefault(event["op"], set()).add(
+                        tuple(proof) if proof else (None, None)
+                    )
                 except (KeyError, TypeError, IndexError, ValueError, OverflowError):
                     continue
     return {
@@ -291,9 +303,21 @@ def _legacy_pairs(root, generation):
     }
 
 
-def read_attempt(line, root, generation, *, previously_read=False, legacy=None):
-    """Return (event, recovered). Revisit only fused lines behind old offsets."""
-    if previously_read and line.find(_MARKER, 1) == -1:
+def read_attempt(
+    line, root, generation, *, previously_read=False, legacy=None, stage_legacy=False
+):
+    """Return (event, fused). Only the transactional pair join may stage halves.
+
+    One migration pass also needs complete pre-journal counterparts behind
+    old offsets. Older pending receipts lacked the proof to bind those rows.
+    """
+    reindex = (
+        previously_read
+        and stage_legacy
+        and b'"attempt_id":' in line
+        and b'"dispatch_id":' not in line
+    )
+    if previously_read and not reindex and line.find(_MARKER, 1) == -1:
         return None, False
     try:
         event = json.loads(line)
@@ -302,15 +326,18 @@ def read_attempt(line, root, generation, *, previously_read=False, legacy=None):
         if not _consistent(event, generation):
             raise ValueError("invalid attempt suffix") from None
         if "dispatch_id" not in event:
-            sig = _legacy_signature(event, generation)
+            proof = legacy_proof(event, generation)
+            if not proof:
+                raise ValueError("invalid legacy attempt suffix") from None
+            if stage_legacy:
+                # This is not permission to score. Its peer may arrive in a
+                # later transaction or even after this log has been archived.
+                return event, True
             if legacy is None:
                 legacy = {}
             if generation not in legacy:
                 legacy[generation] = _legacy_pairs(root, generation)
-            if (
-                not sig
-                or legacy[generation].get((event["source"], event["seed"])) != sig
-            ):
+            if legacy[generation].get((event["source"], event["seed"])) != proof[0]:
                 raise ValueError("unpaired legacy attempt suffix") from None
             return event, True
         try:
@@ -324,4 +351,6 @@ def read_attempt(line, root, generation, *, previously_read=False, legacy=None):
                 raise OSError("attempt journal unavailable") from exc
             raise ValueError("missing attempt evidence") from exc
         return event, True
+    if reindex and legacy_proof(event, generation):
+        return event, False
     return (None if previously_read else event), False

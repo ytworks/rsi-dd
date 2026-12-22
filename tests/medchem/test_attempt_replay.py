@@ -1,5 +1,6 @@
 """Accounting-only recovery of complete legacy events after torn writes."""
 
+import json
 from collections import Counter
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ from test_online import system  # noqa: F401
 from test_rollout_history import _native, engine  # noqa: F401
 from test_verified_experience import reply
 
+from rsi.continuous.ledger import Ledger
 from rsi.medchem import blind, live, teacher, teacher_effect
 from rsi.medchem.common import digest, dumps, read, write
 from scripts.continuous_audit import _attempts
@@ -38,8 +40,6 @@ def _replay(spec, monkeypatch, path):
     with monkeypatch.context() as m:
 
         def old(line, *args, **kwargs):
-            import json
-
             return json.loads(line), False
 
         m.setattr(teacher_effect, "read_attempt", old)
@@ -123,16 +123,8 @@ def test_journal_without_delivery_for_this_operation(
         assert item["teacher_attempted"] == 0
 
 
-@pytest.mark.parametrize("damaged", ["question", "blind", "both"])
-@pytest.mark.parametrize(
-    "mismatch", [None, "student", "task", "seed", "credit", "conflict"]
-)
-def test_pre_journal_pair_requires_matching_jobs(
-    engine,  # noqa: F811
-    monkeypatch,
-    damaged,
-    mismatch,
-):
+@pytest.fixture
+def old_pair(engine, monkeypatch):  # noqa: F811
     _, helper, student, *_ = engine.workers
     spec = _native()
     task = teacher.build(spec, engine.records[0], "M0")
@@ -149,6 +141,7 @@ def test_pre_journal_pair_requires_matching_jobs(
     # Encode the f33d792 event schema. This generation had neither the
     # dispatch journal nor the two dispatch fields in its audit records.
     (live.QUEUE / "rollouts").rename(live.QUEUE / "unavailable")
+    paths = {}
     for worker in (student, helper):
         path = worker.directory / f"attempts-{spec['gen']:09}.jsonl"
         event = read(path)
@@ -157,7 +150,22 @@ def test_pre_journal_pair_requires_matching_jobs(
         event["attempt_id"] = digest(
             [spec["gen"], spec["source"], spec["seed"], event["op"]]
         )
-        if worker == helper:
+        write(path, event)
+        paths[event["op"]] = path
+    return spec, paths
+
+
+@pytest.mark.parametrize("damaged", ["question", "blind", "both"])
+@pytest.mark.parametrize(
+    "mismatch", [None, "student", "task", "seed", "credit", "conflict"]
+)
+def test_pre_journal_pair_requires_matching_jobs(
+    old_pair, monkeypatch, damaged, mismatch
+):
+    spec, paths = old_pair
+    for op, path in paths.items():
+        event = read(path)
+        if op == "blind":
             if mismatch == "student":
                 event["student"] = digest("different")
             if mismatch == "task":
@@ -171,7 +179,7 @@ def test_pre_journal_pair_requires_matching_jobs(
         if damaged in (event["op"], "both"):
             path.write_bytes(_TORN + path.read_bytes())
             fused = path
-        if mismatch == "conflict" and worker == helper:
+        if mismatch == "conflict" and op == "blind":
             event["stats"]["tokens"] += 1
             event["calls"][0]["tokens"] += 1
             with path.open("ab") as out:
@@ -189,3 +197,175 @@ def test_pre_journal_pair_requires_matching_jobs(
     assert len(audit) == 2 and errors == {
         "recovered_after_incomplete_attempt": affected
     }
+
+
+@pytest.mark.parametrize("first", ["question", "blind"])
+@pytest.mark.parametrize("fused", ["question", "blind", "both"])
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_delayed_legacy_proof_survives_commit_restart_and_archival(
+    old_pair, tmp_path, first, fused, upgrade
+):
+    spec, paths = old_pair
+    generation = spec["gen"]
+    early = paths[first]
+    late = paths["question" if first == "blind" else "blind"]
+    tokens = sum(read(path)["stats"]["tokens"] for path in paths.values())
+    for op, path in paths.items():
+        if fused in (op, "both"):
+            path.write_bytes(_TORN + path.read_bytes())
+    remaining = late.read_bytes()
+    late.write_bytes(remaining[:-1])  # the last newline has not landed
+    db = tmp_path / "ledger.db"
+    location = "file:" + str(early.relative_to(live.QUEUE))
+    boundary = "boundary-v1:" + location
+    mark = digest([generation, spec["source"], spec["seed"]])
+
+    def collect(when, commit=True):
+        ledger = Ledger(db, "id", {})
+        updates = {}
+        try:
+            windows = teacher_effect.observations_since(
+                live.QUEUE, [], when, ledger=ledger, updates=updates
+            )
+            if updates:
+                state = ledger.state()
+                step = state["step"] + 1
+                batch = {
+                    "step": step,
+                    "generation": state["completed"] + 1,
+                    "key": str(step),
+                    "parent": state["latest"],
+                    "cursor": {},
+                    "recipe": {},
+                    "used": [],
+                    "observation_delta": updates,
+                }
+                ledger.reserve(batch)
+                if commit:
+                    ledger.commit(batch, {"step": step, "loss": 1}, 1)
+                else:
+                    ledger.abandon("interrupted")
+            return windows, updates
+        finally:
+            ledger.db.close()
+
+    if upgrade:
+        # A v2 cursor skipped a fused line or retained only the summary of
+        # a clean one. Neither receipt included a pair proof.
+        _, previous = collect(generation, commit=False)
+        previous[boundary] = 2
+        if fused in (first, "both"):
+            previous.pop(mark)
+        else:
+            previous[mark]["pending"][first].pop("proof")
+        ledger = Ledger(db, "id", {})
+        with ledger.db:
+            ledger.db.executemany(
+                "INSERT INTO observation_index VALUES(?,?)",
+                [(k, dumps(v)) for k, v in previous.items()],
+            )
+        ledger.db.close()
+    windows, staged = collect(generation)
+    assert not windows and staged[location] == early.stat().st_size
+    assert staged[boundary] == 3 and staged[mark]["pending"][first]["proof"]
+    assert "original" not in dumps(staged)
+    early.unlink()  # the committed proof alone must be sufficient
+    assert not collect(generation + 1)[0]
+    late.write_bytes(remaining)
+    interrupted = collect(generation + 12, commit=False)
+    windows, updates = collect(generation + 12)
+    assert (windows, updates) == interrupted
+    [item] = windows[0]["by_topic"].values()
+    assert item["n"] == item["teacher_recovered"] == 1
+    assert (item["calls"], item["tokens"]) == (4, tokens)
+    assert updates[mark]["done"] == ["blind", "question"]
+    assert collect(generation + 13) == ([], {})
+    with late.open("ab") as src:
+        src.write(remaining)
+    assert not collect(generation + 14)[0]
+
+
+@pytest.mark.parametrize("mismatch", ["task", "cost", "none"])
+def test_unresolved_suffix_does_not_block_newer_rows_or_accept_conflicts(
+    old_pair, mismatch
+):
+    spec, paths = old_pair
+    question, teacher_path = paths["question"], paths["blind"]
+    original = read(question)
+    later = teacher_path.read_bytes()
+    teacher_path.unlink()
+    # The first receipt is pending. Other, unrelated rows must still advance.
+    unrelated = dict(original, seed=987, stats={"credit": 0.7}, calls=[])
+    question.write_bytes(
+        _TORN + question.read_bytes() + b"broken\n" + (dumps(unrelated) + "\n").encode()
+    )
+    [window] = teacher_effect.observations_since(live.QUEUE, [], spec["gen"])
+    [item] = window["by_topic"].values()
+    assert item["n"] == 1 and item["first_primary"] == 0.7
+    assert item["tokens"] == item["teacher_recovered"] == 0
+    history = json.loads(dumps([window]))
+    if mismatch == "task":
+        helper = json.loads(later)
+        for call in helper["calls"]:
+            call["task_id"] = digest("unrelated")
+        later = (dumps(helper) + "\n").encode()
+    if mismatch == "cost":
+        original["calls"][0]["tokens"] += 1
+        original["stats"]["tokens"] += 1
+    with question.open("ab") as handle:
+        handle.write(_TORN + (dumps(original) + "\n").encode())
+    teacher_path.write_bytes(later)
+    result = teacher_effect.observations_since(live.QUEUE, history, spec["gen"] + 1)
+    if mismatch != "none":
+        assert not result
+    else:
+        [item] = result[0]["by_topic"].values()
+        assert item["teacher_recovered"] == item["n"] == 1
+        assert item["calls"] == 4
+
+
+@pytest.mark.parametrize("first", ["question", "blind"])
+@pytest.mark.parametrize("conflict", [True, False])
+@pytest.mark.parametrize("clock_delta", [-1, 1])
+def test_v2_pending_clean_receipt_and_same_operation_fused_retry(
+    old_pair, first, conflict, clock_delta
+):
+    spec, paths = old_pair
+    early = paths[first]
+    late = paths["blind" if first == "question" else "question"]
+    remaining = late.read_bytes()
+    late.unlink()
+    index = {}
+
+    def collect():
+        updates = {}
+        windows = teacher_effect.observations_since(
+            live.QUEUE,
+            [],
+            spec["gen"],
+            ledger=SimpleNamespace(observation=index.get),
+            updates=updates,
+        )
+        index.update(updates)
+        return windows
+
+    assert not collect()
+    mark = digest([spec["gen"], spec["source"], spec["seed"]])
+    index[mark]["pending"][first].pop("proof")
+    index["boundary-v1:file:" + str(early.relative_to(live.QUEUE))] = 2
+    retry = read(early)
+    retry["time"] += clock_delta
+    if conflict:
+        retry["calls"][0]["tokens"] += 1
+        retry["stats"]["tokens"] += 1
+    with early.open("ab") as handle:
+        handle.write(_TORN + (dumps(retry) + "\n").encode())
+    late.write_bytes(remaining)
+    windows = collect()
+    if conflict:
+        assert not windows and index[mark]["pending"][first]["conflict"]
+    else:
+        [item] = windows[0]["by_topic"].values()
+        assert item["teacher_recovered"] == item["n"] == 1
+        assert item["calls"] == 4
+    assert not collect()

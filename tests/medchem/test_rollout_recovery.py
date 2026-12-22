@@ -497,3 +497,181 @@ def test_concurrent_audit_repair_is_single_prefix_preserving_operation(tmp_path)
     ) == list(range(48))
     errors.clear()
     assert len(list(_attempts(tmp_path, 1, errors))) == 48 and not errors
+
+
+@pytest.mark.parametrize("historical", [True, False])
+@pytest.mark.parametrize("order", ["plan", "student", "concurrent", "stale_receipt"])
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "single",
+        "inline",
+        "queued",
+        "completed",
+        "before_delivery",
+        "before_audit",
+        "late_teacher",
+    ],
+)
+def test_pre_receipt_student_progress_outranks_stale_planner_routes(
+    engine,  # noqa: F811
+    monkeypatch,
+    historical,
+    order,
+    phase,
+):
+    planner, student, other, helper = (_worker(engine, i) for i in (3, 0, 1, 2))
+    spec = _native(seed=102, planned=True, mode="planner")
+    if phase == "single":
+        spec["score"] = 0.9
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        assert not query[2] and set(query[0].verifier_spec) == {"draw", "style"}
+        calls.append(query[1])
+        return select(), reply("{}", "original response")
+
+    def stop(*a, **kw):
+        raise OSError("legacy worker interrupted")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    bank = {
+        "review_bank": {
+            "prediction": {"key": digest("past"), "probe_sources": 4, "gap": 0.2}
+        }
+    }
+    write(planner.registry / "registry.json", bank if historical else {})
+    assert planner.work.put("plan", spec)
+    handle, plan = planner.work.take("plan")
+    with monkeypatch.context() as patch:
+        patch.setattr(online, "_append_attempt", stop)
+        with pytest.raises(OSError, match="legacy worker"):
+            planner.solve("plan", plan, handle)
+    handle, original = student.work.take("question")
+    assert ("blind_specialist" in original) == historical
+    unfinished = phase in ("before_delivery", "before_audit", "late_teacher")
+    with monkeypatch.context() as patch:
+        if unfinished:
+            if phase == "before_delivery":
+                patch.setattr(student.work, "put", stop)
+            else:
+                patch.setattr(online, "_append_attempt", stop)
+            with pytest.raises(OSError, match="legacy worker"):
+                student.solve("question", original, handle)
+        else:
+            if phase == "inline":
+                patch.setattr(student.work, "put", lambda *args: False)
+            student.solve("question", original, handle)
+    if phase in ("completed", "late_teacher"):
+        handle, task = helper.work.take("blind")
+        helper.solve("blind", task, handle)
+    # 41e5432 had durable draws/delivery/outcomes but no question receipts.
+    # The old planner can have republished either or both routes before dying.
+    path = rollout_history._path(live.QUEUE, spec["gen"])
+    write(planner.registry / "registry.json", {} if historical else bank)
+    alternative = dict(original)
+    if historical:
+        del alternative["blind_specialist"]
+    else:
+        alternative["blind_specialist"] = "historical"
+    with closing(sqlite3.connect(path)) as db, db:
+        if order == "stale_receipt":
+            # Previous upgrades could elect the only remaining (wrong)
+            # route, then stop before discovering the delivery conflict.
+            db.execute(
+                "UPDATE questions SET request=?,specialist=?",
+                (digest(alternative), alternative.get("blind_specialist")),
+            )
+        else:
+            db.execute("DROP TABLE questions")
+    assert planner.work.put("question", alternative)
+    assert planner.work.put("question", original)
+    # The stale route sorts first, even though the old receipt proves otherwise.
+    os.utime(
+        planner.work.root / "question" / (digest(alternative) + ".json"), ns=(1, 1)
+    )
+    stale, job = other.work.take("question")
+    assert job == alternative
+    current, pending = student.work.take("question")
+    assert pending == original
+    held, plan = planner.work.take("plan")
+    before = list(calls)
+    if not unfinished:
+        # A consumed training candidate must not reappear on the stale worker.
+        for p in live.QUEUE.glob("[0-4]/ready/*.json"):
+            p.unlink()
+
+    def run(op):
+        if op == "plan":
+            assert planner.solve("plan", plan, held)["planned"] == 1
+        elif op == "stale":
+            assert other.solve("question", job, stale) == {"superseded_questions": 1}
+        else:
+            result = student.solve("question", pending, current)
+            if unfinished:
+                assert result["blind_requested"] == 1
+            else:
+                assert result == {"superseded_questions": 1}
+
+    if order == "concurrent":
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(run, ["plan", "stale", "current"]))
+    else:
+        run("plan" if order == "plan" else "stale")
+        run("stale" if order == "plan" else "plan")
+        run("current")
+    assert calls == before
+    assert not planner.work.size("question") and not planner.work.size("plan")
+    assert not list(planner.work.root.rglob("*.invalid"))
+    assert len(_events(student, spec)) == len(_events(planner, spec)) == 1
+    assert not list(other.directory.glob("attempts-*"))
+    assert not list(live.QUEUE.glob("[0-4]/ready/*.json")) or unfinished
+    assert helper.work.size("blind") == int(
+        phase in ("queued", "before_audit", "before_delivery")
+    )
+    if helper.work.size("blind"):
+        handle, task = helper.work.take("blind")
+        assert task.get("blind_specialist") == original.get("blind_specialist")
+        helper.solve("blind", task, handle)
+    windows = teacher_effect.observations_since(live.QUEUE, [], spec["gen"])
+    row = windows[0]["by_topic"]["estimation"]
+    assert row["n"] == 1 and row["calls"] == len(calls)
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_audit_without_inline_outcome_still_completes_the_budget(
+    engine,  # noqa: F811
+    monkeypatch,
+    inline,
+):
+    student = _worker(engine, 0)
+    job = dict(_native(), dispatch_id="a" * 32, score=0.5 if inline else 0.9)
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        calls.append(query[1])
+        return select(), reply("{}", "untouched")
+
+    def stop(*a, **kw):
+        raise OSError("after audit before outcome")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    assert student.work.put("question", job)
+    handle, pending = student.work.take("question")
+    with monkeypatch.context() as patch:
+        patch.setattr(student.work, "put", lambda *a: False)
+        patch.setattr(rollout_history.Journal, "report", stop)
+        with pytest.raises(OSError, match="before outcome"):
+            student.solve("question", pending, handle)
+    [event] = _events(student, job)
+    assert event["stats"]["independent_draws"] == len(calls)
+    assert rollout_history.recovery(live.QUEUE, job["gen"], job["dispatch_id"]) is None
+    before = list(calls)
+    handle, pending = student.work.take("question")
+    stats = student.solve("question", pending, handle)
+    assert stats["independent_draws"] == len(calls) and calls == before
+    assert rollout_history.recovery(live.QUEUE, job["gen"], job["dispatch_id"]) == (
+        0,
+        0,
+    )
+    assert not student.work.size("question") and not student.work.size("blind")

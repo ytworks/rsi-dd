@@ -362,7 +362,9 @@ class Worker:
                     # A consumer can witness the rename before a producer
                     # syncs it. Its receipt must not get ahead of durability.
                     atomic.sync_directory(Path(handle.name).parent)
-                journal = rollout_history.Journal(live.QUEUE, op, job, self.cfg)
+                journal = rollout_history.Journal(
+                    live.QUEUE, op, job, self.cfg, queued_case=case if handle else None
+                )
                 job = dict(job, dispatch_id=journal.ticket)
                 if "initial" in job:
                     on_first(job["initial"])

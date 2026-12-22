@@ -16,6 +16,7 @@ import zlib
 from contextlib import closing, contextmanager
 
 from rsi.continuous import atomic
+from rsi.continuous.attempts import read_attempt
 
 from . import native_io
 from .common import digest, dumps
@@ -60,6 +61,13 @@ class SupersededQuestion(ValueError):
     """A legacy retry for the same plan lost the routing election."""
 
 
+# questions.queued was 0 (reserved) or 1 (published). A migrated, already
+# audited question owns its ticket even if an old producer republished the
+# *same* route. This state also remains truthy to an older planner.
+_CONSUMED = 2
+_ROUTES = (None, "historical", "specialist")
+
+
 def _routed(question, specialist):
     job = dict(question)
     job.pop("blind_specialist", None)
@@ -69,10 +77,11 @@ def _routed(question, specialist):
 
 
 class Journal:
-    def __init__(self, root, op, job, cfg):
+    def __init__(self, root, op, job, cfg, *, queued_case=None):
         self.path = _path(root, job["gen"])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg
+        self.queued_case = queued_case
         self.job = digest([op, job])
         self.ticket = job.get("dispatch_id")
         self.replaying = self.ticket is not None
@@ -106,23 +115,17 @@ class Journal:
             with self._exclusive("question"), closing(self._connect()) as db, db:
                 # A consumer may resume before its planner. Both must settle
                 # the same queue order even when a later file is claimed first.
-                saved = db.execute(
-                    "SELECT request,specialist FROM questions WHERE ticket=?",
-                    (self.ticket,),
-                ).fetchone()
-                if saved is None:
-                    saved = self._adopt_legacy_question(db, job)
+                saved = self._question_receipt(db, job)
                 if saved is None:
                     db.execute(
                         "INSERT INTO questions VALUES (?,?,?,1)",
                         (self.ticket, digest(job), job.get("blind_specialist")),
                     )
                 else:
-                    checksum, specialist = saved
-                    if digest(job) != checksum:
+                    checksum, specialist, state = saved
+                    if state == _CONSUMED or digest(job) != checksum:
                         if (
-                            job.get("blind_specialist")
-                            in (None, "historical", "specialist")
+                            job.get("blind_specialist") in _ROUTES
                             and digest(_routed(job, specialist)) == checksum
                         ):
                             raise SupersededQuestion("conflicting dispatched question")
@@ -176,6 +179,130 @@ class Journal:
                     path.unlink(missing_ok=True)
                 return
 
+    def _question_receipt(self, db, question):
+        saved = db.execute(
+            "SELECT request,specialist,queued FROM questions WHERE ticket=?",
+            (self.ticket,),
+        ).fetchone()
+        # A direct API caller can request a replay of the original draws.
+        # Only a worker holding queue work may settle stale queue ownership.
+        if (
+            not self.replaying
+            or self.queued_case is None
+            or (saved and saved[2] == _CONSUMED)
+        ):
+            return saved
+        # The pre-questions writer committed a delivery before publishing
+        # the question audit. Its continuation can even have finished while
+        # the original student still owes that audit. Only a completed
+        # inline budget, or the student's own audit, settles that obligation.
+        # An earlier upgrade may already have elected a stale route. Check
+        # indexed evidence first, even for an existing question receipt.
+        delivery = db.execute(
+            "SELECT request,first_hash,queued FROM delivery WHERE ticket=?",
+            (self.ticket,),
+        ).fetchone()
+        outcome = db.execute(
+            "SELECT 1 FROM outcomes WHERE ticket=?", (self.ticket,)
+        ).fetchone()
+        if not delivery and not outcome:
+            return saved or self._adopt_legacy_question(db, question)
+        if saved and digest(_routed(question, saved[1])) != saved[0]:
+            raise ValueError("conflicting dispatched question")
+        if delivery:
+            checksum, route = self._original_route(db, question, delivery)
+            consumed = (
+                self._question_audited(question, delivery[1])
+                if delivery[2] == 1
+                else delivery[2] == 0 and outcome
+            )
+            receipt = checksum, route, _CONSUMED if consumed else 1
+        else:
+            # A single draw carries no specialist identity. Bind the plan
+            # independent of that obsolete choice, and retire ALL its routes.
+            receipt = digest(_routed(question, None)), None, _CONSUMED
+        # Commit before a preclaimed duplicate can signal SupersededQuestion
+        # and roll back the surrounding consumer transaction.
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO questions VALUES (?,?,?,?)",
+                (self.ticket, *receipt),
+            )
+        return receipt
+
+    def _question_audited(self, question, first_hash):
+        """One-time legacy check. A teacher's completion is not a student audit."""
+        root = self.path.parent.parent
+        gen = question["gen"]
+        attempt = digest(
+            [gen, question["source"], question["seed"], "question", self.ticket]
+        )
+        marker = attempt.encode()
+        for path in root.glob(f"[0-4]/attempts-{gen:09d}.jsonl"):
+            with path.open("rb") as src:
+                fcntl.flock(src, fcntl.LOCK_SH)
+                for line in src:
+                    if marker not in line or not line.endswith(b"\n"):
+                        continue
+                    try:
+                        event, _ = read_attempt(line, root, gen)
+                        if (
+                            event["op"] == "question"
+                            and event["dispatch_id"] == self.ticket
+                            and event["attempt_id"] == attempt
+                            and event["first_hash"] == first_hash
+                            and (
+                                event["stats"].get("blind_requested")
+                                or event["stats"].get("teacher_requested")
+                            )
+                        ):
+                            # A prior writer may have stopped after flush
+                            # but before the durable audit acknowledgement.
+                            os.fsync(src.fileno())
+                            atomic.sync_directory(path.parent)
+                            return True
+                    except (
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        OverflowError,
+                        AttributeError,
+                    ):
+                        continue
+        return False
+
+    def _original_route(self, db, question, delivery):
+        """Prove a pre-audit route from the original student draw, never a new call."""
+        from . import blind, teacher
+
+        seed = blind.draw_seed(question["seed"], 0)
+        saved = db.execute(
+            "SELECT checksum,body FROM draws WHERE ticket=? AND role='student' AND seed=?",
+            (self.ticket, seed),
+        ).fetchone()
+        if not saved:
+            raise ValueError("missing student draw for legacy continuation")
+        draw = _decode(self.ticket, saved)
+        task = teacher.build(question, self.queued_case, "M0")
+        key = draw["checkpoint"]
+        first = blind.sample(task, key, "student", seed, draw["reply"], self.cfg)
+        if first["completion_hash"] != delivery[1]:
+            raise ValueError("legacy continuation has a different first draw")
+        pending = dict(
+            question,
+            student=key,
+            role="student",
+            actual_topic=task.verifier_spec["topic"],
+            initial=first,
+        )
+        for route in _ROUTES:
+            payload = _routed(pending, route)
+            if any(
+                digest([kind, payload]) == delivery[0] for kind in ("blind", "rescue")
+            ):
+                return digest(_routed(question, route)), route
+        raise ValueError("changed legacy continuation")
+
     def _adopt_legacy_question(self, db, question):
         """Commit the first pending pre-receipt route, under the ticket lock.
 
@@ -186,7 +313,7 @@ class Journal:
         """
         directory = self.path.parent.parent / "work/question"
         entries = []
-        for route in (None, "historical", "specialist"):
+        for route in _ROUTES:
             checksum = digest(_routed(question, route))
             path = directory / (checksum + ".json")
             try:
@@ -215,7 +342,7 @@ class Journal:
             for _, duplicate, _ in entries[1:]:
                 duplicate.unlink(missing_ok=True)
             atomic.sync_directory(directory)
-        return original.stem, specialist
+        return original.stem, specialist, 1
 
     def handoff(self, question, put):
         """Commit the original routing choice before publishing queue work.
@@ -224,21 +351,8 @@ class Journal:
         teacher switch depends on mutable registry data between attempts.
         """
         with self._exclusive("question"), closing(self._connect()) as db, db:
-            saved = db.execute(
-                "SELECT request,specialist,queued FROM questions WHERE ticket=?",
-                (self.ticket,),
-            ).fetchone()
+            saved = self._question_receipt(db, question)
             if saved is None:
-                if self.replaying:
-                    if self._adopt_legacy_question(db, question) is not None:
-                        return True
-                    if db.execute(
-                        "SELECT 1 FROM outcomes WHERE ticket=? UNION ALL "
-                        "SELECT 1 FROM delivery WHERE ticket=? AND queued=1",
-                        (self.ticket, self.ticket),
-                    ).fetchone():
-                        # The legacy student may already have consumed it.
-                        return True
                 with db:
                     db.execute(
                         "INSERT INTO questions VALUES (?,?,?,0)",

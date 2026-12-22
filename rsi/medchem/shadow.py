@@ -329,8 +329,10 @@ def experiment_options(
 
 def _trial_weights(parent, ready, verified, budget):
     """Use the immutable trial checkpoint, even when the main tip has moved."""
+    # Use the same per-row proof at parent lookup and option selection.
+    # A stale digest or malformed frozen receipt cannot trigger a weight read.
     if parent == "M0" or not any(
-        verified.get(row.get("id"), {}).get("weights") for row in ready
+        confirmed(row, verified, {"pair_learning": False}, parent)[1] for row in ready
     ):
         return None
     validate_key(parent)

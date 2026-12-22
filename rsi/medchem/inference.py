@@ -136,6 +136,7 @@ class Fleet:
         self.active = None
         self._active_key = None
         self._activation_deadline = None
+        self._allocation_check = None
         self._calibrating = False
 
     @contextlib.contextmanager
@@ -149,7 +150,13 @@ class Fleet:
         finally:
             self._calibrating = False
 
-    def activate(self, key, *, reload=False, startup_check=None):
+    def _run_rpc(self, start):
+        """A comparison borrows its replica until the allocation is revoked."""
+        if self._allocation_check is None:
+            return asyncio.run(start())
+        return asyncio.run(_interruptible(start, self._allocation_check))
+
+    def activate(self, key, *, reload=False):
         if not reload and self.active is not None and key == self._active_key:
             return self.active
         # Fail closed even if a partial reload leaves different replicas on
@@ -179,10 +186,7 @@ class Fleet:
                     self._activation_deadline,
                 )
 
-        if startup_check is None:
-            asyncio.run(switch())
-        else:
-            asyncio.run(_interruptible(switch, startup_check))
+        self._run_rpc(switch)
         self.active, self._active_key = name, key
         return name
 
@@ -292,7 +296,7 @@ class Fleet:
                 return await _ordered(indexed, limit, chain, deadline)
 
         try:
-            results = asyncio.run(run())
+            results = self._run_rpc(run)
             check()
             return results
         except Exception:
@@ -301,7 +305,7 @@ class Fleet:
 
 
 async def _interruptible(start, check):
-    """Cancel and drain an outstanding startup RPC when the allocation ends."""
+    """Cancel and drain outstanding requests when the allocation ends."""
     check()
     task = asyncio.create_task(start())
     try:
@@ -333,13 +337,14 @@ async def _wait_healthy(urls, end):
 
 
 def wait_for_servers(fleet, timeout=1500, *, check=None):
+    """Bind the comparison's allocation to its dedicated fleet for its lifetime."""
     end = time.monotonic() + timeout
     if check is not None:
-        # The comparison can lose its allocation even during the first
-        # health probe or while a previously loaded adapter is unloading.
-        asyncio.run(_interruptible(lambda: _wait_healthy(fleet.urls, end), check))
-        check()
-        fleet.activate("M0", startup_check=check)
+        # All phases, including replay, role trials and later switches use
+        # this fleet. A deadline alone cannot observe an early stop or yield.
+        fleet._allocation_check = check
+        fleet._run_rpc(lambda: _wait_healthy(fleet.urls, end))
+        fleet.activate("M0")
         check()
         return
     pending = set(fleet.urls)

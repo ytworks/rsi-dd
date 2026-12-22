@@ -13,15 +13,27 @@ import math
 from collections import Counter, defaultdict
 from statistics import mean
 
-from rsi.continuous.attempts import read_attempt
+from rsi.continuous.attempts import legacy_proof, read_attempt
 
 from .common import digest
 
 _VERSION = "paired-training-observations-v2"
+_BOUNDARY_VERSION = 3
 
 
 def estimate_recovery_gain(question, assistance=()):
     """Return one training observation from disjoint worker events."""
+    assistance = tuple(assistance)
+    halves = [question, *(e for e in assistance if e["op"] in ("blind", "rescue"))]
+    # A single well-formed suffix is not evidence of a completed draw.
+    # Require one unique continuation agreeing on the original issuance,
+    # student, task, draw sequence and first outcome before any credit.
+    if any(e.get("fused_legacy") for e in halves) and (
+        len(halves) != 2
+        or any(not e.get("proof") or e.get("conflict") for e in halves)
+        or halves[0]["proof"][0] != halves[1]["proof"][0]
+    ):
+        return None
     first = question["stats"]
     topic = question["actual"]
     # The same seed may be issued again from a different student. Never
@@ -128,10 +140,43 @@ def _aggregate(rows):
 _OPS = {"question", "plan", "review", "rescue", "blind", "historical"}
 
 
+def _remember(events, event, *, committed=False):
+    """Keep one operation, without erasing evidence of conflicting retries."""
+    op = event["op"]
+    previous = events.get(op)
+    if previous is None:
+        events[op] = event
+        return
+    # A v2 pending receipt had no proof fields. A retry on a different
+    # worker can have an earlier clock. Keep the committed timestamp and
+    # compare all other original fields, preserving any observed conflict.
+    if "proof" not in previous and "proof" in event:
+        enriched = dict(event, time=previous["time"])
+        original = {
+            k: v
+            for k, v in enriched.items()
+            if k not in ("proof", "fused_legacy", "conflict")
+        }
+        if previous == original:
+            events[op] = enriched
+            return
+    selected = event if not committed and event["time"] < previous["time"] else previous
+    if "proof" in previous or "proof" in event:
+        selected = dict(selected)
+        if (
+            previous.get("proof") != event.get("proof")
+            or previous.get("conflict")
+            or event.get("conflict")
+        ):
+            selected["conflict"] = True
+        if previous.get("fused_legacy") or event.get("fused_legacy"):
+            selected["fused_legacy"] = True
+    events[op] = selected
+
+
 def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
-    legacy_pairs = {}
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
         number = path.stem.removeprefix("attempts-")
         if not number.isdecimal() or not 1 <= int(number) <= generation:
@@ -140,9 +185,9 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         file_key = "file:" + str(path.relative_to(root))
         offset = lookup(file_key) or 0
         checked_key = "boundary-v1:" + file_key
-        # The original boundary pass only recognized ticketed deliveries.
-        # Revisit already-consumed bytes once for the new record families.
-        revisit = offset and lookup(checked_key) != 2
+        # v2 discarded valid fused halves whose counterpart had not landed.
+        # Recover their proofs once, even behind a committed v2 cursor.
+        revisit = offset and lookup(checked_key) != _BOUNDARY_VERSION
         size = path.stat().st_size
         if size == offset and not revisit:
             continue
@@ -159,19 +204,19 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 offset = 0
             if not offset or revisit:
                 # Old observers advanced past malformed lines. A one-time
-                # scan imports only newly proven suffixes, under the same
+                # scan stages suffixes and pre-journal proofs, under the same
                 # transaction as their per-dispatch receipts and file offsets.
-                delta[checked_key] = 2
+                delta[checked_key] = _BOUNDARY_VERSION
             src.seek(0 if revisit else offset)
             while (line := src.readline()).endswith(b"\n"):
                 delta[file_key] = src.tell()
                 try:
-                    e, _ = read_attempt(
+                    e, fused = read_attempt(
                         line,
                         root,
                         gen,
                         previously_read=src.tell() <= offset,
-                        legacy=legacy_pairs,
+                        stage_legacy=True,
                     )
                     if e is None:
                         continue
@@ -210,8 +255,11 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                         not event["actual"] or "credit" not in event["stats"]
                     ):
                         continue
-                    if op not in draws[mark] or e["time"] < draws[mark][op]["time"]:
-                        draws[mark][op] = event
+                    if "dispatch_id" not in e and op in ("question", "blind", "rescue"):
+                        event["proof"] = legacy_proof(e, gen)
+                        if fused:
+                            event["fused_legacy"] = True
+                    _remember(draws[mark], event)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
     return draws
@@ -324,14 +372,22 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
     for mark, new in incoming.items():
         prior = lookup(mark) or {}
         if "done" in prior:
-            extra = sorted(set(new) - set(prior["done"]))
+            # A late pre-journal suffix cannot substantiate a new cost on
+            # its own. A completed pair has already accounted for both halves.
+            extra = sorted(
+                op
+                for op in set(new) - set(prior["done"])
+                if not new[op].get("fused_legacy")
+            )
             if not extra:
                 continue
             topic = prior["topic"]
             row = dict(_cost([new[op] for op in extra]), topic=topic)
             ops = sorted(set(prior["done"]) | set(extra))
         else:
-            events = {**new, **prior.get("pending", {})}
+            events = dict(prior.get("pending", {}))
+            for event in new.values():
+                _remember(events, event, committed=True)
             student = events.get("question")
             row = student and estimate_recovery_gain(
                 student, [e for op, e in events.items() if op != "question"]

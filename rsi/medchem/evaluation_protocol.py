@@ -4,14 +4,14 @@ Never migrate a suite by merely matching its display name, generation or task
 count. Any unreviewed change to a module or runtime file takes its own identity.
 """
 
-# Only ownership/publication or META-only startup changed. Keep the exact
+# Only ownership/publication or META-only cancellation changed. Keep the exact
 # 41e5432 scoring identity (right) for these exact transport revisions (left).
 # There is no wildcard by module, task family, timestamp or release number.
 _TRANSPORTS = {
-    # Only shadow._run supplies the optional startup callback. Evaluation
+    # Only shadow._run supplies the optional allocation callback. Evaluation
     # still uses the original health loop, activation and inference path.
     "rsi/medchem/inference.py": (
-        "81cb7f5a2686681ce935b73646a3de27f819126d0e3848a9c3d23adca31b9df0",
+        "8d563f2d8c0971f18b90335f99157bc271fa5a23798401454010b9409dd75986",
         "72503102582349e769a12ef603f27c602ddb0134a5779bd40d2ba6d9e12f6c1d",
     ),
     "rsi/medchem/assessment.py": (

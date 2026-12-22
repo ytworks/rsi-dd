@@ -151,6 +151,43 @@ def _legacy_token_cut(error):
     return False
 
 
+def _legacy_heartbeat_cut(stamp):
+    """Require a prefix the old compact JSON writer could actually emit."""
+    # The writer serialized one positive finite binary64 value. Even a
+    # syntactically valid JSON number may overflow or have a noncanonical
+    # mantissa. Require a real round-trip witness, never a guessed timestamp.
+    if not stamp[:1].isdigit() or len(stamp) > len(repr(sys.float_info.max)):
+        return False
+    if b"0.0001".startswith(stamp):  # Fixed-point prefixes still equal to zero.
+        return True
+
+    def matches(number):
+        # The cut may end in trailing zeros. Test the first representable
+        # value above the prefix as well as the rounded prefix itself.
+        return any(
+            0 < value < math.inf and repr(value).encode().startswith(stamp)
+            for value in (number, math.nextafter(number, math.inf))
+        )
+
+    mantissa, marker, exponent = stamp.partition(b"e")
+    try:
+        if not marker and matches(float(mantissa)):
+            return True
+        # A cut may precede the 'e'. Only a single leading nonzero digit
+        # can start scientific notation. Check all possible binary64 scales.
+        if mantissa[:1] == b"0" or mantissa[1:2] not in (b"", b"."):
+            return False
+        for power in range(-324, 309):
+            suffix = f"e{power:+03d}".encode()
+            if suffix.startswith(marker + exponent) and matches(
+                float(mantissa + suffix)
+            ):
+                return True
+    except ValueError:
+        return False
+    return False
+
+
 def _legacy_bootstrap_stage(path):
     """Identify abandoned NamedTemporaryFile writes before the first M0 begin.
 
@@ -176,9 +213,7 @@ def _legacy_bootstrap_stage(path):
         return False
     except json.JSONDecodeError as exc:
         if raw.startswith(heartbeat):
-            stamp = raw[len(heartbeat) :]
-            if not stamp[:1].isdigit() or stamp.strip(b"0123456789.e+-"):
-                return False
+            return _legacy_heartbeat_cut(raw[len(heartbeat) :])
         return _legacy_token_cut(exc)
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     if raw not in (canonical, canonical + b"\n"):

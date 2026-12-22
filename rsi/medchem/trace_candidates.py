@@ -149,6 +149,28 @@ def inventory(state, batch, waiting, verified_weight):
     }
 
 
+def _is_digest(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and not value.strip("0123456789abcdef")
+    )
+
+
+def _valid_receipt(item):
+    """Only accept shapes emitted by inventory, including pair-only records."""
+    if (
+        not isinstance(item, dict)
+        or set(item) != {"digest", "pair", "teacher", "weights"}
+        or not _is_digest(item["digest"])
+        or type(item["pair"]) is not bool
+    ):
+        return False
+    if item["teacher"] is None:
+        return item["pair"] and item["weights"] is None
+    return _is_digest(item["teacher"]) and _is_digest(item["weights"])
+
+
 def checked(state_dir, current, read):
     """Accept a snapshot only for its originating run and exact training tip."""
     try:
@@ -161,7 +183,13 @@ def checked(state_dir, current, read):
             and [current["step"], current["latest"]] in snapshot["positions"]
             and isinstance(snapshot["rows"], dict)
         ):
-            return snapshot["rows"]
+            # Ignore individual corrupt records *before* freezing the trial.
+            # Even a nonfinite JSON value must not poison other sources.
+            return {
+                rid: item
+                for rid, item in snapshot["rows"].items()
+                if _valid_receipt(item)
+            }
     except (KeyError, ValueError, TypeError, OSError):
         pass
     return {}
@@ -169,23 +197,21 @@ def checked(state_dir, current, read):
 
 def confirmed(row, rows, policy, current_key, peft=None):
     """A verified row ID alone cannot authorize changed queue contents."""
-    item = rows.get(row.get("id"))
-    if (
-        not isinstance(item, dict)
-        or policy.get("direct_only")
-        or item.get("digest") != fingerprint(row)
-    ):
+    if policy.get("direct_only") or not isinstance(rows, dict):
         return False, False
-    return (
-        bool(item.get("pair") is True and policy.get("pair_learning", True)),
-        bool(
-            policy.get("kd_learning", True)
-            and item.get("teacher")
-            and item["teacher"] != current_key
-            and item.get("weights")
-            and item["weights"] != peft
-        ),
+    item = rows.get(row.get("id"))
+    if not _valid_receipt(item):
+        return False, False
+    pair = item["pair"] and policy.get("pair_learning", True)
+    kd = (
+        policy.get("kd_learning", True)
+        and item["teacher"] is not None
+        and item["teacher"] != current_key
+        and item["weights"] != peft
     )
+    if (pair or kd) and item["digest"] == fingerprint(row):
+        return bool(pair), bool(kd)
+    return False, False
 
 
 def queued_sources(directory, current, read, *, state_dir=None):
