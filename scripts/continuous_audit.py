@@ -17,7 +17,11 @@ from statistics import fmean, median
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rsi.continuous.attempts import read_attempt
+from rsi.continuous.attempts import (
+    observation_ticket,
+    read_attempt,
+    unconfirmed_handoff,
+)
 from scripts.continuous_reader import ledger_reader
 
 _REJECTIONS = ("missing_turn", "unverified", "contradiction", "unsupported", "effort")
@@ -70,11 +74,17 @@ def _attempts(root, generation, errors):
                     )
                     if recovered:
                         errors["recovered_after_incomplete_attempt"] += 1
+                    ticket = observation_ticket(event, generation)
+                    if ticket is None and unconfirmed_handoff(
+                        event, root / "incoming", generation, legacy_pairs
+                    ):
+                        errors["unconfirmed_handoff"] += 1
+                        continue
                     marker = (
                         event["op"],
                         event["source"],
                         event["seed"],
-                        event.get("dispatch_id"),
+                        ticket,
                     )
                     if marker in seen:
                         errors["duplicate_attempt"] += 1

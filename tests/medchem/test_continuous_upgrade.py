@@ -1,6 +1,7 @@
 """Exercise the live upgrade CLI without launching any service."""
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,13 +71,23 @@ def test_writer_shutdown_precedes_epoch_proof_and_trainer(
         current = host.read(command)
         assert current["epoch"] != "old"
         assert "shadow" not in args and "vllm2" not in args
-        events.append(action)
         if action == "up":
+            events.append(action)
             assert current["legacy_writer_epoch"] == current["epoch"]
             assert "train" in args and "generate0" in args
             assert ("generate3" in args) == (phase == "normal")
             return
         assert "legacy_writer_epoch" not in current
+        if "train" in args:
+            assert not writers.intersection(args)
+            if action == "stop":
+                events.append("retire-train")
+                live.remove("train")
+                return
+            assert action == "ps" and "--all" in args and kwargs["capture"]
+            return SimpleNamespace(stdout="trainer\n")
+        assert "train" not in live
+        events.append(action)
         assert writers <= set(args) and "train" not in args
         if action == "stop":
             if outcome == "error":
@@ -93,6 +104,9 @@ def test_writer_shutdown_precedes_epoch_proof_and_trainer(
         return SimpleNamespace(stdout="first\nsecond\n")
 
     def inspect(*args, **kwargs):
+        if args[-1] == "trainer":
+            assert "train" not in live
+            return SimpleNamespace(stdout="exited\n")
         assert args[0] == "inspect" and args[-2:] == ("first", "second")
         events.append("inspect")
         status = "restarting" if outcome == "restarting" else "exited"
@@ -115,7 +129,15 @@ def test_writer_shutdown_precedes_epoch_proof_and_trainer(
     else:
         upgrade.handover(assets)
     if outcome == "ok":
-        assert events == ["ps", "stop", "inspect", "ps", "up", "supervisor"]
+        assert events == [
+            "retire-train",
+            "ps",
+            "stop",
+            "inspect",
+            "ps",
+            "up",
+            "supervisor",
+        ]
     elif outcome == "superseded":
         assert "up" not in events and "supervisor" not in events
         assert host.read(command) == {"epoch": "other"}
@@ -124,13 +146,135 @@ def test_writer_shutdown_precedes_epoch_proof_and_trainer(
         assert host.read(command) == old
 
 
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_failed_recreation_recovers_without_restarting_a_new_trainer(
+    running_main, monkeypatch, partial, interrupt
+):
+    assets, root = running_main
+    command = root / "state/command.json"
+    current = root / "state/current.json"
+    host.write(command, dict(host.read(command), native_learning=True))
+    helpers = set(host._WRITERS)
+    keep = {"assessment", "dispatcher", *(f"vllm{i}" for i in range(7))}
+    live = {"train", *helpers, *keep}
+    stopped, starts, supervisors = [], [], []
+
+    def compose(action, *args, **kwargs):
+        if action == "ps":
+            return SimpleNamespace(stdout="trainer" if "train" in args else "producer")
+        targets = live.union(helpers, {"train"}).intersection(args)
+        if action == "stop":
+            stopped.append(targets)
+            live.difference_update(targets)
+            return
+        assert action == "up" and "--force-recreate" in args
+        assert live == keep and stopped == [{"train"}, helpers]
+        if partial:
+            # Compose started some new containers but the trainer has not
+            # acknowledged the new epoch yet. It must be left alone.
+            live.update(("train", "generate0"))
+        if interrupt:
+            raise KeyboardInterrupt
+        raise subprocess.CalledProcessError(1, ["mock-compose"])
+
+    def inspect(*args, **kwargs):
+        assert args[0] == "inspect"
+        assert args[-1] == ("trainer" if len(stopped) == 1 else "producer")
+        return SimpleNamespace(stdout="exited")
+
+    def start(*names, **kwargs):
+        starts.append(set(names))
+        assert not live.intersection(names)
+        live.update(names)
+
+    monkeypatch.setattr(host, "compose", compose)
+    monkeypatch.setattr(host, "docker", inspect)
+    monkeypatch.setattr(host, "running", live.copy)
+    monkeypatch.setattr(host, "available", lambda: {7: 96000})
+    monkeypatch.setattr(host, "up", start)
+    monkeypatch.setattr(
+        host, "launch_supervisor", lambda *args: supervisors.append(args[3])
+    )
+    with pytest.raises(
+        KeyboardInterrupt if interrupt else subprocess.CalledProcessError
+    ):
+        upgrade.handover(assets)
+    confirmed = host.read(command)
+    epoch = confirmed["epoch"]
+    assert epoch == confirmed["legacy_writer_epoch"] != "old"
+    assert supervisors == [epoch]
+    assert host.read(current)["epoch"] == "old"
+    for _ in range(2):
+        host.required(root, host.running(), False)
+    assert starts == ([] if partial else [{"train"}])
+    host.write(current, dict(host.read(current), epoch=epoch))
+    host.required(root, host.running(), False)
+    assert starts[-1] == (helpers - {"generate0"} if partial else helpers)
+    assert live == {"train", *helpers, *keep}
+
+
+@pytest.mark.parametrize("outcome", ["stop", "interrupted", "trainer_busy"])
+def test_incomplete_fence_never_authorizes_new_epoch(
+    running_main, monkeypatch, outcome
+):
+    assets, root = running_main
+    command = root / "state/command.json"
+    old = dict(host.read(command), native_learning=True)
+    host.write(command, old)
+    live = {"train", "assessment", "dispatcher", *host._WRITERS}
+    launches = []
+
+    def compose(action, *args, **kwargs):
+        assert "legacy_writer_epoch" not in host.read(command)
+        if action == "ps":
+            return SimpleNamespace(stdout="trainer" if "train" in args else "producer")
+        assert action == "stop"
+        if "train" in args:
+            if outcome != "trainer_busy":
+                live.remove("train")
+            if outcome == "stop":
+                host.write(root / "state/stop", {})
+        else:
+            assert outcome == "interrupted"
+            live.remove("generate0")
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "compose", compose)
+    monkeypatch.setattr(host, "running", live.copy)
+    monkeypatch.setattr(host, "available", lambda: {7: 96000})
+    monkeypatch.setattr(host, "up", lambda *args: live.update(args))
+    monkeypatch.setattr(
+        host,
+        "docker",
+        lambda *a, **kw: SimpleNamespace(
+            stdout="running" if "train" in live else "exited"
+        ),
+    )
+    monkeypatch.setattr(
+        host, "launch_supervisor", lambda *args: launches.append(args[3])
+    )
+    if outcome == "stop":
+        upgrade.handover(assets)
+        assert (root / "state/stop").exists() and "train" not in live
+    else:
+        with pytest.raises(
+            KeyboardInterrupt if outcome == "interrupted" else RuntimeError
+        ):
+            upgrade.handover(assets)
+        live.update(f"vllm{i}" for i in range(7))
+        host.required(root, host.running(), False)
+        assert {"train", *host._WRITERS} <= live
+    assert launches == ["old"] and host.read(command) == old
+
+
 @pytest.mark.parametrize("role", holdouts.ROLES)
 @pytest.mark.parametrize("previous", ["main", "late_main", "finite"])
 def test_upgrade_prepares_claims_before_recreating_assessment(
     running_main, monkeypatch, role, previous
 ):
     assets, root = running_main
-    monkeypatch.setattr(host, "writer_containers", list)
+    monkeypatch.setattr(host, "writer_containers", lambda *_: [])
     job = {"role": role, "generation": 2, "key": "a" * 64}
     if role == "l2_holdout":
         job["fixed"] = "b" * 64
@@ -211,7 +355,7 @@ def test_upgrade_retries_all_directory_barriers_before_handover(
     running_main, monkeypatch, role, failure
 ):
     assets, root = running_main
-    monkeypatch.setattr(host, "writer_containers", list)
+    monkeypatch.setattr(host, "writer_containers", lambda *_: [])
     directory = assets / "holdouts"
     marker = directory / ".ready"
     command = root / "state/command.json"

@@ -1,6 +1,7 @@
 """Legacy observations must survive a log swap while a reader is excluded."""
 
 import fcntl
+import os
 from contextlib import closing
 
 import pytest
@@ -160,3 +161,69 @@ def test_trusted_cursors_only_read_new_complete_records(
     assert not _poll(gen, index)[0]  # already credited
     assert _poll(gen, index) == ([], {})
     assert lines == [retry]
+    lines.clear()
+    with paths["blind"].open("ab") as writer:
+        writer.write(retry[:-1])
+    assert not _poll(gen, index)[0]
+    # A partial tail is outside the witness. No old JSON is re-parsed when
+    # its newline arrives, nor does an unchanged tail need a second scan.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            teacher_effect, "_verified_prefix", lambda *args: pytest.fail("rescanned")
+        )
+        assert _poll(gen, index) == ([], {})
+    with paths["blind"].open("ab") as writer:
+        writer.write(b"\n")
+    assert not _poll(gen, index)[0]  # already credited
+    assert _poll(gen, index) == ([], {})
+    assert lines == [retry]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("rewrite", ["longer", "same_boundaries", "restored_mtime"])
+def test_same_inode_restore_before_either_half_is_visible(
+    old_pair,  # noqa: F811
+    tmp_path,
+    busy,
+    rewrite,
+):
+    spec, paths = old_pair
+    gen = spec["gen"]
+    mark = digest([gen, spec["source"], spec["seed"]])
+    peer = live.QUEUE / "4" / paths["blind"].name
+    retry = (dumps(_retry_with_changed_outcome(read(paths["blind"]))) + "\n").encode()
+    db = tmp_path / "restore.db"
+    for path in paths.values():
+        path.rename(path.with_suffix(".saved"))
+    # Middle-only corruption can preserve the first and last megabyte,
+    # every old newline and even the previous file size and modification time.
+    if rewrite == "longer":
+        before, after = b"x" * (len(retry) - 42) + b"\n", retry
+    else:
+        pad = b"x" * (1 << 20) + b"\n"
+        before = pad + b"x" * (len(retry) - 1) + b"\n" + pad
+        after = pad + retry + pad
+        if rewrite == "same_boundaries":
+            after += b"new bytes\n"
+    peer.write_bytes(before)
+    stat = peer.stat()
+    assert not _step(db, gen)[0]
+    with peer.open("r+b", buffering=0) as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        if busy:
+            writer.seek(0, os.SEEK_END)
+            writer.write(b"partial")
+            assert _step(db, gen) == ([], {})
+        writer.seek(0)
+        writer.write(after)
+        writer.truncate()
+    if rewrite == "restored_mtime":
+        os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert peer.stat().st_ino == stat.st_ino
+    for path in paths.values():
+        path.with_suffix(".saved").rename(path)
+    staged = _step(db, gen + 1, commit=False)
+    rows, delta = _step(db, gen + 1)
+    assert (rows, delta) == staged
+    assert not rows and delta[mark]["pending"]["blind"]["conflict"]
+    assert _step(db, gen + 1) == ([], {})

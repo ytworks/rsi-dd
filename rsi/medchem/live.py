@@ -669,24 +669,14 @@ class MedChemProvider:
             code,
         )
 
-    def reserve(self, state, excluded):
-        adopted = {}
-        recipe, trial = recipe_for(state, evidence=adopted)
-        if self.enhanced and not state.get("fixed"):
-            recipe = (
-                recipe.upgraded() if state.get("experiment") else recipe.main_policy()
-            )
-        recipe, change = branch_strategy(state, recipe)
-        gen, step = state["completed"] + 1, state["step"] + 1
-        measured = state.get("measured_only", False)
-        weak = dict.fromkeys(SKILLS, 0.5) if measured else latest_weak()
+    def _observations(self, state, gen, weak, *, indexed, skip):
         history = state["history"]
         observation_delta = {}
-        if measured or (recipe.learning_v3 and not state["step"]):
+        if skip:
             # M0 preparation runs off the ledger thread and uses only measured
             # examples. The first normal reservation reads all arrivals.
             windows = []
-        elif recipe.learning_v3:
+        elif indexed:
             from .teacher_effect import migrated_history, observations_since
 
             windows = observations_since(
@@ -714,6 +704,77 @@ class MedChemProvider:
                         },
                     },
                 ][-12:]
+        return history, observation_delta
+
+    @staticmethod
+    def _with_training(history, state, weak, trained, recipe, examples):
+        # Attach exposures to the last observation without counting a reference
+        # label as a successful unaided attempt.
+        if not history or not state["within"]:
+            history = [
+                *history,
+                {"weak": weak, "collection": {"by_topic": {}, "trained_topics": {}}},
+            ][-12:]
+        else:
+            # Retrying a failed commit must start from the same exposures.
+            history = [*history[:-1], json.loads(dumps(history[-1]))]
+        topics = history[-1]["collection"].setdefault("trained_topics", {})
+        for topic, count in trained.items():
+            topics[topic] = topics.get(topic, 0) + count
+        if recipe.learning_v2:
+            traces = history[-1]["collection"].setdefault("thought_topics", {})
+            for ex in examples:
+                if ex.reasoning and not recipe.native_learning:
+                    topic = ex.task.verifier_spec["topic"]
+                    traces[topic] = traces.get(topic, 0) + 1
+        return history
+
+    def refresh_observations(self, state, batch):
+        """Reconcile a pending step without changing its checkpoint binding.
+
+        Rebuild both receipts and history from the last committed cursor.
+        Reuse only exposure facts from the exact reserved batch. A missing
+        or locked log must never cause a fallback to its provisional score.
+        """
+        previous = batch.get("history") or [{}]
+        weak = previous[-1].get("weak", dict.fromkeys(SKILLS, 0.5))
+        history, delta = self._observations(
+            state,
+            batch["generation"],
+            weak,
+            indexed=True,
+            skip="observation_delta" not in batch
+            and (not state["step"] or state.get("measured_only", False)),
+        )
+        recipe = Recipe.parse(dumps(batch["recipe"]))
+        examples = (
+            (load_example(x) for x in batch["examples"])
+            if recipe.learning_v2 and not recipe.native_learning
+            else ()
+        )
+        trained = batch["cursor"].get("last", {}).get("trained_topics", {})
+        return self._with_training(
+            history, state, weak, trained, recipe, examples
+        ), delta
+
+    def reserve(self, state, excluded):
+        adopted = {}
+        recipe, trial = recipe_for(state, evidence=adopted)
+        if self.enhanced and not state.get("fixed"):
+            recipe = (
+                recipe.upgraded() if state.get("experiment") else recipe.main_policy()
+            )
+        recipe, change = branch_strategy(state, recipe)
+        gen, step = state["completed"] + 1, state["step"] + 1
+        measured = state.get("measured_only", False)
+        weak = dict.fromkeys(SKILLS, 0.5) if measured else latest_weak()
+        history, observation_delta = self._observations(
+            state,
+            gen,
+            weak,
+            indexed=recipe.learning_v3,
+            skip=measured or (recipe.learning_v3 and not state["step"]),
+        )
         ready = list(ingest(self.ledger)) if state["step"] and not measured else []
 
         if recipe.native_learning and state["step"]:
@@ -784,6 +845,7 @@ class MedChemProvider:
         }
         if observation_delta:
             b["observation_delta"] = observation_delta
+            b["observation_epoch"] = state.get("epoch")
         if state.get("experiment"):
             b["experiment"] = state["experiment"]
         if state.get("experiment") or state.get("adaptive_strategy"):
@@ -799,22 +861,9 @@ class MedChemProvider:
             if isinstance(rid, str) and rid.isalnum():
                 for p in QUEUE.glob("*/ready/" + rid + ".json"):
                     p.rename(p.with_suffix(".invalid"))
-        # Attach exposures to the last observation without counting a reference
-        # label as a successful unaided attempt.
-        if not history or not state["within"]:
-            history = [
-                *history,
-                {"weak": weak, "collection": {"by_topic": {}, "trained_topics": {}}},
-            ][-12:]
-        topics = history[-1]["collection"]["trained_topics"]
-        for topic, count in info["trained_topics"].items():
-            topics[topic] = topics.get(topic, 0) + count
-        if recipe.learning_v2:
-            traces = history[-1]["collection"].setdefault("thought_topics", {})
-            for ex in examples:
-                if ex.reasoning and not recipe.native_learning:
-                    topic = ex.task.verifier_spec["topic"]
-                    traces[topic] = traces.get(topic, 0) + 1
+        history = self._with_training(
+            history, state, weak, info["trained_topics"], recipe, examples
+        )
         b = {
             **b,
             "loss_profile": reasoning.PROFILE,

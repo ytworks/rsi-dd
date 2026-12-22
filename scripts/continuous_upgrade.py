@@ -85,6 +85,16 @@ def handover(assets, timeout=120):
                 root / "meta/drain.json"
             ).is_file()
             services = services_to_upgrade(host.running(), active)
+            # Stop the old ledger owner first. It must not commit a partial
+            # view while the generators exit, or survive a failed Compose up
+            # and keep the new supervisor waiting forever for its epoch.
+            # After this point an interrupted rollout is a missing service,
+            # which required() can start again without replacing a new owner.
+            host.stop_previous_writers("train")
+            if host.read(command) != new:
+                raise RuntimeError("superseded while stopping trainer")
+            if (root / "state/stop").exists():
+                return
             host.stop_previous_writers()
             if host.read(command) != new:
                 raise RuntimeError("superseded while stopping generators")

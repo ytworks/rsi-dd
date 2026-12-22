@@ -8,6 +8,7 @@ worker offsets and per-draw event receipts. No side effects in this module.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import logging
 import math
 import os
@@ -15,7 +16,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack
 from statistics import mean
 
-from rsi.continuous.attempts import legacy_proof, read_attempt
+from rsi.continuous.attempts import legacy_proof, observation_ticket, read_attempt
 
 from .common import digest, read
 
@@ -33,7 +34,7 @@ def estimate_recovery_gain(question, assistance=()):
     # student, task, draw sequence and first outcome before any credit.
     if any(e.get("conflict") for e in halves):
         return None
-    if any(e.get("fused_legacy") for e in halves) and (
+    if any(e.get("fused_legacy") or e.get("legacy_handoff") for e in halves) and (
         len(halves) != 2
         or any(not e.get("proof") for e in halves)
         or halves[0]["proof"][0] != halves[1]["proof"][0]
@@ -160,7 +161,7 @@ def _remember(events, event, *, committed=False):
         original = {
             k: v
             for k, v in enriched.items()
-            if k not in ("proof", "fused_legacy", "conflict")
+            if k not in ("proof", "fused_legacy", "legacy_handoff", "conflict")
         }
         if previous == original:
             events[op] = enriched
@@ -168,36 +169,58 @@ def _remember(events, event, *, committed=False):
     selected = event if not committed and event["time"] < previous["time"] else previous
     if "proof" in previous or "proof" in event:
         selected = dict(selected)
-        if (
-            previous.get("proof") != event.get("proof")
-            or previous.get("conflict")
-            or event.get("conflict")
-        ):
+        left, right = previous.get("proof"), event.get("proof")
+        same = left == right or (
+            left
+            and right
+            and left[0] == right[0]
+            and (left[1] == right[1] or left[-1] == right[-1])
+        )
+        if not same or previous.get("conflict") or event.get("conflict"):
             selected["conflict"] = True
+        elif left and right:
+            # If the replacement worker's log sorts before the old one,
+            # keep the original evidence for a v3 pending receipt. It
+            # includes the original clock timings in its fingerprint.
+            if previous.get("legacy_handoff") and not event.get("legacy_handoff"):
+                if not committed:
+                    selected = dict(event)
+                selected["proof"] = right
+            else:
+                selected["proof"] = max((left, right), key=len)
         if previous.get("fused_legacy") or event.get("fused_legacy"):
             selected["fused_legacy"] = True
+        if previous.get("legacy_handoff") or event.get("legacy_handoff"):
+            selected["legacy_handoff"] = True
     events[op] = selected
 
 
 def _stamp(stat):
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _replaced(cursor, offset, stat):
-    # Old offsets were sometimes stamped after the scan, or not at all if
-    # the log was busy. Replay those once, deduplicating by draw and role.
-    if not offset:
-        return False
-    if not cursor or cursor[0] != offset:
-        return True
-    # Normal appends preserve all consumed bytes. An inode swap, truncation
-    # or in-place change at the same size invalidates the old offset.
-    _, device, inode, size, modified = cursor
-    return (
-        (device, inode) != (stat.st_dev, stat.st_ino)
-        or stat.st_size < size
-        or (stat.st_size == size and stat.st_mtime_ns != modified)
-    )
+def _verified_prefix(src, cursor, offset, stat):
+    """Keep a changed log's offset only when all consumed bytes still match.
+
+    An in-place restore can look like an append even at a newline. Stream the
+    prefix under the same lock as the new records, reusing the hash state to
+    extend the receipt without parsing the old JSON again.
+    """
+    if (
+        not cursor
+        or cursor[:3] != [offset, stat.st_dev, stat.st_ino]
+        or offset > stat.st_size
+    ):
+        return None
+    checksum = hashlib.sha256()
+    remaining = offset
+    while remaining:
+        chunk = src.read(min(remaining, 1 << 20))
+        if not chunk:
+            return None
+        checksum.update(chunk)
+        remaining -= len(chunk)
+    return checksum if checksum.hexdigest() == cursor[-1] else None
 
 
 def _read_events(root, generation, lookup, delta, *, migrating):
@@ -213,7 +236,9 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         name = str(path.relative_to(root))
         file_key = "file:" + name
         offset = lookup(file_key) or 0
-        cursor_key = "cursor-v1:" + file_key
+        # v1 offsets had no prefix witness. Replay them once under the
+        # existing per-dispatch deduplication rules.
+        cursor_key = "cursor-v2:" + file_key
         cursor = lookup(cursor_key) if offset else None
         # Once an excluded peer becomes readable, reconcile it in full. An
         # in-place restore during contention can look just like an append.
@@ -224,12 +249,8 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         unindexed = lookup(checked_key) != _BOUNDARY_VERSION
         revisit = offset and unindexed
         stat = path.stat()
-        if (
-            stat.st_size == offset
-            and not revisit
-            and not uncertain
-            and not _replaced(cursor, offset, stat)
-        ):
+        unchanged = cursor and cursor[:-1] == [offset, *_stamp(stat)]
+        if not revisit and not uncertain and (unchanged or stat.st_size == offset == 0):
             # Nothing to parse. This is *not* evidence of an idle writer:
             # legacy joins check all peers together before accepting the scan.
             snapshots[gen][name] = _stamp(stat)
@@ -246,7 +267,8 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 continue
             stat = os.fstat(src.fileno())
             snapshots[gen][name] = _stamp(stat)
-            if uncertain or _replaced(cursor, offset, stat):
+            prefix = None if uncertain else _verified_prefix(src, cursor, offset, stat)
+            if offset and prefix is None:
                 offset = 0
                 delta[file_key] = 0
             if unindexed:
@@ -254,8 +276,11 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 # scan stages suffixes and pre-journal proofs, under the same
                 # transaction as their per-dispatch receipts and file offsets.
                 delta[checked_key] = _BOUNDARY_VERSION
-            src.seek(0 if revisit else offset)
+            if prefix is None or revisit:
+                src.seek(0)
+                prefix = hashlib.sha256()
             while (line := src.readline()).endswith(b"\n"):
+                prefix.update(line)
                 delta[file_key] = src.tell()
                 try:
                     e, fused = read_attempt(
@@ -275,8 +300,9 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                     ):
                         continue
                     identity = [gen, e["source"], e["seed"]]
-                    if e.get("dispatch_id"):
-                        identity.append(e["dispatch_id"])
+                    ticket = observation_ticket(e, gen)
+                    if ticket:
+                        identity.append(ticket)
                     mark = digest(identity)
                     # Retain only sufficient statistics while awaiting a pair.
                     event = {
@@ -284,8 +310,8 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                         "op": op,
                         "source": e["source"],
                         "actual": e.get("actual"),
-                        "dispatch_id": e.get("dispatch_id"),
-                        "first_hash": e.get("first_hash"),
+                        "dispatch_id": ticket,
+                        "first_hash": e.get("first_hash") if ticket else None,
                         "student": e.get("student"),
                         "time": e["time"],
                         "stats": e["stats"],
@@ -302,18 +328,24 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                         not event["actual"] or "credit" not in event["stats"]
                     ):
                         continue
-                    if "dispatch_id" not in e and op in ("question", "blind", "rescue"):
+                    if ticket is None and op in ("question", "blind", "rescue"):
                         event["proof"] = legacy_proof(e, gen)
+                        if "legacy_attempt_id" in e:
+                            event["legacy_handoff"] = True
                         if fused:
                             event["fused_legacy"] = True
                     _remember(draws[mark], event)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
-            if file_key in delta:
+            if file_key in delta or offset:
                 # Bind the offset to the locked descriptor in the very same
                 # ledger transaction, even before a legacy pair arrives.
                 # Busy files retain both parts of their previous cursor.
-                delta[cursor_key] = [delta[file_key], *snapshots[gen][name]]
+                delta[cursor_key] = [
+                    delta.get(file_key, offset),
+                    *snapshots[gen][name],
+                    prefix.hexdigest(),
+                ]
     return draws, snapshots
 
 

@@ -478,21 +478,23 @@ def running():
 _WRITERS = tuple(f"generate{i}" for i in range(5))
 
 
-def writer_containers():
-    return compose("ps", "--all", "--quiet", *_WRITERS, capture=True).stdout.split()
+def writer_containers(*services):
+    return compose(
+        "ps", "--all", "--quiet", *(services or _WRITERS), capture=True
+    ).stdout.split()
 
 
-def stop_previous_writers():
-    """Fence pre-journal producers under the host lease, before a new epoch.
+def stop_previous_writers(*services):
+    """Fence ledger or rollout writers under the host lease before a new epoch.
 
     Old workers held jobs on unlinked inodes. Neither an empty queue nor
     idle log locks imply that all their responses have landed. Include all
     five slots even during a comparison, and check restarting containers too.
     """
-    ids = writer_containers()
+    ids = writer_containers(*services)
     if not ids:
         return
-    compose("stop", "-t", "30", *_WRITERS)
+    compose("stop", "-t", "30", *(services or _WRITERS))
     # Inspect the original IDs, including a worker which disappeared from
     # the service listing. A different producer must not enter mid-handoff.
     states = docker(
@@ -501,9 +503,9 @@ def stop_previous_writers():
     if (
         len(states) != len(ids)
         or any(s not in ("exited", "created") for s in states)
-        or set(writer_containers()) - set(ids)
+        or set(writer_containers(*services)) - set(ids)
     ):
-        raise RuntimeError("previous rollout workers have not stopped")
+        raise RuntimeError("previous writers have not stopped")
 
 
 def available():

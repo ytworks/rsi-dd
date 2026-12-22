@@ -528,16 +528,17 @@ class Worker:
             try:
                 # Audit logs contain routing and timing metadata only. The
                 # original replies stay in the private training journal.
+                identity = [
+                    job["gen"],
+                    job["source"],
+                    job["seed"],
+                    op,
+                    job.get("dispatch_id"),
+                ]
+                if journal and journal.legacy_attempt_id:
+                    identity.append(journal.legacy_attempt_id)
                 event = {
-                    "attempt_id": digest(
-                        [
-                            job["gen"],
-                            job["source"],
-                            job["seed"],
-                            op,
-                            job.get("dispatch_id"),
-                        ]
-                    ),
+                    "attempt_id": digest(identity),
                     **(
                         {"dispatch_id": journal.ticket, "first_hash": initial_hash}
                         if journal
@@ -566,6 +567,8 @@ class Worker:
                     "seconds": elapsed,
                     "time": time.time(),
                 }
+                if journal and journal.legacy_attempt_id:
+                    event["legacy_attempt_id"] = journal.legacy_attempt_id
                 _append_attempt(
                     self.directory / f"attempts-{job['gen']:09}.jsonl",
                     event,

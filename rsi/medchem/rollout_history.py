@@ -87,6 +87,16 @@ class Journal:
         )
         self.job = digest([op, job])
         self.ticket = job.get("dispatch_id")
+        # An old queued continuation inherits an unticketed student. Its new
+        # ticket owns the original replies, not a second student experiment.
+        self.legacy_attempt_id = (
+            digest([job["gen"], job["source"], job["seed"], op])
+            if queued_case is not None
+            and op in ("blind", "rescue")
+            and "dispatch_id" not in job
+            and "initial" in job
+            else None
+        )
         self.replaying = self.ticket is not None
         with closing(self._connect()) as db, db:
             db.executescript(
@@ -114,6 +124,26 @@ class Journal:
                 (self.ticket,) = db.execute(
                     "SELECT ticket FROM active WHERE job=?", (self.job,)
                 ).fetchone()
+                if self.legacy_attempt_id:
+                    # Reserve provenance before the first draw, atomically
+                    # with active. A restart must see the same binding.
+                    receipt = (
+                        self.legacy_attempt_id,
+                        job["initial"]["completion_hash"],
+                        1,
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO delivery VALUES (?,?,?,?)",
+                        (self.ticket, *receipt),
+                    )
+                    if (
+                        db.execute(
+                            "SELECT request,first_hash,queued FROM delivery WHERE ticket=?",
+                            (self.ticket,),
+                        ).fetchone()
+                        != receipt
+                    ):
+                        raise ValueError("changed legacy continuation")
         if op == "question" and "dispatch_id" in job:
             with self._exclusive("question"), closing(self._connect()) as db, db:
                 # A consumer may resume before its planner. Both must settle

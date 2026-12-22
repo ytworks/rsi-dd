@@ -17,11 +17,29 @@ from contextlib import closing
 from .experiments import fingerprint
 
 
+def observation_ticket(event, generation):
+    """Map only explicitly adopted pre-journal continuations to the old draw."""
+    if "legacy_attempt_id" not in event:
+        return event.get("dispatch_id")
+    identity = [generation, event["source"], event["seed"], event["op"]]
+    if (
+        event["op"] not in ("blind", "rescue")
+        or not event.get("dispatch_id")
+        or not event.get("first_hash")
+        or fingerprint(identity) != event["legacy_attempt_id"]
+        or not _consistent(event, generation)
+    ):
+        raise ValueError("invalid legacy continuation identity")
+    return None
+
+
 def _consistent(event, generation):
     op, stats, calls = event["op"], event["stats"], event["calls"]
     identity = [generation, event["source"], event["seed"], op]
     if "dispatch_id" in event:
         identity.append(event["dispatch_id"])
+    if "legacy_attempt_id" in event:
+        identity.append(event["legacy_attempt_id"])
     return (
         op in ("question", "blind", "rescue", "plan")
         and event["attempt_id"] == fingerprint(identity)
@@ -104,9 +122,13 @@ def _witnessed(root, generation, event):
                 and _original_draw(db, event)
             )
         delivery = db.execute(
-            "SELECT first_hash,queued FROM delivery WHERE ticket=?", (ticket,)
+            "SELECT first_hash,queued,request FROM delivery WHERE ticket=?", (ticket,)
         ).fetchone()
         if delivery and (not delivery[0] or delivery[0] != event["first_hash"]):
+            return False
+        if "legacy_attempt_id" in event and (
+            not delivery or delivery[2] != event["legacy_attempt_id"]
+        ):
             return False
         if op == "question":
             if calls[0][0] != "student" or not 0 <= stats["credit"] <= 1:
@@ -148,8 +170,11 @@ def _legacy_signature(event, generation):
     """Verify the pre-journal writer's two disjoint halves of one draw budget."""
     op, calls, stats = event["op"], event["calls"], event["stats"]
     if (
-        "dispatch_id" in event
-        or "first_hash" in event
+        observation_ticket(event, generation) is not None
+        or (
+            "legacy_attempt_id" not in event
+            and ("dispatch_id" in event or "first_hash" in event)
+        )
         or op not in ("question", "blind", "rescue")
         or not _consistent(event, generation)
         or not event["student"]
@@ -233,7 +258,25 @@ def legacy_proof(event, generation):
     try:
         signature = _legacy_signature(event, generation)
         if signature:
-            return [signature, fingerprint([event["stats"], event["calls"]])]
+            # Keep the original fingerprint for previous pending receipts.
+            # Wall timing varies on a retry and the pre-journal worker used
+            # a different eligibility test for reasoning_published. Neither
+            # changes the calls, token costs or actual draw outcomes.
+            stats = dict(event["stats"])
+            stats.pop("reasoning_published", None)
+            calls = [
+                {
+                    k: v
+                    for k, v in call.items()
+                    if k not in ("accepted", "wait", "inference")
+                }
+                for call in event["calls"]
+            ]
+            return [
+                signature,
+                fingerprint([event["stats"], event["calls"]]),
+                fingerprint([stats, calls]),
+            ]
     except (KeyError, TypeError, IndexError, ValueError, OverflowError):
         pass
     return None
@@ -267,6 +310,7 @@ def _legacy_pairs(root, generation):
     student, issuance, draw order and first outcome.
     """
     pairs = {}
+    adopted = set()
     for path in root.glob(f"[0-4]/attempts-{generation:09d}.jsonl"):
         with path.open("rb") as src:
             for line in src:
@@ -277,23 +321,27 @@ def _legacy_pairs(root, generation):
                         event = json.loads(line)
                     except ValueError:
                         event = _suffix(line)
-                    if "dispatch_id" in event or event["op"] not in (
+                    if observation_ticket(event, generation) is not None or event[
+                        "op"
+                    ] not in (
                         "question",
                         "blind",
                         "rescue",
                     ):
                         continue
                     key = (event["source"], event["seed"])
+                    if "legacy_attempt_id" in event:
+                        adopted.add(key)
                     signatures = pairs.setdefault(key, {})
                     # Matching task identities alone cannot disambiguate a
                     # retry that produced a different recovery or cost.
                     proof = legacy_proof(event, generation)
                     signatures.setdefault(event["op"], set()).add(
-                        tuple(proof) if proof else (None, None)
+                        (proof[0], proof[-1]) if proof else (None, None)
                     )
                 except (KeyError, TypeError, IndexError, ValueError, OverflowError):
                     continue
-    return {
+    matched = {
         key: next(iter(parts["question"]))[0]
         for key, parts in pairs.items()
         if len(parts) == 2
@@ -301,6 +349,22 @@ def _legacy_pairs(root, generation):
         and all(len(rows) == 1 for rows in parts.values())
         and len({sig for rows in parts.values() for sig, _ in rows}) == 1
     }
+    return matched, adopted
+
+
+def _pair_index(root, generation, cache):
+    if generation not in cache:
+        cache[generation] = _legacy_pairs(root, generation)
+    return cache[generation]
+
+
+def unconfirmed_handoff(event, root, generation, cache):
+    """Do not let replica order choose a winner for the generation report."""
+    if "attempt_id" not in event or event["op"] not in ("question", "blind", "rescue"):
+        return False
+    matched, adopted = _pair_index(root, generation, cache)
+    key = (event["source"], event["seed"])
+    return key in adopted and key not in matched
 
 
 def read_attempt(
@@ -335,9 +399,8 @@ def read_attempt(
                 return event, True
             if legacy is None:
                 legacy = {}
-            if generation not in legacy:
-                legacy[generation] = _legacy_pairs(root, generation)
-            if legacy[generation].get((event["source"], event["seed"])) != proof[0]:
+            matched, _ = _pair_index(root, generation, legacy)
+            if matched.get((event["source"], event["seed"])) != proof[0]:
                 raise ValueError("unpaired legacy attempt suffix") from None
             return event, True
         try:

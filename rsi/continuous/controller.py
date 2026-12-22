@@ -41,6 +41,7 @@ class RunController:
         if stopped() or state["completed"] == state["target"]:
             return None
         batch = self.ledger.pending()
+        replay = batch is not None
         if not batch:
             batch = self.provider.reserve(state, excluded)
             if stopped():
@@ -49,6 +50,15 @@ class RunController:
         result = self.provider.recover(batch)
         if result is None:
             result = self.provider.update(batch)
-        return self.ledger.commit(
-            batch, result, steps_for(state["completed"] + 1, self.cfg)
-        )
+        limit = steps_for(state["completed"] + 1, self.cfg)
+        if replay and (
+            "observation_delta" in batch
+            or (batch["recipe"].get("learning_v3") and batch.get("history"))
+        ):
+            # A checkpoint binds the original examples, but worker events
+            # may have arrived between reservation and recovery. Never use
+            # speculative scores as the starting point for their replay.
+            refresh = getattr(self.provider, "refresh_observations", None)
+            observations = refresh(state, batch) if refresh else (state["history"], {})
+            return self.ledger.commit(batch, result, limit, observations=observations)
+        return self.ledger.commit(batch, result, limit)

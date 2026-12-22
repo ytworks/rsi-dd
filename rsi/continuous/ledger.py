@@ -133,7 +133,7 @@ class Ledger:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def commit(self, b, result, limit):
+    def commit(self, b, result, limit, *, observations=None):
         if (
             not math.isfinite(result["loss"])
             or result["step"] != b["step"]
@@ -239,7 +239,19 @@ class Ledger:
                 s["strategy_applied"] = receipt
                 if adaptive:
                     s["strategy_changes"] = s.get("strategy_changes", 0) + 1
-            s["history"] = json.loads(encode(b.get("history", s["history"])))
+            # Never rewrite b: its digest binds the saved optimizer update
+            # and the exact replay copy. History and receipts must always
+            # come from the same scan of the last committed ledger.
+            if observations is not None:
+                history, delta = observations
+            elif "observation_delta" in b and b.get("observation_epoch") != s["epoch"]:
+                # Direct recovery without a domain reader: leave all cursors
+                # untouched for the next reservation, never import stale done.
+                history, delta = s["history"], {}
+            else:
+                history = b.get("history", s["history"])
+                delta = b.get("observation_delta", {})
+            s["history"] = json.loads(encode(history))
             if b["recipe"].get("native_learning") and s["history"]:
                 traces = s["history"][-1]["collection"].setdefault("thought_topics", {})
                 learned = set(result.get("native_learned", ()))
@@ -249,13 +261,10 @@ class Ledger:
                         traces[topic] = traces.get(topic, 0) + 1
             # File offsets, pending joins and consumed draw IDs advance only
             # with their training step. Abandoning a reservation loses no logs.
-            if "observation_delta" in b:
+            if delta:
                 self.db.executemany(
                     "INSERT OR REPLACE INTO observation_index VALUES(?,?)",
-                    (
-                        (key, encode(value))
-                        for key, value in b["observation_delta"].items()
-                    ),
+                    ((key, encode(value)) for key, value in delta.items()),
                 )
             row = {
                 k: v
