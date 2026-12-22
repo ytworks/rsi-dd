@@ -1,6 +1,7 @@
 """CLI regression tests with no service process or GPU."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 from test_continuous_host import host, snapshot  # noqa: F401
@@ -78,6 +79,7 @@ def test_crashed_launch_can_retry_prior_to_opening_first_ledger(
     root = tmp_path / "continuous/native-v4"
     monkeypatch.setattr(host, "build", lambda *_: None)
     monkeypatch.setattr(host, "running", set)
+    monkeypatch.setattr(host, "writer_containers", list)
 
     def crash(*a, **kw):
         raise OSError("synthetic launch failure")
@@ -107,6 +109,46 @@ def test_crashed_launch_can_retry_prior_to_opening_first_ledger(
     host.write(root / "incoming/1/ready/old.json", {})
     with pytest.raises(SystemExit):
         cli(host, monkeypatch, tmp_path, retry)
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_resume_confirms_previous_writers_even_when_absent_from_running(
+    host,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    blocked,
+):
+    root = tmp_path / "continuous/native-v4"
+    lineage(host, root)
+    command = root / "state/command.json"
+    old = {"epoch": "old", "legacy_writer_epoch": "old"}
+    host.write(command, old)
+    events = []
+    monkeypatch.setattr(host, "running", set)
+    monkeypatch.setattr(host, "build", lambda *_: None)
+    monkeypatch.setattr(host, "lease", lambda _: None)
+
+    def docker(*args, **kwargs):
+        assert host.read(command) == old
+        if args[0] == "inspect":
+            events.append("inspect")
+            return SimpleNamespace(stdout="paused" if blocked else "exited")
+        assert args[0] == "compose"
+        assert set(args[-5:]) == {f"generate{i}" for i in range(5)}
+        events.append(args[3])
+        return SimpleNamespace(stdout="container")
+
+    monkeypatch.setattr(host, "docker", docker)
+    monkeypatch.setattr(host, "launch_supervisor", lambda *_: events.append("launch"))
+    if blocked:
+        with pytest.raises(RuntimeError, match="not stopped"):
+            cli(host, monkeypatch, tmp_path, "resume")
+        assert events == ["ps", "stop", "inspect"] and host.read(command) == old
+    else:
+        cli(host, monkeypatch, tmp_path, "resume")
+        current = host.read(command)
+        assert current["epoch"] == current["legacy_writer_epoch"] != "old"
+        assert events == ["ps", "stop", "inspect", "ps", "launch"]
 
 
 def test_only_unreported_regular_requests_wait(host, tmp_path):  # noqa: F811

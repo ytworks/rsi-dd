@@ -54,6 +54,9 @@ def handover(assets, timeout=120):
         raise ValueError("run changed while building")
     # Passing resume=True preserves both finite and unbounded targets.
     new = dict(old, epoch=uuid.uuid4().hex, resume=True, requested=time.time())
+    # This first publication only asks the previous supervisor to exit.
+    # It must never attest a handoff that has not happened yet.
+    new.pop("legacy_writer_epoch", None)
     host.write(command, new)
     deadline = time.monotonic() + timeout
     while True:
@@ -71,10 +74,10 @@ def handover(assets, timeout=120):
     with lock:
         if host.read(command) != new:
             raise RuntimeError("superseded by a newer command")
+        confirmed = dict(new, legacy_writer_epoch=new["epoch"])
+        published = False
         try:
             if (root / "state/stop").exists():
-                host.write(command, old)
-                new = old
                 return
             current = host.read(root / "state/current.json")
             print("Committed before handover", current["step"], flush=True)
@@ -82,6 +85,13 @@ def handover(assets, timeout=120):
                 root / "meta/drain.json"
             ).is_file()
             services = services_to_upgrade(host.running(), active)
+            host.stop_previous_writers()
+            if host.read(command) != new:
+                raise RuntimeError("superseded while stopping generators")
+            if (root / "state/stop").exists():
+                return
+            host.write(command, confirmed)
+            published = True
             # Replace only applications. All vLLM instances and an active
             # comparison keep their serving caches, process and original image.
             if services:
@@ -96,7 +106,14 @@ def handover(assets, timeout=120):
                     *services,
                 )
         finally:
-            host.launch_supervisor(assets, root, "main", new["epoch"], lock)
+            # Restore the old epoch if the fence or its durability barrier
+            # failed. Never overwrite or launch on behalf of another command.
+            selected = host.read(command)
+            if not published and selected in (new, confirmed):
+                host.write(command, old)
+                selected = old
+            if selected in (old, confirmed):
+                host.launch_supervisor(assets, root, "main", selected["epoch"], lock)
 
 
 def main():

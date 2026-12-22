@@ -363,7 +363,7 @@ class Journal:
             if put is None:
                 # A student replacing its own locked stale entry already owns
                 # a queue slot. Do not deadlock on a full queue of duplicates.
-                atomic.write(path, question)
+                atomic.write(path, question, replace=False)
             elif not put("question", question):
                 raise BlockingIOError("question queue full")
         else:

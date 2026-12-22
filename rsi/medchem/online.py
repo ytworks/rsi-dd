@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import time
 import traceback
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -118,20 +119,64 @@ class Work:
     def size(self, kind):
         return sum(1 for _ in (self.root / kind).glob("*.json"))
 
+    @contextmanager
+    def _pair_names(self):
+        """Serialize only legacy rescue/blind name changes, never inference."""
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _owns(handle):
+        try:
+            return os.path.samestat(os.fstat(handle.fileno()), os.stat(handle.name))
+        except FileNotFoundError:
+            return False
+
+    def retire(self, handle, *, invalid=False):
+        """A stale descriptor cannot acknowledge or quarantine a new job."""
+        path = Path(handle.name)
+        pair = path.parent.name in ("rescue", "blind")
+        with self._pair_names() if pair else nullcontext():
+            if not self._owns(handle):
+                return
+            if invalid:
+                path.rename(path.with_suffix(".invalid"))
+            else:
+                path.unlink(missing_ok=True)
+            atomic.sync_directory(path.parent)
+
     def put(self, kind, payload):
         # Paired draws already in flight must publish their second half. Stop
         # *admitting* paired questions at the high-water mark in take() instead.
         # Overshoot is bounded by the active student requests (at most 48).
         path = self.root / kind / (digest(payload) + ".json")
-        if path.exists():
-            # The original rename may have succeeded just before an error
-            # syncing this directory. Do not replace another worker's inode.
-            atomic.sync_directory(path.parent)
-            return True
-        if kind != "blind" and self.size(kind) >= WORK_LIMIT:
-            return False
-        # Commit the rename before marking this handoff as delivered.
-        atomic.write(path, payload)
+        pair = kind in ("rescue", "blind") and "blind_first" in payload
+        with self._pair_names() if pair else nullcontext():
+            if pair:
+                other = "blind" if kind == "rescue" else "rescue"
+                peer = self.root / other / path.name
+                if peer.exists():
+                    path = peer
+            try:
+                checksum = digest(read(path))
+            except FileNotFoundError:
+                pass
+            except ValueError as exc:
+                raise OSError("invalid pending work") from exc
+            else:
+                # A filename alone is not proof of delivery. Work.take
+                # quarantines bad entries, so leave the producer retryable.
+                if checksum != path.stem:
+                    raise OSError("work checksum mismatch")
+                atomic.sync_directory(path.parent)
+                return True
+            if kind != "blind" and self.size(kind) >= WORK_LIMIT:
+                return False
+            atomic.write(path, payload, replace=False)
         return True
 
     def migrate_pairs(self):
@@ -139,9 +184,27 @@ class Work:
         moved = 0
         while claim := self.take("rescue", pairs_only=True):
             handle, _ = claim
-            with handle:
+            with handle, self._pair_names():
+                if not self._owns(handle):
+                    continue
                 path = Path(handle.name)
-                path.rename(self.root / "blind" / path.name)
+                target = self.root / "blind" / path.name
+                if target.exists():
+                    try:
+                        valid = digest(read(target)) == target.stem
+                    except ValueError:
+                        valid = False
+                    if not valid:
+                        target.rename(target.with_suffix(".invalid"))
+                if target.exists():
+                    # A pre-upgrade duplicate can already be in flight.
+                    # Preserve that claim and remove only our locked copy.
+                    atomic.sync_directory(target.parent)
+                    path.unlink()
+                else:
+                    path.rename(target)
+                    atomic.sync_directory(target.parent)
+                atomic.sync_directory(path.parent)
                 moved += 1
         return moved
 
@@ -160,10 +223,10 @@ class Work:
                 continue
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if not os.path.samestat(p.stat(), os.fstat(f.fileno())):
+                if not self._owns(f):
                     f.close()
                     continue
-                job = read(p)
+                job = json.load(f)
                 if digest(job) != p.stem:
                     raise ValueError("work checksum mismatch")
                 if (pairs_only and "blind_first" not in job) or (
@@ -171,12 +234,26 @@ class Work:
                 ):
                     f.close()
                     continue
+                if (
+                    not pairs_only
+                    and kind in ("blind", "rescue")
+                    and "blind_first" in job
+                ):
+                    # Other workers can start before the dedicated migrator.
+                    # Do not let both old and new paths grant a claim.
+                    other = "blind" if kind == "rescue" else "rescue"
+                    peer = self.root / other / p.name
+                    if kind == "blind" and peer.exists():
+                        self.migrate_pairs()
+                    if peer.exists():
+                        f.close()
+                        continue
                 return f, job
             except (FileNotFoundError, BlockingIOError):
                 f.close()
             except (ValueError, TypeError):
-                p.rename(p.with_suffix(".invalid"))
-                f.close()
+                with f:
+                    self.retire(f, invalid=True)
                 traceback.print_exc()
         return None
 
@@ -359,7 +436,7 @@ class Worker:
             case = self.data[job["source"]]
             if job.get("native_learning"):
                 if handle:
-                    # A consumer can witness the rename before a producer
+                    # A consumer can witness publication before a producer
                     # syncs it. Its receipt must not get ahead of durability.
                     atomic.sync_directory(Path(handle.name).parent)
                 journal = rollout_history.Journal(
@@ -509,29 +586,24 @@ class Worker:
                     stats["_pending"] = (job["gen"], journal.ticket)
                 journal.report(stats)
             if handle:
-                consumed = Path(handle.name)
-                consumed.unlink(missing_ok=True)
-                if journal:
-                    atomic.sync_directory(consumed.parent)
+                self.work.retire(handle)
             if journal:
                 journal.finish()
             return stats
         except RequestRejected as exc:
             if handle and exc.status_code in {400, 413, 422}:
-                Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
+                self.work.retire(handle, invalid=True)
             raise
         except rollout_history.SupersededQuestion:
             if handle is None:
                 raise
             # This worker already held a legacy duplicate when another
             # route won the election. It owes neither a draw nor an audit.
-            path = Path(handle.name)
-            path.unlink(missing_ok=True)
-            atomic.sync_directory(path.parent)
+            self.work.retire(handle)
             return Counter(superseded_questions=1)
         except (ValueError, KeyError, IndexError):
             if handle:
-                Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
+                self.work.retire(handle, invalid=True)
             raise
         finally:
             if handle:

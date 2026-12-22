@@ -649,8 +649,17 @@ def observations():
 
 class MedChemProvider:
     def __init__(
-        self, ledger, session, stream, code, *, enhanced=False, supply_path=None
+        self,
+        ledger,
+        session,
+        stream,
+        code,
+        *,
+        enhanced=False,
+        supply_path=None,
+        legacy_writer_epoch=None,
     ):
+        self.legacy_writer_epoch = legacy_writer_epoch
         self.enhanced = enhanced
         self.supply_path = supply_path
         self.ledger, self.session, self.stream, self.code = (
@@ -681,7 +690,13 @@ class MedChemProvider:
             from .teacher_effect import migrated_history, observations_since
 
             windows = observations_since(
-                QUEUE, history, gen, ledger=self.ledger, updates=observation_delta
+                QUEUE,
+                history,
+                gen,
+                ledger=self.ledger,
+                updates=observation_delta,
+                legacy_writers_stopped=bool(self.legacy_writer_epoch)
+                and self.legacy_writer_epoch == state.get("epoch"),
             )
             history = migrated_history(history, observation_delta)
         else:
@@ -1183,6 +1198,7 @@ def _run_lineage():
         code,
         enhanced=True,
         supply_path=STATE / trace_candidates.RECEIPT,
+        legacy_writer_epoch=spec.get("legacy_writer_epoch"),
     )
     controller = RunController(ledger, provider, opts)
     excluded = set()

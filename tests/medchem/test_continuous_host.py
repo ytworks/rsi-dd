@@ -133,6 +133,7 @@ def test_launch_detaches_only_one_supervisor_and_stop_can_interrupt_the_lease(
 
     monkeypatch.setattr(host.subprocess, "Popen", detached)
     monkeypatch.setattr(host, "running", lambda: set())
+    monkeypatch.setattr(host, "writer_containers", list)
     monkeypatch.setattr(host, "build", lambda _assets: None)
     args = [str(SCRIPT), "start", "--root", str(tmp_path)]
     if count is not None:

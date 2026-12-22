@@ -34,6 +34,7 @@ def _replay(spec, monkeypatch, path):
             spec["gen"],
             ledger=SimpleNamespace(observation=index.get),
             updates=updates,
+            legacy_writers_stopped=True,
         )
         index.update(updates)
         return [item for b in blocks for item in b["by_topic"].values()]
@@ -226,7 +227,12 @@ def test_delayed_legacy_proof_survives_commit_restart_and_archival(
         updates = {}
         try:
             windows = teacher_effect.observations_since(
-                live.QUEUE, [], when, ledger=ledger, updates=updates
+                live.QUEUE,
+                [],
+                when,
+                ledger=ledger,
+                updates=updates,
+                legacy_writers_stopped=True,
             )
             if updates:
                 state = ledger.state()
@@ -300,7 +306,9 @@ def test_unresolved_suffix_does_not_block_newer_rows_or_accept_conflicts(
     question.write_bytes(
         _TORN + question.read_bytes() + b"broken\n" + (dumps(unrelated) + "\n").encode()
     )
-    [window] = teacher_effect.observations_since(live.QUEUE, [], spec["gen"])
+    [window] = teacher_effect.observations_since(
+        live.QUEUE, [], spec["gen"], legacy_writers_stopped=True
+    )
     [item] = window["by_topic"].values()
     assert item["n"] == 1 and item["first_primary"] == 0.7
     assert item["tokens"] == item["teacher_recovered"] == 0
@@ -316,7 +324,9 @@ def test_unresolved_suffix_does_not_block_newer_rows_or_accept_conflicts(
     with question.open("ab") as handle:
         handle.write(_TORN + (dumps(original) + "\n").encode())
     teacher_path.write_bytes(later)
-    result = teacher_effect.observations_since(live.QUEUE, history, spec["gen"] + 1)
+    result = teacher_effect.observations_since(
+        live.QUEUE, history, spec["gen"] + 1, legacy_writers_stopped=True
+    )
     if mismatch != "none":
         assert not result
     else:
@@ -346,6 +356,7 @@ def test_v2_pending_clean_receipt_and_same_operation_fused_retry(
             spec["gen"],
             ledger=SimpleNamespace(observation=index.get),
             updates=updates,
+            legacy_writers_stopped=True,
         )
         index.update(updates)
         return windows
@@ -383,7 +394,8 @@ def _retry_with_changed_outcome(event):
     return event
 
 
-def _poll(generation, index, *, commit=True):
+def _poll(generation, index, *, commit=True, legacy_writers_stopped=True):
+    """Replay archived attempts, with no old worker unless explicitly simulated."""
     delta = {}
     result = teacher_effect.observations_since(
         live.QUEUE,
@@ -391,6 +403,7 @@ def _poll(generation, index, *, commit=True):
         generation,
         ledger=SimpleNamespace(observation=index.get),
         updates=delta,
+        legacy_writers_stopped=legacy_writers_stopped,
     )
     if commit:
         index.update(json.loads(dumps(delta)))

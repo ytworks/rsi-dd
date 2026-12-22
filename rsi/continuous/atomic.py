@@ -27,8 +27,8 @@ def sync_directory(directory):
         os.close(fd)
 
 
-def write(path: Path, body):
-    """Leave no ambiguous data file if interrupted before the atomic replace."""
+def write(path: Path, body, *, replace=True):
+    """Publish a complete JSON record. Immutable queue entries use replace=False."""
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = _temporary(path)
     fd = os.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
@@ -38,7 +38,16 @@ def write(path: Path, body):
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
-        os.replace(staged, path)
+        if replace:
+            os.replace(staged, path)
+        else:
+            # Install an already-synced file only if the name is free. A
+            # duplicate publisher must never detach a consumer's locked inode.
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                if path.read_bytes() != staged.read_bytes():
+                    raise OSError("conflicting immutable record") from None
         sync_directory(path.parent)
     finally:
         staged.unlink(missing_ok=True)

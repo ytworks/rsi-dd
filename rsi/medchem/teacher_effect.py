@@ -22,7 +22,6 @@ from .common import digest, read
 _VERSION = "paired-training-observations-v2"
 _BOUNDARY_VERSION = 3
 _WAITING = "legacy-scan-waiting"
-_CURSORS = "legacy-scan-cursors"
 
 
 def estimate_recovery_gain(question, assistance=()):
@@ -184,10 +183,16 @@ def _stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _replaced(before, stat):
+def _replaced(cursor, offset, stat):
+    # Old offsets were sometimes stamped after the scan, or not at all if
+    # the log was busy. Replay those once, deduplicating by draw and role.
+    if not offset:
+        return False
+    if not cursor or cursor[0] != offset:
+        return True
     # Normal appends preserve all consumed bytes. An inode swap, truncation
     # or in-place change at the same size invalidates the old offset.
-    device, inode, size, modified = before
+    _, device, inode, size, modified = cursor
     return (
         (device, inode) != (stat.st_dev, stat.st_ino)
         or stat.st_size < size
@@ -199,7 +204,7 @@ def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
     snapshots = defaultdict(dict)
-    guards = lookup(_CURSORS) or {}
+    waiting = lookup(_WAITING) or {}
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
         number = path.stem.removeprefix("attempts-")
         if not number.isdecimal() or not 1 <= int(number) <= generation:
@@ -208,17 +213,22 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         name = str(path.relative_to(root))
         file_key = "file:" + name
         offset = lookup(file_key) or 0
+        cursor_key = "cursor-v1:" + file_key
+        cursor = lookup(cursor_key) if offset else None
+        # Once an excluded peer becomes readable, reconcile it in full. An
+        # in-place restore during contention can look just like an append.
+        uncertain = offset and name in waiting.get(str(gen), {}).get("files", ())
         checked_key = "boundary-v1:" + file_key
         # v2 discarded valid fused halves whose counterpart had not landed.
         # Recover their proofs once, even behind a committed v2 cursor.
         unindexed = lookup(checked_key) != _BOUNDARY_VERSION
         revisit = offset and unindexed
         stat = path.stat()
-        guard = guards.get(str(gen), {}).get(name)
         if (
             stat.st_size == offset
             and not revisit
-            and not (guard and _replaced(guard, stat))
+            and not uncertain
+            and not _replaced(cursor, offset, stat)
         ):
             # Nothing to parse. This is *not* evidence of an idle writer:
             # legacy joins check all peers together before accepting the scan.
@@ -236,7 +246,7 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 continue
             stat = os.fstat(src.fileno())
             snapshots[gen][name] = _stamp(stat)
-            if offset > stat.st_size or (guard and _replaced(guard, stat)):
+            if uncertain or _replaced(cursor, offset, stat):
                 offset = 0
                 delta[file_key] = 0
             if unindexed:
@@ -299,6 +309,11 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                     _remember(draws[mark], event)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
+            if file_key in delta:
+                # Bind the offset to the locked descriptor in the very same
+                # ledger transaction, even before a legacy pair arrives.
+                # Busy files retain both parts of their previous cursor.
+                delta[cursor_key] = [delta[file_key], *snapshots[gen][name]]
     return draws, snapshots
 
 
@@ -367,7 +382,9 @@ def _unverified_logs(root, gen, scanned, previous):
     return missing
 
 
-def _defer_incomplete_scans(root, incoming, snapshots, lookup, delta, *, migrating):
+def _defer_incomplete_scans(
+    root, incoming, snapshots, lookup, delta, *, migrating, legacy_writers_stopped
+):
     """A pre-journal draw has no ticket. Any peer can hold a conflicting retry.
 
     Keep partial observations with their file cursors, and wake them even if
@@ -382,36 +399,32 @@ def _defer_incomplete_scans(root, incoming, snapshots, lookup, delta, *, migrati
             groups[event["gen"]].add(mark)
     for gen, pending in prior.items():
         groups[int(gen)].update(pending["marks"])
-    # Check work before validating the logs. If the job has disappeared,
-    # its writer has already flushed and we must see the append below.
+    # An old producer could replace a *claimed* job. The first consumer
+    # then unlinked the second one's path before its log was even open.
+    # No sequence of stable file scans proves those consumers have exited.
+    # Only the host can fence a live queue. Bare log archives have no queue.
+    if groups and legacy_writers_stopped is None:
+        legacy_writers_stopped = not (root / "work").exists()
+    # Current jobs cannot replace one another. Check work before logs so
+    # an acknowledgement racing the scan must be followed by a log check.
     outstanding = _outstanding_draws(root) if groups else set()
     waiting = {}
-    previous = lookup(_CURSORS) or {}
-    guards = {}
     deferred = set()
     for gen, marks in groups.items():
         scanned = snapshots.get(gen, {})
         missing = _unverified_logs(
             root, gen, scanned, prior.get(str(gen), {}).get("files", ())
         )
-        held = marks if missing else marks & outstanding
+        held = marks if missing or not legacy_writers_stopped else marks & outstanding
         if held:
             if migrating:
                 raise BlockingIOError("legacy observation scan changed")
             waiting[str(gen)] = {"files": sorted(missing), "marks": sorted(held)}
-            # Bind offsets to the actual files read, including across a
-            # restart or replacement while a peer was locked or archived.
-            guards[str(gen)] = {
-                **previous.get(str(gen), {}),
-                **{name: list(stamp) for name, stamp in scanned.items() if stamp},
-            }
             deferred.update(held)
         for mark in sorted(marks - held):
             incoming.setdefault(mark, {})
     if waiting != prior:
         delta[_WAITING] = waiting
-    if guards != previous:
-        delta[_CURSORS] = guards
     return deferred
 
 
@@ -484,11 +497,15 @@ def migrated_history(history, delta):
     ]
 
 
-def observations_since(root, history, generation, *, ledger=None, updates=None):
+def observations_since(
+    root, history, generation, *, ledger=None, updates=None, legacy_writers_stopped=None
+):
     """Stage one receipt per dispatch and operation, with legacy seed fallback.
 
     The online path stores changes atomically with the optimizer step. Offline
-    callers can instead replay the returned blocks without a mutable database.
+    callers can replay the returned blocks without a mutable database. For
+    a queue tree, confirm legacy writer shutdown explicitly before importing
+    unticketed draws. Current ticketed work is independent of that boundary.
     """
     offline = {}
     if ledger is None:
@@ -513,7 +530,13 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
             root, generation, lookup, delta, migrating=bool(legacy)
         )
         deferred = _defer_incomplete_scans(
-            root, incoming, snapshots, lookup, delta, migrating=bool(legacy)
+            root,
+            incoming,
+            snapshots,
+            lookup,
+            delta,
+            migrating=bool(legacy),
+            legacy_writers_stopped=legacy_writers_stopped,
         )
     except OSError as exc:
         logging.getLogger(__name__).warning(

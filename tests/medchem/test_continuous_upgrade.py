@@ -3,6 +3,7 @@
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -33,12 +34,103 @@ def running_main(tmp_path, monkeypatch):
     return assets, root
 
 
+@pytest.mark.parametrize("phase", ["normal", "drain", "active"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["ok", "restarting", "new_worker", "stop", "error", "unsynced", "superseded"],
+)
+def test_writer_shutdown_precedes_epoch_proof_and_trainer(
+    running_main, monkeypatch, phase, outcome
+):
+    assets, root = running_main
+    command = root / "state/command.json"
+    old = dict(host.read(command), legacy_writer_epoch="old")
+    host.write(command, old)
+    write = host.write
+
+    def publish(path, value):
+        write(path, value)
+        if (
+            outcome == "unsynced"
+            and path == command
+            and value.get("legacy_writer_epoch") not in (None, "old")
+        ):
+            raise OSError("unsynced writer handoff")
+
+    monkeypatch.setattr(host, "write", publish)
+    if phase != "normal":
+        host.write(root / f"meta/{phase}.json", {"generation": 4})
+    events = []
+    writers = {f"generate{i}" for i in range(5)}
+    # generate1 is absent from ps --status running. It could be restarting.
+    live = {"train", "shadow", "vllm2", "generate0", "generate3", "generate4"}
+    monkeypatch.setattr(host, "running", lambda: live.copy())
+
+    def compose(action, *args, **kwargs):
+        current = host.read(command)
+        assert current["epoch"] != "old"
+        assert "shadow" not in args and "vllm2" not in args
+        events.append(action)
+        if action == "up":
+            assert current["legacy_writer_epoch"] == current["epoch"]
+            assert "train" in args and "generate0" in args
+            assert ("generate3" in args) == (phase == "normal")
+            return
+        assert "legacy_writer_epoch" not in current
+        assert writers <= set(args) and "train" not in args
+        if action == "stop":
+            if outcome == "error":
+                raise OSError("failed to stop")
+            if outcome == "stop":
+                host.write(root / "state/stop", {})
+            if outcome == "superseded":
+                host.write(command, {"epoch": "other"})
+            live.difference_update(writers)
+            return
+        assert action == "ps" and "--all" in args and kwargs["capture"]
+        if outcome == "new_worker" and events.count("ps") > 1:
+            return SimpleNamespace(stdout="first\nsecond\nthird\n")
+        return SimpleNamespace(stdout="first\nsecond\n")
+
+    def inspect(*args, **kwargs):
+        assert args[0] == "inspect" and args[-2:] == ("first", "second")
+        events.append("inspect")
+        status = "restarting" if outcome == "restarting" else "exited"
+        return SimpleNamespace(stdout=f"exited\n{status}\n")
+
+    def launch(data, run, name, epoch, lock):
+        assert not lock.closed
+        assert epoch == host.read(command)["epoch"]
+        events.append("supervisor")
+
+    monkeypatch.setattr(host, "compose", compose)
+    monkeypatch.setattr(host, "docker", inspect)
+    monkeypatch.setattr(host, "launch_supervisor", launch)
+    if outcome not in ("stop", "ok"):
+        with pytest.raises(
+            (RuntimeError, OSError),
+            match="not stopped|failed to stop|unsynced|superseded",
+        ):
+            upgrade.handover(assets)
+    else:
+        upgrade.handover(assets)
+    if outcome == "ok":
+        assert events == ["ps", "stop", "inspect", "ps", "up", "supervisor"]
+    elif outcome == "superseded":
+        assert "up" not in events and "supervisor" not in events
+        assert host.read(command) == {"epoch": "other"}
+    else:
+        assert "up" not in events and events[-1] == "supervisor"
+        assert host.read(command) == old
+
+
 @pytest.mark.parametrize("role", holdouts.ROLES)
 @pytest.mark.parametrize("previous", ["main", "late_main", "finite"])
 def test_upgrade_prepares_claims_before_recreating_assessment(
     running_main, monkeypatch, role, previous
 ):
     assets, root = running_main
+    monkeypatch.setattr(host, "writer_containers", list)
     job = {"role": role, "generation": 2, "key": "a" * 64}
     if role == "l2_holdout":
         job["fixed"] = "b" * 64
@@ -119,6 +211,7 @@ def test_upgrade_retries_all_directory_barriers_before_handover(
     running_main, monkeypatch, role, failure
 ):
     assets, root = running_main
+    monkeypatch.setattr(host, "writer_containers", list)
     directory = assets / "holdouts"
     marker = directory / ".ready"
     command = root / "state/command.json"

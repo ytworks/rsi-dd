@@ -2,8 +2,11 @@
 
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +21,7 @@ from test_attempt_replay import (
     system,  # noqa: F401
 )
 
+from rsi.continuous.ledger import Ledger
 from rsi.medchem import live, online, teacher_effect
 from rsi.medchem.common import digest, dumps, read, write
 
@@ -98,6 +102,49 @@ def test_legacy_peer_holds_write_lock_before_first_byte(
         assert item["calls"] == 4 and item["tokens"] == expected
         assert index[mark]["done"] == ["blind", "question"]
     assert _poll(gen + 1, index) == ([], {})
+
+
+@pytest.mark.parametrize("epoch", [None, "previous", "current"])
+def test_provider_reserves_batch_while_only_authorized_epoch_can_import(
+    old_pair,  # noqa: F811
+    tmp_path,
+    epoch,
+):
+    from test_all_failed_exploration import CASES, CFG, POLICY
+    from test_native_answer_ce import StrictProcessor
+
+    from rsi.medchem.stream import TrainStream
+
+    spec, _ = old_pair
+    gen = spec["gen"]
+    mark = digest([gen, spec["source"], spec["seed"]])
+    state = {
+        "step": 8,
+        "completed": gen - 1,
+        "within": 0,
+        "last_trial": 0,
+        "cursor": {},
+        "history": [],
+        "latest": digest("parent"),
+        "epoch": "current",
+        "identity": "asset",
+        "recipe": asdict(POLICY),
+    }
+    ledger = Ledger(tmp_path / "provider.db", "asset", asdict(POLICY))
+    with closing(ledger.db):
+        provider = live.MedChemProvider(
+            ledger,
+            SimpleNamespace(proc=StrictProcessor()),
+            TrainStream(CFG, CASES),
+            "build",
+            enhanced=True,
+            legacy_writer_epoch=epoch,
+        )
+        batch = provider.reserve(state, set())
+        assert len(batch["examples"]) == 16
+        receipt = batch["observation_delta"][mark]
+        assert ("done" in receipt) == (epoch == "current")
+        assert ("pending" in receipt) == (epoch != "current")
 
 
 @pytest.mark.parametrize("change", ["create", "replace", "none", "read_error"])
@@ -243,3 +290,60 @@ def test_ticketed_only_scan_needs_no_legacy_checks(old_pair, monkeypatch):  # no
     [window], _ = _poll(spec["gen"], {})
     [item] = window["by_topic"].values()
     assert item["teacher_recovered"] == item["n"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["conflict", "identical", "interrupted"])
+def test_invisible_claim_cannot_be_settled_by_an_idle_scan(
+    old_pair,  # noqa: F811
+    outcome,
+):
+    spec, paths = old_pair
+    gen = spec["gen"]
+    mark = digest([gen, spec["source"], spec["seed"]])
+    work = online.Work(live.QUEUE / "work")
+    # Reproduce the pre-journal producer replacing a claimed inode. Both
+    # handles are live. The first consumer's ACK detaches the second.
+    job = work.root / "blind" / (digest(spec) + ".json")
+    write(job, spec)
+    first, _ = work.take("blind")
+    with first:
+        write(job, spec)
+        second, _ = work.take("blind")
+        job.unlink()
+    index = {}
+    with second:
+        question = read(paths["question"])
+        with paths["question"].open("ab") as log:
+            log.write(
+                (dumps(dict(question, time=question["time"] + 1)) + "\n").encode()
+            )
+        write(
+            live.QUEUE / "0" / paths["blind"].name,
+            dict(
+                question, dispatch_id="new", source="new", stats={"credit": 1}, calls=[]
+            ),
+        )
+        assert not list(work.root.glob("*/*.json"))
+        # Direct queue readers have no shutdown proof by default. Several
+        # identical snapshots and a generation rollover prove nothing.
+        [window], _ = _poll(gen, index, legacy_writers_stopped=None)
+        [item] = window["by_topic"].values()
+        assert item["sources"] == ["new"] and item["calls"] == 0
+        assert "done" not in index[mark]
+        assert _poll(gen + 1, index, legacy_writers_stopped=False) == ([], {})
+        if outcome != "interrupted":
+            result = read(paths["blind"])
+            if outcome == "conflict":
+                _retry_with_changed_outcome(result)
+            online._append_attempt(paths["blind"], result, durable=False)
+            assert not _poll(gen + 1, index, legacy_writers_stopped=False)[0]
+    # A real shutdown is sufficient, even if there is no further append.
+    staged = _poll(gen + 1, index, commit=False)
+    assert _poll(gen + 1, index) == staged
+    if outcome == "conflict":
+        assert not staged[0] and index[mark]["pending"]["blind"]["conflict"]
+    else:
+        [item] = staged[0][0]["by_topic"].values()
+        assert item["teacher_recovered"] == item["n"] == 1
+        assert item["calls"] == 4 and index[mark]["done"] == ["blind", "question"]
+    assert _poll(gen + 1, index) == ([], {})

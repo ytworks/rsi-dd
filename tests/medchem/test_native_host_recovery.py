@@ -37,6 +37,7 @@ def mock_launch(module, monkeypatch):
     monkeypatch.setattr(module, "lease", lambda _: None)
     monkeypatch.setattr(module, "build", lambda _: None)
     monkeypatch.setattr(module, "running", set)
+    monkeypatch.setattr(module, "writer_containers", list)
     monkeypatch.setattr(
         module, "launch_supervisor", lambda *args: epochs.append(args[3])
     )
