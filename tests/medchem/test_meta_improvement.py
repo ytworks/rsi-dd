@@ -104,7 +104,7 @@ def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeyp
             "weights": digest("teacher"),
         }
     }
-    opts = shadow.alternatives(policy, [row], verified=verified)
+    opts = shadow.alternatives(policy, [row], verified=verified, current_key="M0")
     assert set(opts["pair_share"]) == {0.25, 0.75} and set(opts["exploration"]) == {
         1,
         3,

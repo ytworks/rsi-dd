@@ -15,6 +15,8 @@ import uuid
 import zlib
 from contextlib import closing, contextmanager
 
+from rsi.continuous import atomic
+
 from . import native_io
 from .common import digest, dumps
 from .inference import validate_key, validate_unassisted
@@ -54,6 +56,18 @@ def recovery(root, generation, ticket):
         ).fetchone()
 
 
+class SupersededQuestion(ValueError):
+    """A legacy retry for the same plan lost the routing election."""
+
+
+def _routed(question, specialist):
+    job = dict(question)
+    job.pop("blind_specialist", None)
+    if specialist is not None:
+        job["blind_specialist"] = specialist
+    return job
+
+
 class Journal:
     def __init__(self, root, op, job, cfg):
         self.path = _path(root, job["gen"])
@@ -90,19 +104,35 @@ class Journal:
                 ).fetchone()
         if op == "question" and "dispatch_id" in job:
             with self._exclusive("question"), closing(self._connect()) as db, db:
-                # The consumer can be the first witness of delivery if its
-                # producer died after the rename. Accept pre-upgrade queues
-                # once, then require the identical question on every restart.
-                request = digest(job)
-                db.execute(
-                    "INSERT OR IGNORE INTO questions VALUES (?,?,?,1)",
-                    (self.ticket, request, job.get("blind_specialist")),
-                )
-                if not db.execute(
-                    "UPDATE questions SET queued=1 WHERE ticket=? AND request=?",
-                    (self.ticket, request),
-                ).rowcount:
-                    raise ValueError("conflicting dispatched question")
+                # A consumer may resume before its planner. Both must settle
+                # the same queue order even when a later file is claimed first.
+                saved = db.execute(
+                    "SELECT request,specialist FROM questions WHERE ticket=?",
+                    (self.ticket,),
+                ).fetchone()
+                if saved is None:
+                    saved = self._adopt_legacy_question(db, job)
+                if saved is None:
+                    db.execute(
+                        "INSERT INTO questions VALUES (?,?,?,1)",
+                        (self.ticket, digest(job), job.get("blind_specialist")),
+                    )
+                else:
+                    checksum, specialist = saved
+                    if digest(job) != checksum:
+                        if (
+                            job.get("blind_specialist")
+                            in (None, "historical", "specialist")
+                            and digest(_routed(job, specialist)) == checksum
+                        ):
+                            raise SupersededQuestion("conflicting dispatched question")
+                        raise ValueError("conflicting dispatched question")
+                    # A producer can die between the durable rename and its
+                    # receipt. The consumer is then the witness of delivery.
+                    db.execute(
+                        "UPDATE questions SET queued=1 WHERE ticket=? AND queued=0",
+                        (self.ticket,),
+                    )
         elif op in ("blind", "rescue") and "dispatch_id" in job:
             with self._exclusive("delivery"), closing(self._connect()) as db, db:
                 # A consumed continuation establishes delivery even if its
@@ -146,30 +176,46 @@ class Journal:
                     path.unlink(missing_ok=True)
                 return
 
-    def _legacy_question(self, question):
-        """Recover an already-published pre-receipt queue entry.
+    def _adopt_legacy_question(self, db, question):
+        """Commit the first pending pre-receipt route, under the ticket lock.
 
-        Before the questions table, the student could still be waiting to
-        take the original question. Probe only exact content-addressed paths
-        for the same dispatch and plan, with the three possible routings.
-        The question lock also covers the first consumer's registration.
+        A registry change between two interrupted planner attempts could
+        leave multiple files. Probe only content-addressed paths for this
+        exact dispatch and plan. Use the original Work.take order, including
+        its filename tie-break on filesystems with coarse timestamps.
         """
-        original = None
-        candidate = dict(question)
-        candidate.pop("blind_specialist", None)
+        directory = self.path.parent.parent / "work/question"
+        entries = []
         for route in (None, "historical", "specialist"):
-            if route is not None:
-                candidate["blind_specialist"] = route
-            checksum = digest(candidate)
-            path = self.path.parent.parent / "work/question" / (checksum + ".json")
+            checksum = digest(_routed(question, route))
+            path = directory / (checksum + ".json")
             try:
-                value = json.loads(path.read_bytes())
+                with path.open("rb") as source:
+                    value = json.load(source)
+                    modified = os.fstat(source.fileno()).st_mtime_ns
             except FileNotFoundError:
                 continue
-            if digest(value) != checksum or original is not None:
-                raise ValueError("ambiguous legacy question for dispatch")
-            original = value
-        return original
+            if digest(value) != checksum:
+                raise ValueError("legacy question checksum mismatch")
+            entries.append((modified, path, route))
+        if not entries:
+            return None
+        entries.sort()
+        _, original, specialist = entries[0]
+        # Never discard a competing route until the original file and
+        # election both survive a restart. A worker which already holds an
+        # open descriptor still has to check this receipt before any draw.
+        atomic.sync_directory(directory)
+        with db:
+            db.execute(
+                "INSERT INTO questions VALUES (?,?,?,1)",
+                (self.ticket, original.stem, specialist),
+            )
+        if len(entries) > 1:
+            for _, duplicate, _ in entries[1:]:
+                duplicate.unlink(missing_ok=True)
+            atomic.sync_directory(directory)
+        return original.stem, specialist
 
     def handoff(self, question, put):
         """Commit the original routing choice before publishing queue work.
@@ -184,10 +230,9 @@ class Journal:
             ).fetchone()
             if saved is None:
                 if self.replaying:
-                    original = self._legacy_question(question)
-                    if original is not None:
-                        question = original
-                    elif db.execute(
+                    if self._adopt_legacy_question(db, question) is not None:
+                        return True
+                    if db.execute(
                         "SELECT 1 FROM outcomes WHERE ticket=? UNION ALL "
                         "SELECT 1 FROM delivery WHERE ticket=? AND queued=1",
                         (self.ticket, self.ticket),
@@ -205,10 +250,7 @@ class Journal:
                     )
             else:
                 checksum, specialist, queued = saved
-                question = dict(question)
-                question.pop("blind_specialist", None)
-                if specialist is not None:
-                    question["blind_specialist"] = specialist
+                question = _routed(question, specialist)
                 if digest(question) != checksum:
                     raise ValueError("question changed on redelivery")
                 if queued:

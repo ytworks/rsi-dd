@@ -184,11 +184,18 @@ def split_dev(records, seed):
     return a, b
 
 
-def alternatives(recipe, ready, *, current_key=None, verified=None):
+def alternatives(recipe, ready, *, current_key=None, verified=None, parent_peft=None):
     available = {row.get("origin") for row in ready}
     if recipe.native_learning:
         policy = asdict(recipe)
-        signals = {confirmed(row, verified or {}, policy, current_key) for row in ready}
+        # A teacher distinct from the live learner may be a second key for
+        # the trial's parent. Unproven KD must not select a KD-dependent knob.
+        if current_key != "M0" and not parent_peft:
+            policy["kd_learning"] = False
+        signals = {
+            confirmed(row, verified or {}, policy, current_key, parent_peft)
+            for row in ready
+        }
         has_turn = any(pair or kd for pair, kd in signals)
         # The coefficient only changes the loss when both objectives
         # actually compete for the reasoning mass on the same example.
@@ -263,9 +270,17 @@ def candidates(recipe, options, reply, seed):
     return arms
 
 
-def experiment_options(recipe, ready, previous, *, current_key=None, verified=None):
+def experiment_options(
+    recipe, ready, previous, *, current_key=None, verified=None, parent_peft=None
+):
     """Interleave targeted one-factor trials with free model proposals."""
-    options = alternatives(recipe, ready, current_key=current_key, verified=verified)
+    options = alternatives(
+        recipe,
+        ready,
+        current_key=current_key,
+        verified=verified,
+        parent_peft=parent_peft,
+    )
     rotation = ("trace_mass", "thought_slots", "objective", "targets", None)
     if recipe.enhanced:
         rotation = (
@@ -312,6 +327,25 @@ def experiment_options(recipe, ready, previous, *, current_key=None, verified=No
     raise AssertionError("missing free proposal")
 
 
+def _trial_weights(parent, ready, verified, budget):
+    """Use the immutable trial checkpoint, even when the main tip has moved."""
+    if parent == "M0" or not any(
+        verified.get(row.get("id"), {}).get("weights") for row in ready
+    ):
+        return None
+    validate_key(parent)
+    try:
+        peft = live.verify_checkpoint(live.CKPT, parent, config(), optimizer=False)[
+            "peft"
+        ]
+    except FileNotFoundError:
+        # No KD proposal without proof. Other objectives are independent.
+        peft = None
+    if budget.freeze("parent-peft", lambda: peft) != peft:
+        raise IncompatibleTrial("trial parent weights changed on resume")
+    return peft
+
+
 def propose(fleet, request, incumbent, train, ready, weak, budget, result):
     generation = request["generation"]
     seed = derive_seed("propose", generation, request["key"])
@@ -327,6 +361,9 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
             lambda: checked(
                 live.STATE, live.optional(live.STATE / "current.json", {}), read
             ),
+        )
+        eligibility["parent_peft"] = _trial_weights(
+            request["key"], ready, eligibility["verified"], budget
         )
     if "strategy_experiment" in request:
         # A single E8 campaign cannot cycle through the mainline rotation.
@@ -842,7 +879,7 @@ def _run(request, cfg, opts, budget, folder, result):
     fleet = Fleet(cfg, folder, Path("/tmp/shadow"))
     fleet.urls = ["http://vllm3:8000/v1"]
     fleet.limit = cfg["eval_concurrency"]
-    wait_for_servers(fleet, timeout=min(1500, budget.check() - time.time()))
+    wait_for_servers(fleet, timeout=1500, check=budget.check)
     material_fleet = fleet
     if budget.journal:
         material_fleet = ReplayFleet(fleet, budget.journal, material=True)

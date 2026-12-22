@@ -47,6 +47,10 @@ def check(directory, role, owner):
 def _reserve(directory, role, owner):
     path = _path(directory, role)
     if check(directory, role, owner):
+        # The original writer may have stopped between link() and the
+        # directory sync. A retry (including a mounted evaluator) must
+        # establish the same durability before touching a protected panel.
+        sync_directory(directory)
         return
     # Never overwrite another attempt. An interrupted writer either owns a
     # complete durable file or has no claim and can safely start again.
@@ -129,8 +133,10 @@ def prepare(assets):
         raise ValueError("invalid shared holdout mount")
     if not sentinel.is_file():
         sentinel.touch(exist_ok=True)
-        sync_directory(directory)
-        sync_directory(assets)
+    # A visible marker or imported claim can outlive a failed first sync.
+    # Repeat both barriers before every handover, even on a warm mount.
+    sync_directory(directory)
+    sync_directory(assets)
     return directory
 
 

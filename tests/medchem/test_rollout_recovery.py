@@ -1,6 +1,7 @@
 """Process interruption and concurrent replay of native training work."""
 
 import json
+import os
 import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -122,6 +123,98 @@ def test_frozen_question_handoff_survives_registry_switch(
         live.QUEUE, spec["gen"], original["dispatch_id"]
     )
     assert [d["reply"]["reasoning"] for d in draws] == ["unchanged proposal", "student"]
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("order", ["planner", "later", "earlier", "concurrent", "tie"])
+def test_two_old_routes_elect_the_original_before_any_draw(
+    engine,  # noqa: F811
+    monkeypatch,
+    historical,
+    order,
+):
+    planner = _worker(engine, 3)
+    spec = _native(seed=102, planned=True, mode="planner")
+    assert planner.work.put("plan", spec)
+    bank = {
+        "review_bank": {
+            "prediction": {"key": digest("past"), "probe_sources": 4, "gap": 0.2}
+        }
+    }
+    requests = []
+
+    def infer(select, query, *, follow_latest):
+        assert not query[2] and set(query[0].verifier_spec) == {"draw", "style"}
+        requests.append(query[0].kind)
+        if query[0].kind == "medchem_plan":
+            return select(), reply(
+                '{"target":0,"variant":1,"difficulty":1}', "raw plan"
+            )
+        return select(), reply("{}", "raw draw")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    published = []
+    directory = planner.work.root / "question"
+
+    def legacy(self, question, put):
+        published.append(question)
+        assert put("question", question)
+        # Use the old writer's ordering, including its filename tie-break.
+        stamp = (1 if order == "tie" else len(published)) * 1_000_000_000
+        os.utime(directory / (digest(question) + ".json"), ns=(stamp, stamp))
+        raise OSError("legacy producer stopped before audit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rollout_history.Journal, "handoff", legacy)
+        for old in (historical, not historical):
+            write(planner.registry / "registry.json", bank if old else {})
+            handle, pending = planner.work.take("plan")
+            with pytest.raises(OSError, match="legacy producer"):
+                planner.solve("plan", pending, handle)
+    assert planner.work.size("question") == 2
+    original = min(published, key=digest) if order == "tie" else published[0]
+    student, other, helper = (_worker(engine, i) for i in range(3))
+    first, a = student.work.take("question")
+    second, b = other.work.take("question")
+    assert a == original and a["dispatch_id"] == b["dispatch_id"]
+    assert a.get("blind_specialist") != b.get("blind_specialist")
+    plan, job = planner.work.take("plan")
+
+    def run(which):
+        if which == "planner":
+            assert planner.solve("plan", job, plan)["planned"] == 1
+        elif which == "earlier":
+            assert student.solve("question", a, first)["blind_requested"] == 1
+        else:
+            stats = other.solve("question", b, second)
+            assert stats == {"superseded_questions": 1}
+            other.report("question", stats)
+            assert other.done == 0
+
+    if order == "concurrent":
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(run, ("planner", "later", "earlier")))
+    elif order == "planner":
+        run("planner")
+        assert planner.work.size("question") == 1 and Path(first.name).is_file()
+        run("later")
+        run("earlier")
+    else:
+        run("earlier" if order == "earlier" else "later")
+        run("later" if order == "earlier" else "earlier")
+        run("planner")
+    assert not planner.work.size("question") and not planner.work.size("plan")
+    assert not list(planner.work.root.rglob("*.invalid"))
+    assert not list(other.directory.glob("attempts-*"))
+    assert requests == ["medchem_plan", "medchem"]
+    assert helper.work.size("blind") == 1
+    handle, continuation = helper.work.take("blind")
+    assert continuation.get("blind_specialist") == original.get("blind_specialist")
+    helper.solve("blind", continuation, handle)
+    draws = rollout_history.training_draws(live.QUEUE, spec["gen"], a["dispatch_id"])
+    assert draws[0]["reply"]["reasoning"] == "raw plan"
+    assert draws[2]["request"]["role"] == original.get("blind_specialist", "specialist")
+    assert len(requests) == len(draws)
 
 
 @pytest.mark.parametrize("phase", ["question", "consumer", "attempt"])

@@ -111,3 +111,80 @@ def test_unavailable_claims_leave_the_original_epoch_live(running_main, monkeypa
     with pytest.raises(FileExistsError):
         upgrade.main()
     assert command.read_bytes() == original
+
+
+@pytest.mark.parametrize("role", holdouts.ROLES)
+@pytest.mark.parametrize("failure", ["owner", "marker", "assets"])
+def test_upgrade_retries_all_directory_barriers_before_handover(
+    running_main, monkeypatch, role, failure
+):
+    assets, root = running_main
+    directory = assets / "holdouts"
+    marker = directory / ".ready"
+    command = root / "state/command.json"
+    original = command.read_bytes()
+    job = {"role": role, "generation": 2, "key": "a" * 64}
+    if role == "l2_holdout":
+        job["fixed"] = "b" * 64
+    host.write(root / "evalstate" / f"{role}.json", job)
+    claim = directory / f"{role}.json"
+    visited = []
+    actions = []
+    sync = holdouts.sync_directory
+    fail_at = assets if failure == "assets" else directory
+
+    def synchronize(path):
+        visited.append(path)
+        assert command.read_bytes() == original
+        if path == fail_at and (failure == "owner" or marker.exists()):
+            raise OSError("registry unsynced")
+        sync(path)
+
+    monkeypatch.setattr(host, "compose", lambda *_: actions.append("recreate"))
+    monkeypatch.setattr(host, "launch_supervisor", lambda *_: actions.append("launch"))
+    monkeypatch.setattr(holdouts, "sync_directory", synchronize)
+    for _ in range(2):
+        with pytest.raises(OSError, match="registry unsynced"):
+            upgrade.main()
+        assert command.read_bytes() == original and not actions
+        assert host.read(claim) == {"lineage": "main", "request": job}
+    inode = claim.stat().st_ino
+    visited.clear()
+    fail_at = None
+    upgrade.main()
+    assert visited[-2:] == [directory, assets]
+    assert marker.is_file() and claim.stat().st_ino == inode
+    assert host.read(command)["epoch"] != "old"
+    assert actions == ["recreate", "launch"]
+
+
+@pytest.mark.parametrize("role", holdouts.ROLES)
+@pytest.mark.parametrize("continuous", [False, True])
+def test_mounted_evaluator_retries_a_visible_unsynced_claim(
+    tmp_path, monkeypatch, role, continuous
+):
+    directory = holdouts.prepare(tmp_path)
+    monkeypatch.setenv("MC_LINEAGE", "main")
+    monkeypatch.setattr(
+        holdouts, "Path", lambda p: directory if p == "/holdouts" else Path(p)
+    )
+    sync = holdouts.sync_directory
+    seen = []
+
+    def synchronize(path):
+        seen.append(path)
+        if len(seen) < 3:
+            raise OSError("unsynced ownership")
+        sync(path)
+
+    monkeypatch.setattr(holdouts, "sync_directory", synchronize)
+    job = {"role": role, "generation": 2, "key": "a" * 64}
+    if role == "l2_holdout":
+        job["fixed"] = "b" * 64
+    for _ in range(2):
+        with pytest.raises(OSError, match="unsynced ownership"):
+            holdouts.acquire("/private", "/evalstate", job, continuous=continuous)
+        with pytest.raises(ValueError, match=holdouts.CONFLICT):
+            holdouts.acquire("/private", "/evalstate", job, continuous=not continuous)
+    holdouts.acquire("/private", "/evalstate", job, continuous=continuous)
+    assert seen == [directory] * 3

@@ -47,6 +47,7 @@ def _summary(values):
 def _attempts(root, generation, errors):
     """Count a committed draw once even after a producer restarts."""
     seen = set()
+    legacy_pairs = {}
     for replica in range(5):
         path = root / "incoming" / str(replica) / f"attempts-{generation:09}.jsonl"
         if not path.is_file():
@@ -64,7 +65,9 @@ def _attempts(root, generation, errors):
                     errors["incomplete_attempt"] += 1
                     break
                 try:
-                    event, recovered = read_attempt(line, root / "incoming", generation)
+                    event, recovered = read_attempt(
+                        line, root / "incoming", generation, legacy=legacy_pairs
+                    )
                     if recovered:
                         errors["recovered_after_incomplete_attempt"] += 1
                     marker = (

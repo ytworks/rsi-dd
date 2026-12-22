@@ -518,6 +518,15 @@ class Worker:
             if handle and exc.status_code in {400, 413, 422}:
                 Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
             raise
+        except rollout_history.SupersededQuestion:
+            if handle is None:
+                raise
+            # This worker already held a legacy duplicate when another
+            # route won the election. It owes neither a draw nor an audit.
+            path = Path(handle.name)
+            path.unlink(missing_ok=True)
+            atomic.sync_directory(path.parent)
+            return Counter(superseded_questions=1)
         except (ValueError, KeyError, IndexError):
             if handle:
                 Path(handle.name).rename(Path(handle.name).with_suffix(".invalid"))
@@ -747,7 +756,8 @@ class Worker:
             self.last_selection = time.monotonic()
         else:
             stats = result
-            self.done += 1
+            if not stats.get("superseded_questions"):
+                self.done += 1
         tokens = stats.pop("tokens", 0)
         calls = stats.pop("calls", 0)
         if op == "question" and "blind_requested" in stats:

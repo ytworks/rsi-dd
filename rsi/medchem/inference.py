@@ -149,7 +149,7 @@ class Fleet:
         finally:
             self._calibrating = False
 
-    def activate(self, key, *, reload=False):
+    def activate(self, key, *, reload=False, startup_check=None):
         if not reload and self.active is not None and key == self._active_key:
             return self.active
         # Fail closed even if a partial reload leaves different replicas on
@@ -179,7 +179,10 @@ class Fleet:
                     self._activation_deadline,
                 )
 
-        asyncio.run(switch())
+        if startup_check is None:
+            asyncio.run(switch())
+        else:
+            asyncio.run(_interruptible(switch, startup_check))
         self.active, self._active_key = name, key
         return name
 
@@ -297,8 +300,48 @@ class Fleet:
             raise
 
 
-def wait_for_servers(fleet, timeout=1500):
+async def _interruptible(start, check):
+    """Cancel and drain an outstanding startup RPC when the allocation ends."""
+    check()
+    task = asyncio.create_task(start())
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.5)
+            check()
+        return task.result()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _wait_healthy(urls, end):
+    pending = set(urls)
+    async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+        try:
+            async with asyncio.timeout(max(0, end - time.monotonic())):
+                while pending:
+                    for url in list(pending):
+                        try:
+                            if (await client.get(url[:-3] + "/health")).is_success:
+                                pending.remove(url)
+                        except httpx.HTTPError:
+                            continue
+                    if pending:
+                        await asyncio.sleep(3)
+        except TimeoutError as exc:
+            raise RuntimeError(f"unhealthy replicas: {pending}") from exc
+
+
+def wait_for_servers(fleet, timeout=1500, *, check=None):
     end = time.monotonic() + timeout
+    if check is not None:
+        # The comparison can lose its allocation even during the first
+        # health probe or while a previously loaded adapter is unloading.
+        asyncio.run(_interruptible(lambda: _wait_healthy(fleet.urls, end), check))
+        check()
+        fleet.activate("M0", startup_check=check)
+        check()
+        return
     pending = set(fleet.urls)
     while pending:
         for url in list(pending):

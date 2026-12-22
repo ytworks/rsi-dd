@@ -287,11 +287,52 @@ def test_crash_before_first_record_rename(
 def test_legacy_stages_can_end_at_any_byte_of_the_original_write(host, tmp_path):  # noqa: F811
     path = tmp_path / "tmpabc_1234"
     settings = dict(live.settings(), max_recovery_attempts=5)
-    for body in ({"time": 1234.5}, settings):
+    custom = live.settings()
+    custom["meta"]["fraction"] = 1e-5
+    custom["metadata"] = ["復旧🧪\n", -1.25e25, 5e-324, 0.5, None, True, False]
+    for body in ({"time": 1234.5}, {"time": 3.125e19}, settings, custom):
         data = (dumps(body) + "\n").encode()
         for index in range(len(data) + 1):
             path.write_bytes(data[:index])
-            assert host._legacy_bootstrap_stage(path), index
+            assert host._legacy_bootstrap_stage(path), data[:index]
+
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+@pytest.mark.parametrize("cut", [b"1e", b"1e-", b"1e-0"])
+def test_legacy_fraction_cut_preserves_the_original_m0_intent(
+    host,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    action,
+    cut,
+):
+    root = interrupted(host, tmp_path)
+    state = root / "state"
+    epochs = mock_launch(host, monkeypatch)
+    custom = live.settings()
+    custom["meta"]["fraction"] = 1e-5
+    payload = dumps(custom).encode()
+    partial = payload[: payload.index(b"1e-05")] + cut
+    stage = state / "tmpabc_1234"
+    stage.write_bytes(partial)
+    cli(host, monkeypatch, tmp_path, action)
+    command = host.read(state / "command.json")
+    assert epochs == [command["epoch"]]
+    assert not command["resume"]
+    assert command["count"] == (3 if action == "resume" else None)
+    assert not (state / "policy.json").exists()
+    assert stage.read_bytes() == partial
+
+
+@pytest.mark.parametrize(
+    "token", [b"1e--", b"1ee", b"1e+-", b"1.2.", b"1e4e", b"truE", b'"\\u4Z']
+)
+def test_malformed_legacy_values_are_not_partial_writes(host, tmp_path, token):  # noqa: F811
+    path = tmp_path / "tmpabc_1234"
+    path.write_bytes(b'{"batch_size":16,"evaluation":{"n":' + token)
+    assert not host._legacy_bootstrap_stage(path)
+    path.write_bytes(b'{"time":' + token)
+    assert not host._legacy_bootstrap_stage(path)
 
 
 @pytest.mark.parametrize("case", ["unbound", "linked", "malformed", "unrelated"])

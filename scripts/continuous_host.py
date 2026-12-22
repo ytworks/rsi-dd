@@ -126,6 +126,31 @@ def interrupted_start(root):
     return None
 
 
+def _legacy_token_cut(error):
+    """Recognize a compact JSON write stopped at a boundary or inside a token.
+
+    The old writer serialized an object in ASCII. Ask the same decoder
+    whether completing just one token reaches the end of the open document.
+    Nothing probed here is written back or used as configuration.
+    """
+    tail = error.doc[error.pos :]
+    if not tail:
+        return True
+    # A digit closes an incomplete sign, decimal point or signed exponent.
+    # Inside strings allow a final backslash or a partial Unicode escape.
+    endings = ["0", 'n"', '0000"']
+    for literal in ("true", "false", "null"):
+        if literal.startswith(tail):
+            endings.append(literal[len(tail) :])
+    for ending in endings:
+        try:
+            json.loads(error.doc + ending)
+        except json.JSONDecodeError as probe:
+            if probe.pos == len(probe.doc):
+                return True
+    return False
+
+
 def _legacy_bootstrap_stage(path):
     """Identify abandoned NamedTemporaryFile writes before the first M0 begin.
 
@@ -150,16 +175,11 @@ def _legacy_bootstrap_stage(path):
     except UnicodeDecodeError:
         return False
     except json.JSONDecodeError as exc:
-        # Match a cut inside a JSON string, literal or decimal, or exactly
-        # between tokens. Refuse malformed data with an unrelated suffix.
-        tail = exc.doc[exc.pos :]
         if raw.startswith(heartbeat):
-            return bool(re.fullmatch(rb"[0-9]+(?:\.[0-9]*)?", raw[len(heartbeat) :]))
-        return (
-            not tail
-            or exc.msg.startswith("Unterminated string")
-            or any(value.startswith(tail) for value in ("false", "true", "null", "."))
-        )
+            stamp = raw[len(heartbeat) :]
+            if not stamp[:1].isdigit() or stamp.strip(b"0123456789.e+-"):
+                return False
+        return _legacy_token_cut(exc)
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     if raw not in (canonical, canonical + b"\n"):
         return False

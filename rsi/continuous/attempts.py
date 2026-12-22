@@ -1,103 +1,327 @@
-"""Read old training audit lines without changing the log or its offsets.
+"""Recover complete worker events after a torn JSONL prefix without editing logs.
 
-Pre-boundary writers could append a complete worker event directly after a
-torn prefix. Only recover a complete canonical successor witnessed by the
-private dispatch journal. Neither reader needs to load a model response.
+Bind native events to the dispatch journal. For the older unticketed writer,
+require a unique matching student/continuation pair in the same generation.
+Only the original audit event (never the underlying draw) reaches the caller.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
+import zlib
 from contextlib import closing
 
 from .experiments import fingerprint
 
 
-def _witnessed(root, generation, event):
+def _consistent(event, generation):
+    op, stats, calls = event["op"], event["stats"], event["calls"]
+    identity = [generation, event["source"], event["seed"], op]
+    if "dispatch_id" in event:
+        identity.append(event["dispatch_id"])
+    return (
+        op in ("question", "blind", "rescue", "plan")
+        and event["attempt_id"] == fingerprint(identity)
+        and isinstance(stats, dict)
+        and isinstance(calls, list)
+        and bool(calls)
+        and len({(c["role"], c["seed"]) for c in calls}) == len(calls)
+        and all(
+            type(c[k]) is int and c[k] >= 0 for c in calls for k in ("tokens", "calls")
+        )
+        and all(sum(c[k] for c in calls) == stats[k] for k in ("tokens", "calls"))
+        and math.isfinite(event["time"])
+        and (op == "plan" or bool(event["actual"]))
+    )
+
+
+def _original_draw(db, event):
+    """One-call plans and one-draw budgets have no delivery to cross-check."""
     ticket = event["dispatch_id"]
-    op, stats = event["op"], event["stats"]
+    call = event["calls"][0]
+    checksum, packed = db.execute(
+        "SELECT checksum,body FROM draws WHERE ticket=? AND role=? AND seed=?",
+        (ticket, call["role"], call["seed"]),
+    ).fetchone()
+    try:
+        record = json.loads(zlib.decompress(packed))
+    except zlib.error:
+        return False
+    if record["ticket"] != ticket or fingerprint(record) != checksum:
+        return False
+    request, reply = record["request"], record["reply"]
     if (
-        op not in ("question", "blind", "rescue")
-        or not isinstance(ticket, str)
-        or not ticket
-        or event["attempt_id"]
-        != fingerprint([generation, event["source"], event["seed"], op, ticket])
-        or not isinstance(stats, dict)
-        or not isinstance(event["calls"], list)
-        or not event["calls"]
-        or not math.isfinite(event["time"])
-        or not event["actual"]
+        request["role"] != call["role"]
+        or request["seed"] != call["seed"]
+        or record["checkpoint"] != call["key"]
+        or reply["tokens"] != call["tokens"]
+        or reply.get("calls", 1) != call["calls"]
     ):
         return False
+    if event["op"] == "plan":
+        return True
+    # Same frozen native-io-v4 receipt as the original writer, including
+    # callbacks which returned IDs without a precomputed completion hash.
+    response_hash = fingerprint(
+        [
+            "native-io-v4",
+            request["question_id"],
+            record["checkpoint"],
+            request["seed"],
+            reply.get("reasoning", ""),
+            reply["answer"],
+            reply.get("ids"),
+            reply.get("finish_reason", "stop"),
+        ]
+    )
+    return record["checkpoint"] == event["student"] and event[
+        "first_hash"
+    ] == fingerprint(
+        [response_hash, reply.get("tool_calls", []), reply.get("truncated", False)]
+    )
+
+
+def _witnessed(root, generation, event):
+    ticket, op, stats = event["dispatch_id"], event["op"], event["stats"]
     path = root / "rollouts" / f"{generation:09d}.sqlite"
-    if not path.is_file():
+    if not isinstance(ticket, str) or not ticket or not path.is_file():
         return False
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        draws = set(db.execute("SELECT role,seed FROM draws WHERE ticket=?", (ticket,)))
+        calls = [(c["role"], c["seed"]) for c in event["calls"]]
+        if not draws.issuperset(calls):
+            return False
+        if op == "plan":
+            # This precedes the first student answer and may have no actual
+            # solver topic yet. It contributes curriculum cost only.
+            return (
+                calls == [("curriculum", event["seed"])]
+                and event["first_hash"] is None
+                and stats["planned"] == 1
+                and _original_draw(db, event)
+            )
         delivery = db.execute(
             "SELECT first_hash,queued FROM delivery WHERE ticket=?", (ticket,)
         ).fetchone()
-        if not delivery or not delivery[0] or delivery[0] != event["first_hash"]:
-            return False
-        draws = set(db.execute("SELECT role,seed FROM draws WHERE ticket=?", (ticket,)))
-        calls = [(c["role"], c["seed"]) for c in event["calls"]]
-        if len(set(calls)) != len(calls) or not draws.issuperset(calls):
+        if delivery and (not delivery[0] or delivery[0] != event["first_hash"]):
             return False
         if op == "question":
+            if calls[0][0] != "student" or not 0 <= stats["credit"] <= 1:
+                return False
             requested = bool(
                 stats.get("blind_requested") or stats.get("teacher_requested")
             )
-            if (
-                calls[0][0] != "student"
-                or not 0 <= stats["credit"] <= 1
-                or requested != delivery[1]
-            ):
+            if delivery is None:
+                if (
+                    requested
+                    or len(calls) != 1
+                    or stats["independent_draws"] != 1
+                    or stats["first_correct"] != 1 - stats["all_failed"]
+                    or stats.get("independent_recovered")
+                    or not _original_draw(db, event)
+                ):
+                    return False
+            elif requested != delivery[1]:
                 return False
-            if requested:
+            elif requested:
                 return True  # Paired later by first_hash and dispatch_id.
-        elif not delivery[1]:
+        elif not delivery or not delivery[1]:
             return False
         outcome = db.execute(
             "SELECT recovered,teacher FROM outcomes WHERE ticket=?", (ticket,)
         ).fetchone()
-        recovered = stats["independent_recovered"]
+        recovered = (
+            stats.get("independent_recovered", 0)
+            if delivery is None
+            else stats["independent_recovered"]
+        )
         return outcome == (
             recovered,
             recovered and not stats["independent_student_recovered"],
         )
 
 
-def read_attempt(line, root, generation, *, previously_read=False):
+def _legacy_signature(event, generation):
+    """Verify the pre-journal writer's two disjoint halves of one draw budget."""
+    op, calls, stats = event["op"], event["calls"], event["stats"]
+    if (
+        "dispatch_id" in event
+        or "first_hash" in event
+        or op not in ("question", "blind", "rescue")
+        or not _consistent(event, generation)
+        or not event["student"]
+    ):
+        return None
+    # Historical derive_seed(seed, "draw", 0) and blind.draw_seed prefix.
+    parts = (event["seed"], "draw", 0)
+    base = int(hashlib.sha256(repr(parts).encode()).hexdigest()[:8], 16) & 0x7FFFFFFF
+    first = calls[0]
+    topic = first["topic"]
+    if (
+        op == "question"
+        and event["family"] == "ranking"
+        and stats.get("teacher_requested")
+    ):
+        topic = "visible_" + topic
+    if event["actual"] != topic:
+        return None
+    if op == "question":
+        if (
+            len(calls) != 1
+            or first["role"] != "student"
+            or first["key"] != event["student"]
+            or first["seed"] != base
+            or not 0 <= stats["credit"] <= 1
+            or bool(stats.get("blind_requested"))
+            == bool(stats.get("teacher_requested"))
+        ):
+            return None
+        kind = "blind" if stats.get("blind_requested") else "rescue"
+        passed = stats["first_correct"]
+    else:
+        kind = op
+        passed = 1 - stats["all_failed"] - stats["independent_recovered"]
+        if (
+            len(calls) + 1 != stats["independent_draws"]
+            or first["role"] not in ("specialist", "historical")
+            or passed not in (0, 1)
+            or stats["independent_recovered"] not in (0, 1)
+            or stats["independent_student_recovered"] not in (0, 1)
+            or stats["all_failed"] not in (0, 1)
+            or stats["independent_student_recovered"] > stats["independent_recovered"]
+            or (op == "blind" and stats["blind_student_passed"] != passed)
+            or not stats.get(
+                "blind_attempted" if op == "blind" else "teacher_attempted"
+            )
+        ):
+            return None
+        later_teacher = (
+            "specialist"
+            if op == "blind" or first["role"] == "historical"
+            else "teaching"
+        )
+        for i, c in enumerate(calls, 1):
+            if (
+                c["seed"] != base ^ ((i % 2) << 30) ^ (i // 2)
+                or (i > 1 and c["role"] != (later_teacher if i % 2 else "student"))
+                or c["task_id"] != first["task_id"]
+                or c["topic"] != first["topic"]
+            ):
+                return None
+    return fingerprint(
+        [
+            kind,
+            event["student"],
+            event["source"],
+            event["seed"],
+            first["task_id"],
+            first["topic"],
+            event["family"],
+            event["issued"],
+            event["unit_id"],
+            event["endpoint"],
+            passed,
+        ]
+    )
+
+
+def _suffix(line):
+    start = line.rfind(_MARKER, 1)
+    if start < 0 or not line.endswith(b"\n"):
+        raise ValueError("missing complete suffix")
+    suffix = line[start:]
+    event = json.loads(suffix)
+    canonical = (
+        json.dumps(
+            event, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        + b"\n"
+    )
+    if suffix != canonical:
+        raise ValueError("invalid attempt suffix")
+    return event
+
+
+_MARKER = b'{"actual":'
+
+
+def _legacy_pairs(root, generation):
+    """Index only affected pre-journal generations, once per scan.
+
+    Old workers had no ticket. Never choose between conflicting retries of
+    the same source and seed. Both halves must agree on the actual task,
+    student, issuance, draw order and first outcome.
+    """
+    pairs = {}
+    for path in root.glob(f"[0-4]/attempts-{generation:09d}.jsonl"):
+        with path.open("rb") as src:
+            for line in src:
+                if not line.endswith(b"\n"):
+                    continue
+                try:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        event = _suffix(line)
+                    if "dispatch_id" in event or event["op"] not in (
+                        "question",
+                        "blind",
+                        "rescue",
+                    ):
+                        continue
+                    key = (event["source"], event["seed"])
+                    signatures = pairs.setdefault(key, {})
+                    sig = _legacy_signature(event, generation)
+                    # Matching task identities alone cannot disambiguate a
+                    # retry that produced a different recovery or cost.
+                    evidence = fingerprint([event["stats"], event["calls"]])
+                    signatures.setdefault(event["op"], set()).add((sig, evidence))
+                except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+                    continue
+    return {
+        key: next(iter(parts["question"]))[0]
+        for key, parts in pairs.items()
+        if len(parts) == 2
+        and "question" in parts
+        and all(len(rows) == 1 for rows in parts.values())
+        and len({sig for rows in parts.values() for sig, _ in rows}) == 1
+    }
+
+
+def read_attempt(line, root, generation, *, previously_read=False, legacy=None):
     """Return (event, recovered). Revisit only fused lines behind old offsets."""
-    # Workers use sorted JSON. 'actual' is the first field of a native event.
-    marker = b'{"actual":'
-    if previously_read and line.find(marker, 1) == -1:
+    if previously_read and line.find(_MARKER, 1) == -1:
         return None, False
     try:
         event = json.loads(line)
     except ValueError:
-        start = line.rfind(marker, 1)
-        if start < 0 or not line.endswith(b"\n"):
-            raise
-        suffix = line[start:]
-        event = json.loads(suffix)
-        canonical = (
-            json.dumps(
-                event, allow_nan=False, sort_keys=True, separators=(",", ":")
-            ).encode()
-            + b"\n"
-        )
+        event = _suffix(line)
+        if not _consistent(event, generation):
+            raise ValueError("invalid attempt suffix") from None
+        if "dispatch_id" not in event:
+            sig = _legacy_signature(event, generation)
+            if legacy is None:
+                legacy = {}
+            if generation not in legacy:
+                legacy[generation] = _legacy_pairs(root, generation)
+            if (
+                not sig
+                or legacy[generation].get((event["source"], event["seed"])) != sig
+            ):
+                raise ValueError("unpaired legacy attempt suffix") from None
+            return event, True
         try:
-            if suffix != canonical or not _witnessed(root, generation, event):
-                raise ValueError("unverified legacy attempt suffix") from None
+            if not _witnessed(root, generation, event):
+                raise ValueError("unverified attempt suffix") from None
         except sqlite3.Error as exc:
             if getattr(exc, "sqlite_errorcode", None) in (
                 sqlite3.SQLITE_BUSY,
                 sqlite3.SQLITE_LOCKED,
             ):
-                # Never advance an observation offset past a busy journal.
                 raise OSError("attempt journal unavailable") from exc
-            raise ValueError("missing legacy attempt evidence") from exc
+            raise ValueError("missing attempt evidence") from exc
         return event, True
     return (None if previously_read else event), False

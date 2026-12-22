@@ -131,6 +131,7 @@ _OPS = {"question", "plan", "review", "rescue", "blind", "historical"}
 def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
+    legacy_pairs = {}
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
         number = path.stem.removeprefix("attempts-")
         if not number.isdecimal() or not 1 <= int(number) <= generation:
@@ -139,7 +140,9 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         file_key = "file:" + str(path.relative_to(root))
         offset = lookup(file_key) or 0
         checked_key = "boundary-v1:" + file_key
-        revisit = offset and not lookup(checked_key)
+        # The original boundary pass only recognized ticketed deliveries.
+        # Revisit already-consumed bytes once for the new record families.
+        revisit = offset and lookup(checked_key) != 2
         size = path.stat().st_size
         if size == offset and not revisit:
             continue
@@ -158,13 +161,17 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 # Old observers advanced past malformed lines. A one-time
                 # scan imports only newly proven suffixes, under the same
                 # transaction as their per-dispatch receipts and file offsets.
-                delta[checked_key] = True
+                delta[checked_key] = 2
             src.seek(0 if revisit else offset)
             while (line := src.readline()).endswith(b"\n"):
                 delta[file_key] = src.tell()
                 try:
                     e, _ = read_attempt(
-                        line, root, gen, previously_read=src.tell() <= offset
+                        line,
+                        root,
+                        gen,
+                        previously_read=src.tell() <= offset,
+                        legacy=legacy_pairs,
                     )
                     if e is None:
                         continue
