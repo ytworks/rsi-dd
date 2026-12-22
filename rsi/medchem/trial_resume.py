@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from rsi.store.schemas import derive_seed
+
 from . import native_io
 from .common import digest, read, version, write
 from .inference import validate_unassisted
@@ -91,6 +93,20 @@ class ReplayFleet:
         self.fleet = fleet
         self.path = (journal.material if material else journal.path) / "replies"
 
+    def record_scores(self, key, tasks, rows):
+        """Index scores by the same immutable draw identity as the raw reply."""
+        by_id = {task.task_id: task for task in tasks}
+        for row in rows:
+            task = by_id[row["t"]]
+            name = cell_id(key, task, row["seed"])
+            path = self.path.parent / "scores" / f"{name}.json"
+            evidence = {"key": key, "task": task.digest(), "score": row}
+            if path.exists():
+                if digest(read(path)) != digest(evidence):
+                    raise ValueError("rescored trial cell changed")
+            else:
+                write(path, evidence)
+
     def ask(self, key, queries, check, *, fresh):
         queries = list(queries)
         for task, _, extra in queries:
@@ -123,3 +139,28 @@ class ReplayFleet:
                 native_io.verify(q, key, seed, row)
             results.append(row)
         return results
+
+
+def cell_id(key, task, seed):
+    issued = derive_seed("medchem-inference", task.task_id, seed)
+    return digest([native_io.PROTOCOL, key, task.digest(), issued, ""])
+
+
+def archived_score(root, trial_id, cfg, key, task, seed):
+    """Offline audit against the original task, with no inference or repair."""
+    from rsi.continuous.trial_archive import load_cell
+
+    from .assessment import response_record
+    from .evaluation import score_reply
+
+    name = cell_id(key, task, seed)
+    envelope = load_cell(root, trial_id, "replies", name)
+    reply = envelope["response"]
+    if envelope["binding"] != digest([name + ".json", reply]):
+        raise ValueError("archived response changed")
+    record = response_record(cfg, task, key, seed, reply)
+    score = score_reply(task, seed, reply)
+    expected = {"key": key, "task": task.digest(), "score": score}
+    if digest(load_cell(root, trial_id, "scores", name)) != digest(expected):
+        raise ValueError("archived score disagrees with original response")
+    return record, score

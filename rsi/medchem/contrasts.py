@@ -46,17 +46,42 @@ def interaction(rows):
     return mean(b[k] - x[k] - y[k] + a[k] for k in a)
 
 
-def receipts(path, generation):
-    """Only past, committed train admissions. Never deserialize target batches."""
+def _admissions(path, generation):
+    """Find public receipts with their committed step and position."""
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        for (body,) in db.execute(
-            "SELECT body FROM steps WHERE generation<=? ORDER BY step DESC LIMIT 384",
+        for step, body in db.execute(
+            "SELECT step,body FROM steps WHERE generation<=? ORDER BY step DESC LIMIT 384",
             (generation,),
         ):
-            for item in json.loads(body).get("audit", {}).get("admissions", []):
+            row = json.loads(body)
+            for index, item in enumerate(row.get("audit", {}).get("admissions", [])):
                 record = item.get("receipt")
                 if record and record["row_id"] == item["row_id"]:
-                    yield record
+                    location = None
+                    if row.get("training_history_hash"):
+                        location = step, index, row["ordered_ids"][index]
+                    yield record, location
+
+
+def receipts(path, generation):
+    """Only past, committed train admissions. Never deserialize target batches."""
+    for record, _ in _admissions(path, generation):
+        yield record
+
+
+def _original(path, location):
+    """Read the private payload only for a selected native rehearsal."""
+    from rsi.continuous.ledger import Ledger
+
+    from .live import load_example
+
+    step, index, key = location
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        raw = Ledger.read_training_examples(db, step)[index]
+    original = load_example(raw)
+    if original.key() != key:
+        raise ValueError("wrong training history position")
+    return original
 
 
 def compare_review(
@@ -69,9 +94,12 @@ def compare_review(
     cases = {c["group"]: c for c in train}
     generation = request["generation"] + 1
     pool = {}
-    for r in receipts(state / "ledger.db", generation - 1):
-        if r["source_id"] in cases:
-            pool.setdefault(r["source_id"], r)
+    path = state / "ledger.db"
+    for r, location in _admissions(path, generation - 1):
+        if r["source_id"] in cases and (location is not None) == (
+            native_cfg is not None
+        ):
+            pool.setdefault(r["source_id"], (r, location))
     stats = result["review_pairs"] = {
         "eligible": len(pool),
         "queried": 0,
@@ -90,13 +118,20 @@ def compare_review(
                 group = ex.task.group_id
                 if group not in pool:
                     continue
+                receipt, location = pool[group]
+                try:
+                    original = _original(path, location) if location else None
+                except (KeyError, ValueError, IndexError, TypeError):
+                    stats["skipped"] += 1
+                    continue
                 fresh = derive_seed(seed, i, j, "new-review")
                 matches = {}
                 for arm, key in (("M0", "M0"), ("latest", request["key"])):
                     try:
                         pair = retention_control.paired(
                             cases[group],
-                            pool[group],
+                            receipt,
+                            original=original,
                             generation=generation,
                             teacher_key=key,
                             seed=fresh,

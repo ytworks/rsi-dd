@@ -45,7 +45,7 @@ def register(assets, role, generation, name="main"):
     plan = _plan(assets, role, generation, name)
     root = assets / "continuous" / name
     folder = root / "precommit"
-    with host.retention(root):
+    with host.retention(root), host.retention(root.parent):
         states = [root]
         if role == "l2_holdout":
             states.append(root.parent / "control")
@@ -58,9 +58,7 @@ def register(assets, role, generation, name="main"):
                 raise ValueError("generation already started")
             if bool(current.get("fixed")) != (lineage.name == "control"):
                 raise ValueError("unexpected control lineage")
-        for part in ("reports/continuous", "requests/continuous"):
-            if any((root / part).glob(role + "-*.json")):
-                raise ValueError("final cohort already requested")
+        host.validate_final_claim(root, role)
         folder.mkdir(exist_ok=True)
         target = folder / (role + ".json")
         if target.exists() or target.is_symlink():

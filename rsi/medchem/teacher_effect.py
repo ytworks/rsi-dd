@@ -23,7 +23,22 @@ def estimate_recovery_gain(question, assistance=()):
     """Return one training observation from disjoint worker events."""
     first = question["stats"]
     topic = question["actual"]
-    assist = {r["op"]: r for r in assistance}
+    # The same seed may be issued again from a different student. Never
+    # attribute a stale completion to that second independent experiment.
+    assist = {
+        r["op"]: r
+        for r in assistance
+        if r.get("dispatch_id") == question.get("dispatch_id")
+        and (
+            r["op"] in ("plan", "historical")
+            or r.get("first_hash") == question.get("first_hash")
+            and (
+                not r.get("student")
+                or not question.get("student")
+                or r["student"] == question["student"]
+            )
+        )
+    }
     required = (
         "blind"
         if first.get("blind_requested")
@@ -146,13 +161,19 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                         e["calls"], list
                     ):
                         continue
-                    mark = digest([gen, e["source"], e["seed"]])
+                    identity = [gen, e["source"], e["seed"]]
+                    if e.get("dispatch_id"):
+                        identity.append(e["dispatch_id"])
+                    mark = digest(identity)
                     # Retain only sufficient statistics while awaiting a pair.
                     event = {
                         "gen": gen,
                         "op": op,
                         "source": e["source"],
                         "actual": e.get("actual"),
+                        "dispatch_id": e.get("dispatch_id"),
+                        "first_hash": e.get("first_hash"),
+                        "student": e.get("student"),
                         "time": e["time"],
                         "stats": e["stats"],
                         "calls": [
@@ -245,7 +266,7 @@ def migrated_history(history, delta):
 
 
 def observations_since(root, history, generation, *, ledger=None, updates=None):
-    """Stage one receipt per (generation, source, seed, operation).
+    """Stage one receipt per dispatch and operation, with legacy seed fallback.
 
     The online path stores changes atomically with the optimizer step. Offline
     callers can instead replay the returned blocks without a mutable database.

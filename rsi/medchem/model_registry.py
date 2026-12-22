@@ -57,6 +57,23 @@ def resolve_specialist(reg, skill, family=None, topic=None):
     return specialist_assignment(reg, skill, family, topic)[1]
 
 
+def historical_assignment(reg, skill, family, topic):
+    """Use a retained topic winner before falling back to a family review.
+
+    Older registries store only family history. A confirmed topic assignment
+    takes precedence while the selector builds its first topic receipt.
+    """
+    bank = reg.get("review_bank", {})
+    if topic in bank:
+        return topic, _key(bank[topic]["key"])
+    specific = confirmed_teachers(reg)
+    if topic in specific:
+        return topic, _key(specific[topic])
+    if family in bank:
+        return family, _key(bank[family]["key"])
+    return specialist_assignment(reg, skill, family, topic)
+
+
 def read_registry(directory: Path) -> dict:
     """Enhanced runs require measured student gains to change either educator."""
     directory = Path(directory)

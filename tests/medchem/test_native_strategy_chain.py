@@ -11,7 +11,14 @@ pytest.importorskip("rdkit")
 pytest.importorskip("PIL")
 from test_joint_policy import pool
 
-from rsi.medchem import development_split, live, shadow, train, trial_resume
+from rsi.medchem import (
+    development_split,
+    live,
+    native_meta,
+    shadow,
+    train,
+    trial_resume,
+)
 from rsi.medchem.common import digest, write
 from scripts import continuous_host as host
 
@@ -189,7 +196,8 @@ def test_strategy_chain_keeps_one_parent_and_separates_all_panels(
         host.finish_trial(live.META, active)
         expected = "shortlisted" if horizon < 128 else "adopted"
         assert result["status"] == expected, result.get("reason")
-        assert ("learning_effects" in result) == (horizon == 128)
+        assert "learning_effects" not in result
+        assert ("screening_effects" in result) == (horizon == 64)
         assert ("screening_utility" in result) == (horizon < 128)
         panel = screen if horizon < 128 else confirmation
         assert panels == [{r["group"] for r in panel}] * 5
@@ -218,6 +226,13 @@ def test_strategy_chain_keeps_one_parent_and_separates_all_panels(
             write(live.STATE / "policy.json", settings)
         else:
             assert live.recipe_for(current) == (candidate, 1)
+            screening = host.read(live.META / "trial-strategy-64-000000001.json")
+            decision = host.read(live.META / "decision.json")
+            assert native_meta.transfer({}, decision, screening) == {
+                "effect_split": "meta_dev",
+                **screening["screening_effects"],
+            }
+            assert native_meta.transfer({}, decision, dict(screening, steps=32)) == {}
             assert host.trial_request(tmp_path) is None
     assert len({j["trial_id"] for j in stages}) == 3
     assert seeded == [417, 417, 733, 733] * 3

@@ -20,14 +20,14 @@ from .curriculum import (
 from .tasks import draw, unique
 
 
-def review_due(job, bank):
+def review_due(job, bank, *, topic=None):
     """Rotate train anchors through retained specialists, then add weak families."""
     family = job["slot"]["family"]
     past = bank.get(family)
-    if not past:
+    if not past and topic not in bank:
         return False
     # A registry written by the previous release only measured two sources.
-    if past.get("probe_sources", 0) >= 4:
+    if past and past.get("probe_sources", 0) >= 4:
         if job.get("adaptive_review") and past.get("mastery") is not None:
             low = past["mastery"] < 0.35 or past.get("zero_tie")
             if low or (past["mastery"] < 0.90 and past.get("gap", 0) > 0):
@@ -330,7 +330,7 @@ def publish_answer(
         )
 
 
-def student(job, case, cfg, ask, publish, enqueue, *, route=None):
+def student(job, case, cfg, ask, publish, enqueue, *, route=None, on_first=None):
     """Fresh model at each draw. Always publish verified discoveries directly."""
     task = build(job, case, "M0")
     spec = task.verifier_spec
@@ -348,6 +348,8 @@ def student(job, case, cfg, ask, publish, enqueue, *, route=None):
         initial = blind.sample(
             task, key, "student", blind.draw_seed(job["seed"], 0), reply, cfg
         )
+        if on_first is not None:
+            on_first(initial)
         pending = dict(job, initial=initial)
         requested = curriculum_controller.budget(job["score"], job["exploration"]) > 1
         kind = "blind" if st._hidden(task) else "rescue"
@@ -521,11 +523,13 @@ def assist(kind, job, case, cfg, ask, publish, strategy, *, route=None):
     return {"teacher_attempted": 1, **result}
 
 
-def historical(job, case, cfg, ask, publish):
+def historical(job, case, cfg, ask, publish, *, route=None):
     """Re-solve a fresh, observable train task with a retained skill specialist."""
     if any(k in job for k in ("student", "failed", "reply", "blind_first")):
         raise ValueError("expected a fresh training question")
     task = build(job, case, "M0")
+    if route is not None:
+        route(task.verifier_spec["topic"])
     if st._hidden(task):
         return {"historical_skipped": 1}
     slot = sy.Slot(**job["slot"])

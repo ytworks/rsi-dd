@@ -318,7 +318,12 @@ class Ledger:
 
     def training_examples(self, step):
         """Recover exact committed training draws without loading the optimizer."""
-        record = self.db.execute(
+        return self.read_training_examples(self.db, step)
+
+    @staticmethod
+    def read_training_examples(db, step):
+        """Allow the review worker to verify one batch on a read-only connection."""
+        record = db.execute(
             "SELECT body,payload FROM steps LEFT JOIN training_history USING(step) WHERE step=?",
             (step,),
         ).fetchone()

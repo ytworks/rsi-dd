@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -26,7 +27,9 @@ if not __package__:
 
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.serving import export_job, export_valid, selection_folder
+from rsi.continuous.trial_archive import persist as archive_trial
 from scripts import continuous_telemetry as telemetry
+from scripts.continuous_reader import ledger_reader
 
 
 def read(path):
@@ -48,13 +51,64 @@ def write(path, body):
 NATIVE_LINEAGE = {"format": "native-outcome-and-kd-v4", "base": "M0"}
 
 
+def _unstarted_ledger(path):
+    """Only a fresh schema or an initial M0 row can precede Ledger.begin."""
+    if not path.exists():
+        return True
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("invalid ledger")
+    tables = {
+        "run",
+        "pending",
+        "steps",
+        "consumed",
+        "observation_index",
+        "replay",
+        "training_history",
+        "events",
+    }
+    try:
+        with ledger_reader(path) as db:
+            db.execute("BEGIN")
+            names = {
+                r[0]
+                for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not names <= tables:
+                raise ValueError("unrecognized ledger")
+            if "run" in names:
+                row = db.execute("SELECT body FROM run WHERE id=1").fetchone()
+                if row:
+                    state = json.loads(row[0])
+                    if state["epoch"] is not None:
+                        return False
+                    if not (
+                        state["latest"] == "M0"
+                        and state["recipe"].get("native_learning")
+                        and state["step"] == state["within"] == state["completed"] == 0
+                        and state["target"] is None
+                        and not state["cursor"]
+                        and not state["history"]
+                    ):
+                        raise ValueError("unexpected uninitialized ledger")
+            # A crash can leave a prefix of the CREATE TABLE statements.
+            for table in names - {"run"}:
+                if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    raise ValueError("uninitialized ledger contains previous work")
+            return True
+    except (KeyError, TypeError, sqlite3.Error) as exc:
+        raise ValueError("unreadable ledger") from exc
+
+
 def interrupted_start(root):
-    """Only a fresh v4 start can leave a command before the first ledger."""
+    """Recognize the original v4 intent on either side of SQLite creation."""
     state = root / "state"
     command = state / "command.json"
     marker = state / "native-lineage.json"
     if (
-        (state / "ledger.db").exists()
+        (state / "current.json").exists()
+        or (state / "fork.json").exists()
+        or (state / "branch.json").exists()
         or marker.is_symlink()
         or command.is_symlink()
         or read(marker) != NATIVE_LINEAGE
@@ -71,6 +125,7 @@ def interrupted_start(root):
             spec.get("count") is None
             or (type(spec["count"]) is int and spec["count"] > 0)
         )
+        and _unstarted_ledger(state / "ledger.db")
     ):
         return spec
     return None
@@ -79,9 +134,10 @@ def interrupted_start(root):
 def validate_start(root):
     """Never seed a new run with the scores or workers of a lost ledger."""
     state = root / "state"
-    if not (state / "ledger.db").exists():
+    interrupted = interrupted_start(root)
+    if not (state / "ledger.db").exists() or interrupted:
         permitted = {state / "native-lineage.json"}
-        if interrupted_start(root):
+        if interrupted:
             permitted.update(
                 state / f
                 for f in (
@@ -89,8 +145,24 @@ def validate_start(root):
                     "trainer.lock",
                     "heartbeat.json",
                     "policy.json",
+                    "stop",
                 )
             )
+            if (state / "ledger.db").is_file():
+                permitted.update(
+                    state / f"ledger.db{suffix}" for suffix in ("", "-wal", "-shm")
+                )
+            # Earlier supervisors could start dispatch before the first
+            # train process. Only these exact, deterministic M0 requests
+            # are replayable. Never accept prior scores or worker queues.
+            for role in ("gate", "steer"):
+                path = root / "requests/continuous" / f"{role}-000000000.json"
+                if not path.is_symlink() and read(path) == {
+                    "role": role,
+                    "generation": 0,
+                    "key": "M0",
+                }:
+                    permitted.add(path)
             if read(state / "status.json").get("stage") == "recovering":
                 permitted.add(state / "status.json")
         for directory in (
@@ -299,7 +371,15 @@ def required(root, services, shadow):
     # An unavailable helper can never stop GPU 7. A busy GPU is left alone.
     if "train" not in services and free.get(7, 0) > 76000:
         needed.append("train")
-    if "dispatcher" not in services:
+    # The trainer publishes current.json only after Ledger.begin commits.
+    # Model servers may warm up in parallel, but no other writer may seed a
+    # new lineage before the trainer has durably acknowledged this epoch.
+    state = root / "state"
+    command = read(state / "command.json")
+    ready = not command.get("native_learning") or (
+        read(state / "current.json").get("epoch") == command["epoch"]
+    )
+    if ready and "dispatcher" not in services:
         needed.append("dispatcher")
     development = (root / "state/branch.json").is_file()
     for i in range(5 if development else 7):
@@ -309,13 +389,14 @@ def required(root, services, shadow):
         if name not in services and free.get(i, 0) > 90000:
             needed.append(name)
         if (
-            i < 5
+            ready
+            and i < 5
             and not (shadow and i >= 3)
             and (name in services or name in needed)
             and f"generate{i}" not in services
         ):
             needed.append(f"generate{i}")
-    if not development and "assessment" not in services:
+    if ready and not development and "assessment" not in services:
         needed.append("assessment")
     if needed:
         print("Starting", needed, flush=True)
@@ -409,9 +490,76 @@ def _quarantine_trial(directory, job, receipt):
     )
 
 
+def _retire_changed_trials(root, current):
+    """Settle abandoned native comparisons while holding retention.lock.
+
+    An old image cannot safely finish this chain. Preserve its evidence and
+    cost, retire only its own references, and leave the current generation
+    available for an unrelated trial. Never publish a synthetic decision to
+    the learner (that would consume last_trial).
+    """
+    meta = root / "meta"
+    if (
+        not current.get("recipe", {}).get("native_learning")
+        or not current.get("code")
+        or current.get("experiment")
+        or (root / "state/branch.json").exists()
+        or (meta / "active.json").exists()
+    ):
+        return
+    records = {
+        key: read(meta / f"{key}.json") for key in ("decision", "paused", "request")
+    }
+    if records["decision"].get("status") != "shortlisted":
+        del records["decision"]
+    expired = {}
+    for name, record in records.items():
+        if (
+            record.get("role", "strategy") not in ROLES
+            or "strategy_experiment" in record
+            or not _incompatible_trial(record, current)
+        ):
+            continue
+        # Teaching and curriculum compare only one horizon, so their
+        # stable identity across pauses is the trial ID itself.
+        chain = record.get("strategy_id") or record.get("trial_id")
+        if not isinstance(chain, str) or not re.fullmatch("[0-9a-f]{32}", chain):
+            # A pre-chain shortlist also cannot survive a change of code.
+            # Legacy paused/draining jobs use the explicit quarantine below.
+            if name != "decision":
+                continue
+            chain = hashlib.sha256(
+                json.dumps(record, sort_keys=True).encode()
+            ).hexdigest()
+        expired.setdefault(chain, {})[name] = record
+
+    for chain, receipts in expired.items():
+        retired = meta / "retired" / chain / "receipt.json"
+        if not retired.exists():
+            write(
+                retired,
+                {
+                    "reason": "code_changed",
+                    "replacement_code": current["code"],
+                    "cost": read(meta / "cost.json"),
+                    **receipts,
+                },
+            )
+        # Retain the complete evidence before unlinking the live requests.
+        # A retry after interruption may see only a subset of the same receipt.
+        proof = read(retired)
+        if any(proof.get(k) != v for k, v in receipts.items()):
+            raise ValueError("inconsistent retired trial receipt")
+        if "request" in receipts:
+            (meta / "drain.json").unlink(missing_ok=True)
+        for name in receipts:
+            (meta / f"{name}.json").unlink(missing_ok=True)
+
+
 def trial_request(root):
+    """The supervisor holds retention.lock while settling and issuing claims."""
     branch = read(root / "state/branch.json")
-    if not branch.get("meta_trials", True):
+    if not branch.get("meta_trials", True) or (root / "meta/active.json").exists():
         return None
     current = read(root / "state/current.json")
     policy = read(root / "state/policy.json").get("meta")
@@ -425,6 +573,7 @@ def trial_request(root):
         or current["strategy_origin"]["key"] != branch["parent"]
     ):
         return None
+    _retire_changed_trials(root, current)
     done = read(root / "meta/decision.json")
     cost = read(root / "meta/cost.json")
     resumable = policy.get("resumable_trials") and current["recipe"].get("enhanced")
@@ -727,6 +876,14 @@ def finish_trial(directory, active):
                 # Store the history used by this trial while the learner's
                 # history, weak skills and queue continue to change.
                 decision.update(history=job["history"], code=job["code"])
+        # Keep private comparison evidence off the training and shadow mounts.
+        # Never release the active slice or reap its files on archive failure.
+        if (
+            resumable
+            and decision["status"] not in ("paused", "incomplete")
+            and re.fullmatch(r"[0-9a-f]{32}", job["trial_id"])
+        ):
+            archive_trial(directory.parent, job, decision)
         # Commit global spend and the corresponding trial receipt atomically.
         cost["status"] = decision["status"]
         write(directory / "cost.json", dict(cost, spent=active["prior"] + charged))
@@ -791,7 +948,15 @@ def shadow_step(root, services):
     directory = root / "meta"
     active = read(directory / "active.json")
     current = read(root / "state/current.json")
+    if not active and "shadow" in services:
+        # Never retire or supersede a live worker, even while its supervisor
+        # is recovering the allocation record.
+        return True
     if current.get("recipe", {}).get("native_learning"):
+        if not active:
+            # A depleted queue defers scheduling, never stale-pin cleanup.
+            with retention(root):
+                _retire_changed_trials(root, current)
         supply = telemetry.supply(root, current, read, write)
         if supply["shortage"]:
             if active and "shadow" in services:
@@ -969,7 +1134,12 @@ def serve(root, epoch):
                     break
             else:
                 try:
-                    shadow = shadow_step(root, services)
+                    if command.get("native_learning") and current.get("epoch") != epoch:
+                        # Ignore the previous epoch's build and trial cursor
+                        # until the current trainer announces its identity.
+                        shadow = "shadow" in services
+                    else:
+                        shadow = shadow_step(root, services)
                 except (OSError, KeyError, ValueError, subprocess.SubprocessError):
                     traceback.print_exc()
                     shadow = "shadow" in services
@@ -1127,6 +1297,64 @@ def final_root(assets, name, *, compare=False):
     return root
 
 
+def validate_final_claim(root, role, data=None):
+    """Check every durable use of the cohort under the shared publication lock.
+
+    The legacy evaluator did not publish a global claim. In particular, a
+    request file can disappear after the evaluator has opened the holdout.
+    Registration passes no data and therefore cannot match a prior attempt.
+    """
+    conflict = "another final comparison was already requested"
+    shared = root.parent
+    assets = shared.parent
+    owner = {"lineage": root.name, "request": data}
+    claim = shared / f".{role}-claim.json"
+    if claim.is_symlink() or (claim.exists() and (not data or read(claim) != owner)):
+        raise ValueError(conflict)
+    # Finite runs used the asset root directly, and report filenames were
+    # request digests. Their model identities cannot equal a continuous job.
+    finite = assets / "evalstate" / (role + ".json")
+    if finite.exists() or finite.is_symlink():
+        raise ValueError(conflict)
+    if read(assets / "requests/active.json").get("job", {}).get("role") == role:
+        raise ValueError(conflict)
+    for path in (assets / "reports").glob("*.json"):
+        if read(path).get("result", {}).get("role") == role:
+            raise ValueError(conflict)
+
+    expected = f"{role}-{data['generation']:09}" if data else None
+    for lineage in shared.iterdir():
+        if not lineage.is_dir():
+            continue
+        prior = lineage / "evalstate" / (role + ".json")
+        for path in (
+            *([prior] if prior.exists() or prior.is_symlink() else []),
+            *(lineage / "requests/continuous").glob(f"{role}-*.json"),
+            *(lineage / "reports/continuous").glob(f"{role}-*.json"),
+            *(lineage / "reports/continuous").glob(f"{role}-*.progress"),
+        ):
+            if (
+                not data
+                or lineage != root
+                or path.is_symlink()
+                or (path != prior and path.stem != expected)
+            ):
+                raise ValueError(conflict)
+            record = read(path)
+            if path.suffix == ".progress" and not record.get("role"):
+                # A failed load can expose only a retry counter. It proves
+                # no identity without a separate matching request or claim.
+                if (
+                    not claim.exists()
+                    and not (
+                        root / "requests/continuous" / (expected + ".json")
+                    ).is_file()
+                ):
+                    raise ValueError(conflict)
+            elif any(record.get(k) != v for k, v in data.items()):
+                raise ValueError(conflict)
+
+
 def submit_final(root, gen, control=None):
     if not gen or gen < 1:
         raise ValueError("GEN required")
@@ -1146,6 +1374,9 @@ def submit_final(root, gen, control=None):
         for p in path.parent.glob(role + "-*.json"):
             if read(p) != data:
                 raise ValueError("another final comparison was already requested")
+        if root.parent.name == "continuous":
+            locks.enter_context(retention(root.parent))
+            validate_final_claim(root, role, data)
         if control is not None:
             # A private copy in main remains valid for a retry after control moves on.
             target = root / "ckpt" / key
@@ -1155,21 +1386,11 @@ def submit_final(root, gen, control=None):
                     shutil.copytree(source, Path(staging) / key)
                     os.rename(Path(staging) / key, target)
             saved(root, fixed)
-        if root.parent.name != "continuous":
-            write(path, data)
-            return
-        # A second run name must not unlock the same protected cohort.
-        with retention(root.parent):
+        if root.parent.name == "continuous":
             claim = root.parent / f".{role}-claim.json"
-            owner = {"lineage": root.name, "request": data}
-            if claim.exists() and read(claim) != owner:
-                raise ValueError("another final comparison was already requested")
-            for prior in root.parent.glob(f"*/requests/continuous/{role}-*.json"):
-                if prior != path:
-                    raise ValueError("another final comparison was already requested")
             if not claim.exists():
-                write(claim, owner)
-            write(path, data)
+                write(claim, {"lineage": root.name, "request": data})
+        write(path, data)
 
 
 def fork(root, source, gen):
@@ -1473,11 +1694,15 @@ def main():
         return
     if a.count is not None and a.count < 1:
         ap.error("GENS must be positive")
-    if a.action == "resume" and not (root / "state/ledger.db").exists():
-        interrupted = interrupted_start(root)
-        if not interrupted:
+    if a.action == "resume":
+        try:
+            interrupted = interrupted_start(root)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if interrupted:
+            a.action, a.count = "start", interrupted["count"]
+        elif not (root / "state/ledger.db").exists():
             ap.error("no prior training state")
-        a.action, a.count = "start", interrupted["count"]
     if a.action == "control" and not a.count:
         ap.error("finite control needs GENS=N")
     if a.action == "fork":
@@ -1502,7 +1727,7 @@ def main():
         ap.error("development scoring is only available on an isolated run")
     if branch and (a.action == "assess" or a.count is not None):
         ap.error("development runs have fixed update budgets and public data only")
-    if a.action == "start" and not branch:
+    if a.action in ("start", "control") and not branch:
         try:
             validate_start(root)
         except ValueError as exc:

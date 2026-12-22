@@ -15,6 +15,7 @@ from . import (
     curriculum_controller,
     experience_selection,
     exposure_history,
+    native_meta,
     practice,
     structured_evidence,
 )
@@ -631,7 +632,7 @@ class TrainStream:
     ):
         first = not cursor and gen == 1
         native = getattr(strategy, "native_learning", False)
-        persistent = cursor.get("native_exposure", {})
+        persistent = native_meta.screened_history(cursor.get("native_exposure", {}))
         foundations = Counter(persistent.get("foundations", {}))
         v3 = getattr(strategy, "learning_v3", False)
         ledger = balance.ExposureLedger(cursor.get("exposure", {})) if v3 else None
@@ -788,11 +789,7 @@ class TrainStream:
                     from .retention_control import capture
 
                     try:
-                        receipt = (
-                            capture(source, row)
-                            if row["id"] not in selected_roles
-                            else None
-                        )
+                        receipt = capture(source, row, admitted=ex)
                         if receipt:
                             admissions[ex.task.group_id]["receipt"] = receipt
                     except _INVALID:

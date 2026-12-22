@@ -698,6 +698,10 @@ class MedChemProvider:
             self.stream.current_key = state["latest"]
 
         start_cursor = dict(state["cursor"])
+        if recipe.native_learning and "native_exposure" in start_cursor:
+            start_cursor["native_exposure"] = native_meta.screened_history(
+                start_cursor["native_exposure"]
+            )
         if (
             recipe.native_learning
             and trial != state["last_trial"]
@@ -709,12 +713,17 @@ class MedChemProvider:
                 and decision.get("generation") == trial
                 and decision.get("winner") == asdict(recipe)
             ):
-                exposure = dict(start_cursor.get("native_exposure", {}))
-                for field in ("effects", "gain"):
-                    values = dict(exposure.get(field, {}))
-                    values.update(decision.get("learning_effects", {}).get(field, {}))
-                    exposure[field] = values
-                start_cursor["native_exposure"] = exposure
+                # An absent or damaged auxiliary comparison cannot block an
+                # update, nor can the confirmation scores substitute for it.
+                try:
+                    screening = optional(
+                        META / f"trial-strategy-64-{trial:09}.json", {}
+                    )
+                    start_cursor["native_exposure"] = native_meta.transfer(
+                        start_cursor.get("native_exposure", {}), decision, screening
+                    )
+                except (OSError, ValueError):
+                    traceback.print_exc()
 
         def select(policy):
             return self.stream.reserve_batch(
@@ -881,11 +890,16 @@ class MedChemProvider:
 def _trial_cursor(state):
     """Only training progression, never examples or sealed evaluation data."""
     cursor = state.get("cursor") or {}
-    return {
+    snapshot = {
         k: cursor[k]
         for k in ("curriculum_steps", "recent_drawings", "exposure", "native_exposure")
         if k in cursor
     }
+    if "native_exposure" in snapshot:
+        snapshot["native_exposure"] = native_meta.screened_history(
+            snapshot["native_exposure"]
+        )
+    return snapshot
 
 
 def publish_step(row):

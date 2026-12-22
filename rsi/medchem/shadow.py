@@ -671,6 +671,8 @@ def score(fleet, key, tasks, opts, budget):
     expected = {(x.task_id, s) for x in tasks for s in opts["eval_seeds"]}
     if len(rows) != len(expected) or {(r["t"], r["seed"]) for r in rows} != expected:
         raise ValueError("incomplete shadow evaluation")
+    if isinstance(fleet, ReplayFleet):
+        fleet.record_scores(key, tasks, rows)
     return rows
 
 
@@ -1228,11 +1230,18 @@ def _run(request, cfg, opts, budget, folder, result):
             paired_rows["incumbent"], paired_rows[challenger], trial
         )
         comparison["joint_objectives"] = assessment
-        if incumbent.native_learning and stage == "B":
+        if incumbent.native_learning and stage == "A" and opts["steps"] == 64:
             from .native_meta import effects
 
-            result["learning_effects"] = effects(
-                parent, opts["steps"], train, sets, challenger, paired_rows, trial
+            result["screening_effects"] = effects(
+                parent,
+                opts["steps"],
+                train,
+                sets,
+                challenger,
+                paired_rows,
+                trial,
+                split=result["evaluation_split"],
             )
         # Reject or defer only the proposed policy. The online learner never waits.
         result.pop("reason", None)

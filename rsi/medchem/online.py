@@ -15,13 +15,14 @@ from threading import Lock
 from rsi.continuous.serving import export_ready, selection_folder, unseen
 from rsi.serve.client import RequestRejected
 
-from . import champion, live, teacher
+from . import champion, live, rollout_history, teacher
 from .adapter_pool import AdapterPool
 from .common import config, digest, dumps, read, write
 from .data import load
 from .inference import Fleet, validate_key, wait_for_servers
 from .model_registry import (
     confirmed_teachers,
+    historical_assignment,
     read_registry,
     resolve_specialist,
     specialist_assignment,
@@ -76,7 +77,7 @@ class Work:
 
     def __init__(self, root):
         self.root = root
-        for name in ("question", "rescue", "review", "historical", "blind"):
+        for name in ("plan", "question", "rescue", "review", "historical", "blind"):
             (root / name).mkdir(exist_ok=True, parents=True)
 
     def size(self, kind):
@@ -86,9 +87,12 @@ class Work:
         # Paired draws already in flight must publish their second half. Stop
         # *admitting* paired questions at the high-water mark in take() instead.
         # Overshoot is bounded by the active student requests (at most 48).
+        path = self.root / kind / (digest(payload) + ".json")
+        if path.exists():
+            return True  # Preserve another worker's lock during redelivery.
         if kind != "blind" and self.size(kind) >= WORK_LIMIT:
             return False
-        write(self.root / kind / (digest(payload) + ".json"), payload)
+        write(path, payload)
         return True
 
     def migrate_pairs(self):
@@ -162,6 +166,7 @@ class Worker:
             self.totals["dedicated_blind_migrated"] += self.work.migrate_pairs()
         self.window = Counter()
         self.topics = {}
+        self.pending_topics = live.optional(self.directory / "pending-summary.json")
         self.plans = deque()
         self.done = 0
         self.last_time = time.monotonic()
@@ -180,7 +185,7 @@ class Worker:
             return "M0"
         reg = read_registry(self.registry)
         if role == "historical":
-            return reg["review_bank"][family]["key"]
+            return historical_assignment(reg, skill, family, topic)[1]
         if role in ("specialist", "review"):
             return resolve_specialist(reg, skill, family, topic)
         return reg[role]
@@ -191,6 +196,17 @@ class Worker:
         calls, published = [], []
         started = time.monotonic()
         actual_topic = None
+        journal = None
+        initial_hash = None
+
+        def on_first(first):
+            nonlocal initial_hash
+            initial_hash = first["completion_hash"]
+
+        def enqueue(kind, payload):
+            if journal is not None:
+                return journal.dispatch(kind, payload, self.work.put)
+            return self.work.put(kind, payload)
 
         def route(topic):
             # Routing stays outside the blinded question. Recompute on the
@@ -212,38 +228,50 @@ class Worker:
                     basis, selected = specialist_assignment(
                         read_registry(self.registry), skill, family, topic
                     )
+                elif self.teacher_selection and role == "historical":
+                    basis, selected = historical_assignment(
+                        read_registry(self.registry), skill, family, topic
+                    )
                 else:
-                    basis = family if role == "historical" else role
+                    basis = role
                     selected = self.who(role, skill, family, topic)
                 requested.update(basis=basis, requested=selected)
                 return selected
 
-            key, reply = self.pool.ask_one(
-                select,
-                query,
-                follow_latest=role == "student",
-            )
-            # read_registry also supplies a general fallback when a skill has no
-            # specialist yet. It can answer questions but must not supply KD.
-            reply = {k: v for k, v in reply.items() if k != "confirmed_specialist"}
-            if (
-                job.get("native_learning")
-                and role == "specialist"
-                and self.teacher_selection
-                and key != "M0"
-                and key == requested["requested"]
-            ):
-                raw = live.optional(self.registry / "registry.json", {})
-                basis = requested["basis"]
-                if confirmed_teachers(raw).get(basis) == key or (
-                    basis == skill and raw.get("specialists", {}).get(skill) == key
+            def produce():
+                key, reply = self.pool.ask_one(
+                    select,
+                    query,
+                    follow_latest=role == "student",
+                )
+                # read_registry also supplies a general fallback when a skill has no
+                # specialist yet. It can answer questions but must not supply KD.
+                reply = {k: v for k, v in reply.items() if k != "confirmed_specialist"}
+                if (
+                    job.get("native_learning")
+                    and role == "specialist"
+                    and self.teacher_selection
+                    and key != "M0"
+                    and key == requested["requested"]
                 ):
-                    reply["confirmed_specialist"] = key
+                    raw = live.optional(self.registry / "registry.json", {})
+                    basis = requested["basis"]
+                    if confirmed_teachers(raw).get(basis) == key or (
+                        basis == skill and raw.get("specialists", {}).get(skill) == key
+                    ):
+                        reply["confirmed_specialist"] = key
+                return key, reply, requested
+
+            key, reply, routing = (
+                journal.draw(role, query, topic, produce)
+                if journal is not None
+                else produce()
+            )
             calls.append(
                 {
                     "role": role,
                     "key": key,
-                    **requested,
+                    **routing,
                     "topic": topic,
                     "family": job["slot"]["family"],
                     "seed": query[1],
@@ -292,6 +320,11 @@ class Worker:
             ):
                 raise ValueError("retired training prompt")
             case = self.data[job["source"]]
+            if job.get("native_learning"):
+                journal = rollout_history.Journal(live.QUEUE, op, job, self.cfg)
+                job = dict(job, dispatch_id=journal.ticket)
+                if "initial" in job:
+                    on_first(job["initial"])
             if op == "plan":
                 question = teacher.prepare(job, case, ask, cfg=self.cfg)
                 family = question["slot"]["family"]
@@ -300,7 +333,9 @@ class Worker:
                     if self.teacher_selection
                     else {}
                 )
-                revisit = teacher.review_due(question, bank)
+                if bank:
+                    route(teacher.build(question, case, "M0").verifier_spec["topic"])
+                revisit = teacher.review_due(question, bank, topic=actual_topic)
                 if (
                     revisit
                     and (
@@ -330,10 +365,19 @@ class Worker:
                             self.work.put("historical", question)
                         )
             elif op == "historical":
-                stats.update(teacher.historical(job, case, self.cfg, ask, publish))
+                stats.update(
+                    teacher.historical(job, case, self.cfg, ask, publish, route=route)
+                )
             elif op == "question":
                 result = teacher.student(
-                    job, case, self.cfg, ask, publish, self.work.put, route=route
+                    job,
+                    case,
+                    self.cfg,
+                    ask,
+                    publish,
+                    enqueue,
+                    route=route,
+                    on_first=on_first,
                 )
                 stats["topic"] = result.pop("topic")
                 stats.update(result)
@@ -357,10 +401,23 @@ class Worker:
                 )
             elapsed = time.monotonic() - started
             try:
-                # Only train jobs come through solve(). Never record answers,
-                # reasoning strings, model prompts or evaluation records.
+                # Audit logs contain routing and timing metadata only. The
+                # original replies stay in the private training journal.
                 event = {
-                    "attempt_id": digest([job["gen"], job["source"], job["seed"], op]),
+                    "attempt_id": digest(
+                        [
+                            job["gen"],
+                            job["source"],
+                            job["seed"],
+                            op,
+                            job.get("dispatch_id"),
+                        ]
+                    ),
+                    **(
+                        {"dispatch_id": journal.ticket, "first_hash": initial_hash}
+                        if journal
+                        else {}
+                    ),
                     "learning_v3": job.get("learning_v3", False),
                     "op": op,
                     "difficulty": job["level"],
@@ -373,7 +430,9 @@ class Worker:
                     "seed": job["seed"],
                     "family": job["slot"]["family"],
                     "planned": job["slot"]["topic"],
-                    "actual": stats.get("topic", job.get("actual_topic")),
+                    "actual": stats.get(
+                        "topic", actual_topic or job.get("actual_topic")
+                    ),
                     "calls": calls,
                     "published": published,
                     "student": job.get("student")
@@ -389,13 +448,26 @@ class Worker:
                     event["time"] = time.time()
                     dest.write(dumps(event) + "\n")
                     dest.flush()
+                    if journal:
+                        os.fsync(dest.fileno())
             except (OSError, ValueError, KeyError, TypeError):
+                if journal:
+                    # Do not acknowledge a draw whose metadata has not landed.
+                    raise
                 stats["audit_errors"] += 1
                 traceback.print_exc()
             if "topic" in stats:
                 stats["_source"] = job["source"]
+            if journal:
+                if op == "question" and (
+                    stats["blind_requested"] or stats["teacher_requested"]
+                ):
+                    stats["_pending"] = (job["gen"], journal.ticket)
+                journal.report(stats)
             if handle:
                 Path(handle.name).unlink(missing_ok=True)
+            if journal:
+                journal.finish()
             return stats
         except RequestRejected as exc:
             if handle and exc.status_code in {400, 413, 422}:
@@ -527,7 +599,17 @@ class Worker:
     def next_job(self, active_plans, active_others=0, active=None):
         role = self.dispatch_role()
         if role == "planner" and self.work.size("question") + active_plans < 48:
-            return "plan", self.plan(), None
+            if not self.native_schedule:
+                return "plan", self.plan(), None
+            # A planner timeout must not lose the job when its in-memory
+            # assignment block has advanced. Other planners may also resume.
+            claim = self.work.take("plan")
+            if claim is None and self.work.put("plan", self.plan()):
+                claim = self.work.take("plan")
+            if claim:
+                handle, job = claim
+                return "plan", job, handle
+            return None
         if role == "planner" and active_others >= min(8, self.cfg["concurrency"] // 2):
             # Long rescue chains must not occupy every planner slot.
             return None
@@ -544,6 +626,35 @@ class Worker:
                 handle, job = claim
                 return kind, job, handle
         return None
+
+    def _write_topics(self, row, topics):
+        by_topic = {}
+        pending = False
+        for topic, rows in topics.items():
+            extra = [rollout_history.recovery(live.QUEUE, *r[4]) for r in rows if r[4]]
+            missing = extra.count(None)
+            pending |= bool(missing)
+            by_topic[topic] = {
+                "n": len(rows),
+                "sources": sorted({r[3] for r in rows if r[3]}),
+                "first_primary": sum(r[0] for r in rows) / len(rows),
+                "recovered": sum(r[1] for r in rows) + sum(r[0] for r in extra if r),
+                "teacher_recovered": sum(r[5] for r in rows)
+                + sum(r[1] for r in extra if r),
+                "recovery_pending": missing,
+                "tokens": sum(r[2] for r in rows),
+            }
+        write(
+            self.directory / "last.json", dict(row, role="student", by_topic=by_topic)
+        )
+        summary = self.directory / "pending-summary.json"
+        if pending:
+            if not self.pending_topics or self.pending_topics[0] != row:
+                write(summary, [row, topics])
+            self.pending_topics = (row, topics)
+        else:
+            summary.unlink(missing_ok=True)
+            self.pending_topics = None
 
     def flush(self, active):
         now = time.monotonic()
@@ -568,22 +679,11 @@ class Worker:
             time=time.time(),
         )
         write(self.directory / "progress.json", row)
+        if getattr(self, "pending_topics", None):
+            self._write_topics(*self.pending_topics)
         if self.done >= 16:
             if self.topics:
-                by_topic = {
-                    k: {
-                        "n": len(rows),
-                        "sources": sorted({r[3] for r in rows if r[3]}),
-                        "first_primary": sum(r[0] for r in rows) / len(rows),
-                        "recovered": sum(r[1] for r in rows),
-                        "tokens": sum(r[2] for r in rows),
-                    }
-                    for k, rows in self.topics.items()
-                }
-                write(
-                    self.directory / "last.json",
-                    dict(row, role="student", by_topic=by_topic),
-                )
+                self._write_topics(row, self.topics.copy())
             self.tracking["sequence"] += 1
             self.window.clear()
             self.topics.clear()
@@ -625,9 +725,14 @@ class Worker:
             self.topics.setdefault(topic, []).append(
                 (
                     stats.pop("credit"),
-                    stats["recovered"],
+                    stats.get("independent_recovered", stats["recovered"]),
                     tokens,
                     stats.pop("_source", None),
+                    stats.pop("_pending", None),
+                    int(
+                        bool(stats["independent_recovered"])
+                        and not stats["independent_student_recovered"]
+                    ),
                 )
             )
         self.tracking["tokens"] = (

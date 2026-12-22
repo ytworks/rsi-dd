@@ -57,18 +57,15 @@ def test_checkpoint_alias_is_never_distilled():
     assert not native_distillation.FrozenAdapters(None, "M0").distinct("M0")
 
 
-def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(tmp_path):
+@pytest.fixture
+def tiny():
     """Random local Inkling with true PEFT attention LoRAs. No pretrained artifacts."""
-    from dataclasses import replace
-
-    from test_outcome_learning import native_example
     from test_trace_objective import Processor
     from test_train import LocalProcessor, _tiny_model
 
     peft = pytest.importorskip("peft")
     LoraConfig, get_peft_model = peft.LoraConfig, peft.get_peft_model
     from rsi.medchem import reasoning, session
-    from rsi.medchem.common import digest
 
     class ImageProcessor(Processor):
         def __call__(self, text, images=None, **kwargs):
@@ -104,6 +101,38 @@ def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(tmp
         "recipe": recipe,
         "identity": "native-system",
     }
+    return TinySession, cfg, meta
+
+
+def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(
+    tmp_path, tiny, monkeypatch
+):
+    from dataclasses import replace
+
+    from test_outcome_learning import native_example
+
+    from rsi.medchem import session
+    from rsi.medchem.common import digest
+
+    TinySession, cfg, meta = tiny
+    recipe = meta["recipe"]
+    original = native_distillation.FrozenAdapters.release
+    checked = []
+
+    def check_frozen(pool):
+        if pool.resident:
+            frozen = [
+                p
+                for n, p in pool.trainer.model.named_parameters()
+                if f".{rt.TEACHER_ADAPTER}." in n
+            ]
+            assert frozen and all(
+                not p.requires_grad and p.grad is None for p in frozen
+            )
+            checked.append(pool.loaded)
+        original(pool)
+
+    monkeypatch.setattr(native_distillation.FrozenAdapters, "release", check_frozen)
     with torch.random.fork_rng(devices=[]):
         trainer = TinySession(tmp_path, cfg, 14).start()
         ex = native_example()
@@ -126,14 +155,8 @@ def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(tmp
             if i >= 2:
                 assert stats["pair_examples"] == 1 and stats["kd_examples"] == 1
                 assert stats["kd_loss"] > 0 and stats["pair_loss"] > 0
-                frozen = [
-                    p
-                    for n, p in trainer.model.named_parameters()
-                    if f".{rt.TEACHER_ADAPTER}." in n
-                ]
-                assert frozen and all(
-                    not p.requires_grad and p.grad is None for p in frozen
-                )
+                assert checked == [digest("best")] * (i - 1)
+                assert rt.TEACHER_ADAPTER not in trainer.model.peft_config
         replay = TinySession(tmp_path, cfg, 14).start(digest("step2"))
         after = replay.train_step(
             [ex], key=digest("replay"), parent=digest("step2"), lr=0.03, metadata=meta
@@ -142,3 +165,71 @@ def test_four_updates_tiny_multimodal_peft_restore_and_frozen_adapter_switch(tmp
             after["peft"]
             == session.read(tmp_path / digest("step3") / "train_binding.json")["peft"]
         )
+
+
+@pytest.mark.parametrize("failure", ["answer", "kd", "injection"])
+def test_teacher_is_evicted_on_retry_without_losing_other_losses(
+    tmp_path, tiny, monkeypatch, failure
+):
+    from dataclasses import replace
+
+    from test_outcome_learning import native_example
+
+    from rsi.medchem import reasoning
+    from rsi.medchem.common import digest
+
+    TinySession, cfg, meta = tiny
+    first = native_example()
+    second = native_example(left="second rollout")
+    kwargs = {"parent": "M0", "metadata": meta, "lr": 0.03}
+    teacher = rt.TEACHER_ADAPTER
+    with torch.random.fork_rng(devices=[]):
+        trainer = TinySession(tmp_path, cfg, 14).start()
+        trainer.train_step([replace(first, native=None)], key=digest("best"), **kwargs)
+        control = [first, second]
+        if failure == "kd":
+            control[1] = replace(second, native=dict(second.native, teacher=None))
+        trainer.start()
+        expected = trainer.train_step(control, key=digest("control"), **kwargs)
+        rng = torch.get_rng_state()
+        trainer.start()
+        original = native_distillation.backward
+        ce = reasoning.window_loss
+        attach = rt.add_frozen_teacher
+        failures = []
+
+        def inject(model, *args):
+            attach(model, *args)
+            if failure == "injection" and not failures:
+                # PEFT rolls back the config but may leave registered LoRAs.
+                del model.peft_config[teacher]
+                failures.append(1)
+                raise torch.cuda.OutOfMemoryError("injection")
+
+        def kd(model, encoded, rollout, limit, *args, **kw):
+            assert teacher in model.peft_config
+            if failure == "kd" and rollout["reasoning"] == "second rollout":
+                failures.append(limit)
+                raise torch.cuda.OutOfMemoryError("second KD never fits")
+            return original(model, encoded, rollout, limit, *args, **kw)
+
+        def answer(model, *args, **kw):
+            if teacher in model.peft_config and (failure == "answer" or failures):
+                failures.append(1)
+                raise torch.cuda.OutOfMemoryError("retained teacher prevents CE")
+            return ce(model, *args, **kw)
+
+        monkeypatch.setattr(rt, "add_frozen_teacher", inject)
+        monkeypatch.setattr(native_distillation, "backward", kd)
+        monkeypatch.setattr(reasoning, "window_loss", answer)
+        result = trainer.train_step([first, second], key=digest("retry"), **kwargs)
+        assert failures and (len(failures) > 1) == (failure == "kd")
+        assert result["kd_oom_fallback"] == int(failure == "kd")
+        assert result["pair_examples"] == 2 and result["kd_examples"] >= 1
+        assert teacher not in trainer.model.peft_config
+        assert not any(
+            f".{teacher}." in name for name, _ in trainer.model.named_parameters()
+        )
+        for field in ("loss", "tokens", "peft", "grad_norm", "per_example"):
+            assert result[field] == expected[field]
+        assert torch.equal(rng, torch.get_rng_state())

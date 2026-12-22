@@ -9,7 +9,7 @@ from rsi.train import heads
 
 from . import train
 from .common import dumps
-from .turns import verified_message
+from .turns import verified_layout
 
 
 @dataclass(frozen=True)
@@ -41,15 +41,17 @@ def validated_trials(proc, ex, *, answers=False):
                 sampled_ids=trial["sampled_ids"],
                 native=None,
             )
-            turn = verified_message(proc, proposed)
-            if turn is None or turn[0] != trial["sampled_ids"]:
+            turn = verified_layout(proc, proposed)
+            if turn is None or turn.ids != trial["sampled_ids"]:
                 continue
-            if not answers and not turn[1]:
+            if not answers and not turn.thinking:
                 continue
             if trial["seed"] in seen:
                 continue
             seen.add(trial["seed"])
-            trials.append({**trial, "thinking": turn[1]})
+            trials.append(
+                {**trial, "thinking": turn.thinking, "answer_start": turn.answer_start}
+            )
             if answers:
                 break
         except (
@@ -123,8 +125,7 @@ def answer_ids(proc, ex, cfg):
     ):
         raise ValueError("unverified sampled answer")
     trial = trials[0]
-    n = trial["thinking"]
-    return trial["sampled_ids"][n + 3 if n else 0 :]
+    return trial["sampled_ids"][trial["answer_start"] :]
 
 
 def plan(proc, ex):

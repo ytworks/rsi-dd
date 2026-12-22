@@ -1,12 +1,14 @@
 """Validate the framing of a sampled Inkling turn, independently of scoring.
 
-The v4 learner calls verified_message for sampled token integrity and
+The v4 learner calls verified_layout for sampled token integrity and
 forecast_drawings for immutable panel metadata. The previous claim parser
 is restricted to forensic replay of old receipts. No claim, word count or
 regular expression is a signal for new training or queue selection.
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 from rsi.train.data import (
     CONTENT_TEXT,
@@ -35,13 +37,20 @@ def forecast_drawings(task):
     return dict(zip(labels, spec["draw"], strict=True))
 
 
-def verified_message(proc, ex) -> tuple[list[int], int] | None:
+class MessageLayout(NamedTuple):
+    ids: list[int]
+    thinking: int
+    answer_start: int
+
+
+def verified_layout(proc, ex) -> MessageLayout | None:
     """Match an optional thinking block and one text block to the server fields.
 
     Keep the original tokenization, including whitespace inside each block.
     The server can strip outer whitespace in parsed text and omit the final
     sampling stop ID. Neither a missing end_message nor extra turns are valid.
-    The count excludes the thinking header and its closing end_message.
+    An empty or all-whitespace thought block still occupies sampled positions.
+    Its closing marker determines the answer offset and its training mass is zero.
     """
     raw = ex.sampled_ids
     if not isinstance(raw, (list, tuple)) or not raw:
@@ -50,7 +59,6 @@ def verified_message(proc, ex) -> tuple[list[int], int] | None:
         not isinstance(ex.answer, str)
         or not ex.answer.strip()
         or not isinstance(ex.reasoning, str)
-        or (ex.reasoning and not ex.reasoning.strip())
     ):
         return None
 
@@ -91,18 +99,28 @@ def verified_message(proc, ex) -> tuple[list[int], int] | None:
         )
 
     start = count = 0
-    if ex.reasoning:
-        if stop < 8 or ids[:2] != [model, thinking]:
-            return None
+    if ids[:2] == [model, thinking]:
         boundary = ids.index(end, 2)
-        if not matches(ids[2:boundary], ex.reasoning):
+        if boundary == 2:
+            if ex.reasoning:
+                return None
+        elif not matches(ids[2:boundary], ex.reasoning):
             return None
-        start, count = boundary + 1, boundary - 2
+        start = boundary + 1
+        if ex.reasoning.strip():
+            count = boundary - 2
+    elif ex.reasoning:
+        return None
     if ids[start : start + 2] != [model, text]:
         return None
     if not matches(ids[start + 2 : stop - 1], ex.answer):
         return None
-    return ids, count
+    return MessageLayout(ids, count, start)
+
+
+def verified_message(proc, ex) -> tuple[list[int], int] | None:
+    layout = verified_layout(proc, ex)
+    return (layout.ids, layout.thinking) if layout else None
 
 
 def verified_turn(proc, ex) -> tuple[list[int], int] | None:

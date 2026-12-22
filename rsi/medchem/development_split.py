@@ -8,6 +8,7 @@ from .common import digest
 from .data import keys
 
 SIZE = 256
+SCREENING = "meta_dev"
 VERSION = "skills-dev-v1"
 CONFIRMATION = "meta-confirm-v1"
 

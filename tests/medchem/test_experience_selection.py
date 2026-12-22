@@ -15,7 +15,7 @@ from rsi.medchem import (
     stream,
 )
 from rsi.medchem.common import digest
-from rsi.medchem.development_split import CONFIRMATION, VERSION
+from rsi.medchem.development_split import CONFIRMATION, SCREENING, VERSION
 
 
 def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
@@ -24,7 +24,7 @@ def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
         "train_seed": 417,
         "eval_seed": 53,
         "updates": 32,
-        "split": CONFIRMATION,
+        "split": SCREENING,
         "group": "estimation",
         "scores": {"a": 0.1, "b": 0.2},
     }
@@ -34,6 +34,7 @@ def test_effect_and_cost_never_take_assessment_sources_or_style_signals():
     for changed in (
         {"split": "gate"},
         {"split": VERSION},
+        {"split": CONFIRMATION},
         {"parent": "other"},
         {"scores": {"a": 0.5}},
         {"train_seed": 733},

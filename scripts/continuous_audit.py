@@ -53,7 +53,12 @@ def _attempts(root, generation, errors):
             for line in src:
                 try:
                     event = json.loads(line)
-                    marker = (event["op"], event["source"], event["seed"])
+                    marker = (
+                        event["op"],
+                        event["source"],
+                        event["seed"],
+                        event.get("dispatch_id"),
+                    )
                     if marker in seen:
                         errors["duplicate_attempt"] += 1
                         continue

@@ -5,17 +5,21 @@ from statistics import mean
 
 from . import learning_value
 from .common import digest
-from .development_split import CONFIRMATION, SIZE
+from .development_split import CONFIRMATION, SCREENING, SIZE
 
 
-def effects(parent, steps, train, sets, challenger, on_b, trial):
+def effects(parent, steps, train, sets, challenger, scores_by_arm, trial, *, split):
     """Return group-level associations only for exposures that changed.
 
     No claim of individual causal attribution. A group must change exposure
     in the same direction on both training seeds. Holdout articles are paired
     *within* topic and each evaluation seed, never repeated observations.
     """
-    if trial.validate(on_b["incumbent"]) != trial.validate(on_b[challenger]):
+    if split != SCREENING or steps != 64:
+        raise ValueError("curriculum feedback requires the 64-update screening panel")
+    if trial.validate(scores_by_arm["incumbent"]) != trial.validate(
+        scores_by_arm[challenger]
+    ):
         raise ValueError("unpaired trial for learning effects")
     endpoints = {row["group"]: row["endpoint"] for row in train}
 
@@ -52,7 +56,7 @@ def effects(parent, steps, train, sets, challenger, on_b, trial):
                 def scores(arm, topic=topic, seed=seed, draw=draw):
                     return {
                         r["group"]: r["primary"]
-                        for r in on_b[arm][seed]
+                        for r in scores_by_arm[arm][seed]
                         if r["topic"] == topic and r["seed"] == draw
                     }
 
@@ -63,7 +67,7 @@ def effects(parent, steps, train, sets, challenger, on_b, trial):
                 if not control:
                     continue
                 cell = {
-                    "split": CONFIRMATION,
+                    "split": split,
                     "parent": parent,
                     "train_seed": seed,
                     "eval_seed": draw,
@@ -86,6 +90,64 @@ def effects(parent, steps, train, sets, challenger, on_b, trial):
         if topic in gain and (min(changes) > 0 or max(changes) < 0):
             result[digest(group)] = gain[topic] if min(changes) > 0 else -gain[topic]
     return {"effects": result, "gain": gain}
+
+
+def screened_history(history):
+    """Drop pre-isolation gains, including inherited branch/trial cursors."""
+    if history.get("effect_split") == SCREENING:
+        return history
+    return {
+        k: v for k, v in history.items() if k not in {"gain", "effects", "effect_split"}
+    }
+
+
+def transfer(history, decision, screening):
+    """Confirmation can authorize the recipe, never supply skill feedback.
+
+    Read the independently persisted predecessor, bound before the first
+    confirmation draw. A missing or unrelated receipt costs no training step.
+    """
+    history = screened_history(history)
+    if not (
+        witnessed(decision)
+        and isinstance(screening, dict)
+        and digest(screening) == decision.get("prior_decision")
+        and screening.get("status") == "shortlisted"
+        and screening.get("steps") == 64
+        and screening.get("evaluation_split") == SCREENING
+        and screening.get("evaluation_sources") == 64
+        and screening.get("shortlist") == decision.get("winner")
+        and all(
+            field in screening and screening[field] == decision.get(field)
+            for field in (
+                "strategy_id",
+                "parent",
+                "generation",
+                "train_seeds",
+                "eval_seeds",
+                "arms",
+            )
+        )
+    ):
+        return history
+    receipt = screening.get("screening_effects")
+    if not isinstance(receipt, dict) or any(
+        not isinstance(receipt.get(field), dict)
+        or any(
+            type(v) not in (int, float) or not -1 <= v <= 1
+            for v in receipt[field].values()
+        )
+        for field in ("effects", "gain")
+    ):
+        return history
+    return dict(
+        history,
+        effect_split=SCREENING,
+        **{
+            field: {**history.get(field, {}), **receipt[field]}
+            for field in ("effects", "gain")
+        },
+    )
 
 
 def witnessed(decision):

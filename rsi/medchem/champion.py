@@ -105,7 +105,7 @@ def _next_panel(s):
 
 
 def _remember(s):
-    """Keep the best *confirmed specialist* per family, even after replacement.
+    """Keep the best confirmed specialist per family and per realized topic.
 
     Compare the same eight first-draw sources across tenures. Recompute
     paired practice gaps against the current winner even if it changed.
@@ -113,6 +113,20 @@ def _remember(s):
     """
     _record_probe(s)
     bank = s.setdefault("review_bank", {})
+    # Store only explicitly confirmed topic winners, on their matched primary
+    # panel. Family probe gaps still schedule reviews. They never establish a
+    # topic winner or displace a specialist with a weaker family fallback.
+    if s.get("learning_v3") and s.get("forms"):
+        for topic, key in confirmed_teachers(s).items():
+            if topic not in FAMILY:
+                continue
+            indices = _positions(topic, s["forms"])
+            rows = s["scores"].get(key, {})
+            if len(indices) < 2 or not all(str(i) in rows for i in indices):
+                continue
+            credit = mean(rows[str(i)][1] for i in indices)
+            if topic not in bank or credit > bank[topic]["credit"]:
+                bank[topic] = {"key": key, "credit": credit, "sources": len(indices)}
     for pos, family in enumerate(FAMILIES):
         key = s.get("family_teachers", {}).get(
             family, s["specialists"][PRIMARY[family]]

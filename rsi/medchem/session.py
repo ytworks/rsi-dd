@@ -505,6 +505,10 @@ class TrainerSession(train.Trainer):
                                 frozen=frozen.select(plan.teacher["checkpoint"]),
                             )
                             traces = [plan.rollout]
+                        if frozen.memory_pressure:
+                            # A reference from this or any earlier example must
+                            # not take space needed by the next loss component.
+                            frozen.release()
                         branch = "answer"
                         size = sum(t["thinking"] for t in traces)
                         for t in traces:
@@ -818,10 +822,8 @@ class TrainerSession(train.Trainer):
         if cuda:
             torch.cuda.reset_peak_memory_stats()
         self.key = None  # a failed step must restore the parent before retrying
-        if rt.TEACHER_ADAPTER in getattr(model, "peft_config", {}):
-            model.delete_adapter(rt.TEACHER_ADAPTER)
-            model.set_adapter(rt.STUDENT_ADAPTER)
         frozen = native_distillation.FrozenAdapters(self, parent)
+        frozen.release()
         model.train()
         if {n: id(p) for n, p in model.named_parameters() if p.requires_grad} != {
             n: id(p) for n, p in self.params.items()
@@ -870,11 +872,22 @@ class TrainerSession(train.Trainer):
                     if not isinstance(exc.__cause__, torch.cuda.OutOfMemoryError):
                         raise
                     retry = exc.index
-                    if exc.numeric_aux and retry not in numeric_fallback:
+                    # If an unused teacher occupied memory, replay once without
+                    # it before shrinking (or rejecting) an otherwise valid input.
+                    evict = (
+                        not frozen.memory_pressure
+                        and frozen.resident
+                        and (
+                            exc.branch == "answer"
+                            or (exc.branch == "pair" and reference == "M0")
+                        )
+                    )
+                    frozen.memory_pressure = True
+                    if not evict and exc.numeric_aux and retry not in numeric_fallback:
                         # The ordinal input is independent of the answer window.
                         # Bound retries to one fallback per affected example.
                         numeric_fallback.add(retry)
-                    elif not limits.shrink(exc):
+                    elif not evict and not limits.shrink(exc):
                         # Reallocate mass only after the smallest legal native
                         # window has failed. An answer is never optional.
                         if exc.branch == "pair":
@@ -888,9 +901,12 @@ class TrainerSession(train.Trainer):
                 # replay the entire accumulation with no duplicated gradient.
                 del gradient_audit
                 opt.zero_grad(set_to_none=True)
+                frozen.release()
                 if cuda:
                     torch.cuda.empty_cache()
                 _restore_rng(before_rng)
+            # Peak optimizer/gradient audit memory never needs a teacher.
+            frozen.release()
             targets = recipe.get("targets", "all")
             if profile:
                 stats.update(
@@ -953,6 +969,7 @@ class TrainerSession(train.Trainer):
             del before
         finally:
             opt.zero_grad(set_to_none=True)
+            frozen.release()
         metrics = {
             "step": self.step + 1,
             "steps": 1,

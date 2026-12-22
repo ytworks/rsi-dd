@@ -245,4 +245,7 @@ def test_native_short_receipt_preserves_panel_even_on_ordinary_full_length_seed(
     )
     receipt = control.capture(CASE, rows[0])
     assert receipt["format"] == control.SHORT_FORMAT
-    assert control.replay(CASE, receipt, generation=10).task == task
+    original = stream._restore(CASE, rows[0])
+    with pytest.raises(ValueError, match="committed draw"):
+        control.replay(CASE, receipt, generation=10)
+    assert control.replay(CASE, receipt, generation=10, original=original).task == task

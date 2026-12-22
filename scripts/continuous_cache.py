@@ -155,6 +155,29 @@ def protected(root, pins):
         pins.add(decision["parent"])
     for path in (meta / "incompatible").glob("*.json"):
         record = read(path)
+        chain = record.get("strategy_id") or record.get("trial_id")
+        if (
+            isinstance(chain, str)
+            and len(chain) == 32
+            and all(c in "0123456789abcdef" for c in chain)
+            and (meta / "retired" / chain / "receipt.json").is_file()
+        ):
+            receipt = read(meta / "retired" / chain / "receipt.json")
+            if any(
+                k in receipt
+                and all(
+                    receipt[k].get(field) == record.get(field)
+                    for field in (
+                        "trial_id",
+                        "code",
+                        "key",
+                        "incumbent_key",
+                        "candidate_key",
+                    )
+                )
+                for k in ("request", "paused")
+            ):
+                continue
         pins.update(record.get(k) for k in ("key", "incumbent_key", "candidate_key"))
     if (meta / "paused.json").exists():
         paused = read(meta / "paused.json")

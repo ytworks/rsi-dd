@@ -1,0 +1,199 @@
+"""Private, durable receipts for independent training draws, including failures.
+
+Queue files are disposable. A dispatched question, its retries and its queued
+continuation share a ticket across replicas. The first saved draw for each role
+and seed owns the original bytes, even when the student has since advanced.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+import zlib
+from contextlib import closing
+
+from . import native_io
+from .common import digest, dumps
+from .inference import validate_key, validate_unassisted
+
+
+def _path(root, generation):
+    return root / "rollouts" / f"{generation:09d}.sqlite"
+
+
+def _decode(ticket, entry):
+    checksum, data = entry
+    record = json.loads(zlib.decompress(data))
+    if record["ticket"] != ticket or digest(record) != checksum:
+        raise ValueError("training draw checksum mismatch")
+    return record
+
+
+def training_draws(root, generation, ticket):
+    """Offline inspection only. Do not expose raw completions in progress logs."""
+    path = _path(root, generation)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return [
+            _decode(ticket, entry)
+            for entry in db.execute(
+                "SELECT checksum,body FROM draws WHERE ticket=? ORDER BY rowid",
+                (ticket,),
+            )
+        ]
+
+
+def recovery(root, generation, ticket):
+    """A pending continuation is not a failed continuation."""
+    path = _path(root, generation)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute(
+            "SELECT recovered,teacher FROM outcomes WHERE ticket=?", (ticket,)
+        ).fetchone()
+
+
+class Journal:
+    def __init__(self, root, op, job, cfg):
+        self.path = _path(root, job["gen"])
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg = cfg
+        self.job = digest([op, job])
+        self.ticket = job.get("dispatch_id")
+        with closing(self._connect()) as db, db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS active(job TEXT PRIMARY KEY, ticket TEXT);
+                CREATE TABLE IF NOT EXISTS draws(
+                    ticket TEXT, role TEXT, seed INTEGER, checksum TEXT, body BLOB,
+                    PRIMARY KEY(ticket,role,seed));
+                CREATE TABLE IF NOT EXISTS delivery(
+                    ticket TEXT PRIMARY KEY, request TEXT, first_hash TEXT, queued INTEGER);
+                CREATE TABLE IF NOT EXISTS outcomes(
+                    ticket TEXT PRIMARY KEY, recovered INTEGER, teacher INTEGER);
+                """
+            )
+            if self.ticket is None:
+                # Root jobs (including direct worker calls) keep their ticket
+                # until the corresponding audit event is safely published.
+                db.execute(
+                    "INSERT OR IGNORE INTO active VALUES (?,?)",
+                    (self.job, uuid.uuid4().hex),
+                )
+                (self.ticket,) = db.execute(
+                    "SELECT ticket FROM active WHERE job=?", (self.job,)
+                ).fetchone()
+            elif op in ("blind", "rescue"):
+                # A consumed continuation establishes delivery even if its
+                # producer died just after publishing the queue file.
+                result = db.execute(
+                    "UPDATE delivery SET queued=1 WHERE ticket=? AND first_hash=? "
+                    "AND (queued IS NULL OR queued=1)",
+                    (self.ticket, job["initial"]["completion_hash"]),
+                )
+                if not result.rowcount:
+                    raise ValueError(
+                        "independent continuation has a different first draw"
+                    )
+
+    def _connect(self):
+        return sqlite3.connect(self.path, timeout=30)
+
+    def finish(self):
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "DELETE FROM active WHERE job=? AND ticket=?", (self.job, self.ticket)
+            )
+
+    def report(self, stats):
+        if "independent_draws" not in stats:
+            return
+        recovered = bool(stats.get("independent_recovered"))
+        teacher = recovered and not stats["independent_student_recovered"]
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT OR IGNORE INTO outcomes VALUES (?,?,?)",
+                (self.ticket, recovered, teacher),
+            )
+
+    def dispatch(self, kind, payload, put):
+        """Keep inline/queued ownership fixed across a mid-question restart."""
+        request = digest([kind, payload])
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT request,queued FROM delivery WHERE ticket=?", (self.ticket,)
+            ).fetchone()
+            if row is not None:
+                if row[0] != request:
+                    raise ValueError("changed independent continuation")
+                if row[1] is not None:
+                    return bool(row[1])
+            else:
+                with db:
+                    db.execute(
+                        "INSERT INTO delivery VALUES (?,?,?,NULL)",
+                        (self.ticket, request, payload["initial"]["completion_hash"]),
+                    )
+            queued = put(kind, payload)
+            db.execute(
+                "UPDATE delivery SET queued=? WHERE ticket=? AND queued IS NULL",
+                (queued, self.ticket),
+            )
+            return bool(
+                db.execute(
+                    "SELECT queued FROM delivery WHERE ticket=?", (self.ticket,)
+                ).fetchone()[0]
+            )
+
+    def draw(self, role, query, topic, produce):
+        task, seed, extra = query
+        validate_unassisted(task, extra, training=True)
+        if set(task.verifier_spec) != {"draw", "style"}:
+            raise ValueError("training inference requires a blinded question")
+        question = native_io.question(task, native_io.policy_hash(self.cfg, task.kind))
+        identity = (self.ticket, role, seed)
+        prompt = {
+            "question_id": question.question_id,
+            "config": question.inference_config_hash,
+            "prompt": task.prompt,
+            "images": list(task.image_refs),
+            "topic": topic,
+            "role": role,
+            "seed": seed,
+        }
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT checksum,body FROM draws WHERE ticket=? AND role=? AND seed=?",
+                identity,
+            ).fetchone()
+            if row is None:
+                # No write transaction is open while the model is serving.
+                key, reply, routing = produce()
+                record = {
+                    "ticket": self.ticket,
+                    "request": prompt,
+                    "checkpoint": key,
+                    "reply": reply,
+                    "routing": routing,
+                }
+                with db:
+                    db.execute(
+                        "INSERT INTO draws VALUES (?,?,?,?,?)",
+                        (
+                            *identity,
+                            digest(record),
+                            zlib.compress(dumps(record).encode()),
+                        ),
+                    )
+            else:
+                record = _decode(self.ticket, row)
+                if record["request"] != prompt:
+                    raise ValueError("training question changed on replay")
+                key, reply, routing = (
+                    record["checkpoint"],
+                    record["reply"],
+                    record["routing"],
+                )
+        validate_key(key)
+        if "question_id" in reply:
+            native_io.verify(question, key, seed, reply)
+        return key, reply, routing

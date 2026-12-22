@@ -250,15 +250,25 @@ class MedChemFamily:
             expected["smiles"] = rows[target]["smiles"]
         hidden = []
         candidates = labels
+        # This is a training task definition, fixed before any model draw.
+        # A level-zero exercise exposes all measurements but still asks the
+        # learner to inspect the drawings. Leave evaluation panels untouched.
+        three_subset = (
+            native_training
+            and not extended
+            and skill == "ranking"
+            and variant % 2 == 1
+            and len(labels) == 3
+        )
         if not extended and skill == "prediction":
             hidden = [target]
         if (
             not extended
             and skill == "ranking"
-            and (difficulty >= 1 or target_smiles is not None)
+            and (difficulty >= 1 or target_smiles is not None or three_subset)
         ):
             candidates = ranking_candidates(labels, target, rng)
-            if native_training and difficulty >= 1 and variant % 2 and len(labels) == 3:
+            if three_subset:
                 # Form a meaningful structural contrast before fixing the
                 # question. Use only the depicted graphs, never their values.
                 sizes = {
@@ -360,7 +370,7 @@ class MedChemFamily:
                 threshold = values[rng.choice(measurements)]
                 constraint = ""
                 allowed = candidates
-                if difficulty >= 1:
+                if difficulty >= 1 or three_subset:
                     sizes = {
                         k: feature_counts(rows[k]["smiles"])["heavy_atoms"]
                         for k in candidates

@@ -36,11 +36,19 @@ def test_learning_value_uses_only_matched_development_effects():
                 }
                 for s in trial.eval_seeds
             ]
-    result = native_meta.effects("M0", 1, train, sets, "proposed", scores, trial)
+
+    def estimate(split):
+        return native_meta.effects(
+            "M0", 64, train, sets, "proposed", scores, trial, split=split
+        )
+
+    result = estimate("meta_dev")
     assert sorted(result["effects"].values()) == pytest.approx([-0.4, 0.4])
+    with pytest.raises(ValueError):
+        estimate("meta-confirm-v1")
     scores["proposed"][417][0]["group"] = "other"
     with pytest.raises(ValueError):
-        native_meta.effects("M0", 1, train, sets, "proposed", scores, trial)
+        estimate("meta_dev")
 
 
 def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeypatch):

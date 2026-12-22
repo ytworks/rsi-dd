@@ -51,7 +51,7 @@ def reserve(row, proc, *, data=CASES):
     )
 
 
-@pytest.mark.parametrize("thought", ["", "Hypothesis β"])
+@pytest.mark.parametrize("thought", ["", "Hypothesis β", "\n  ", "strip", "empty"])
 @pytest.mark.parametrize("eos", [False, True])
 def test_answer_ids_and_field_weights_survive_windows_and_session(
     thought,
@@ -59,7 +59,15 @@ def test_answer_ids_and_field_weights_survive_windows_and_session(
     trainer,  # noqa: F811
 ):
     def generate(i, truth):
-        return sampled(json.dumps(truth), thought=thought, eos=eos)
+        answer = json.dumps(truth)
+        if thought == "strip":
+            return dict(sampled(answer, thought=" \n ", eos=eos), reasoning="")
+        if thought == "empty":
+            reply = sampled(answer, thought="", eos=eos)
+            reply["ids"][:0] = [256, 257, 259]
+            reply["tokens"] = len(reply["ids"])
+            return reply
+        return sampled(answer, thought=thought, eos=eos)
 
     _, task, row, _ = collection(0, generate=generate, score=0.95)
     raw = dumps(row)
@@ -73,6 +81,8 @@ def test_answer_ids_and_field_weights_survive_windows_and_session(
     ]
     assert ex.task.prompt == task.prompt and ex.task.image_refs == task.image_refs
     assert ex.native["trials"] == row["recipe"]["native"]["trials"]
+    if thought != "Hypothesis β":
+        assert outcome_learning.validated_trials(proc, ex) == []
     assert ex.answer == row["answer"] and dumps(row) == raw
     expected = sampled(ex.answer, thought="", eos=eos)["ids"]
     encoded = train.encode(proc, session._target(ex), CFG)
@@ -230,19 +240,20 @@ def test_proposal_uses_its_own_response_not_solver_or_rendered_ids(ids_ok):
         live.MedChemProvider._validate_batch(pending)
 
 
-def test_rehearsal_keeps_measured_and_sampled_labels_separate():
+def test_rehearsal_uses_sampled_ids_for_both_arms():
     from test_retention_control import CASE
 
     _, _, row, _ = collection(0, case=CASE, generate=lambda i, y: sampled(dumps(y)))
     receipt = retention_control.capture(CASE, row)
     proc = StrictProcessor()
+    original = stream._restore(CASE, row, proc=proc)
     for seed in range(50):
         task = retention_control._build(CASE, receipt, 10, "M0", seed)
         if stream._identity(task, "self") != row["semantic_id"]:
             break
     raw = sampled(dumps(task.verifier_spec["expected"]))
 
-    def pair(reply):
+    def pair(reply, prior=original):
         return retention_control.paired(
             CASE,
             receipt,
@@ -252,13 +263,108 @@ def test_rehearsal_keeps_measured_and_sampled_labels_separate():
             ask=lambda *_: reply,
             cfg=CFG,
             proc=proc,
+            original=prior,
         )
 
     assert pair(dict(raw, ids=None)) is None
+    assert pair(raw, prior=None) is None
     result = pair(raw)
-    assert result["past_verified"].native is None
+    past = result["past_verified"]
+    assert past == original
+    assert (
+        train.encode(proc, session._target(past), CFG)["labels"].tolist()
+        == sampled(past.answer, thought="")["ids"]
+    )
     fresh = result["historical_teacher"]
     assert (
         train.encode(proc, session._target(fresh), CFG)["labels"].tolist()
         == sampled(fresh.answer, thought="")["ids"]
     )
+
+
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_review_comparison_loads_committed_draw_or_skips_the_pair(
+    tmp_path, monkeypatch, bad_first
+):
+    from types import SimpleNamespace
+
+    from test_retention_control import CASE
+
+    from rsi.continuous.ledger import Ledger
+    from rsi.medchem import blind, contrasts
+    from rsi.store.schemas import derive_seed
+
+    def generate(index, truth):
+        raw = sampled(json.dumps(truth, indent=1))
+        if not index and bad_first:
+            raw["ids"] = None
+        return raw
+
+    _, _, row, _ = collection(0, case=CASE, generate=generate)
+    proc = StrictProcessor()
+    monkeypatch.setattr(train, "load_processor", lambda: proc)
+    batch, cursor, used = reserve(row, proc, data=[CASE, *CASES])
+    index = next(i for i, ex in enumerate(batch) if ex.native)
+    old = batch[index]
+    receipt = cursor["last"]["admissions"][index]["receipt"]
+    assert "Hypothesis" not in dumps(receipt)
+    assert old.answer != dumps(old.task.verifier_spec["expected"])
+    assert receipt["role"] == ("specialist" if bad_first else "student")
+
+    recipe = asdict(POLICY)
+    ledger = Ledger(tmp_path / "ledger.db", "same-assets", recipe)
+    committed = {
+        "step": 1,
+        "key": digest("parent"),
+        "generation": 1,
+        "parent": "M0",
+        "reference_key": "M0",
+        "recipe": recipe,
+        "cursor": {"last": {"admissions": cursor["last"]["admissions"]}},
+        "examples": [live.dump_example(ex) for ex in batch],
+        "ordered_ids": [ex.key() for ex in batch],
+        "used": used,
+    }
+    committed = json.loads(dumps(committed))
+    ledger.reserve(committed)
+    ledger.commit(committed, {"step": 1, "loss": 1}, 1)
+
+    def ask(key, queries, _check, *, fresh):
+        new = retention_control._build(
+            CASE, receipt, 2, key, derive_seed(417, 0, index, "new-review")
+        )
+        [(view, _, extra)] = queries
+        assert view == blind.view(new) and not extra and fresh
+        return [sampled(dumps(new.verifier_spec["expected"]))]
+
+    def compare():
+        sets = {
+            (arm, 417): [[replace(ex, native=None) for ex in batch]]
+            for arm in contrasts.design(POLICY, "review")
+        }
+        result = {}
+        contrasts.compare_review(
+            {"generation": 1, "key": committed["key"]},
+            [CASE],
+            {"train_seeds": [417]},
+            SimpleNamespace(ask=ask),
+            SimpleNamespace(check=lambda: None),
+            sets,
+            tmp_path,
+            result,
+            native_cfg=CFG,
+        )
+        return sets["replay", 417][0][index], result["review_pairs"]
+
+    replayed, stats = compare()
+    assert stats["matched"] == 1 and replayed == old
+    assert (
+        train.encode(proc, replayed, CFG)["labels"].tolist()
+        == sampled(old.answer, thought="")["ids"]
+    )
+    with ledger.db:
+        ledger.db.execute("UPDATE training_history SET payload=x'1234'")
+    unchanged, stats = compare()
+    assert unchanged.native is None
+    assert stats["skipped"] == 1 and stats["matched"] == stats["queried"] == 0
+    ledger.db.close()

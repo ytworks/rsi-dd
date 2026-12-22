@@ -571,12 +571,17 @@ def _role(i, who, hidden):
 
 def complete_native(task, job, cfg, ask, publish, recipe):
     """A precommitted draw budget with strictly independent calls and supervision."""
+    from . import native_io
     from .curriculum_controller import budget
 
     count = budget(job["score"], job["exploration"])
     samples = [job["initial"]]
-    if not trial_valid(task, samples[0]) or samples[0]["seed"] != draw_seed(
-        job["seed"], 0
+    if (
+        not trial_valid(task, samples[0])
+        or samples[0]["seed"] != draw_seed(job["seed"], 0)
+        or samples[0]["role"] != "student"
+        or samples[0]["checkpoint"] != job["student"]
+        or samples[0]["inference_config_hash"] != native_io.policy_hash(cfg, task.kind)
     ):
         raise ValueError("wrong initial student response")
     hidden = st._hidden(task)

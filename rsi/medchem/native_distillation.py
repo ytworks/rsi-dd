@@ -19,6 +19,34 @@ class FrozenAdapters:
         self.parent = parent
         self.loaded = None
         self.verified = {}
+        self.attaching = False
+        self.memory_pressure = False
+
+    @property
+    def resident(self):
+        return self.attaching or rt.TEACHER_ADAPTER in getattr(
+            self.trainer.model, "peft_config", {}
+        )
+
+    def release(self):
+        """Drop the frozen slot, including a partially injected PEFT adapter."""
+        model = self.trainer.model
+        self.loaded = None
+        if not self.resident:
+            return
+        if rt.TEACHER_ADAPTER in model.peft_config:
+            model.delete_adapter(rt.TEACHER_ADAPTER)
+        else:
+            # PEFT can roll back the config on injection failure while leaving
+            # some LoRA layers on the device. Reclaim only the teacher's slot.
+            from peft.tuners.tuners_utils import BaseTunerLayer
+
+            for layer in model.modules():
+                if isinstance(layer, BaseTunerLayer):
+                    layer.delete_adapter(rt.TEACHER_ADAPTER)
+        self.attaching = False
+        model.set_adapter(rt.STUDENT_ADAPTER)
+        rt._set_trainable(model)
 
     def distinct(self, key):
         """Aliases of the current weights cannot generate new KD signal."""
@@ -75,7 +103,9 @@ class FrozenAdapters:
                 if rt.TEACHER_ADAPTER in model.peft_config:
                     rt.load_adapter_weights(model, path, rt.TEACHER_ADAPTER)
                 else:
+                    self.attaching = True
                     rt.add_frozen_teacher(model, path)
+                    self.attaching = False
                 self.loaded = key
         return True
 
