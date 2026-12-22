@@ -8,10 +8,13 @@ transaction is recovered exactly once if the new image arrives inside a step.
 from __future__ import annotations
 
 import argparse
-import os
+import sys
 import time
 import uuid
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import continuous_host as host
 
@@ -24,7 +27,8 @@ def services_to_upgrade(running, trial):
 
 
 def handover(assets, timeout=120):
-    root = assets / "continuous/main"
+    assets = assets.resolve()
+    root = host.configure_project(assets, "main")
     host.bind_native_lineage(root, resume=True)
     command = root / "state/command.json"
     old = host.read(command)
@@ -43,6 +47,9 @@ def handover(assets, timeout=120):
     ):
         raise ValueError("expected live main training")
     host.build(assets)
+    # The old evaluator can still claim a panel during the build. Prepare
+    # the same mounts and claims as a normal resume before changing epochs.
+    host.setup(root)
     if host.read(command) != old or (root / "state/stop").exists():
         raise ValueError("run changed while building")
     # Passing resume=True preserves both finite and unbounded targets.
@@ -92,15 +99,11 @@ def handover(assets, timeout=120):
             host.launch_supervisor(assets, root, "main", new["epoch"], lock)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, required=True)
-    assets = parser.parse_args().assets.resolve()
-    os.environ.update(
-        MC_INPUT=str(assets),
-        MC_ROOT=str(assets / "continuous/main"),
-        MC_UID=str(os.getuid()),
-        MC_GID=str(os.getgid()),
-        COMPOSE_PROJECT_NAME="medchem-live-main",
-    )
-    handover(assets)
+    handover(parser.parse_args().assets)
+
+
+if __name__ == "__main__":
+    main()

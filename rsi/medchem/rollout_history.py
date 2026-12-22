@@ -61,6 +61,7 @@ class Journal:
         self.cfg = cfg
         self.job = digest([op, job])
         self.ticket = job.get("dispatch_id")
+        self.replaying = self.ticket is not None
         with closing(self._connect()) as db, db:
             db.executescript(
                 """
@@ -79,10 +80,11 @@ class Journal:
             if self.ticket is None:
                 # Root jobs (including direct worker calls) keep their ticket
                 # until the corresponding audit event is safely published.
-                db.execute(
+                inserted = db.execute(
                     "INSERT OR IGNORE INTO active VALUES (?,?)",
                     (self.job, uuid.uuid4().hex),
-                )
+                ).rowcount
+                self.replaying = not inserted
                 (self.ticket,) = db.execute(
                     "SELECT ticket FROM active WHERE job=?", (self.job,)
                 ).fetchone()
@@ -144,6 +146,31 @@ class Journal:
                     path.unlink(missing_ok=True)
                 return
 
+    def _legacy_question(self, question):
+        """Recover an already-published pre-receipt queue entry.
+
+        Before the questions table, the student could still be waiting to
+        take the original question. Probe only exact content-addressed paths
+        for the same dispatch and plan, with the three possible routings.
+        The question lock also covers the first consumer's registration.
+        """
+        original = None
+        candidate = dict(question)
+        candidate.pop("blind_specialist", None)
+        for route in (None, "historical", "specialist"):
+            if route is not None:
+                candidate["blind_specialist"] = route
+            checksum = digest(candidate)
+            path = self.path.parent.parent / "work/question" / (checksum + ".json")
+            try:
+                value = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                continue
+            if digest(value) != checksum or original is not None:
+                raise ValueError("ambiguous legacy question for dispatch")
+            original = value
+        return original
+
     def handoff(self, question, put):
         """Commit the original routing choice before publishing queue work.
 
@@ -156,6 +183,17 @@ class Journal:
                 (self.ticket,),
             ).fetchone()
             if saved is None:
+                if self.replaying:
+                    original = self._legacy_question(question)
+                    if original is not None:
+                        question = original
+                    elif db.execute(
+                        "SELECT 1 FROM outcomes WHERE ticket=? UNION ALL "
+                        "SELECT 1 FROM delivery WHERE ticket=? AND queued=1",
+                        (self.ticket, self.ticket),
+                    ).fetchone():
+                        # The legacy student may already have consumed it.
+                        return True
                 with db:
                     db.execute(
                         "INSERT INTO questions VALUES (?,?,?,0)",

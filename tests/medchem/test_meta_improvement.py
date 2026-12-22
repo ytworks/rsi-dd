@@ -95,7 +95,16 @@ def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeyp
     native = row["recipe"]["native"]
     native["teacher"] = native["trials"][1]["checkpoint"]
     native["trials"][1]["confirmed"] = True
-    opts = shadow.alternatives(policy, [row])
+    assert "pair_share" not in shadow.alternatives(policy, [row])
+    verified = {
+        row["id"]: {
+            "digest": digest(row),
+            "pair": True,
+            "teacher": native["teacher"],
+            "weights": digest("teacher"),
+        }
+    }
+    opts = shadow.alternatives(policy, [row], verified=verified)
     assert set(opts["pair_share"]) == {0.25, 0.75} and set(opts["exploration"]) == {
         1,
         3,

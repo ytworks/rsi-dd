@@ -629,7 +629,17 @@ class TrainStream:
         return self._permutation[index]
 
     def reserve_batch(
-        self, gen, step, cursor, ready, strategy, *, weak=None, history=(), exclude=()
+        self,
+        gen,
+        step,
+        cursor,
+        ready,
+        strategy,
+        *,
+        weak=None,
+        history=(),
+        exclude=(),
+        waiting=None,
     ):
         first = not cursor and gen == 1
         native = getattr(strategy, "native_learning", False)
@@ -700,6 +710,7 @@ class TrainStream:
         admissions, queue_events = {}, []
         prepared = {}
         learnable = {}
+        objectives = {}
         selected_roles = {}
 
         def event(row, reason):
@@ -912,14 +923,18 @@ class TrainStream:
                         and not getattr(strategy, "direct_only", False)
                     ):
                         signal = plan(self.proc, ex)
-                        if any(
-                            trace_candidates.channels(
-                                signal,
-                                strategy.pair_learning,
-                                strategy.kd_learning,
-                                self.current_key,
-                            )
-                        ):
+                        has_pair, has_kd = trace_candidates.channels(
+                            signal,
+                            strategy.pair_learning,
+                            strategy.kd_learning,
+                            self.current_key,
+                        )
+                        if has_pair or has_kd:
+                            if waiting is not None:
+                                objectives[row["id"]] = (
+                                    has_pair,
+                                    signal.teacher["checkpoint"] if has_kd else None,
+                                )
                             learnable[row["id"]] = experience_selection.skill(row)
                     candidates.append((rank(row), row))
                     continue
@@ -960,6 +975,8 @@ class TrainStream:
                     measured.append(row)
                 else:
                     candidates.append((rank(row), row))
+            except _Duplicate as exc:
+                reject(row, exc)
             except _INVALID:
                 event(row, "invalid")
                 if isinstance(row, dict) and isinstance(row.get("id"), str):
@@ -1491,6 +1508,26 @@ class TrainStream:
                 + int(strategy.forecast_steps)
                 * (ledger.batch["estimation"] - ledger.visible["estimation"]),
             }
+        if native and waiting is not None:
+            # The backlog is an observation only. Never insert it into the
+            # cursor, the batch identity or the counterfactual policy's inputs.
+            unavailable = set(used + rejected + retired)
+            for _, row in candidates:
+                rid = row["id"]
+                if (
+                    rid not in objectives
+                    or rid in unavailable
+                    or row["semantic_id"] in consumed
+                ):
+                    continue
+                if (
+                    diversity
+                    and row["origin"] == "self"
+                    and _category(row, selected_roles.get(rid)) not in _PROTECTED
+                    and _identity(prepared[rid].task, row["origin"]) in seen_drawings
+                ):
+                    continue
+                waiting[rid] = (row, *objectives[rid])
         return selected, new_cursor, used
 
 

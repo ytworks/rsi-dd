@@ -8,11 +8,12 @@ worker offsets and per-draw event receipts. No side effects in this module.
 from __future__ import annotations
 
 import fcntl
-import json
 import logging
 import math
 from collections import Counter, defaultdict
 from statistics import mean
+
+from rsi.continuous.attempts import read_attempt
 
 from .common import digest
 
@@ -137,8 +138,10 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         gen = int(number)
         file_key = "file:" + str(path.relative_to(root))
         offset = lookup(file_key) or 0
+        checked_key = "boundary-v1:" + file_key
+        revisit = offset and not lookup(checked_key)
         size = path.stat().st_size
-        if size == offset:
+        if size == offset and not revisit:
             continue
         with path.open("rb") as src:
             try:
@@ -149,11 +152,22 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                     # is deferred, never the optimizer update.
                     raise
                 continue  # One busy worker cannot block progress for the others.
-            src.seek(offset if offset <= size else 0)
+            if offset > size:
+                offset = 0
+            if not offset or revisit:
+                # Old observers advanced past malformed lines. A one-time
+                # scan imports only newly proven suffixes, under the same
+                # transaction as their per-dispatch receipts and file offsets.
+                delta[checked_key] = True
+            src.seek(0 if revisit else offset)
             while (line := src.readline()).endswith(b"\n"):
                 delta[file_key] = src.tell()
                 try:
-                    e = json.loads(line)
+                    e, _ = read_attempt(
+                        line, root, gen, previously_read=src.tell() <= offset
+                    )
+                    if e is None:
+                        continue
                     op = e["op"]
                     if op not in _OPS or not math.isfinite(e["time"]):
                         continue

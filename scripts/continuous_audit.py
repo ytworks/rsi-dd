@@ -17,6 +17,7 @@ from statistics import fmean, median
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from rsi.continuous.attempts import read_attempt
 from scripts.continuous_reader import ledger_reader
 
 _REJECTIONS = ("missing_turn", "unverified", "contradiction", "unsupported", "effort")
@@ -63,7 +64,9 @@ def _attempts(root, generation, errors):
                     errors["incomplete_attempt"] += 1
                     break
                 try:
-                    event = json.loads(line)
+                    event, recovered = read_attempt(line, root / "incoming", generation)
+                    if recovered:
+                        errors["recovered_after_incomplete_attempt"] += 1
                     marker = (
                         event["op"],
                         event["source"],
@@ -78,7 +81,7 @@ def _attempts(root, generation, errors):
                     ):
                         raise TypeError("invalid attempt")
                     seen.add(marker)
-                except (ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError, OverflowError):
                     errors["incomplete_attempt"] += 1
                     continue
                 yield event

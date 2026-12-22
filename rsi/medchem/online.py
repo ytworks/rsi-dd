@@ -61,8 +61,9 @@ def _append_attempt(path, event, *, durable):
         dest.flush()
         if durable:
             os.fsync(fd)
-            if not end:
-                atomic.sync_directory(path.parent)
+            # A prior append can leave a complete line visible even though
+            # the directory sync failed. Re-establish durability on retries.
+            atomic.sync_directory(path.parent)
 
 
 class Claims:
@@ -110,6 +111,9 @@ class Work:
         self.root = root
         for name in ("plan", "question", "rescue", "review", "historical", "blind"):
             (root / name).mkdir(exist_ok=True, parents=True)
+        # Publish the directory tree before any worker acknowledges a job.
+        atomic.sync_directory(root)
+        atomic.sync_directory(root.parent)
 
     def size(self, kind):
         return sum(1 for _ in (self.root / kind).glob("*.json"))
@@ -120,7 +124,10 @@ class Work:
         # Overshoot is bounded by the active student requests (at most 48).
         path = self.root / kind / (digest(payload) + ".json")
         if path.exists():
-            return True  # Preserve another worker's lock during redelivery.
+            # The original rename may have succeeded just before an error
+            # syncing this directory. Do not replace another worker's inode.
+            atomic.sync_directory(path.parent)
+            return True
         if kind != "blind" and self.size(kind) >= WORK_LIMIT:
             return False
         # Commit the rename before marking this handoff as delivered.
@@ -351,6 +358,10 @@ class Worker:
                 raise ValueError("retired training prompt")
             case = self.data[job["source"]]
             if job.get("native_learning"):
+                if handle:
+                    # A consumer can witness the rename before a producer
+                    # syncs it. Its receipt must not get ahead of durability.
+                    atomic.sync_directory(Path(handle.name).parent)
                 journal = rollout_history.Journal(live.QUEUE, op, job, self.cfg)
                 job = dict(job, dispatch_id=journal.ticket)
                 if "initial" in job:
@@ -788,12 +799,12 @@ class Worker:
             if now >= getattr(self, "_pressure_check", 0):
                 current = live.optional(live.STATE / "current.json", {})
                 native = current.get("recipe", {}).get("native_learning")
-                self._pressure_check = now + (30 if native else 2)
+                self._pressure_check = now + 2
                 self._undersupplied = bool(
                     current.get("recipe", {}).get("learning_v3")
                     and self.work.size("question")
                     and (
-                        shortage(live.QUEUE, current, read)
+                        shortage(live.QUEUE, current, read, state_dir=live.STATE)
                         if native
                         else sum(1 for _ in live.QUEUE.glob("*/ready/*.json")) < 8
                     )

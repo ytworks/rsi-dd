@@ -1,8 +1,10 @@
 """Process interruption and concurrent replay of native training work."""
 
 import json
+import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -28,7 +30,10 @@ def _worker(context, replica):
 
 
 @pytest.mark.parametrize("historical", [True, False])
-@pytest.mark.parametrize("stop", ["before", "published", "consumed", "audit", "full"])
+@pytest.mark.parametrize(
+    "stop",
+    ["before", "published", "consumed", "audit", "full", "legacy", "legacy_done"],
+)
 def test_frozen_question_handoff_survives_registry_switch(
     engine,  # noqa: F811
     monkeypatch,
@@ -67,13 +72,19 @@ def test_frozen_question_handoff_survives_registry_switch(
             return False
         if stop != "before":
             assert put(kind, question)
-        if stop == "audit":
+        if stop in ("audit", "legacy", "legacy_done"):
             return True
         raise OSError("planner stopped")
 
     with monkeypatch.context() as patch:
         patch.setattr(planner.work, "put", interrupt)
-        if stop == "audit":
+        if stop in ("legacy", "legacy_done"):
+            patch.setattr(
+                rollout_history.Journal,
+                "handoff",
+                lambda self, question, put: put("question", question),
+            )
+        if stop in ("audit", "legacy", "legacy_done"):
 
             def fail(*args, **kw):
                 raise OSError("before plan audit")
@@ -86,15 +97,20 @@ def test_frozen_question_handoff_survives_registry_switch(
     [original] = expected
     assert (original.get("blind_specialist") == "historical") == historical
     student = _worker(engine, 0)
-    if stop == "consumed":
+    if stop in ("consumed", "legacy_done"):
         handle, item = student.work.take("question")
         assert item == original
         student.solve("question", item, handle)
+        if stop == "legacy_done":
+            # Old students durably recorded delivery but lacked this table.
+            path = rollout_history._path(live.QUEUE, spec["gen"])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("DROP TABLE questions")
     write(registry, {} if historical else past)
     restarted = _worker(engine, 3)
     restarted.solve(*restarted.next_job(0))
     assert not planner.work.size("plan")
-    if stop != "consumed":
+    if stop not in ("consumed", "legacy_done"):
         assert student.work.size("question") == 1
         handle, item = student.work.take("question")
         assert item == original
@@ -106,6 +122,51 @@ def test_frozen_question_handoff_survives_registry_switch(
         live.QUEUE, spec["gen"], original["dispatch_id"]
     )
     assert [d["reply"]["reasoning"] for d in draws] == ["unchanged proposal", "student"]
+
+
+@pytest.mark.parametrize("phase", ["question", "consumer", "attempt"])
+def test_directory_sync_failure_never_acknowledges_visible_work(
+    engine,  # noqa: F811
+    monkeypatch,
+    phase,
+):
+    planner = _worker(engine, 3)
+    spec = _native(seed=102, planned=True, mode="planner")
+    planner.work.put("plan", spec)
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        calls.append(query[0].kind)
+        return select(), reply("{}", "original")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    folder = planner.directory if phase == "attempt" else planner.work.root / "question"
+    sync = online.atomic.sync_directory
+    failures = []
+
+    def fail(path):
+        if path == folder:
+            failures.append(path)
+            raise OSError("directory sync failed")
+        return sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(online.atomic, "sync_directory", fail)
+        for i in range(2):
+            op = "question" if phase == "consumer" and i == 1 else "plan"
+            handle, pending = planner.work.take(op)
+            with pytest.raises(OSError, match="directory sync failed"):
+                planner.solve(op, pending, handle)
+            assert planner.work.size("plan") == planner.work.size("question") == 1
+    assert len(failures) == 2
+    handle, pending = planner.work.take("plan")
+    planner.solve("plan", pending, handle)
+    assert planner.work.size("plan") == 0 and planner.work.size("question") == 1
+    assert calls == ["medchem_plan"]
+    (live.QUEUE.parent / "incoming").symlink_to(live.QUEUE, target_is_directory=True)
+    errors = Counter()
+    assert len(list(_attempts(live.QUEUE.parent, spec["gen"], errors))) == 1
+    assert errors.get("duplicate_attempt", 0) == (2 if phase == "attempt" else 0)
 
 
 def test_same_dispatch_across_replicas_owns_one_draw_and_one_continuation(
@@ -235,6 +296,90 @@ def test_torn_audit_preserves_committed_offsets_and_recovers_pending_teacher(
     assert item["n"] == item["recovered"] == item["teacher_recovered"] == 1
     assert item["calls"] == 4
     assert index[offset] == file.stat().st_size and not collect()
+
+
+@pytest.mark.parametrize("op", ["question", "blind"])
+@pytest.mark.parametrize("damage", [None, "hash", "call", "receipt", "credit"])
+def test_old_fused_event_is_recovered_only_with_journal_proof(
+    engine,  # noqa: F811
+    monkeypatch,
+    op,
+    damage,
+):
+    _, specialist, student, *_ = engine.workers
+    spec = _native()
+    task = teacher.build(spec, engine.records[0], "M0")
+    truth = dumps(task.verifier_spec["expected"])
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        calls.append(query[1])
+        return select(), reply(truth if len(calls) % 4 == 0 else "{}", "raw")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    # Two completed episodes with identical seeds, but independent tickets.
+    for _ in range(2):
+        student.solve("question", spec)
+        handle, pending = specialist.work.take("blind")
+        assert specialist.solve("blind", pending, handle)["independent_recovered"]
+    worker = student if op == "question" else specialist
+    path = worker.directory / f"attempts-{spec['gen']:09}.jsonl"
+    lost, other = _events(worker, spec)
+    assert lost["dispatch_id"] != other["dispatch_id"]
+    if damage == "hash":
+        lost["first_hash"] = digest("wrong")
+    if damage == "call":
+        lost["calls"][0]["seed"] += 5
+    if damage == "receipt":
+        lost["attempt_id"] = digest("different")
+    if damage == "credit":
+        if op == "question":
+            lost["stats"]["credit"] = 2
+        else:
+            lost["stats"]["independent_recovered"] = 0
+    fragment = b'{"actual":"bad prefix\xe6'
+    raw = fragment + (dumps(lost) + "\n" + dumps(other) + "\n").encode()
+    path.write_bytes(raw)
+    (live.QUEUE.parent / "incoming").symlink_to(live.QUEUE, target_is_directory=True)
+    index = {}
+
+    def collect():
+        updates = {}
+        result = teacher_effect.observations_since(
+            live.QUEUE,
+            [],
+            spec["gen"],
+            ledger=SimpleNamespace(observation=index.get),
+            updates=updates,
+        )
+        index.update(updates)
+        return result
+
+    # The old observer already committed the byte offset beyond the torn line.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            teacher_effect,
+            "read_attempt",
+            lambda line, *args, **kw: (json.loads(line), False),
+        )
+        assert collect()[0]["by_topic"]["estimation"]["n"] == 1
+    index = {k: v for k, v in index.items() if not k.startswith("boundary-v1:")}
+    offset = "file:" + str(path.relative_to(live.QUEUE))
+    assert index[offset] == len(raw)
+    imported = collect()
+    errors = Counter()
+    audit = list(_attempts(live.QUEUE.parent, spec["gen"], errors))
+    assert not collect() and index[offset] == len(raw) and path.read_bytes() == raw
+    whole = teacher_effect.observations_since(live.QUEUE, [], spec["gen"])
+    total = whole[0]["by_topic"]["estimation"]
+    if damage is None:
+        recovered = imported[0]["by_topic"]["estimation"]
+        assert recovered["n"] == recovered["teacher_recovered"] == 1
+        assert total["n"] == total["teacher_recovered"] == 2
+        assert len(audit) == 4 and errors == {"recovered_after_incomplete_attempt": 1}
+    else:
+        assert not imported and total["n"] == 1
+        assert len(audit) == 3 and errors == {"incomplete_attempt": 1}
 
 
 def test_concurrent_audit_repair_is_single_prefix_preserving_operation(tmp_path):

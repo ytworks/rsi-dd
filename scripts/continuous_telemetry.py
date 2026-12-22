@@ -122,15 +122,13 @@ def trial_plan(current, decision, role, policy):
 
 
 def supply(root, current, read, write):
-    """Measure public queue pressure every minute. No evaluation contents are read."""
+    """Read current supply on every poll. Sample slower rate metrics once a minute."""
     path = root / "meta/supply.json"
     previous = read(path)
-    if previous.get("trace_supply") != 2:
+    if previous.get("trace_supply") != 3:
         previous = {}
     now = time.time()
     elapsed = now - previous.get("time", 0)
-    if previous and 0 <= elapsed < 60:
-        return previous
     queues = root / "incoming"
     ready, eligible, sources = 0, 0, set()
     for source in queued_sources(queues, current, read):
@@ -138,6 +136,18 @@ def supply(root, current, read, write):
         if source:
             eligible += 1
             sources.add(source)
+    pressure = {
+        "ready": ready,
+        "trace_supply": 3,
+        "potential_reasoning": eligible,
+        "unique_sources": len(sources),
+        "shortage": len(sources) < current["recipe"].get("thought_slots", 8),
+    }
+    if previous and 0 <= elapsed < 60:
+        if any(previous.get(k) != v for k, v in pressure.items()):
+            previous.update(pressure, pressure_time=now)
+            write(path, previous)
+        return previous
     pools, published = {}, 0
     for i in range(5):
         folder = queues / str(i)
@@ -157,18 +167,14 @@ def supply(root, current, read, write):
     debt = exposed.get("debt", {})
     steps = current["step"] - previous.get("step", current["step"])
     train_s = current.get("gpu_seconds", 0)
-    shortage = len(sources) < current["recipe"].get("thought_slots", 8)
     elapsed_train = train_s - previous.get("training_s", train_s)
     row = {
         "time": now,
         "step": current["step"],
         "training_s": train_s,
-        "ready": ready,
-        "trace_supply": 2,
-        "potential_reasoning": eligible,
-        "unique_sources": len(sources),
+        **pressure,
+        "pressure_time": now,
         "published": published,
-        "shortage": shortage,
         "skill_debt": debt,
         "pools": pools,
         "admitted": sum(exposed.get("trained", {}).values()),

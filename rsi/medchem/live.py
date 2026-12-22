@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import struct
 import time
 import traceback
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path
 from threading import Event, Thread
 
@@ -27,7 +29,7 @@ from rsi.continuous.ledger import Ledger
 from rsi.continuous.serving import export_job
 from rsi.store.schemas import Task
 
-from . import native_meta, reasoning
+from . import native_meta, reasoning, trace_candidates
 from .common import (
     MODEL_REV,
     ROOT,
@@ -646,8 +648,11 @@ def observations():
 
 
 class MedChemProvider:
-    def __init__(self, ledger, session, stream, code, *, enhanced=False):
+    def __init__(
+        self, ledger, session, stream, code, *, enhanced=False, supply_path=None
+    ):
         self.enhanced = enhanced
+        self.supply_path = supply_path
         self.ledger, self.session, self.stream, self.code = (
             ledger,
             session,
@@ -728,6 +733,12 @@ class MedChemProvider:
                 except (OSError, ValueError):
                     traceback.print_exc()
 
+        waiting = (
+            {}
+            if recipe.native_learning and self.supply_path and state["step"]
+            else None
+        )
+
         def select(policy):
             return self.stream.reserve_batch(
                 gen,
@@ -740,6 +751,11 @@ class MedChemProvider:
                 weak=weak,
                 history=history,
                 exclude=excluded,
+                **(
+                    {"waiting": waiting}
+                    if waiting is not None and policy is recipe
+                    else {}
+                ),
             )
 
         examples, cursor, used = select(recipe)
@@ -803,7 +819,45 @@ class MedChemProvider:
             )
         b["key"] = digest(b)
         b["examples"] = [dump_example(x) for x in examples]
+        if waiting is not None:
+            self._publish_inventory(state, b, waiting)
         return json.loads(dumps(b))
+
+    def _publish_inventory(self, state, batch, waiting):
+        from .native_distillation import FrozenAdapters
+
+        frozen = FrozenAdapters(self.session, state["latest"])
+
+        @cache
+        def verified_weight(key):
+            try:
+                if frozen.distinct(key):
+                    return frozen.verified[key][1]
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                struct.error,
+                OverflowError,
+            ):
+                # A retired or incompatible teacher cannot supply a KD slot.
+                return None
+            return None
+
+        try:
+            atomic.write(
+                self.supply_path,
+                trace_candidates.inventory(state, batch, waiting, verified_weight),
+            )
+        except (OSError, ValueError):
+            # This is disposable scheduling state. Losing it defers META only.
+            traceback.print_exc()
+            try:
+                self.supply_path.unlink(missing_ok=True)
+            except OSError:
+                traceback.print_exc()
 
     @staticmethod
     def _validate_batch(b):
@@ -1122,7 +1176,14 @@ def _run_lineage():
         from .numeric_objective import NumericObjective
 
         session.numeric_objective = NumericObjective(records)
-    provider = MedChemProvider(ledger, session, stream, code, enhanced=True)
+    provider = MedChemProvider(
+        ledger,
+        session,
+        stream,
+        code,
+        enhanced=True,
+        supply_path=STATE / trace_candidates.RECEIPT,
+    )
     controller = RunController(ledger, provider, opts)
     excluded = set()
     # Prepare labels and load the model concurrently, without any vLLM call.

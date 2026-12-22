@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -54,24 +55,57 @@ def _verify_existing(target, job, decision, files):
                     files and files[name].read_bytes() != raw
                 ):
                     raise ValueError("trial reply differs from archive")
+            _require_evidence(job, decision, manifest["files"])
     except (BadZipFile, KeyError) as exc:
         raise ValueError("invalid trial archive") from exc
 
 
-def persist(root: Path, job, decision):
-    """Publish before releasing the active slice or deleting temporary models.
-
-    A failed write leaves the worker journal intact. Repeating settlement can
-    never replace an earlier archive with a different or empty journal.
-    """
+def _target(root, job):
     target = location(root, job["trial_id"])
-    files = dict(_sources(root, job, decision["status"]))
-    if target.is_symlink() or target.parent.is_symlink():
+    if any(p.is_symlink() for p in (target, target.parent, target.parent.parent)):
         raise ValueError("invalid private archive path")
-    if target.exists():
-        _verify_existing(target, job, decision, files)
-        sync_directory(target.parent)
-        return
+    return target
+
+
+def archived_charge(root, job):
+    """Recover only the settled cost, never a decision or a new job.
+
+    Older supervisors published the archive before recording the allocation's
+    end or cost. Repeating settlement with today's wall clock can therefore
+    disagree with their receipt. persist() still compares the entire rebuilt
+    decision and all the original evidence before any publication.
+    """
+    target = _target(root, job)
+    if not target.exists():
+        return None
+    try:
+        with ZipFile(target) as z:
+            manifest = json.loads(z.read("manifest.json"))
+        decision = manifest["decision"]
+        charge = decision["slice_gpu_seconds"][job["slice_id"]]
+        if (
+            manifest["request"] != job
+            or decision["trial_id"] != job["trial_id"]
+            or decision["slice_id"] != job["slice_id"]
+            or type(charge) not in (float, int)
+            or not math.isfinite(charge)
+            or charge < 0
+            or decision["gpu_seconds"] != charge
+        ):
+            raise ValueError("archived trial changed")
+        return charge
+    except (BadZipFile, TypeError, KeyError) as exc:
+        raise ValueError("invalid trial archive") from exc
+
+
+def _sync_archive(target):
+    # A failed or first publication may still have unsynced ancestor names.
+    # Repeat the full barrier even when the ZIP is already visible on retry.
+    for directory in target.parents[:3]:  # meta-originals, evalstate, run
+        sync_directory(directory)
+
+
+def _require_evidence(job, decision, files):
     if (
         job.get("recipe", {}).get("native_learning")
         and job.get("role") in ("teaching", "curriculum")
@@ -90,6 +124,21 @@ def persist(root: Path, job, decision):
             or any(k.replace("/scores/", "/replies/") not in files for k in scores)
         ):
             raise ValueError("incomplete educator evidence")
+
+
+def persist(root: Path, job, decision):
+    """Publish before releasing the active slice or deleting temporary models.
+
+    A failed write leaves the worker journal intact. Repeating settlement can
+    never replace an earlier archive with a different or empty journal.
+    """
+    target = _target(root, job)
+    files = dict(_sources(root, job, decision["status"]))
+    if target.exists():
+        _verify_existing(target, job, decision, files)
+        _sync_archive(target)
+        return
+    _require_evidence(job, decision, files)
     if not files:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +163,7 @@ def persist(root: Path, job, decision):
             out.flush()
             os.fsync(out.fileno())
         os.replace(staged, target)
-        sync_directory(target.parent)
+        _sync_archive(target)
 
 
 def load_cell(root, trial_id, field, name):

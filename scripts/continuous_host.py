@@ -29,6 +29,7 @@ from rsi.continuous import holdouts
 from rsi.continuous.atomic import is_pending, sync_directory, write
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.serving import export_job, export_valid, selection_folder
+from rsi.continuous.trial_archive import archived_charge
 from rsi.continuous.trial_archive import persist as archive_trial
 from rsi.medchem.trace_candidates import shortage
 from scripts import continuous_telemetry as telemetry
@@ -126,31 +127,56 @@ def interrupted_start(root):
 
 
 def _legacy_bootstrap_stage(path):
-    """Recognize the previous unnamed, fsynced startup writes only.
+    """Identify abandoned NamedTemporaryFile writes before the first M0 begin.
 
-    Old workers used NamedTemporaryFile without a destination prefix. Ignore
-    only a complete heartbeat or the exact pre-upgrade policy. Neither file
-    is read as configuration or as a published heartbeat.
+    The caller verifies the original start intent and the empty ledger. No
+    temporary bytes become configuration, heartbeat or training history.
     """
-    if not re.fullmatch(r"tmp[a-z0-9_]{8}", path.name) or path.stat().st_size > 1024:
+    if not re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+        return False
+    stat = path.stat()
+    if stat.st_nlink != 1 or stat.st_size > 4096:
         return False
     raw = path.read_bytes()
-    # SHA256 of the policy emitted from configs/continuous.yaml at 41e5432.
-    if hashlib.sha256(raw).hexdigest() == (
-        "c7f07085a5775e0363c99ab62d503ebe27701b81d92a4b2fe331a35e83a44eb6"
-    ):
+    # A hard stop after file creation may precede even the first flush.
+    heartbeat = b'{"time":'
+    policy = b'{"batch_size":16,"evaluation":{'
+    if heartbeat.startswith(raw) or policy.startswith(raw):
         return True
-    try:
-        record = json.loads(raw)
-    except ValueError:
+    if not raw.startswith((heartbeat, policy)):
         return False
+    try:
+        record = json.loads(raw.decode("ascii"))
+    except UnicodeDecodeError:
+        return False
+    except json.JSONDecodeError as exc:
+        # Match a cut inside a JSON string, literal or decimal, or exactly
+        # between tokens. Refuse malformed data with an unrelated suffix.
+        tail = exc.doc[exc.pos :]
+        if raw.startswith(heartbeat):
+            return bool(re.fullmatch(rb"[0-9]+(?:\.[0-9]*)?", raw[len(heartbeat) :]))
+        return (
+            not tail
+            or exc.msg.startswith("Unterminated string")
+            or any(value.startswith(tail) for value in ("false", "true", "null", "."))
+        )
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    if raw not in (canonical, canonical + b"\n"):
+        return False
+    if raw.startswith(policy):
+        meta = record.get("meta")
+        return (
+            isinstance(meta, dict)
+            and type(meta.get("fraction")) in (int, float)
+            and 0 < meta["fraction"] <= 0.20
+            and isinstance(record.get("learning"), dict)
+            and {"generations", "max_examples", "queue_per_replica"} <= record.keys()
+        )
     return (
-        isinstance(record, dict)
-        and set(record) == {"time"}
+        set(record) == {"time"}
         and type(record["time"]) is float
         and math.isfinite(record["time"])
         and record["time"] > 0
-        and raw == ('{"time":' + str(record["time"]) + "}\n").encode()
     )
 
 
@@ -804,7 +830,7 @@ def _role_publication(root, job, decision):
     return teachers
 
 
-def _settle_slice(directory, job, decision, previous, elapsed, valid):
+def _settle_slice(directory, job, decision, previous, elapsed, valid, *, archived=None):
     """Settle each two-card allocation once, including a lost worker result."""
     trial_id, slice_id = job["trial_id"], job["slice_id"]
     if previous.get("trial_id") != trial_id:
@@ -818,6 +844,10 @@ def _settle_slice(directory, job, decision, previous, elapsed, valid):
         record = {}
     measured = record.get("gpu_seconds", 0)
     charged = max(2 * elapsed, measured)
+    if archived is not None:
+        if archived < measured:
+            raise ValueError("archived charge below worker time")
+        charged = archived
     receipt = dict(
         previous,
         trial_id=trial_id,
@@ -866,7 +896,9 @@ def finish_trial(directory, active):
             raise ValueError("trial allocation changed")
         active = record or active
         end = active.get("ended", min(now, active.get("heartbeat", now) + 10))
-        if resumable and "ended" not in active:
+        archivable = resumable and bool(re.fullmatch(r"[0-9a-f]{32}", job["trial_id"]))
+        saved = archived_charge(directory.parent, job) if archivable else None
+        if resumable and saved is None and "ended" not in active:
             # A retry after an archive or metadata write failure must settle the
             # same allocation, even if the host is restarted much later.
             write(directory / "active.json", dict(active, ended=end))
@@ -917,8 +949,17 @@ def finish_trial(directory, active):
         }
         charged = max(2 * elapsed, decision["gpu_seconds"])
         if resumable:
+            # An earlier host may already have made a durable two-card
+            # settlement without a matching cost.json or end timestamp.
+            # Recompute every other field from the worker and the prior book.
             receipt = _settle_slice(
-                directory, job, decision, book.get("trial", {}), elapsed, valid
+                directory,
+                job,
+                decision,
+                book.get("trial", {}),
+                elapsed,
+                valid,
+                archived=saved,
             )
             cost["trial"] = receipt
             charged = receipt["slice_gpu_seconds"][job["slice_id"]]
@@ -937,12 +978,10 @@ def finish_trial(directory, active):
                 decision.update(history=job["history"], code=job["code"])
         # Keep private comparison evidence off the training and shadow mounts.
         # Never release the active slice or reap its files on archive failure.
-        if (
-            resumable
-            and decision["status"] not in ("paused", "incomplete")
-            and re.fullmatch(r"[0-9a-f]{32}", job["trial_id"])
-        ):
+        if archivable and decision["status"] not in ("paused", "incomplete"):
             archive_trial(directory.parent, job, decision)
+        elif saved is not None:
+            raise ValueError("archived trial changed")
         # Commit global spend and the corresponding trial receipt atomically.
         cost["status"] = decision["status"]
         write(directory / "cost.json", dict(cost, spent=active["prior"] + charged))
@@ -985,11 +1024,7 @@ def finish_trial(directory, active):
         (directory / "drain.json").unlink(missing_ok=True)
         (directory / "active.json").unlink(missing_ok=True)
         sync_directory(directory)
-    if (
-        resumable
-        and decision["status"] not in ("paused", "incomplete")
-        and re.fullmatch(r"[0-9a-f]{32}", job["trial_id"])
-    ):
+    if archivable and decision["status"] not in ("paused", "incomplete"):
         folder = directory.parent / "trials" / ("trial-" + job["trial_id"])
         if folder.is_dir() and not folder.is_symlink():
             shutil.rmtree(folder)
@@ -1700,6 +1735,20 @@ def drain(root):
         compose("down", "--timeout", "30")
 
 
+def configure_project(assets, name):
+    """Bind Compose and the shared evaluator to the same named lineage."""
+    root = assets / "continuous" / name
+    os.environ.update(
+        MC_INPUT=str(assets),
+        MC_ROOT=str(root),
+        MC_LINEAGE=name,
+        MC_UID=str(os.getuid()),
+        MC_GID=str(os.getgid()),
+        COMPOSE_PROJECT_NAME="medchem-live-" + name,
+    )
+    return root
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -1731,15 +1780,7 @@ def main():
     if not re.fullmatch("[a-z][a-z0-9_-]{0,60}", a.name) or assets == Path("/"):
         ap.error("invalid root or name")
     name = "control" if a.action == "control" else a.name
-    root = assets / "continuous" / name
-    os.environ.update(
-        MC_INPUT=str(assets),
-        MC_ROOT=str(root),
-        MC_LINEAGE=name,
-        MC_UID=str(os.getuid()),
-        MC_GID=str(os.getgid()),
-        COMPOSE_PROJECT_NAME="medchem-live-" + name,
-    )
+    root = configure_project(assets, name)
     if a.action in ("progress", "report"):
         argv = [sys.executable, "scripts/continuous_progress.py", "--root", str(root)]
         if a.action == "report":
@@ -1792,10 +1833,7 @@ def main():
     if a.action == "fork":
         if name == "main":
             name = "fork-" + uuid.uuid4().hex[:12]
-            root = assets / "continuous" / name
-            os.environ.update(
-                MC_ROOT=str(root), COMPOSE_PROJECT_NAME="medchem-live-" + name
-            )
+            root = configure_project(assets, name)
         if a.gen is None or a.gen < 0 or root.exists():
             ap.error("choose an unused RUN_NAME and a committed GEN")
         try:

@@ -1,13 +1,17 @@
 """Shared native reasoning eligibility, usable on a dependency-free host.
 
-The queue estimate uses original draw metadata. Only the trainer has the
-processor and model, so token equality and distinct weights remain admission
-and loss checks. Never rewrite a response to make it eligible.
+Metadata estimates describe production, never GPU availability.
+Only the trainer verifies actual token IDs and consumption. The receipt
+contains no answers, training targets or evaluation results.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from rsi.continuous.experiments import fingerprint
+
+RECEIPT = "trace-supply.json"
 
 
 @dataclass(frozen=True)
@@ -119,34 +123,110 @@ def potential(row, policy, current_key=None):
         return empty
 
 
-def queued_sources(directory, current, read):
-    """One entry per ready item, None for items without reasoning supply."""
+def inventory(state, batch, waiting, verified_weight):
+    """Only verified, unreserved rows can release generation workers.
+
+    A row remains available across the commit of this exact batch, until
+    consumed or superseded by the next reservation. No optimistic fallback
+    to the generation worker's estimate, including on upgrade or restart.
+    """
+    rows = {}
+    for rid, (row, pair, teacher) in waiting.items():
+        weights = verified_weight(teacher) if teacher else None
+        if pair or weights:
+            rows[rid] = {
+                "digest": fingerprint(row),
+                "pair": pair,
+                "teacher": teacher if weights else None,
+                "weights": weights,
+            }
+    return {
+        "epoch": state.get("epoch"),
+        "code": batch["code"],
+        "identity": state["identity"],
+        "positions": [[state["step"], state["latest"]], [batch["step"], batch["key"]]],
+        "rows": rows,
+    }
+
+
+def checked(state_dir, current, read):
+    """Accept a snapshot only for its originating run and exact training tip."""
+    try:
+        snapshot = read(state_dir / RECEIPT)
+        if (
+            isinstance(snapshot, dict)
+            and all(
+                snapshot[k] == current.get(k) for k in ("epoch", "code", "identity")
+            )
+            and [current["step"], current["latest"]] in snapshot["positions"]
+            and isinstance(snapshot["rows"], dict)
+        ):
+            return snapshot["rows"]
+    except (KeyError, ValueError, TypeError, OSError):
+        pass
+    return {}
+
+
+def confirmed(row, rows, policy, current_key, peft=None):
+    """A verified row ID alone cannot authorize changed queue contents."""
+    item = rows.get(row.get("id"))
+    if (
+        not isinstance(item, dict)
+        or policy.get("direct_only")
+        or item.get("digest") != fingerprint(row)
+    ):
+        return False, False
+    return (
+        bool(item.get("pair") is True and policy.get("pair_learning", True)),
+        bool(
+            policy.get("kd_learning", True)
+            and item.get("teacher")
+            and item["teacher"] != current_key
+            and item.get("weights")
+            and item["weights"] != peft
+        ),
+    )
+
+
+def queued_sources(directory, current, read, *, state_dir=None):
+    """Yield one entry per file, with a source only for verified backlog."""
+    rows = checked(state_dir or directory.parent / "state", current, read)
+    seen = set()
     for path in directory.glob("[0-4]/ready/*.json"):
+        rid = path.stem
+        if rid not in rows or rid in seen:
+            yield None
+            continue
         try:
             row = read(path)
-        except (ValueError, FileNotFoundError):
-            continue
-        if not row or not isinstance(row, dict):
-            continue
-        source = row.get("source_id")
-        if (
-            row.get("id") == path.stem
-            and isinstance(source, str)
-            and source
-            and any(potential(row, current["recipe"], current.get("latest")))
-        ):
-            yield source
-        else:
-            yield None
+            if (
+                isinstance(row, dict)
+                and row.get("id") == rid
+                and any(
+                    confirmed(
+                        row,
+                        rows,
+                        current["recipe"],
+                        current["latest"],
+                        (current.get("metrics") or {}).get("peft"),
+                    )
+                )
+            ):
+                seen.add(rid)
+                yield row["source_id"]
+                continue
+        except (ValueError, KeyError, OSError, TypeError):
+            pass
+        yield None
 
 
-def shortage(directory, current, read):
+def shortage(directory, current, read, *, state_dir=None):
     """Re-check at allocation boundaries even if telemetry was sampled recently."""
     goal = current["recipe"].get("thought_slots", 8)
     if not goal:
         return False
     seen = set()
-    for source in queued_sources(directory, current, read):
+    for source in queued_sources(directory, current, read, state_dir=state_dir):
         if source:
             seen.add(source)
             if len(seen) >= goal:
