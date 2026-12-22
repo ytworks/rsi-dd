@@ -11,7 +11,10 @@ RUN pip install --no-deps --no-cache-dir -r /tmp/packages
 COPY rsi rsi
 COPY configs configs
 COPY docker/medchem* docker/continuous.yaml docker/Dockerfile.medchem docker/
-RUN python -c "from rsi.medchem import tasks, evaluation, prepare"
+# A private checkout (umask 077) must still be importable by the host UID.
+# Only packaged code is present here. Runtime data is mounted separately.
+RUN chmod -R a+rX rsi configs docker \
+    && python -c "from rsi.medchem import tasks, evaluation, prepare"
 
 FROM base AS train
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential git curl \
@@ -23,5 +26,6 @@ RUN pip install --no-deps --no-cache-dir -r /tmp/packages
 COPY rsi rsi
 COPY configs configs
 COPY docker/medchem* docker/continuous.yaml docker/Dockerfile.medchem docker/
-RUN python -c "from rsi.medchem import train; import torch, torchvision; from transformers import AutoProcessor"
+RUN chmod -R a+rX rsi configs docker \
+    && python -c "from rsi.medchem import train; import torch, torchvision; from transformers import AutoProcessor"
 WORKDIR /tmp
