@@ -337,9 +337,9 @@ esac
     assert " build " not in restored and "-T prepare" not in restored
 
     log.write_text("")
-    assert launch("verify").returncode != 0  # No completion marker.
+    assert launch("legacy-verify").returncode != 0  # No completion marker.
     env["MARKER"] = "1"
-    result = launch("verify")
+    result = launch("legacy-verify")
     assert result.returncode == 0, result.stderr
     assert len(list(data.glob("verify-*"))) == 2
     assert log.read_text().count("admin preflight --run verify") == 2

@@ -9,6 +9,8 @@ export MC_UID="$(id -u)" MC_GID="$(id -g)" MC_RUN=main
 [[ "$MC_ROOT" == /* && "$MC_ROOT" != / && "$MC_ROOT" != *:* ]] || { echo 'invalid data directory'; exit 64; }
 dc=(docker compose -f docker/medchem.yaml)
 case "${1:-}" in
+    verify)
+        exec python3 -m scripts.medchem_verify --root "$MC_ROOT" ;;
     archive|hf-login|hf-enable|hf-check|hf-sync)
         run_root="$MC_ROOT/continuous/main"
         [[ "${RUN_NAME:-main}" == main && -f "$run_root/state/ledger.db" ]] || { echo "main ledger required"; exit 64; }
@@ -65,9 +67,9 @@ case "${1:-}" in
     legacy-report)
         exec "${dc[@]}" run --rm --no-deps --pull never -T admin report ;;
     legacy-control) export MC_RUN=control ;;
-    verify) export MC_RUN=verify ;;
+    legacy-verify) export MC_RUN=verify ;;
     legacy-main|prepare|rollback) ;;
-    *) echo 'usage: scripts/medchem.sh check|prepare|verify|main|resume|stop|control|report|progress|fork|final|assess|dev-score|build'; exit 64 ;;
+    *) echo 'usage: scripts/medchem.sh check|prepare|verify|legacy-verify|main|resume|stop|control|report|progress|fork|final|assess|dev-score|build'; exit 64 ;;
 esac
 [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo '8-GPU host requires Linux x86_64'; exit 1; }
 mkdir -p "$MC_ROOT"

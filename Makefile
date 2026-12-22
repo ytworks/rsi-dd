@@ -84,6 +84,9 @@ medchem-prepare:
 	scripts/medchem.sh prepare
 medchem-verify:
 	scripts/medchem.sh verify
+.PHONY: medchem-verify-legacy
+medchem-verify-legacy:
+	scripts/medchem.sh legacy-verify
 medchem-8gpu:
 	scripts/medchem.sh main
 medchem-report:

@@ -66,7 +66,7 @@ make medchem-progress
 | `make medchem-control GENS=3` | 本線停止中に、戦略を固定した別の系譜を学習。進捗や再開には `RUN_NAME=control` を付ける |
 | `make medchem-l2 GEN=3` | 本線と `control` の双方に保存中の同じ完了世代を使う独立比較を予約する。比較対象の出典・実費・学習条件も確認する |
 | `make medchem-build` / `make medchem-prepare` | 前者は継続運転のイメージと入力を準備。後者は既存の専用準備経路で公開データ・モデルを取得 |
-| `make medchem-check` / `make medchem-verify` | CPU テスト / 任意の実機診断。前者はローカルの `RSI_INKLING_PROCESSOR` も使用可能。後者は8問の試験学習と開発64問の再読込比較を別領域で実行 |
+| `make medchem-check` / `make medchem-verify` | CPU テスト / 任意の実機診断。前者はローカルの `RSI_INKLING_PROCESSOR` も使用可能。後者は[新方式の8 GPU動作確認](medchem-migration-v4.md#8-gpu-の動作確認)。新規M0で16例ずつ2回の更新と復元・推論学習・配信・公開8問の前後測定を実行 |
 
 `RUN_NAME` の既定は `main`。別系譜の停止や集計にも同じ名前を指定する。[専用の Compose](../docker/continuous.yaml)では GPU 7 が本線、0 が出題、1 が教師、2・3 が生徒、4 が解答能力の比較と生徒、5・6 が隔離評価を担当する。教育効果または戦略の比較中は3・4を試験用に切り替える。各推論レプリカは TP=1。評価用ネットワークは分離し、管理ポートをホストに公開しない。評価器はアダプタを専用領域へコピーし、テンソル名・形状・型・サイズを検査して配信用設定を作る。本線は評価問題・正解表・個別応答を読めない。ホスト管理者と実行コードは信頼する。モデルが生成したコードの実行は行わない。
 
@@ -138,7 +138,7 @@ python3 scripts/continuous_progress.py --root "${RSI_MEDCHEM_ROOT:-/mnt/nvme/rsi
 
 ### 既存実装との対応
 
-[旧 Compose](../docker/medchem.yaml) と専用の有限実験は `scripts/medchem.sh legacy-main`、`scripts/medchem.sh legacy-control`、`scripts/medchem.sh legacy-progress`、`scripts/medchem.sh legacy-report` に残す。旧版の `runs/main`、`runs/control` と任意診断の `verify-*` は継続運転の学習状態へ自動で取り込まない。
+[旧 Compose](../docker/medchem.yaml) と専用の有限実験は `scripts/medchem.sh legacy-main`、`scripts/medchem.sh legacy-control`、`scripts/medchem.sh legacy-progress`、`scripts/medchem.sh legacy-report` に残す。旧方式の試験用G0と開発64問の再読込比較は `make medchem-verify-legacy` を明示した場合に限る。旧版の `runs/main`、`runs/control` と任意診断の `verify-*` は継続運転の学習状態へ自動で取り込まない。
 
 ## 研究から採用した部分と検証方法
 

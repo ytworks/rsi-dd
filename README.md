@@ -19,7 +19,7 @@ make medchem-progress
 | 進捗と精度 | `make medchem-progress`。集計 JSON は `make medchem-report` |
 | 停止と再開 | `make medchem-stop` で更新を保存して停止。`make medchem-resume` で当初の目標を引き継ぐ |
 | 評価のみ | 停止中に `make medchem-assess` で残りを採点。未見データを使う最終評価の申請は `make medchem-final GEN=N` |
-| 事前準備・任意の検証 | `make medchem-prepare`、CPU テストは `make medchem-check`、試験用 G0 は `make medchem-verify` |
+| 事前準備・任意の検証 | `make medchem-prepare`、CPU テストは `make medchem-check`、M0から新方式だけを8 GPUで検証するには [`make medchem-verify`](docs/medchem-migration-v4.md#8-gpu-の動作確認) |
 
 **評価は ChEMBL 37 から構築する独自の MedChem-Local-v3。** 4技能を8形式で測る。構造図と記録の対応、局所的な構造差、測定条件の不一致、複数指標による選択、物性・薬物動態の計算を含む。設計根拠は[医薬化学の文献マップ](docs/medchem-review.md)、[測定の解釈](docs/medchem-evidence.md)、[物性と薬物動態](docs/medchem-physchem.md)にまとめた。
 

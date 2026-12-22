@@ -1,0 +1,51 @@
+# Merge with continuous.yaml only in a new verification project. Neither
+# a finished update nor a failed service may restart itself.
+x-app: &app
+  image: rsi-medchem-cpu:verify-${MC_VERIFY_IMAGE:?}
+  restart: "no"
+  volumes:
+    - ${MC_ROOT}/check.yaml:/opt/rsi/configs/continuous.yaml:ro
+x-serve: &serve
+  restart: "no"
+services:
+  check-assets:
+    image: rsi-medchem-cpu:verify-${MC_VERIFY_IMAGE:?}
+    network_mode: none
+    restart: "no"
+    user: "${MC_UID}:${MC_GID}"
+    environment: {HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1"}
+    volumes:
+      - ${MC_INPUT}/hf:/hf:ro
+      - ${MC_INPUT}/ready.json:/ready.json:ro
+    command: ["python", "-m", "rsi.medchem.verify_probe", "--assets"]
+  dispatcher:
+    <<: *app
+    build: {context: .., dockerfile: docker/Dockerfile.medchem, target: cpu}
+  train:
+    image: rsi-medchem-train:verify-${MC_VERIFY_IMAGE:?}
+    build: {context: .., dockerfile: docker/Dockerfile.medchem, target: train}
+    restart: "no"
+    volumes:
+      - ${MC_ROOT}/check.yaml:/opt/rsi/configs/continuous.yaml:ro
+  generate0: *app
+  generate1: *app
+  generate2: *app
+  generate3: *app
+  generate4: *app
+  assessment:
+    <<: *app
+    # No mount of private, holdouts, training or scoring requests.
+    volumes: !override
+      - ${MC_INPUT}/public/manifest.json:/public/manifest.json:ro
+      - ${MC_INPUT}/public/train_dev.jsonl:/public/train_dev.jsonl:ro
+      - ${MC_ROOT}/ckpt:/ckpt:ro
+      - ${MC_ROOT}/admitted:/admitted
+      - ${MC_ROOT}/evalstate:/evalstate
+    command: ["python", "-m", "rsi.medchem.verify_probe", "--key", "${MC_VERIFY_KEY:-M0}"]
+  vllm0: *serve
+  vllm1: *serve
+  vllm2: *serve
+  vllm3: *serve
+  vllm4: *serve
+  vllm5: *serve
+  vllm6: *serve
