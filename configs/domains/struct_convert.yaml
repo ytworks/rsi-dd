@@ -1,0 +1,76 @@
+# 領域プロファイルの例 2/2：構造化データ変換（手続き型）。読み込みと検査は rsi/domain/profile.py、手引きは docs/DOMAINS.md。
+# データ（struct_convert/data/）はすべて合成。架空の会社の架空の経費申請で、実在の人物・組織とは関係ない。
+id: struct_convert
+version: 1
+title: 構造化データ変換
+purpose: >-
+  表形式の経費申請記録を、出力スキーマ（schemas/output.json）と値の制約を満たすJSONに変換する。
+  手順が指定された課題では、許可されたツールだけを決められた順序で使い、記録の最終状態まで検証される。
+out_of_scope:
+  - スキーマにない項目を推測で補うこと
+  - 記録の削除や外部への送信
+  - 自由記述の要約や翻訳
+language: ja
+io:
+  input: table
+  output: json
+  output_schema: schemas/output.json
+  answer_contract: 最後に ```json で始まるコードブロックを1つだけ書き、その中に出力スキーマを満たすJSONを入れる。
+skills:
+  - {id: field_mapping, description: 列を所定のキーへ写す, important: true, min_eval_items: 50, min_train_items: 20}
+  - {id: value_normalization, description: 日付・金額・コードを正規化する, important: true, min_eval_items: 50, min_train_items: 20}
+  - {id: aggregation, description: 行を集計する, min_eval_items: 30, min_train_items: 10}
+  - {id: tool_procedure, description: コード表の参照と記録の保存を、許可されたツールで決められた順に行う, important: true, min_eval_items: 30, min_train_items: 10}
+sources:
+  - id: records
+    kind: table
+    path: data/records.jsonl
+    version: "2026-11"
+    license: 合成データ（学習・評価とも可）
+    trainable: true
+    roles: [train, steer, train_dev, meta_dev, gate, sealed]
+    group_by: [case_id]         # 同じ案件（再提出・訂正版）は同じ分割に入る
+    purpose: 入力となる申請記録の表
+  - id: templates
+    kind: task_template
+    path: data/templates/
+    version: "2026-11"
+    license: 合成データ（学習・評価とも可）
+    trainable: true
+    roles: [train, steer, train_dev, meta_dev, gate, sealed]
+    group_by: [family]          # 同じ雛形から派生した兄弟例は同じ分割に入る
+    purpose: 課題の雛形（指示・手順・禁止ツール）
+  - id: tool_specs
+    kind: tool_spec
+    path: data/tools.jsonl
+    version: "1"
+    license: 合成データ
+    trainable: true
+    roles: [train, steer, train_dev, meta_dev, gate, sealed]
+    purpose: 許可ツールの説明とコード表
+  - id: eval_cases
+    kind: benchmark
+    path: data/eval_cases.jsonl
+    version: "2026-11"
+    license: 合成データ（評価専用）
+    trainable: false
+    roles: [gate, sealed]
+    group_by: [case_id]
+    canary: RSI-CANARY-struct_convert-c41d02b8
+    purpose: 運用者が書いた変換課題と正解（出力・ツール呼出し列・最終状態）。昇格判定と節目の報告だけに使う
+splits:
+  train: 0.50
+  steer: 0.05
+  train_dev: 0.10
+  meta_dev: 0.05
+  gate: 0.20
+  sealed: 0.10
+tools: [lookup_code, validate_record, put_record, commit, delete_record]
+families: {struct_transform: 1.0}
+scorer: struct_schema
+required:
+  primary_metric: pass_at_1
+  min_clusters: 20
+retain:
+  - {suite: procedural_gate, margin_pp: 2.0}
+  - {suite: "multiturn:tool_use", margin_pp: 2.0}

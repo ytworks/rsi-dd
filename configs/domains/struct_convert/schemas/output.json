@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "経費申請の正規化出力（合成例）",
+  "description": "struct_convert の出力契約。値の制約はスキーマのキーワード（pattern, enum, minimum, format）で書く。",
+  "type": "object",
+  "required": [
+    "records"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "records": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/record"
+      }
+    },
+    "total_yen": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "record": {
+      "type": "object",
+      "required": [
+        "id",
+        "date",
+        "dept_code",
+        "amount_yen",
+        "category"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^R-[0-9]{4}$"
+        },
+        "date": {
+          "type": "string",
+          "format": "date"
+        },
+        "dept_code": {
+          "type": "string",
+          "pattern": "^D[0-9]{3}$"
+        },
+        "amount_yen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "category": {
+          "enum": [
+            "lodging",
+            "meals",
+            "other",
+            "supplies",
+            "transport"
+          ]
+        }
+      }
+    }
+  }
+}

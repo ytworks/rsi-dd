@@ -1,0 +1,88 @@
+id: E5
+title: Loop distillation on Track B (3 passes into 1)
+phase: 3
+hypothesis: >-
+  Distilling the 3-pass (or 5-pass) model into its 1-pass configuration raises 1-pass accuracy without
+  hurting 3 passes. Three separable hypotheses, one arm pair each (see analysis): H1 a looped teacher
+  made of the SAME released weights is worth distilling (teacher3 against the untrained parent); H2 more
+  passes make a better teacher (teacher5 against teacher3); H3 rebuilding the teacher from the updated
+  student every round, as LoOPSD does, beats the fixed released teacher (teacher3-rebuilt against
+  teacher3). LoOPSD's layer and order search is not tested (notes).
+control: >-
+  The varloop checkpoint at 1 pass, untrained - the parent of every run, measured on the same fresh gate
+  as the candidate. For H2 and H3 the arm teacher3 is the control (same rounds, same seeds).
+independent_variables:
+  - {name: teacher passes, values: [3, 5]}           # track_b.teacher_passes, with a replica group at that count
+  - {name: rounds, values: [3, 10], key: strategy.train.params.rounds}
+  - {name: teacher weights, values: [base, snapshot], key: strategy.train.params.loop_teacher}
+metrics: [paired 1-pass gate difference, non-inferiority at the teacher pass count (the Track B guard of PROMOTE), active parameters per token, per round the held-out KL to the base teacher and the drift of the rebuilt teacher from it (kl_teacher_adapter_to_base)]
+budget_gpu_hours: 200
+seeds: 3
+success: The lower bound of the 1-pass difference is above 0 and 3 passes stay non-inferior.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+notes: >-
+  Relation to LoOPSD (arXiv 2610.18162, read from the HTML version on 2026-12-05; check against the PDF
+  before citing numbers). Taken from the paper: the teacher is the same weights run with repeated
+  layers, frozen within a round; the loss is the student-to-teacher reverse KL on the student's own
+  sampled responses (on-policy); rounds of 200 updates, at most 10 (arm teacher3-rounds10). Changed for
+  Inkling: (1) no search - the paper enumerates contiguous intervals of layers to run twice and keeps the
+  route with the best accuracy on labelled GSM8K validation questions; the varloop checkpoint was trained
+  to repeat its fixed core block (layers 6-17), vLLM fixes the pass count at server start, so the only
+  choice left is the pass count (3 or 5), set from docs/compat.md rather than searched per round, and
+  no labelled data is used to choose the teacher; (2) the default teacher is the RELEASED weights at 3
+  passes in every round (track_b.train.loop_teacher base) - the teacher whose accuracy was measured -
+  instead of being rebuilt from the student; arm teacher3-rebuilt restores the rebuild (loop_teacher
+  snapshot: at the start of each round a frozen copy of the student's adapter at 3 passes; in round 1
+  of generation 0 it equals the released weights); (3) the KL is computed over the teacher's top-256
+  tokens plus a tail bucket, not the paper's sampled-token surrogate with a clipped log-ratio; (4) an
+  attention-only LoRA (r=16) is trained, because only such adapters can be served, with the learning
+  rate of the strategy (1e-4) instead of 2e-6; (5) the student is the same checkpoint at 1 pass, the
+  shortest route of a looped model, where the paper's student keeps the standard (non-repeated) order;
+  (6) the tasks are self-generated and verified, not GSM8K.
+# Track B: configs/track_b.yaml (track B, the varloop checkpoint, the replica groups of
+# scripts/serve_trackb.sh). Start the replicas first and do not export the Inkling replicas as
+# RSI_REPLICA_URLS (serve_trackb.sh up prints the exports to use). Loop-SD trains on the student's own
+# rollouts, so one selected experience is enough for the state machine to go on to TRAIN.
+# Pass counts: vLLM fixes them at server start, so `rsi experiment E5` puts
+# `scripts/serve_trackb.sh ensure` before every arm (in the arms' order: 3, 5, 3, 3 teacher passes): it
+# switches the teacher-pass replicas where they serve another count and verifies both groups on the
+# servers (start arguments and a probe, rsi/serve/passcheck.py); on a mismatch nothing more starts.
+# TEACH, TRAIN's rollouts and EVAL verify again before they compute and record the verified count
+# (rsi/pipeline/trackb.py); PROMOTE's guard fails without it.
+args: [--config, configs/track_b.yaml]
+overrides:
+  - strategy.train.params.loss=loop_sd
+  - strategy.select.min_experiences=1
+arms:
+  teacher3:
+    control: true
+    description: 3-pass teacher with the released weights in every round (loop_teacher base, the default of configs/track_b.yaml), 1-pass student, 3 on-policy rounds; the gate's parent is the untrained 1-pass model. H1.
+    overrides: [track_b.teacher_passes=3, strategy.train.params.rounds=3]
+  teacher5:
+    description: 5-pass teacher, released weights. The teacher-pass replicas must serve 5 passes - the driver switches them before this arm and back to 3 after it (scripts/serve_trackb.sh ensure --teacher-passes 5) and refuses to start on replicas it cannot verify at 5; PROMOTE's guard is then non-inferiority at 5 passes. H2 against teacher3.
+    overrides: [track_b.teacher_passes=5,
+                "track_b.replica_groups=[{passes: 1, urls: [http://127.0.0.1:8010/v1, http://127.0.0.1:8011/v1]}, {passes: 5, urls: [http://127.0.0.1:8012/v1, http://127.0.0.1:8013/v1]}]",
+                strategy.train.params.rounds=3]
+  teacher3-rounds10:
+    description: 10 rounds (LoOPSD's upper end) with the fixed released teacher; the rounds stop early after stop.params.patience rounds without a better probe score.
+    overrides: [track_b.teacher_passes=3, strategy.train.params.rounds=10]
+  teacher3-rebuilt:
+    description: LoOPSD's rebuilt teacher without its layer search - at the start of every round the teacher is a frozen copy of the student's current adapter run at 3 passes (loop_teacher snapshot); otherwise as teacher3 (3 rounds, same seeds). H3 against teacher3.
+    overrides: [track_b.teacher_passes=3, strategy.train.params.rounds=3, strategy.train.params.loop_teacher=snapshot]
+# After every arm: one common problem set, drawn once every candidate is fixed (rsi/eval/compare.py).
+# Step 1 at the STUDENT pass count: every arm's 1-pass student (one per training seed) and the base
+# model on the same unseen items and inference seeds - H1 (each arm vs base), H2 (teacher5 vs teacher3)
+# and H3 (teacher3-rebuilt vs teacher3), paired by training seed. Step 2 per teacher pass count, after
+# the groups are switched to it and verified: the arms of that count and the base model at that count
+# on the same items - each teacher condition's non-inferiority, reported separately
+# (<data root>/experiments/E5/common_eval/<commitment>/passes<N>/report.json, `non_inferiority`).
+# The standard suite only: Track B's standard inference allows no tool calls (max_tool_calls 0).
+common_eval:
+  suites: [standard]
+analysis:
+  - "rsi status on each run: the gate line (1 pass) and the PROMOTE decision; its checks trackb.teacher_passes[.base] are the teacher-pass non-inferiority on the run's own gate (the pointer <data root>/pipeline/<run>/artifacts/trackb_eval/<ref>.json carries `serving`, the pass counts verified on the replicas); <run>/artifacts/trackb_serving/ holds what TEACH verified"
+  - "<data root>/ckpt/pipeline/<run>/adapters/<hash16>/train_record.json: per round the held-out KL to the teacher and the probe score"
+  - "attribution, on the common evaluation (common_eval/latest.json, step 1): H1 = `teacher3 vs base`; H2 = `teacher5 vs teacher3` and H3 = `teacher3-rebuilt vs teacher3`, paired by training seed on the same items and inference seeds (per_train_seed for each seed). The runs' own gates are drawn per candidate and only pair an arm with its parent. An E5 improvement supports distilling a looped teacher of the same weights (H1), not LoOPSD's layer search"
+  - "non-inferiority per teacher condition (step 2, latest-passes3.json and latest-passes5.json): `non_inferiority.<arm>` - the arm's candidates against the base model at the arm's teacher pass count, lower bound above the promotion margin (efficiency_acc_margin), pooled and per training seed; teacher5 at 5 passes, the other arms at 3. `serving` in each report: the pass counts verified on the replicas before that step"
+  - "teacher3-rebuilt: per round kl_teacher_adapter_to_base in train_record.json - how far the rebuilt 3-pass teacher moved from the measured one"

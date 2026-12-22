@@ -1,0 +1,4 @@
+{"id": "lookup_code", "tool": "lookup_code", "synthetic": "合成データ：架空の会社の架空の経費申請。実在の人物・組織とは関係ない。", "spec": {"description": "コード表（dept: 部署名→部署コード、category: 区分名→区分コード）を引く。", "codes": {"dept": {"総務部": "D001", "経理部": "D002", "営業部": "D003", "開発部": "D004", "人事部": "D005"}, "category": {"交通費": "transport", "消耗品費": "supplies", "会議費": "meals", "宿泊費": "lodging", "その他": "other"}}}}
+{"id": "validate_record", "tool": "validate_record", "spec": {"description": "保存前にレコードを検証する。"}}
+{"id": "put_record", "tool": "put_record", "spec": {"description": "レコードを表に保存する（同じキーは上書き）。"}}
+{"id": "commit", "tool": "commit", "spec": {"description": "保存した変更を確定する。"}}

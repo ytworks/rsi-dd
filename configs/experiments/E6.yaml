@@ -1,0 +1,49 @@
+id: E6
+title: Frontier curriculum against a uniform one
+phase: 4
+hypothesis: Tasks at the capability frontier (some but not all student samples pass) teach more per GPU-hour than uniformly proposed tasks.
+control: A uniform curriculum - fixed difficulty, no adaptation to the student's pass rate.
+independent_variables:
+  - {name: lower edge of the target pass-rate band, values: [0.05, 0.2, 0.4], key: strategy.curriculum.params.pass_rate_low}
+  - {name: upper edge of the target pass-rate band, values: [0.3, 0.6, 0.8], key: strategy.curriculum.params.pass_rate_high}
+  - {name: proposer training, values: [false, true], key: strategy.train.params.train_proposer}
+metrics: [paired gate difference against the uniform arm at the same budget, share of proposed tasks with 0 < p_S < 1]
+budget_gpu_hours: 200
+seeds: 3
+success: The lower bound of the difference to the uniform arm is above 0 at the same budget.
+stop: [budget spent, two consecutive rounds without improvement of the dev lower bound]
+driver: generation
+# formal: the conclusion is the arms' paired difference on the common evaluation, an independent
+# evaluation (PLAN §4.9) - so every arm's gate and the common evaluation run in the eval box, on
+# evaluation replicas of their own (RSI_EVAL_REPLICA_URLS); `rsi experiment E6` refuses to start
+# otherwise. A smoke run of an arm goes through scripts/run_generation.sh directly.
+formal: true
+overrides: [eval.isolation.enabled=true]   # every arm (formal)
+arms:
+  uniform:
+    control: true
+    overrides: [strategy.curriculum.params.adaptive_difficulty=false]
+  band-0.2-0.6:
+    description: The default band.
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.2,
+                strategy.curriculum.params.pass_rate_high=0.6]
+  band-0.05-0.3:
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.05,
+                strategy.curriculum.params.pass_rate_high=0.3]
+  band-0.4-0.8:
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.curriculum.params.pass_rate_low=0.4,
+                strategy.curriculum.params.pass_rate_high=0.8]
+  proposer-trained:
+    description: The proposer is trained too, on the proposals whose reward r_prop passed the threshold (PLAN §4.3).
+    overrides: [strategy.curriculum.params.adaptive_difficulty=true, strategy.train.params.train_proposer=true]
+# The arms' gates cannot be paired (each gate is drawn from its own candidate's hash). After the last
+# arm, `rsi experiment` runs the common evaluation: every arm's candidate and the base model on one
+# problem set drawn once all candidates are fixed, same inference seeds, inference.standard of the
+# experiment (not of an arm), standard + self-revision + tool-use suites (rsi/eval/compare.py).
+# sized from what the comparison must detect (rsi.eval.sizing; dev instruction 2/2 item 7): a 3 pp difference
+# between two arms at power 0.8 (one-sided alpha 0.05, discordance 0.15 until E0 measures it), the
+# revision suite on half of those items and fewer tool episodes, so the evaluation fits the budget
+common_eval: {power: {mde_pp: 3.0}, revision_items_per_domain: 100, tool_per_template: 10}
+
+analysis:
+  - "common evaluation (the last step; scripts/run_experiment.sh E6 --common-eval runs it alone): <data root>/experiments/E6/common_eval/latest.json -> report.json - accuracy, API calls, tokens and time of every arm and the base model on the same items, every arm against the uniform arm and against the base model (lower bounds pooled over training seeds); per-item files <suite>/<run>.jsonl for scripts/experiments/compare_runs.py"

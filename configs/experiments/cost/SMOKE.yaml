@@ -1,0 +1,40 @@
+id: SMOKE
+title: Functional check of the formal experiment path at the smallest sizes (not an experiment)
+phase: 2
+hypothesis: >-
+  Nothing is claimed. Two arms at the smallest sizes go through everything a formal experiment does: the
+  preflight checks of the eval box and of the evaluation-only replicas, every arm's gate in the box, the
+  ledger, and the common evaluation in the box with its report fetched back.
+control: The `sft` arm.
+independent_variables:
+  - {name: loss, values: [sft, srt], key: strategy.train.params.loss}
+metrics: [that every command ends with status 0 and the common evaluation report exists]
+budget_gpu_hours: 10
+seeds: 1
+success: Every command ends with status 0.
+stop: [budget spent]
+driver: generation
+formal: true
+overrides:
+  - eval.isolation.enabled=true
+  - strategy.curriculum.n_tasks=8
+  - strategy.student.n_attempts=2
+  - strategy.select.min_experiences=1
+  - inference.standard.max_tokens=4096
+  - strategy.teacher.b_max_tokens=8000
+  - gate.items_per_domain=2
+  - gate.seeds_per_item=1
+arms:
+  sft:
+    control: true
+    description: SFT.
+  srt:
+    description: Self-revision training.
+    overrides: [strategy.train.params.loss=srt]
+common_eval: {suites: [standard, revision, tool_use], items_per_domain: 2, inference_seeds: 1,
+              revision_items_per_domain: 1, tool_per_template: 1, reserve_gpu_hours: 2.0}
+analysis:
+  - "every command's status in run_experiment's output; <data root>/experiments/SMOKE/common_eval/latest.json"
+notes: >-
+  Needs the formal 4-GPU layout (INFER_GPUS=0,1 EVAL_GPUS=2 TRAIN_GPU=3: scripts/runs/layout.sh env) and the
+  eval box (scripts/eval_isolation.sh init). The sizes say nothing about quality.

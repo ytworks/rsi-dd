@@ -1,0 +1,21 @@
+id: medchem
+version: 3
+title: MedChem-Local-v3
+purpose: Retrospective interpretation of published medicinal chemistry measurements
+language: en
+io:
+  input: multimodal
+  output: json
+  answer_contract: Return a single JSON object matching the fields in the question.
+skills:
+  - {id: structure, important: true}
+  - {id: rationale, important: true}
+  - {id: ranking, important: true}
+  - {id: prediction, important: true}
+extended:
+  structure: analogue
+  rationale: evidence
+  ranking: tradeoff
+  prediction: physchem
+source: {id: chembl37, version: '37', license: CC-BY-SA-3.0}
+required: {primary_metric: credit, min_clusters: 32}

@@ -1,0 +1,7 @@
+# Inkling needs Transformers 5.25.1 (see docs/compat.md). Unsloth and its
+# zoo declare ceilings of 5.17 and 5.18 respectively.
+transformers==5.25.1
+# Transformers needs Hub >=2.4. Datasets 4.x requires Hub <2. Unsloth
+# declares Datasets <5, but its zoo supports 5.2 and the MedChem trainer
+# consumes its own examples without using Unsloth's dataset preparation.
+datasets==5.2.0

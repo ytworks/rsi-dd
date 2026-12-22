@@ -1,0 +1,30 @@
+# Independent of the finite diagnostic profile and dataset identity.
+generations: null
+batch_size: 16
+initial_examples: 128
+max_examples: 2048
+queue_per_replica: 64
+meta:
+  interval: 3
+  resumable_trials: true
+  min_gpu_hours: 0.5
+  fraction: 0.20
+  max_gpu_hours_per_seed: 2
+  train_seeds: [417, 733]
+  eval_seeds: [53, 97]
+  steps: 2
+
+learning:
+  retain_student_turns: true
+  retain_teacher_turns: true
+  component_recovery: true
+  numeric_curriculum: true
+  structure_curriculum: true
+  freshness_weighting: true
+evaluation:
+  forecast_from_generation: 0
+  forecast_batch_size: 32
+  regular_batches_per_forecast: 4
+vision:
+  trial_only: true
+  auto_promote: false

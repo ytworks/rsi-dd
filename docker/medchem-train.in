@@ -1,0 +1,10 @@
+torch==2.14.1
+torchvision
+unsloth==2026.12.3
+unsloth-zoo==2026.12.2
+trl==1.15.0
+peft==0.22.0
+datasets==5.2.0
+huggingface-hub==2.7.0
+kernels==0.19.1
+transformers==5.25.1

@@ -1,0 +1,61 @@
+id: COST
+title: First cost comparisons of dev instruction 2/2 (fixed vs adaptive teacher; pre-training stages shared or not)
+phase: 2
+hypothesis: >-
+  On the same start (Inkling 2 Mini, generation 0, seed 0), domain (ja_procedures) and sizes, (a) an
+  adaptive student and teacher (samples 2 -> 4 -> 8 by signal, no teacher for a task the students already
+  solved twice, twice the token budget for a task they never solved) reach the verified examples of the
+  fixed ones (8 samples, one fixed teacher budget) for less GPU time, and (b) an arm that takes over
+  ANALYZE..SELECT from an earlier arm of the same conditions costs only its TRAIN..META while its candidate
+  is the same in quality as one that computed everything again.
+control: The `fixed` arm (8 student samples in one wave, the fixed teacher budget, SFT).
+independent_variables:
+  - {name: student sampling and teacher budget, values: [fixed, adaptive]}
+  - {name: pre-training stages, values: [computed, taken over from an arm of the same conditions]}
+metrics:
+  - total GPU hours per arm and their split by stage (experiment ledger, `rsi experiment-ledger COST report`)
+  - TEACH's level_yield (new verified examples per added GPU second) and early_stop counts; STUDENT's waves
+  - the domain's solve rate with its paired lower bound against the control, and general ability (standard suite) - common evaluation
+  - API calls, tokens and seconds per solved item (common evaluation)
+budget_gpu_hours: 30
+seeds: 1
+success: >-
+  Pre-registered (before the runs): a measure is adopted when it lowers the arm's GPU hours and its
+  candidate is not worse than the control beyond the pre-set margins - domain solve rate lower bound above
+  -5 pp, standard suite lower bound above -2 pp. With the example profile's 3 gate items the domain bound
+  cannot meet that margin: the table then says the quality side is undecided, and only the cost side is read.
+stop: [budget spent]
+driver: generation
+formal: false   # a cost comparison on the example data, evaluated outside the box (no formal claim)
+overrides:
+  - domain=ja_procedures
+  - benchmark_eval.gate.insufficient=continue
+  - strategy.curriculum.n_tasks=64
+  - strategy.student.n_attempts=8
+  - strategy.select.min_experiences=4
+  - strategy.teacher.b_max_tokens=16000
+  - gate.items_per_domain=10
+arms:
+  fixed:
+    control: true
+    description: 8 student samples per task in one wave, the teacher at its fixed budget for every task the students did not all solve.
+  adaptive:
+    description: Student samples in waves 2 -> 4 -> 8 while they carry signal; no teacher for a task with 2 passing student samples; twice the budget for a task no sample solved.
+    overrides:
+      - "strategy.student.params.schedule=[2,4,8]"
+      - strategy.teacher.params.skip_when_verified=2
+      - strategy.teacher.params.hard_budget_factor=2.0
+  fixed-shared:
+    description: The control's conditions again; takes over the control's ANALYZE..SELECT (same seed, same pre-training conditions).
+  fixed-unshared:
+    description: The control's conditions again, computing ANALYZE..SELECT itself (sharing off), for the cost and quality of what sharing saves.
+    share_pretrain: false
+common_eval: {suites: [standard], items_per_domain: 20, inference_seeds: 3, reserve_gpu_hours: 4.0}
+analysis:
+  - "`rsi experiment-ledger COST report`: GPU hours per arm and stage (fixed-shared has no ANALYZE..SELECT)"
+  - "common evaluation: <data root>/experiments/COST/common_eval/latest.json -> report.json (domain and standard suites, every arm and the base model on the same items)"
+  - "TEACH and STUDENT outputs of each run (rsi status --gen 0): level_yield, early_stop, waves"
+  - "the GRPO comparison (old log-probabilities of every rollout vs the used rows) is a trainer measurement: scripts/bench_trainers.py --configs grpo_ref,grpo_old_logps_all"
+notes: >-
+  Run with RSI_CODE_VERSION fixed for the whole experiment (a fork needs the same code version), e.g.
+  RSI_CODE_VERSION=cost-<commit> scripts/run_experiment.sh configs/experiments/cost/COST.yaml.

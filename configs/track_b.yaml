@@ -1,0 +1,100 @@
+# Track B: loop self-distillation of the variable-loop research checkpoint (PLAN §1.2, §4.7 item 3, E5).
+# Loader: rsi.pipeline.trackb.load_trackb_config. The file is a run configuration (the keys of
+# configs/base.yaml, rsi/orchestrator/config.py) plus the `track_b` section. Unknown keys are errors.
+#
+#   python -m rsi.pipeline.trackb check configs/track_b.yaml      validate and print
+#   scripts/serve_trackb.sh up                                    start the replicas listed below
+#   scripts/run_generation.sh --gen N --run NAME --config configs/track_b.yaml    one generation
+#
+# The orchestrator's own loader (`rsi --config ...`, scripts/run_generation.sh --config) reads this
+# file as it is: the `track_b` section is part of the run configuration and is checked when it is
+# loaded. (A run configuration without the section can still get it from the file $RSI_TRACKB_CONFIG names.)
+
+data_root: null            # null: $RSI_DATA_ROOT, else ./data
+track: B
+base_model: thinkingmachines/TML-d24-varloop-research
+stage_set: real
+
+replicas:
+  urls:                    # the STUDENT-pass replicas: what every stage talks to unless it asks for
+    - http://127.0.0.1:8010/v1   # another group. Must equal the student group of track_b.replica_groups.
+    - http://127.0.0.1:8011/v1
+
+track_b:
+  student_passes: 1        # the model that is trained and promoted runs at this pass count
+  teacher_passes: 3        # the self-teacher: the same weights with more loops
+  replica_groups:          # vLLM fixes the pass count at server start (--hf-overrides); one group per count
+    - passes: 1            # docker/compose.yaml vllm-b-s0, vllm-b-s1
+      urls: [http://127.0.0.1:8010/v1, http://127.0.0.1:8011/v1]
+    - passes: 3            # docker/compose.yaml vllm-b-t0, vllm-b-t1
+      urls: [http://127.0.0.1:8012/v1, http://127.0.0.1:8013/v1]
+  # Weights of the "more passes" teacher (ladder level 5): `base` = the released weights, the teacher
+  # whose accuracy was measured; `adapter` = the current adapter loaded into the teacher-pass replicas
+  # too (the adapter is only ever trained through the student-pass forward).
+  teacher_weights: base
+  teach:
+    more_passes: null      # ladder level 5 after L1-L4. null = [{passes: <teacher_passes>, samples: 1}];
+                           # e.g. [{passes: 3, samples: 4}, {passes: 5, samples: 1}] (5 needs a group); [] = off
+    loopcd:                # LoopCD on what is still unsolved: z' = z_R + omega (z_R - z_1), in-process
+      enabled: false       # (Transformers, training image: rsi/serve/loop_runner.py). Not yet run on the model.
+      first_passes: 1
+      last_passes: null    # null: teacher_passes
+      omega: 1.0           # omega, or omega_max with `adaptive`
+      adaptive: false      # omega = omega_max * [1 - (p_top1 - p_top2)] of the last-pass distribution
+      plausibility: 0.0    # > 0: drop tokens below this fraction of the last pass's top probability
+      samples: 1           # per unsolved task
+      temperature: 1.0
+      top_k: 0
+      top_p: 1.0
+      cache: none          # none = recompute every step (always correct, quadratic);
+                           # per_pass = one KV cache per pass count, self-checked against a recompute.
+                           # On the real checkpoint per_pass FAILS its check (logits 0.95 apart at the 16th
+                           # token, 2026-12-06, docs/STATUS.md): use none, with a short output cap
+      batch_rows: 16
+      max_seq_len: 8192
+  train:                   # defaults of TRAIN; the strategy's train.params override the same names
+    loss: loop_sd          # loop_sd | loop_sd_then_sft (then SFT on the verified solutions, at student_passes)
+    loop_teacher: base     # base | snapshot | live (rsi/train/loop_sd.py)
+    rounds: 3              # on-policy rounds; the student rollouts are re-sampled from the round's adapter
+    steps_per_round: 200
+    rollouts: frontier     # tasks the student did not solve in every sample | all
+    rollouts_per_task: 2
+    max_tasks: null
+    heldout_tasks: 16      # their student rollouts measure the KL to the base teacher after every round
+    loop_sd: {}            # further arguments of train_loop_sd, e.g. {top_k: 256, max_output_tokens: 4096}
+    sft: {}                # further arguments of train_sft for loop_sd_then_sft
+  eval:
+    teacher_passes_check: true   # E5: the candidate must stay non-inferior to its parent at teacher_passes
+
+inference:
+  standard:                # C_std of Track B: single sample on the student-pass replicas
+    reasoning_effort: medium
+    max_tokens: 16000      # placeholder. docs/compat.md: 1-pass answers average about 11,000 tokens at a
+                           # 24,000 cap and a third of them hit it
+    max_tool_calls: 0
+
+gate:
+  items_per_domain: 6000
+  seeds_per_item: 3
+
+promotion:
+  config: rsi.eval.promote:DEFAULT_CONFIG
+
+budgets:                   # placeholders, as in configs/base.yaml
+  generation: {gpu_s: 1440000, tokens: null}
+  stages:
+    ANALYZE: {gpu_s: 14400}
+    PROPOSE: {gpu_s: 57600}
+    STUDENT: {gpu_s: 115200}
+    TEACH:   {gpu_s: 432000}
+    VERIFY:  {gpu_s: 14400}
+    SELECT:  {gpu_s: 28800}
+    TRAIN:   {gpu_s: 360000}
+    BUILD:   {gpu_s: 14400}
+    EVAL:    {gpu_s: 216000}
+    META:    {gpu_s: 144000}
+
+# Loop self-distillation trains on the student's own rollouts and needs no verified solution, but the
+# state machine still requires select.min_experiences selected experiences before TRAIN (500 in this
+# strategy); lower it for a loop_sd-only run with `--set strategy.select.min_experiences=1`.
+strategy: strategy/default.yaml
