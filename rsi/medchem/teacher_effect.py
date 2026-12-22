@@ -12,15 +12,17 @@ import logging
 import math
 import os
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from statistics import mean
 
 from rsi.continuous.attempts import legacy_proof, read_attempt
 
-from .common import digest
+from .common import digest, read
 
 _VERSION = "paired-training-observations-v2"
 _BOUNDARY_VERSION = 3
 _WAITING = "legacy-scan-waiting"
+_CURSORS = "legacy-scan-cursors"
 
 
 def estimate_recovery_gain(question, assistance=()):
@@ -182,10 +184,22 @@ def _stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _replaced(before, stat):
+    # Normal appends preserve all consumed bytes. An inode swap, truncation
+    # or in-place change at the same size invalidates the old offset.
+    device, inode, size, modified = before
+    return (
+        (device, inode) != (stat.st_dev, stat.st_ino)
+        or stat.st_size < size
+        or (stat.st_size == size and stat.st_mtime_ns != modified)
+    )
+
+
 def _read_events(root, generation, lookup, delta, *, migrating):
     """Read complete lines only, including files appended after a generation ended."""
     draws = defaultdict(dict)
     snapshots = defaultdict(dict)
+    guards = lookup(_CURSORS) or {}
     for path in sorted(root.glob("[0-4]/attempts-*.jsonl")):
         number = path.stem.removeprefix("attempts-")
         if not number.isdecimal() or not 1 <= int(number) <= generation:
@@ -200,7 +214,14 @@ def _read_events(root, generation, lookup, delta, *, migrating):
         unindexed = lookup(checked_key) != _BOUNDARY_VERSION
         revisit = offset and unindexed
         stat = path.stat()
-        if stat.st_size == offset and not revisit:
+        guard = guards.get(str(gen), {}).get(name)
+        if (
+            stat.st_size == offset
+            and not revisit
+            and not (guard and _replaced(guard, stat))
+        ):
+            # Nothing to parse. This is *not* evidence of an idle writer:
+            # legacy joins check all peers together before accepting the scan.
             snapshots[gen][name] = _stamp(stat)
             continue
         with path.open("rb") as src:
@@ -215,7 +236,7 @@ def _read_events(root, generation, lookup, delta, *, migrating):
                 continue
             stat = os.fstat(src.fileno())
             snapshots[gen][name] = _stamp(stat)
-            if offset > stat.st_size:
+            if offset > stat.st_size or (guard and _replaced(guard, stat)):
                 offset = 0
                 delta[file_key] = 0
             if unindexed:
@@ -281,6 +302,71 @@ def _read_events(root, generation, lookup, delta, *, migrating):
     return draws, snapshots
 
 
+def _outstanding_draws(root):
+    """Old workers remove the queued job only *after* flushing the attempt.
+
+    A crash between those steps leaves a retry that can still be claimed,
+    even before the next worker opens a log. Follow the handoff order
+    (including migration from rescue to blind). Retain only draw identities.
+    """
+    outstanding = set()
+    for kind in ("question", "rescue", "blind"):
+        for path in (root / "work" / kind).glob("*.json"):
+            try:
+                job = read(path)
+                if (
+                    isinstance(job, dict)
+                    and not job.get("dispatch_id")
+                    and digest(job) == path.stem
+                ):
+                    outstanding.add(digest([job["gen"], job["source"], job["seed"]]))
+            except (FileNotFoundError, KeyError, ValueError):
+                # Already acknowledged/moved, or invalid under Work.take().
+                continue
+    return outstanding
+
+
+def _unverified_logs(root, gen, scanned, previous):
+    """Validate one generation at a common instant, including peers at EOF.
+
+    A writer opens the log, takes LOCK_EX and only then serializes the row.
+    Neither zero length nor a matching cursor proves the writer has finished.
+    Keep the shared locks together just for validation, outside log parsing
+    and training. A later append belongs to the next snapshot.
+    """
+    names = {f"{replica}/attempts-{gen:09d}.jsonl" for replica in range(5)}
+    names.update(scanned)
+    # Losing an unread file does not resolve the outstanding observation.
+    missing = set(previous) - scanned.keys()
+    with ExitStack() as locks:
+        locked = {}
+        for name in sorted(names):
+            try:
+                src = locks.enter_context((root / name).open("rb"))
+            except FileNotFoundError:
+                if name in scanned:
+                    missing.add(name)
+                continue
+            try:
+                fcntl.flock(src, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                missing.add(name)
+                continue
+            locked[name] = _stamp(os.fstat(src.fileno()))
+            if locked[name] != scanned.get(name):
+                missing.add(name)
+        # A lock protects an inode, not its directory entry. Check the names
+        # again for replacements and files created while locking later peers.
+        for name in names:
+            try:
+                current = _stamp((root / name).stat())
+            except FileNotFoundError:
+                current = None
+            if current != locked.get(name):
+                missing.add(name)
+    return missing
+
+
 def _defer_incomplete_scans(root, incoming, snapshots, lookup, delta, *, migrating):
     """A pre-journal draw has no ticket. Any peer can hold a conflicting retry.
 
@@ -296,34 +382,36 @@ def _defer_incomplete_scans(root, incoming, snapshots, lookup, delta, *, migrati
             groups[event["gen"]].add(mark)
     for gen, pending in prior.items():
         groups[int(gen)].update(pending["marks"])
+    # Check work before validating the logs. If the job has disappeared,
+    # its writer has already flushed and we must see the append below.
+    outstanding = _outstanding_draws(root) if groups else set()
     waiting = {}
+    previous = lookup(_CURSORS) or {}
+    guards = {}
     deferred = set()
     for gen, marks in groups.items():
         scanned = snapshots.get(gen, {})
-        # A file skipped under contention must actually be read. Its
-        # disappearance between reservations is not evidence of agreement.
-        missing = set(prior.get(str(gen), {}).get("files", ())) - scanned.keys()
-        missing.update(name for name, stamp in scanned.items() if stamp is None)
-        # Check for an append to an earlier worker or a new worker log while
-        # later logs were being scanned. The next pass only reads new bytes.
-        for replica in range(5):
-            name = f"{replica}/attempts-{gen:09d}.jsonl"
-            try:
-                stamp = _stamp((root / name).stat())
-            except FileNotFoundError:
-                continue
-            if scanned.get(name) != stamp:
-                missing.add(name)
-        if missing:
+        missing = _unverified_logs(
+            root, gen, scanned, prior.get(str(gen), {}).get("files", ())
+        )
+        held = marks if missing else marks & outstanding
+        if held:
             if migrating:
                 raise BlockingIOError("legacy observation scan changed")
-            waiting[str(gen)] = {"files": sorted(missing), "marks": sorted(marks)}
-            deferred.update(marks)
-        else:
-            for mark in sorted(marks):
-                incoming.setdefault(mark, {})
+            waiting[str(gen)] = {"files": sorted(missing), "marks": sorted(held)}
+            # Bind offsets to the actual files read, including across a
+            # restart or replacement while a peer was locked or archived.
+            guards[str(gen)] = {
+                **previous.get(str(gen), {}),
+                **{name: list(stamp) for name, stamp in scanned.items() if stamp},
+            }
+            deferred.update(held)
+        for mark in sorted(marks - held):
+            incoming.setdefault(mark, {})
     if waiting != prior:
         delta[_WAITING] = waiting
+    if guards != previous:
+        delta[_CURSORS] = guards
     return deferred
 
 
@@ -438,26 +526,26 @@ def observations_since(root, history, generation, *, ledger=None, updates=None):
     draws = []
     for mark, new in incoming.items():
         prior = lookup(mark) or {}
+        events = dict(prior.get("pending", {}))
+        for op, event in new.items():
+            if op not in prior.get("done", ()):
+                _remember(events, event, committed=True)
+        if mark in deferred:
+            if events and events != prior.get("pending"):
+                delta[mark] = dict(prior, pending=events)
+            continue
         if "done" in prior:
             # A late pre-journal suffix cannot substantiate a new cost on
             # its own. A completed pair has already accounted for both halves.
-            extra = sorted(
-                op
-                for op in set(new) - set(prior["done"])
-                if not new[op].get("fused_legacy")
-            )
+            extra = sorted(op for op, e in events.items() if not e.get("fused_legacy"))
             if not extra:
+                if "pending" in prior:
+                    delta[mark] = {"done": prior["done"], "topic": prior["topic"]}
                 continue
             topic = prior["topic"]
-            row = dict(_cost([new[op] for op in extra]), topic=topic)
+            row = dict(_cost([events[op] for op in extra]), topic=topic)
             ops = sorted(set(prior["done"]) | set(extra))
         else:
-            events = dict(prior.get("pending", {}))
-            for event in new.values():
-                _remember(events, event, committed=True)
-            if mark in deferred:
-                delta[mark] = {"pending": events}
-                continue
             student = events.get("question")
             row = student and estimate_recovery_gain(
                 student, [e for op, e in events.items() if op != "question"]
