@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("rdkit")
+from test_all_failed_exploration import collection
 from test_inference import query
 
 from rsi.medchem import live, native_meta, online, shadow
@@ -90,9 +91,11 @@ def test_only_completed_crossed_trial_can_change_native_policy(tmp_path, monkeyp
     write(tmp_path / "decision.json", decision)
     assert live.recipe_for(state)[0] == candidate
     assert live.recipe_for(dict(state, within=1))[0] == policy
-    opts = shadow.alternatives(
-        policy, [{"recipe": {"native": {"teacher": "best", "trials": [1]}}}]
-    )
+    _, _, row, _ = collection(0)
+    native = row["recipe"]["native"]
+    native["teacher"] = native["trials"][1]["checkpoint"]
+    native["trials"][1]["confirmed"] = True
+    opts = shadow.alternatives(policy, [row])
     assert set(opts["pair_share"]) == {0.25, 0.75} and set(opts["exploration"]) == {
         1,
         3,

@@ -25,9 +25,12 @@ if not __package__:
     # The CLI runs by filename on a host without the training package installed.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from rsi.continuous import holdouts
+from rsi.continuous.atomic import is_pending, sync_directory, write
 from rsi.continuous.experiments import validate as validate_branch
 from rsi.continuous.serving import export_job, export_valid, selection_folder
 from rsi.continuous.trial_archive import persist as archive_trial
+from rsi.medchem.trace_candidates import shortage
 from scripts import continuous_telemetry as telemetry
 from scripts.continuous_reader import ledger_reader
 
@@ -37,15 +40,6 @@ def read(path):
         return json.loads(path.read_text())
     except FileNotFoundError:
         return {}
-
-
-def write(path, body):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-        json.dump(body, f, sort_keys=True, allow_nan=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
 
 
 NATIVE_LINEAGE = {"format": "native-outcome-and-kd-v4", "base": "M0"}
@@ -131,13 +125,44 @@ def interrupted_start(root):
     return None
 
 
+def _legacy_bootstrap_stage(path):
+    """Recognize the previous unnamed, fsynced startup writes only.
+
+    Old workers used NamedTemporaryFile without a destination prefix. Ignore
+    only a complete heartbeat or the exact pre-upgrade policy. Neither file
+    is read as configuration or as a published heartbeat.
+    """
+    if not re.fullmatch(r"tmp[a-z0-9_]{8}", path.name) or path.stat().st_size > 1024:
+        return False
+    raw = path.read_bytes()
+    # SHA256 of the policy emitted from configs/continuous.yaml at 41e5432.
+    if hashlib.sha256(raw).hexdigest() == (
+        "c7f07085a5775e0363c99ab62d503ebe27701b81d92a4b2fe331a35e83a44eb6"
+    ):
+        return True
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    return (
+        isinstance(record, dict)
+        and set(record) == {"time"}
+        and type(record["time"]) is float
+        and math.isfinite(record["time"])
+        and record["time"] > 0
+        and raw == ('{"time":' + str(record["time"]) + "}\n").encode()
+    )
+
+
 def validate_start(root):
     """Never seed a new run with the scores or workers of a lost ledger."""
     state = root / "state"
     interrupted = interrupted_start(root)
     if not (state / "ledger.db").exists() or interrupted:
         permitted = {state / "native-lineage.json"}
+        staging = {"native-lineage.json", "command.json"}
         if interrupted:
+            staging.update({"policy.json", "heartbeat.json", "status.json", "stop"})
             permitted.update(
                 state / f
                 for f in (
@@ -165,6 +190,20 @@ def validate_start(root):
                     permitted.add(path)
             if read(state / "status.json").get("stage") == "recovering":
                 permitted.add(state / "status.json")
+        # A crash can leave a partially written stage at any byte offset.
+        # Never promote its contents. Only committed names have authority.
+        if state.is_dir():
+            for p in state.iterdir():
+                if (
+                    not p.is_symlink()
+                    and p.is_file()
+                    and (
+                        is_pending(p, staging)
+                        or interrupted
+                        and _legacy_bootstrap_stage(p)
+                    )
+                ):
+                    permitted.add(p)
         for directory in (
             "state",
             "incoming",
@@ -216,6 +255,8 @@ def bind_native_lineage(root, *, resume):
 
 
 def setup(root):
+    if root.parent.name == "continuous":
+        holdouts.prepare(root.parent.parent)
     for name in (
         "state/jobs",
         "state/generations",
@@ -716,8 +757,12 @@ def trial_request(root):
     return job
 
 
-def _finish_role(root, job, decision):
-    """Only the exact paired trial can replace the corresponding educator."""
+def _role_publication(root, job, decision):
+    """Plan the publication under retention.lock, without changing any reader.
+
+    None denotes an invalid comparison. An empty mapping is a valid trial
+    without a publishable result, e.g. a pending or exhausted slice.
+    """
     role = job["role"]
     expected = {
         "generation": job["generation"],
@@ -727,33 +772,36 @@ def _finish_role(root, job, decision):
         "candidate_key": job["candidate_key"],
     }
     if any(decision.get(k) != v for k, v in expected.items()):
-        return False
+        return None
     if decision.get("status") in ("incomplete", "paused", "insufficient"):
-        return True
+        return {}
     if (
         role not in ("teaching", "curriculum")
         or job["incumbent_key"] == job["candidate_key"]
         or decision.get("status") not in ("adopted", "unchanged")
+        or (
+            job.get("recipe", {}).get("native_learning")
+            and not re.fullmatch(r"[0-9a-f]{32}", job.get("trial_id") or "")
+        )
     ):
-        return False
+        return None
     winner = job[
         "candidate_key" if decision["status"] == "adopted" else "incumbent_key"
     ]
     if decision.get("winner_key") != winner or not _available_model(
         root, winner, teacher=winner != job["key"]
     ):
-        return False
+        return None
     path = root / "incoming/champions/educators.json"
     teachers = read(path)
     if teachers.get(role, job["incumbent_key"]) not in (job["incumbent_key"], winner):
-        return False
+        return None
     # Freeze the tested incumbent even if the solver advanced during a trial.
     teachers[role] = winner
     teachers["pins"] = sorted(
         {teachers[r] for r in ("teaching", "curriculum") if r in teachers}
     )
-    write(path, teachers)
-    return True
+    return teachers
 
 
 def _settle_slice(directory, job, decision, previous, elapsed, valid):
@@ -810,7 +858,18 @@ def finish_trial(directory, active):
         # The supervisor may be coming back after the host was powered off.
         # Count only intervals with a running service or a recorded result.
         now = time.time()
-        end = min(now, active.get("ended", active.get("heartbeat", now) + 10))
+        record = read(directory / "active.json")
+        if record and (record["start"], record["prior"]) != (
+            active["start"],
+            active["prior"],
+        ):
+            raise ValueError("trial allocation changed")
+        active = record or active
+        end = active.get("ended", min(now, active.get("heartbeat", now) + 10))
+        if resumable and "ended" not in active:
+            # A retry after an archive or metadata write failure must settle the
+            # same allocation, even if the host is restarted much later.
+            write(directory / "active.json", dict(active, ended=end))
         elapsed = max(0, end - active["start"])
         matches = not resumable or (
             all(decision.get(k) == job[k] for k in ("trial_id", "slice_id"))
@@ -833,12 +892,12 @@ def finish_trial(directory, active):
                     decision.get(k) == job[k] for k in ("strategy_experiment", "steps")
                 )
             )
-            and (
-                decision.get("generation") == job["generation"]
-                if role == "strategy"
-                else _finish_role(directory.parent, job, decision)
-            )
+            and decision.get("generation") == job["generation"]
         )
+        publication = None
+        if valid and role != "strategy":
+            publication = _role_publication(directory.parent, job, decision)
+            valid = publication is not None
         if not valid:
             decision = {
                 "status": "paused" if resumable and not matches else "incomplete",
@@ -915,9 +974,17 @@ def finish_trial(directory, active):
         else:
             if resumable or not valid:
                 write(path, decision)
+            # This is the only point at which running generators can observe
+            # a new educator. The evidence, settlement and role receipt are
+            # already durable. Retrying the publication is idempotent.
+            if publication:
+                write(
+                    directory.parent / "incoming/champions/educators.json", publication
+                )
             (directory / "paused.json").unlink(missing_ok=True)
         (directory / "drain.json").unlink(missing_ok=True)
         (directory / "active.json").unlink(missing_ok=True)
+        sync_directory(directory)
     if (
         resumable
         and decision["status"] not in ("paused", "incomplete")
@@ -1001,6 +1068,11 @@ def shadow_step(root, services):
                 return False
             if any(read(path) != pending for path in acks):
                 return False
+            if current.get("recipe", {}).get("native_learning") and shortage(
+                root / "incoming", current, read
+            ):
+                drain.unlink(missing_ok=True)
+                return False
         else:
             if current.get("recipe", {}).get("learning_v3") and not current[
                 "recipe"
@@ -1018,6 +1090,10 @@ def shadow_step(root, services):
                         return False
             job = trial_request(root)
             if not job:
+                return False
+            if current.get("recipe", {}).get("native_learning") and shortage(
+                root / "incoming", current, read
+            ):
                 return False
             if "trial_id" in job:
                 job.setdefault("initial_budget", job["budget"])
@@ -1308,6 +1384,7 @@ def validate_final_claim(root, role, data=None):
     shared = root.parent
     assets = shared.parent
     owner = {"lineage": root.name, "request": data}
+    claimed = holdouts.check(assets / "holdouts", role, owner if data else None)
     claim = shared / f".{role}-claim.json"
     if claim.is_symlink() or (claim.exists() and (not data or read(claim) != owner)):
         raise ValueError(conflict)
@@ -1316,7 +1393,10 @@ def validate_final_claim(root, role, data=None):
     finite = assets / "evalstate" / (role + ".json")
     if finite.exists() or finite.is_symlink():
         raise ValueError(conflict)
-    if read(assets / "requests/active.json").get("job", {}).get("role") == role:
+    if (
+        not claimed
+        and read(assets / "requests/active.json").get("job", {}).get("role") == role
+    ):
         raise ValueError(conflict)
     for path in (assets / "reports").glob("*.json"):
         if read(path).get("result", {}).get("role") == role:
@@ -1377,6 +1457,9 @@ def submit_final(root, gen, control=None):
         if root.parent.name == "continuous":
             locks.enter_context(retention(root.parent))
             validate_final_claim(root, role, data)
+            holdouts.reserve(
+                root.parent.parent, {"lineage": root.name, "request": data}
+            )
         if control is not None:
             # A private copy in main remains valid for a retry after control moves on.
             target = root / "ckpt" / key
@@ -1652,6 +1735,7 @@ def main():
     os.environ.update(
         MC_INPUT=str(assets),
         MC_ROOT=str(root),
+        MC_LINEAGE=name,
         MC_UID=str(os.getuid()),
         MC_GID=str(os.getgid()),
         COMPOSE_PROJECT_NAME="medchem-live-" + name,

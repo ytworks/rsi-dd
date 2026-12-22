@@ -13,6 +13,7 @@ from pathlib import Path
 
 from rsi.medchem.assessment import FINAL, _protocol_hash
 from rsi.medchem.common import VERSION, config, digest, dumps, read
+from rsi.medchem.evaluation_protocol import predecessors
 from scripts import continuous_host as host
 
 
@@ -77,6 +78,8 @@ def submit(assets, role, generation, sha256, name="main"):
     root = assets / "continuous" / name
     path = root / "precommit" / (role + ".json")
     registered = read(path)
+    if registered.get("protocol") in predecessors(plan["protocol"]):
+        plan["protocol"] = registered["protocol"]
     if (
         path.is_symlink()
         or digest(registered) != sha256

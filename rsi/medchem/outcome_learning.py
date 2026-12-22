@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from rsi.train import _runtime as rt
 from rsi.train import heads
 
 from . import train
 from .common import dumps
+from .trace_candidates import Plan, select
 from .turns import verified_layout
-
-
-@dataclass(frozen=True)
-class Plan:
-    winner: dict | None = None
-    loser: dict | None = None
-    teacher: dict | None = None
-    rollout: dict | None = None
 
 
 def validated_trials(proc, ex, *, answers=False):
@@ -128,36 +121,10 @@ def answer_ids(proc, ex, cfg):
     return trial["sampled_ids"][trial["answer_start"] :]
 
 
-def plan(proc, ex):
+def plan(proc, ex) -> Plan:
     """Compare the largest genuine credit gap. Use draw order for tied candidates."""
     trials = validated_trials(proc, ex)
-    if not trials:
-        return Plan()
-    if len({(t["question_id"], t["inference_config_hash"]) for t in trials}) != 1:
-        return Plan()
-    teacher = next(
-        (
-            t
-            for t in trials
-            if t["checkpoint"] == ex.native.get("teacher")
-            and t["exact"]
-            and t["confirmed"]
-            and t["role"] == "specialist"
-            and t["checkpoint"] != "M0"
-        ),
-        None,
-    )
-    rollout = next((t for t in trials if t["role"] == "student"), teacher)
-    pairs = (
-        (a, b)
-        for a in trials
-        for b in trials
-        if a["credit"] > b["credit"] and a["reasoning"] != b["reasoning"]
-    )
-    winner, loser = max(
-        pairs, key=lambda ab: ab[0]["credit"] - ab[1]["credit"], default=(None, None)
-    )
-    return Plan(winner, loser, teacher, rollout if teacher else None)
+    return select(trials, ex.native.get("teacher") if ex.native else None)
 
 
 def reasoning_windows(encoded, trial, limit):

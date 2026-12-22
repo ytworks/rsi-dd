@@ -7,11 +7,13 @@ and seed owns the original bytes, even when the student has since advanced.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import sqlite3
 import uuid
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from . import native_io
 from .common import digest, dumps
@@ -68,6 +70,8 @@ class Journal:
                     PRIMARY KEY(ticket,role,seed));
                 CREATE TABLE IF NOT EXISTS delivery(
                     ticket TEXT PRIMARY KEY, request TEXT, first_hash TEXT, queued INTEGER);
+                CREATE TABLE IF NOT EXISTS questions(
+                    ticket TEXT PRIMARY KEY, request TEXT, specialist TEXT, queued INTEGER);
                 CREATE TABLE IF NOT EXISTS outcomes(
                     ticket TEXT PRIMARY KEY, recovered INTEGER, teacher INTEGER);
                 """
@@ -82,7 +86,23 @@ class Journal:
                 (self.ticket,) = db.execute(
                     "SELECT ticket FROM active WHERE job=?", (self.job,)
                 ).fetchone()
-            elif op in ("blind", "rescue"):
+        if op == "question" and "dispatch_id" in job:
+            with self._exclusive("question"), closing(self._connect()) as db, db:
+                # The consumer can be the first witness of delivery if its
+                # producer died after the rename. Accept pre-upgrade queues
+                # once, then require the identical question on every restart.
+                request = digest(job)
+                db.execute(
+                    "INSERT OR IGNORE INTO questions VALUES (?,?,?,1)",
+                    (self.ticket, request, job.get("blind_specialist")),
+                )
+                if not db.execute(
+                    "UPDATE questions SET queued=1 WHERE ticket=? AND request=?",
+                    (self.ticket, request),
+                ).rowcount:
+                    raise ValueError("conflicting dispatched question")
+        elif op in ("blind", "rescue") and "dispatch_id" in job:
+            with self._exclusive("delivery"), closing(self._connect()) as db, db:
                 # A consumed continuation establishes delivery even if its
                 # producer died just after publishing the queue file.
                 result = db.execute(
@@ -97,6 +117,69 @@ class Journal:
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=30)
+
+    @contextmanager
+    def _exclusive(self, *position):
+        """Process-safe single owner per operation, without serializing inference.
+
+        The lock spans lookup, a possible model call and the durable commit.
+        A dead owner releases the lock. A waiter on a retired inode must
+        reopen the current path before it can enter the critical section.
+        """
+        path = self.path.parent / (
+            digest([self.path.name, self.ticket, *position]) + ".lock"
+        )
+        while True:
+            with path.open("ab") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    current = path.stat()
+                except FileNotFoundError:
+                    continue
+                if not os.path.samestat(current, os.fstat(handle.fileno())):
+                    continue
+                try:
+                    yield
+                finally:
+                    path.unlink(missing_ok=True)
+                return
+
+    def handoff(self, question, put):
+        """Commit the original routing choice before publishing queue work.
+
+        The plan reply is already stored in draws. Only the historical
+        teacher switch depends on mutable registry data between attempts.
+        """
+        with self._exclusive("question"), closing(self._connect()) as db, db:
+            saved = db.execute(
+                "SELECT request,specialist,queued FROM questions WHERE ticket=?",
+                (self.ticket,),
+            ).fetchone()
+            if saved is None:
+                with db:
+                    db.execute(
+                        "INSERT INTO questions VALUES (?,?,?,0)",
+                        (
+                            self.ticket,
+                            digest(question),
+                            question.get("blind_specialist"),
+                        ),
+                    )
+            else:
+                checksum, specialist, queued = saved
+                question = dict(question)
+                question.pop("blind_specialist", None)
+                if specialist is not None:
+                    question["blind_specialist"] = specialist
+                if digest(question) != checksum:
+                    raise ValueError("question changed on redelivery")
+                if queued:
+                    return True
+            if not put("question", question):
+                # Keep the claimed plan on disk until capacity returns.
+                raise BlockingIOError("question queue full")
+            db.execute("UPDATE questions SET queued=1 WHERE ticket=?", (self.ticket,))
+            return True
 
     def finish(self):
         with closing(self._connect()) as db, db:
@@ -118,7 +201,7 @@ class Journal:
     def dispatch(self, kind, payload, put):
         """Keep inline/queued ownership fixed across a mid-question restart."""
         request = digest([kind, payload])
-        with closing(self._connect()) as db, db:
+        with self._exclusive("delivery"), closing(self._connect()) as db, db:
             row = db.execute(
                 "SELECT request,queued FROM delivery WHERE ticket=?", (self.ticket,)
             ).fetchone()
@@ -160,7 +243,7 @@ class Journal:
             "role": role,
             "seed": seed,
         }
-        with closing(self._connect()) as db:
+        with self._exclusive("draw", role, seed), closing(self._connect()) as db:
             row = db.execute(
                 "SELECT checksum,body FROM draws WHERE ticket=? AND role=? AND seed=?",
                 identity,

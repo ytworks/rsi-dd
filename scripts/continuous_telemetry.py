@@ -7,6 +7,7 @@ import time
 from statistics import mean
 
 from rsi.continuous.experiments import fingerprint
+from rsi.medchem.trace_candidates import queued_sources
 
 
 def sample(root, shadow, read, write):
@@ -124,28 +125,19 @@ def supply(root, current, read, write):
     """Measure public queue pressure every minute. No evaluation contents are read."""
     path = root / "meta/supply.json"
     previous = read(path)
+    if previous.get("trace_supply") != 2:
+        previous = {}
     now = time.time()
     elapsed = now - previous.get("time", 0)
     if previous and 0 <= elapsed < 60:
         return previous
     queues = root / "incoming"
     ready, eligible, sources = 0, 0, set()
-    for item in queues.glob("[0-4]/ready/*.json"):
-        row = read(item)
-        if not row:
-            continue
+    for source in queued_sources(queues, current, read):
         ready += 1
-        draws = row.get("recipe", {}).get("native", {}).get("trials", ())
-        valid = [
-            d
-            for d in draws
-            if d.get("valid") and d.get("sampled_ids") and d.get("reasoning")
-        ]
-        if len({d.get("credit") for d in valid}) > 1 or (
-            valid and row["recipe"]["native"].get("teacher")
-        ):
+        if source:
             eligible += 1
-            sources.add(row.get("source_id"))
+            sources.add(source)
     pools, published = {}, 0
     for i in range(5):
         folder = queues / str(i)
@@ -172,6 +164,7 @@ def supply(root, current, read, write):
         "step": current["step"],
         "training_s": train_s,
         "ready": ready,
+        "trace_supply": 2,
         "potential_reasoning": eligible,
         "unique_sources": len(sources),
         "published": published,

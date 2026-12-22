@@ -36,6 +36,7 @@ from .stream import TrainStream, _complete, _hidden
 from .syllabus import PRIMARY
 from .tasks import MedChemFamily, MedChemScorer, unique
 from .teaching_effect import ROLES, compare_roles, role_keys
+from .trace_candidates import potential
 from .trial_resume import IncompatibleTrial, Journal, ReplayFleet
 
 TRIALS = Path("/trials")
@@ -183,14 +184,20 @@ def split_dev(records, seed):
     return a, b
 
 
-def alternatives(recipe, ready):
+def alternatives(recipe, ready, *, current_key=None):
     available = {row.get("origin") for row in ready}
-    has_turn = any(
-        row.get("recipe", {}).get("native", {}).get("trials") for row in ready
-    )
-    has_teacher = any(
-        row.get("recipe", {}).get("native", {}).get("teacher") for row in ready
-    )
+    if recipe.native_learning:
+        policy = asdict(recipe)
+        signals = {potential(row, policy, current_key) for row in ready}
+        has_turn = any(pair or kd for pair, kd in signals)
+        # The coefficient only changes the loss when both objectives
+        # actually compete for the reasoning mass on the same example.
+        has_teacher = (True, True) in signals
+    else:
+        has_turn = any(
+            row.get("recipe", {}).get("native", {}).get("trials") for row in ready
+        )
+        has_teacher = False
     options = {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
         for k in live.ONLINE_FIELDS
@@ -256,9 +263,9 @@ def candidates(recipe, options, reply, seed):
     return arms
 
 
-def experiment_options(recipe, ready, previous):
+def experiment_options(recipe, ready, previous, *, current_key=None):
     """Interleave targeted one-factor trials with free model proposals."""
-    options = alternatives(recipe, ready)
+    options = alternatives(recipe, ready, current_key=current_key)
     rotation = ("trace_mass", "thought_slots", "objective", "targets", None)
     if recipe.enhanced:
         rotation = (
@@ -323,12 +330,17 @@ def propose(fleet, request, incumbent, train, ready, weak, budget, result):
         }
         result.update(experiment_index=0, fields=sorted(options))
     elif "trace_mass" in request["recipe"]:
-        index, options = experiment_options(incumbent, ready, previous)
+        index, options = experiment_options(
+            incumbent, ready, previous, current_key=request["key"]
+        )
         result.update(experiment_index=index, fields=list(options))
     else:
         options = alternatives(incumbent, ready)
     history = []
-    if previous.get("status") in ("adopted", "unchanged"):
+    if previous.get("status") in ("adopted", "unchanged") and (
+        not incumbent.native_learning
+        or previous.get("evaluation_split") == development_split.SCREENING
+    ):
         for name, raw in previous.get("arms", {}).items():
             recipe = live.Recipe.parse(dumps(raw))
             results = [

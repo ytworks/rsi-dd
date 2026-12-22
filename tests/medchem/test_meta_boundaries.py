@@ -1,5 +1,7 @@
 """Cross the actual worker/host boundary offline with synthetic MedChem draws."""
 
+import json
+from contextlib import closing
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -20,6 +22,7 @@ from rsi.medchem import (
     live,
     native_io,
     shadow,
+    stream,
     teacher,
     trial_resume,
 )
@@ -123,11 +126,9 @@ def test_trial_completion_preserves_private_draws_after_cleanup(
         )
 
 
-def test_confirmed_policy_only_inherits_authenticated_screening_feedback(
-    tmp_path, monkeypatch
-):
+def _adoption(**change):
     old = live.Recipe().v4_policy()
-    winner = replace(old, effective_lr="one")
+    winner = replace(old, **change)
     shared = {
         "generation": 1,
         "parent": "M0",
@@ -152,7 +153,7 @@ def test_confirmed_policy_only_inherits_authenticated_screening_feedback(
         steps=128,
         evaluation_split=development_split.CONFIRMATION,
         evaluation_sources=256,
-        intervention="effective_lr",
+        intervention=next(iter(change)),
         winner=asdict(winner),
         parent_recipe=digest(asdict(old)),
         comparison={
@@ -165,6 +166,14 @@ def test_confirmed_policy_only_inherits_authenticated_screening_feedback(
         trial_id="a" * 32,
         prior_decision=digest(screened),
     )
+    return old, winner, screened, adopted
+
+
+def test_confirmed_policy_only_inherits_authenticated_screening_feedback(
+    tmp_path, monkeypatch
+):
+    old, winner, screened, adopted = _adoption(effective_lr="one")
+    feedback = screened["screening_effects"]
     monkeypatch.setattr(live, "META", tmp_path / "meta")
     monkeypatch.setattr(live, "latest_weak", dict)
     monkeypatch.setattr(live, "QUEUE", tmp_path / "incoming")
@@ -255,3 +264,103 @@ def test_beginner_short_subset_uses_visible_structure_in_real_assignment(system)
     assert "non-hydrogen atoms" in task.prompt
     assert len(rubric["expected"]["selected"]) == 1
     assert "withheld" not in task.prompt
+
+
+@pytest.mark.parametrize("updates", [128, 256])
+@pytest.mark.parametrize(
+    "change", [{"exploration": 3}, {"effective_lr": "one"}, {"trace_mass": 0.6}]
+)
+def test_confirmation_scores_cannot_change_training_or_next_strategy(
+    tmp_path, monkeypatch, updates, change
+):
+    old, winner, screened, adopted = _adoption(**change)
+    cfg = config()
+    weak = dict.fromkeys(SKILLS, 0.5)
+    monkeypatch.setattr(live, "META", tmp_path / "meta")
+    monkeypatch.setattr(live, "latest_weak", lambda: weak)
+    monkeypatch.setattr(live, "QUEUE", tmp_path / "incoming")
+    write(live.META / "trial-strategy-64-000000001.json", screened)
+    state = {
+        "step": 8,
+        "completed": 1,
+        "within": 0,
+        "last_trial": 0,
+        "cursor": {},
+        "recipe": asdict(old),
+        "identity": "asset",
+        "history": [],
+        "latest": digest("parent"),
+        "adaptive_strategy": True,
+        "experiment": spec("adaptive", 0, "M0", updates, 417)["experiment"],
+    }
+    snapshots = []
+    ledger = Ledger(tmp_path / "ledger.db", "asset", asdict(old))
+    with closing(ledger.db):
+        # No optimizer or model server is needed to exercise reservation, issue
+        # and the next real proposal request.
+        for gain in (0.1, 0.5, -0.1):
+            decision = dict(
+                adopted,
+                experiment_index=4,
+                comparison={
+                    "joint_objectives": {
+                        "pareto_gain": True,
+                        "replicated": True,
+                        "paired": {"lower": gain},
+                    }
+                },
+                joint_gain={"proposed": gain},
+                trials=[{"stage": "B", "score": gain, "arm": "proposed"}],
+            )
+            write(live.META / "decision.json", decision)
+            provider = live.MedChemProvider(
+                ledger,
+                SimpleNamespace(proc=None),
+                stream.TrainStream(cfg, CASES),
+                "build",
+                enhanced=True,
+            )
+            batch = provider.reserve(state, set())
+            provider._validate_batch(batch)
+            if gain < 0:
+                assert (
+                    "strategy_configured" not in batch
+                    and batch["recipe"] == state["recipe"]
+                )
+                continue
+            assert batch["recipe"] == asdict(winner)
+            issued = dict(state, strategy_configured=batch["strategy_configured"])
+            jobs = list(teacher.assignments(CASES, cfg, issued, winner, weak, 0))
+            if "exploration" in change:
+                assert jobs[0]["exploration_policy"] == digest(
+                    batch["strategy_configured"]
+                )
+            calls = []
+
+            def ask(key, queries, check, *, fresh, calls=calls):
+                [(task, seed, extra)] = queries
+                assert fresh and extra == ""
+                calls.append((key, task, seed))
+                choices = json.loads(task.prompt.split(". Alternatives: ")[-1])
+                field = min(choices)
+                return [
+                    {
+                        "answer": dumps(
+                            {field: choices[field][seed % len(choices[field])]}
+                        )
+                    }
+                ]
+
+            result = shadow.propose(
+                SimpleNamespace(ask=ask),
+                {"generation": 2, "key": batch["key"], "recipe": asdict(winner)},
+                winner,
+                CASES,
+                [],
+                weak,
+                SimpleNamespace(check=lambda: None, freeze=lambda _, build: build()),
+                {},
+            )
+            assert calls
+            snapshots.append((batch, jobs, calls, result))
+    assert snapshots[0] == snapshots[1]

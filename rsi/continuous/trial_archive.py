@@ -8,7 +8,9 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+
+from .atomic import sync_directory
 
 
 def location(root, trial_id):
@@ -37,6 +39,25 @@ def _sources(root, job, status):
                 yield f"{prefix}/{kind}/{file.name}", file
 
 
+def _verify_existing(target, job, decision, files):
+    """Recheck data and settlement before retrying a failed publication."""
+    try:
+        with ZipFile(target) as z:
+            manifest = json.loads(z.read("manifest.json"))
+            if manifest["request"] != job or manifest["decision"] != decision:
+                raise ValueError("archived trial changed")
+            if files and files.keys() != manifest["files"].keys():
+                raise ValueError("trial evidence changed after archival")
+            for name, checksum in manifest["files"].items():
+                raw = z.read(name)
+                if hashlib.sha256(raw).hexdigest() != checksum or (
+                    files and files[name].read_bytes() != raw
+                ):
+                    raise ValueError("trial reply differs from archive")
+    except (BadZipFile, KeyError) as exc:
+        raise ValueError("invalid trial archive") from exc
+
+
 def persist(root: Path, job, decision):
     """Publish before releasing the active slice or deleting temporary models.
 
@@ -45,24 +66,34 @@ def persist(root: Path, job, decision):
     """
     target = location(root, job["trial_id"])
     files = dict(_sources(root, job, decision["status"]))
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError("invalid private archive path")
+    if target.exists():
+        _verify_existing(target, job, decision, files)
+        sync_directory(target.parent)
+        return
+    if (
+        job.get("recipe", {}).get("native_learning")
+        and job.get("role") in ("teaching", "curriculum")
+        and decision["status"] in ("adopted", "unchanged")
+    ):
+        # Native role comparisons score the parent and each crossed arm
+        # on the same panel. Never publish a winner with missing originals.
+        scores = [k for k in files if k.startswith("journal/scores/")]
+        trials = decision.get("trials", [])
+        expected = sum(t["cells"] for t in trials) + (
+            trials[0]["cells"] if trials else 0
+        )
+        if (
+            not scores
+            or (expected and len(scores) != expected)
+            or any(k.replace("/scores/", "/replies/") not in files for k in scores)
+        ):
+            raise ValueError("incomplete educator evidence")
     if not files:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink() or target.parent.is_symlink():
-        raise ValueError("invalid private archive path")
     hashes = {}
-    if target.exists():
-        with ZipFile(target) as z:
-            manifest = json.loads(z.read("manifest.json"))
-            if manifest["request"] != job or z.testzip() is not None:
-                raise ValueError("archived trial changed")
-            for name, file in files.items():
-                if (
-                    manifest["files"].get(name)
-                    != hashlib.sha256(file.read_bytes()).hexdigest()
-                ):
-                    raise ValueError("trial reply differs from archive")
-        return
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         staged = Path(tmp) / "record.zip"
         with staged.open("xb") as out:
@@ -83,11 +114,7 @@ def persist(root: Path, job, decision):
             out.flush()
             os.fsync(out.fileno())
         os.replace(staged, target)
-        fd = os.open(target.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(target.parent)
 
 
 def load_cell(root, trial_id, field, name):

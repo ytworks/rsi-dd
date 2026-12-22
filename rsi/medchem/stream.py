@@ -18,6 +18,7 @@ from . import (
     native_meta,
     practice,
     structured_evidence,
+    trace_candidates,
 )
 from . import syllabus as sy
 from .common import SKILLS, VERSION, digest, dumps
@@ -911,10 +912,13 @@ class TrainStream:
                         and not getattr(strategy, "direct_only", False)
                     ):
                         signal = plan(self.proc, ex)
-                        if (signal.winner and strategy.pair_learning) or (
-                            signal.teacher
-                            and strategy.kd_learning
-                            and signal.teacher["checkpoint"] != self.current_key
+                        if any(
+                            trace_candidates.channels(
+                                signal,
+                                strategy.pair_learning,
+                                strategy.kd_learning,
+                                self.current_key,
+                            )
                         ):
                             learnable[row["id"]] = experience_selection.skill(row)
                     candidates.append((rank(row), row))

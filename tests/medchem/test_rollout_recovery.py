@@ -1,0 +1,261 @@
+"""Process interruption and concurrent replay of native training work."""
+
+import json
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("rdkit")
+pytest.importorskip("PIL")
+
+from test_online import system  # noqa: F401
+from test_rollout_history import _events, _native, engine  # noqa: F401
+from test_verified_experience import reply
+
+from rsi.medchem import blind, live, online, rollout_history, teacher, teacher_effect
+from rsi.medchem.common import digest, dumps, write
+from scripts.continuous_audit import _attempts
+
+
+def _worker(context, replica):
+    return online.Worker(
+        replica, context.cfg, context.pool, None, context.records, None
+    )
+
+
+@pytest.mark.parametrize("historical", [True, False])
+@pytest.mark.parametrize("stop", ["before", "published", "consumed", "audit", "full"])
+def test_frozen_question_handoff_survives_registry_switch(
+    engine,  # noqa: F811
+    monkeypatch,
+    historical,
+    stop,
+):
+    planner = _worker(engine, 3)
+    spec = _native(seed=102, planned=True, mode="planner")
+    planner.plans.append(spec)
+    registry = planner.registry / "registry.json"
+    past = {
+        "review_bank": {
+            "prediction": {"key": digest("past"), "probe_sources": 4, "gap": 0.2}
+        }
+    }
+    write(registry, past if historical else {})
+    plan = reply('{"target":0,"variant":1,"difficulty":1}', "unchanged proposal")
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        assert not query[2] and set(query[0].verifier_spec) == {"draw", "style"}
+        calls.append(query[0].kind)
+        return select(), plan if query[0].kind == "medchem_plan" else reply(
+            "{}", "student"
+        )
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    op, payload, handle = planner.next_job(0)
+    put = planner.work.put
+    expected = []
+
+    def interrupt(kind, question):
+        assert kind == "question"
+        expected.append(question)
+        if stop == "full":
+            return False
+        if stop != "before":
+            assert put(kind, question)
+        if stop == "audit":
+            return True
+        raise OSError("planner stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(planner.work, "put", interrupt)
+        if stop == "audit":
+
+            def fail(*args, **kw):
+                raise OSError("before plan audit")
+
+            patch.setattr(online, "_append_attempt", fail)
+        with pytest.raises(OSError):
+            planner.solve(op, payload, handle)
+
+    assert handle.closed and planner.work.size("plan") == 1
+    [original] = expected
+    assert (original.get("blind_specialist") == "historical") == historical
+    student = _worker(engine, 0)
+    if stop == "consumed":
+        handle, item = student.work.take("question")
+        assert item == original
+        student.solve("question", item, handle)
+    write(registry, {} if historical else past)
+    restarted = _worker(engine, 3)
+    restarted.solve(*restarted.next_job(0))
+    assert not planner.work.size("plan")
+    if stop != "consumed":
+        assert student.work.size("question") == 1
+        handle, item = student.work.take("question")
+        assert item == original
+        student.solve("question", item, handle)
+    assert student.work.size("question") == 0
+    assert student.work.size("blind") == 1
+    assert calls == ["medchem_plan", "medchem"]
+    draws = rollout_history.training_draws(
+        live.QUEUE, spec["gen"], original["dispatch_id"]
+    )
+    assert [d["reply"]["reasoning"] for d in draws] == ["unchanged proposal", "student"]
+
+
+def test_same_dispatch_across_replicas_owns_one_draw_and_one_continuation(
+    engine,  # noqa: F811
+    monkeypatch,
+):
+    first, second = _worker(engine, 0), _worker(engine, 1)
+    job = dict(_native(), dispatch_id="1" * 32)
+    barrier = Barrier(2)
+    entered = Event()
+    release = Event()
+    calls = []
+    first_reply = reply("{}", "original raw response")
+    task = teacher.build(job, engine.records[0], "M0")
+
+    def infer(select, query, *, follow_latest):
+        assert follow_latest and query[0] == blind.view(task) and not query[2]
+        calls.append(query[1])
+        entered.set()
+        assert release.wait(5)
+        return select(), first_reply
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+
+    def solve(worker):
+        barrier.wait(5)
+        return worker.solve("question", job)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(solve, worker) for worker in (first, second)]
+        try:
+            assert entered.wait(5)
+            # Unrelated tickets must not wait behind a serving model.
+            other = rollout_history.Journal(
+                live.QUEUE, "question", dict(job, dispatch_id="2" * 32), engine.cfg
+            )
+            other.draw(
+                "student",
+                (blind.view(task), 1, ""),
+                "estimation",
+                lambda: ("M0", reply("{}", "other"), {}),
+            )
+        finally:
+            release.set()
+        for future in futures:
+            assert future.result(timeout=5)["blind_requested"] == 1
+    assert calls == [blind.draw_seed(job["seed"], 0)]
+    assert first.work.size("blind") == 1
+    [stored] = rollout_history.training_draws(
+        live.QUEUE, job["gen"], job["dispatch_id"]
+    )
+    assert stored["reply"] == first_reply
+    with pytest.raises(ValueError, match="conflicting dispatched"):
+        second.solve("question", dict(job, blind_specialist="historical"))
+    assert calls == [blind.draw_seed(job["seed"], 0)]
+    assert not list((live.QUEUE / "rollouts").glob("*.lock"))
+
+
+@pytest.mark.parametrize(
+    "fragment", [b'{"attempt_id":"torn', b'"' + b"a" * 19000 + b"\xe6"]
+)
+def test_torn_audit_preserves_committed_offsets_and_recovers_pending_teacher(
+    engine,  # noqa: F811
+    monkeypatch,
+    fragment,
+):
+    _, specialist, student, *_ = engine.workers
+    spec = _native()
+    task = teacher.build(spec, engine.records[0], "M0")
+    calls = []
+
+    def infer(select, query, *, follow_latest):
+        assert query[0] == blind.view(task) and not query[2]
+        calls.append(query[1])
+        answer = dumps(task.verifier_spec["expected"]) if len(calls) % 4 == 0 else "{}"
+        return select(), reply(answer, f"draw {len(calls)}")
+
+    monkeypatch.setattr(engine.pool, "ask_one", infer)
+    # First complete episode already consumed by the training ledger.
+    index = {}
+
+    def collect():
+        updates = {}
+        result = teacher_effect.observations_since(
+            live.QUEUE,
+            [],
+            spec["gen"],
+            ledger=SimpleNamespace(observation=index.get),
+            updates=updates,
+        )
+        index.update(updates)
+        return result
+
+    student.solve("question", spec)
+    handle, pending = specialist.work.take("blind")
+    specialist.solve("blind", pending, handle)
+    assert collect()[0]["by_topic"]["estimation"]["teacher_recovered"] == 1
+    file = student.directory / f"attempts-{spec['gen']:09}.jsonl"
+    offset = "file:" + str(file.relative_to(live.QUEUE))
+    prefix = file.read_bytes()
+    assert len(prefix) == index[offset]
+    student.work.put("question", spec)
+    handle, queued = student.work.take("question")
+    original = Path.open
+
+    def torn(path, *args, **kwargs):
+        if path == file:
+            with original(path, "ab") as out:
+                out.write(fragment)
+            raise OSError("interrupted writer")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", torn)
+        with pytest.raises(OSError, match="interrupted writer"):
+            student.solve("question", queued, handle)
+    handle, pending = specialist.work.take("blind")
+    specialist.solve("blind", pending, handle)
+    assert not collect() and index[offset] == len(prefix)
+    resumed = _worker(engine, student.replica)
+    handle, queued = resumed.work.take("question")
+    resumed.solve("question", queued, handle)
+    assert not resumed.work.size("question") and not resumed.work.size("blind")
+    assert len(calls) == 8
+    assert file.read_bytes().startswith(prefix) and len(_events(resumed, spec)) == 2
+    item = collect()[0]["by_topic"]["estimation"]
+    assert item["n"] == item["recovered"] == item["teacher_recovered"] == 1
+    assert item["calls"] == 4
+    assert index[offset] == file.stat().st_size and not collect()
+
+
+def test_concurrent_audit_repair_is_single_prefix_preserving_operation(tmp_path):
+    path = tmp_path / "incoming/0/attempts-000000001.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"truncated": "\xe6')
+    errors = Counter()
+    assert list(_attempts(tmp_path, 1, errors)) == []
+    assert errors == {"incomplete_attempt": 1}
+
+    def append(i):
+        online._append_attempt(
+            path,
+            {"op": "question", "seed": i, "source": "s", "stats": {}, "calls": []},
+            durable=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(append, range(48)))
+    assert sorted(
+        json.loads(line)["seed"] for line in path.read_bytes().splitlines()
+    ) == list(range(48))
+    errors.clear()
+    assert len(list(_attempts(tmp_path, 1, errors))) == 48 and not errors

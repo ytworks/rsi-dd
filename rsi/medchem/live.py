@@ -13,6 +13,7 @@ from threading import Event, Thread
 
 import yaml
 
+from rsi.continuous import atomic
 from rsi.continuous.controller import RunController, steps_for
 from rsi.continuous.experiments import (
     CONDITIONAL_FIELDS,
@@ -384,7 +385,9 @@ def recipe_for(state, *, evidence=None):
                         if evidence is not None and state.get("adaptive_strategy"):
                             evidence.update(
                                 trial_id=decision["trial_id"],
-                                decision=digest(decision),
+                                decision=native_meta.adoption_identity(decision)
+                                if current.native_learning
+                                else digest(decision),
                                 field=next(iter(diff)),
                             )
                         current = candidate
@@ -601,7 +604,7 @@ def status(stage, **data):
 
 def pulse(done):
     while not done.is_set():
-        write(STATE / "heartbeat.json", {"time": time.time()})
+        atomic.write(STATE / "heartbeat.json", {"time": time.time()})
         done.wait(15)
 
 
@@ -1041,7 +1044,7 @@ def _run_lineage():
     cfg = config()
     opts = settings()
     spec = read(STATE / "command.json")
-    write(STATE / "policy.json", opts)
+    atomic.write(STATE / "policy.json", opts)
     initial = Recipe(lr=cfg["lr"])
     if spec.get("native_learning"):
         initial = initial.v4_policy()

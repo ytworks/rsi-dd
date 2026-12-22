@@ -66,6 +66,10 @@ services:
     command: ["python", "-m", "rsi.medchem.live", "dispatch"]
   assessment:
     extends: {file: medchem.yaml, service: evaluator}
+    environment:
+      MC_LINEAGE: "${MC_LINEAGE:-}"
+    volumes:
+      - ${MC_INPUT}/holdouts:/holdouts
     restart: on-failure
     command: ["python", "-m", "rsi.medchem.forecast"]
   shadow:

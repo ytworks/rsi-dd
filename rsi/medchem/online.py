@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from rsi.continuous import atomic
 from rsi.continuous.serving import export_ready, selection_folder, unseen
 from rsi.serve.client import RequestRejected
 
@@ -28,10 +29,40 @@ from .model_registry import (
     specialist_assignment,
 )
 from .stream import _train_only
+from .trace_candidates import potential, shortage
 
 ROLES = ("planner", "teacher", "student", "student", "selection")
 NATIVE_ROLES = ("student", "student", "teacher", "planner", "selection")
 WORK_LIMIT = 64
+
+
+def _append_attempt(path, event, *, durable):
+    """Append only on a committed line boundary, under the reader's lock.
+
+    A process can die halfway through a write. Drop that uncommitted suffix
+    only. No position the observation ledger has consumed is renumbered.
+    """
+    with path.open("a+", encoding="utf-8") as dest:
+        fcntl.flock(dest, fcntl.LOCK_EX)
+        fd = dest.fileno()
+        end = size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            while end:
+                start = max(0, end - 8192)
+                chunk = os.pread(fd, end - start, start)
+                last = chunk.rfind(b"\n")
+                if last >= 0:
+                    end = start + last + 1
+                    break
+                end = start
+            os.ftruncate(fd, end)
+        event["time"] = time.time()
+        dest.write(dumps(event) + "\n")
+        dest.flush()
+        if durable:
+            os.fsync(fd)
+            if not end:
+                atomic.sync_directory(path.parent)
 
 
 class Claims:
@@ -92,7 +123,8 @@ class Work:
             return True  # Preserve another worker's lock during redelivery.
         if kind != "blind" and self.size(kind) >= WORK_LIMIT:
             return False
-        write(path, payload)
+        # Commit the rename before marking this handoff as delivered.
+        atomic.write(path, payload)
         return True
 
     def migrate_pairs(self):
@@ -296,19 +328,17 @@ class Worker:
             stats["verified_count"] += int(
                 row["origin"] not in ("proposal", "reference")
             )
-            samples = row["recipe"].get("native", {}).get("trials", ())
             stats["reasoning_published"] += int(
-                "turn" in row["recipe"]
-                or row["origin"] != "proposal"
-                and any(
-                    t["valid"] and t["reasoning"] and t["sampled_ids"] for t in samples
-                )
+                any(potential(row, lineage, issued_at.get("latest")))
+                if lineage.get("native_learning")
+                else "turn" in row["recipe"]
             )
 
         try:
             # A queued response may have been generated with a different prompt.
             # Quarantine the entire job, including any pending blind pair.
-            lineage = live.optional(live.STATE / "current.json", {}).get("recipe", {})
+            issued_at = live.optional(live.STATE / "current.json", {})
+            lineage = issued_at.get("recipe", {})
             if (
                 job.get("native_learning", False)
                 != lineage.get("native_learning", False)
@@ -350,7 +380,12 @@ class Worker:
                     and (not job.get("learning_v3") or job["seed"] % 2 == 0)
                 ):
                     question["blind_specialist"] = "historical"
-                if self.work.put("question", question):
+                queued = (
+                    journal.handoff(question, self.work.put)
+                    if journal
+                    else self.work.put("question", question)
+                )
+                if queued:
                     stats["planned"] += 1
                     stats["proposals"] += int("plan" in question)
                     # Dispatch before the student's draw. The replay teacher
@@ -441,15 +476,11 @@ class Worker:
                     "seconds": elapsed,
                     "time": time.time(),
                 }
-                with (self.directory / f"attempts-{job['gen']:09}.jsonl").open(
-                    "a"
-                ) as dest:
-                    fcntl.flock(dest, fcntl.LOCK_EX)
-                    event["time"] = time.time()
-                    dest.write(dumps(event) + "\n")
-                    dest.flush()
-                    if journal:
-                        os.fsync(dest.fileno())
+                _append_attempt(
+                    self.directory / f"attempts-{job['gen']:09}.jsonl",
+                    event,
+                    durable=journal is not None,
+                )
             except (OSError, ValueError, KeyError, TypeError):
                 if journal:
                     # Do not acknowledge a draw whose metadata has not landed.
@@ -465,7 +496,10 @@ class Worker:
                     stats["_pending"] = (job["gen"], journal.ticket)
                 journal.report(stats)
             if handle:
-                Path(handle.name).unlink(missing_ok=True)
+                consumed = Path(handle.name)
+                consumed.unlink(missing_ok=True)
+                if journal:
+                    atomic.sync_directory(consumed.parent)
             if journal:
                 journal.finish()
             return stats
@@ -753,11 +787,16 @@ class Worker:
             now = time.monotonic()
             if now >= getattr(self, "_pressure_check", 0):
                 current = live.optional(live.STATE / "current.json", {})
-                self._pressure_check = now + 2
+                native = current.get("recipe", {}).get("native_learning")
+                self._pressure_check = now + (30 if native else 2)
                 self._undersupplied = bool(
                     current.get("recipe", {}).get("learning_v3")
                     and self.work.size("question")
-                    and sum(1 for _ in live.QUEUE.glob("*/ready/*.json")) < 8
+                    and (
+                        shortage(live.QUEUE, current, read)
+                        if native
+                        else sum(1 for _ in live.QUEUE.glob("*/ready/*.json")) < 8
+                    )
                 )
             if self._undersupplied and now - getattr(self, "last_selection", -60) < 30:
                 # Temporarily give the student the inference slots. Keep a

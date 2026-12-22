@@ -72,6 +72,7 @@ services:
     networks: [assessment]
     volumes:
       - ${MC_INPUT:-${MC_ROOT}}/private:/private:ro
+      - ${MC_ROOT}/holdouts:/holdouts
       - ${MC_ROOT}/ckpt:/ckpt:ro
       - ${MC_ROOT}/admitted:/admitted
       - ${MC_ROOT}/requests:/requests:ro

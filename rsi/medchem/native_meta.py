@@ -150,6 +150,26 @@ def transfer(history, decision, screening):
     )
 
 
+def adoption_identity(decision):
+    """Bind the intervention, not the confirmation scores or their metadata.
+
+    trial_id is issued before scoring and joins the audit-only decision on
+    disk. The full report must never enter a reservation hash, exploration
+    policy ID or future proposal seed, even as a digest.
+    """
+    return digest(
+        [
+            "native-adoption-v1",
+            decision["trial_id"],
+            decision["generation"],
+            decision.get("parent"),
+            decision["parent_recipe"],
+            decision["intervention"],
+            decision["winner"],
+        ]
+    )
+
+
 def witnessed(decision):
     """Only a completed, applied, fully crossed native comparison may transfer."""
     arms = decision.get("arms", {})

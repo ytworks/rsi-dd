@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 from statistics import mean, median
 
+from rsi.continuous import holdouts
 from rsi.eval.stats import PairedItem, paired_bounds, paired_draws
 from rsi.store.schemas import derive_seed
 
@@ -600,6 +601,7 @@ def process_request(fleet, cfg, manifest, *, requests, reports, state, private):
                 claim = state / (role + ".json")
                 if claim.exists() and read(claim) != job:
                     raise ValueError("holdout cohort is locked")
+                holdouts.acquire(private, state, job, continuous=False)
             records = load(private, role, cfg)
             check()
             if claim is not None and not claim.exists():

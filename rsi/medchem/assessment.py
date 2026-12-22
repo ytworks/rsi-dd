@@ -1,6 +1,6 @@
 """Asynchronous MedChem assessment. Only fixed aggregate reports leave the evaluator.
 
-The protected database contains *scored cells*, not prompts or responses. A cell
+The protected database binds scored cells to their original responses. A cell
 commits as soon as its HTTP call succeeds. Restarting reissues only absent cells.
 No callback, transport error or score can change the training parent.
 """
@@ -20,9 +20,10 @@ from contextlib import closing
 from pathlib import Path
 from statistics import mean
 
+from rsi.continuous import holdouts
 from rsi.store.schemas import derive_seed
 
-from . import native_io
+from . import evaluation_protocol, native_io
 from .common import (
     MODEL_REV,
     ROOT,
@@ -76,7 +77,9 @@ def _protocol_hash():
         "docker/medchem-cpu.lock",
         "docker/medchem.yaml",
     ]
-    return digest([(name, sha(ROOT / name)) for name in files])
+    return digest(
+        [(name, evaluation_protocol.surface(name, sha(ROOT / name))) for name in files]
+    )
 
 
 def _validate(path):
@@ -261,9 +264,13 @@ class Assessment:
         self.work = self.state / "continuous"
         self.work.mkdir(parents=True, exist_ok=True)
         self.cohorts = {}
-        self.identity = digest(
-            [MODEL_REV, _protocol_hash(), read(self.private / "manifest.json")]
-        )
+        manifest = read(self.private / "manifest.json")
+        protocol = _protocol_hash()
+        self.identity = digest([MODEL_REV, protocol, manifest])
+        self.previous_identities = [
+            digest([MODEL_REV, previous, manifest])
+            for previous in evaluation_protocol.predecessors(protocol)
+        ]
         self.retry = {}
         self.last_was_steer = False
         self.db = sqlite3.connect(self.work / "cells.sqlite")
@@ -298,9 +305,18 @@ class Assessment:
                 else 1
             )
             seeds = [derive_seed(cfg["seed"], role, i) for i in range(n)]
-            suite = digest(
-                [self.identity, role, cfg["effort"], seeds, [t.task_id for t in tasks]]
-            )
+            inputs = [role, cfg["effort"], seeds, [t.task_id for t in tasks]]
+            suite = digest([self.identity, *inputs])
+            if role in FINAL and (claim := self.state / (role + ".json")).exists():
+                # Recompute the previous suite from today's *exact* manifest,
+                # effort, ordered task IDs and seeds. Never trust a supplied
+                # suite ID. The complete per-arm binding is checked in _run.
+                prior = read(claim)["suite_id"]
+                if any(
+                    digest([identity, *inputs]) == prior
+                    for identity in self.previous_identities
+                ):
+                    suite = prior
             self.cohorts[role] = tasks, seeds, suite
         return self.cohorts[role]
 
@@ -399,20 +415,26 @@ class Assessment:
     def _run(self, path, progress_path):
         job = _validate(path)
         role, key, generation = job["role"], job["key"], job["generation"]
+        if role in FINAL:
+            # Check the shared owner before even loading the protected data.
+            claim = self.state / (role + ".json")
+            if claim.exists():
+                prior = read(claim)
+                if any(prior.get(k) != v for k, v in job.items()):
+                    raise ValueError("holdout cohort already locked")
+            holdouts.acquire(self.private, self.state, job, continuous=True)
         tasks, seeds, suite = self._cohort(role)
         keys = [key] if role == "steer" else list(dict.fromkeys(["M0", key]))
         if role == "l2_holdout":
             keys.append(job["fixed"])
         identities = {k: self._identity(k, suite) for k in keys}
         if role in FINAL:
-            # Use the SAME single-use claim path as the old finite protocol.
-            # A restart may finish exactly these arms, never substitute another.
-            claim = self.state / (role + ".json")
+            # Bind the local suite and the asset-wide protocol owner. A
+            # restart may finish exactly these arms, never substitute another.
             cohort = dict(job, suite_id=suite, identities=identities)
-            if claim.exists():
-                if read(claim) != cohort:
-                    raise ValueError("holdout cohort already locked")
-            else:
+            if claim.exists() and read(claim) != cohort:
+                raise ValueError("holdout cohort already locked")
+            if not claim.exists():
                 write(claim, cohort)
         rows = {}
         for arm in keys:

@@ -4,6 +4,7 @@ python -m scripts.continuous_audit --root PATH [--generation N] [--json]
 """
 
 import argparse
+import fcntl
 import json
 import math
 import sqlite3
@@ -49,8 +50,18 @@ def _attempts(root, generation, errors):
         path = root / "incoming" / str(replica) / f"attempts-{generation:09}.jsonl"
         if not path.is_file():
             continue
-        with path.open(encoding="utf-8") as src:
-            for line in src:
+        with path.open("rb") as src:
+            # Read a bounded snapshot. Only an uncommitted suffix can be
+            # truncated while the audit scans already committed events.
+            fcntl.flock(src, fcntl.LOCK_SH)
+            limit = src.seek(0, 2)
+            src.seek(0)
+            fcntl.flock(src, fcntl.LOCK_UN)
+            while src.tell() < limit:
+                line = src.readline(limit - src.tell())
+                if not line.endswith(b"\n"):
+                    errors["incomplete_attempt"] += 1
+                    break
                 try:
                     event = json.loads(line)
                     marker = (

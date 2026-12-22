@@ -128,6 +128,9 @@ if [[ "$MC_RUN" == verify ]]; then
     # Restrict both up and the EXIT trap to this check's containers.
     dc+=(-p "rsi-medchem-verify-$$")
     echo "Hardware verification directory: $MC_ROOT"
+else
+    # Import one-shot claims made before the shared registry was introduced.
+    python3 -m rsi.continuous.holdouts "$MC_INPUT"
 fi
 cleanup() { "${dc[@]}" down --timeout 30; }
 trap cleanup EXIT
