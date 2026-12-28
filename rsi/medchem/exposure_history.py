@@ -29,10 +29,14 @@ def commit(cursor, metrics):
     debt.update(latest["native_available"])
     urgency = Counter(old.get("foundations", {}))
     # The order of examples is shuffled after allocation. Accumulate all
-    # failures before consuming independent exercises to avoid order bias.
-    urgency.update(
-        row["topic"] for row in latest["admissions"] if row.get("all_failed")
-    )
+    # failures before consuming independent exercises, capping per-topic debt.
+    for row in latest["admissions"]:
+        failed = row.get("training_failed")
+        if failed is None:
+            failed = row.get("all_failed")
+        if failed:
+            topic = row["topic"]
+            urgency[topic] = min(2, urgency[topic] + 1)
     sources = list(old.get("sources", []))
     scaffolds = list(old.get("scaffolds", []))
     for row in latest["admissions"]:

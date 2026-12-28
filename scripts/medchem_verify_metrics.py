@@ -80,7 +80,11 @@ def _training_counts(row, examples):
             totals["native_examples"] += 1
             totals["native_draws"] += len(trials)
             totals["invalid_draws"] += sum(not t["valid"] for t in trials)
-            totals["all_failed"] += int(not any(t["exact"] for t in trials))
+            all_failed = not any(t["exact"] for t in trials)
+            totals["all_failed"] += int(all_failed)
+            totals["training_failed"] += int(
+                admission.get("training_failed", all_failed)
+            )
 
         # A queued draw or a generated thought need not survive token
         # validation, teacher checks or OOM fallback in the final backward.
@@ -126,7 +130,13 @@ def _training_counts(row, examples):
         "reasoning_tokens": tokens,
         **{
             k: totals[k]
-            for k in ("native_examples", "native_draws", "invalid_draws", "all_failed")
+            for k in (
+                "native_examples",
+                "native_draws",
+                "invalid_draws",
+                "all_failed",
+                "training_failed",
+            )
         },
     }
 
@@ -197,6 +207,11 @@ def _summary(root, row, examples):
         "numeric_distance_oom_fallback",
         "discarded_turns",
         "windowed_examples",
+        "cot_conditioned_examples",
+        "reference_damped_examples",
+        "pair_beta",
+        "reference_ce_scale",
+        "weight_decay",
     ):
         value = metrics.get(name, 0)
         if type(value) not in (int, float) or not math.isfinite(value):

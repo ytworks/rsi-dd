@@ -15,7 +15,10 @@ def coefficients(recipe, *, pair, kd):
     return mass if pair else 0.0, mass if kd else 0.0
 
 
-def answer_weights(size, pair, kd):
+def answer_weights(size, pair, kd, *, cot_conditioned=False, reference_ce_scale=1.0):
+    if not 0 < reference_ce_scale <= 1:
+        raise ValueError("invalid reference CE scale")
     weights = reasoning.partition(size, 0)
-    weights[2:] *= (1 - reasoning.OPENING - pair - kd) / (1 - reasoning.OPENING)
+    scale = 1.0 if cot_conditioned else reference_ce_scale
+    weights[2:] *= scale * (1 - reasoning.OPENING - pair - kd) / (1 - reasoning.OPENING)
     return weights

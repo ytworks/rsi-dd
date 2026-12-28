@@ -13,13 +13,24 @@ from dataclasses import dataclass
 
 from rsi.train import heads
 
+from . import train
 from .common import digest
-from .data import LOGS
+from .data import ENDPOINTS, LOGS
 from .turns import forecast_drawings
 
 BINS = 8
+ENDPOINT_SLOTS = len(ENDPOINTS) + 1
 MAX_CANDIDATES = 8  # MedChemFamily's A-H panel capacity
 AUX_SHARE = 0.25
+
+
+def endpoint_slot(endpoint: str | None) -> int:
+    """Assign each known assay endpoint its own quantile-bin logits."""
+    if endpoint in ENDPOINTS:
+        return ENDPOINTS.index(endpoint)
+    return len(ENDPOINTS)
+
+
 _FIELDS = {
     "estimation": "value",
     "classification": "above",
@@ -104,12 +115,12 @@ def make_head(model):
         weight = heads.find_head(model).lm_head.weight
     except TypeError:
         return None  # pure optimizer fixtures with no language head
-    # Separate rows keep the semantics of ranking and subset logits distinct.
+    # Separate rows keep each assay endpoint's bins and ranking/subset logits distinct.
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(417)
         head = torch.nn.Linear(
             weight.shape[-1],
-            BINS + 2 * MAX_CANDIDATES + 1,
+            ENDPOINT_SLOTS * BINS + 2 * MAX_CANDIDATES + 1,
             device="cpu",
             dtype=torch.float32,
         )
@@ -122,6 +133,7 @@ class NumericInput:
     topic: str
     targets: tuple[float, ...]
     centers: tuple[float, ...]
+    endpoint_index: int = len(ENDPOINTS)
 
     @property
     def metrics(self):
@@ -132,7 +144,7 @@ class NumericInput:
             "subset": ("membership_loss", "set_loss"),
         }[self.topic]
 
-    def loss(self, model, head):
+    def loss(self, model, head, *, detach_backbone=False):
         import torch
         from torch.nn import functional as F
 
@@ -153,19 +165,22 @@ class NumericInput:
         )
         if torch.is_grad_enabled() and not hidden.requires_grad:
             raise RuntimeError("numeric objective disconnected from backbone")
-        logits = head(hidden.float())[0]
+        features = hidden.detach().float() if detach_backbone else hidden.float()
+        logits = head(features)[0]
         if self.topic == "estimation":
-            p = logits[: len(self.centers)].softmax(-1)
+            base = self.endpoint_index * BINS
+            p = logits[base : base + len(self.centers)].softmax(-1)
             centers = logits.new_tensor(self.centers)
             return ordinal_loss(p, centers, self.targets[0]), distance_loss(
                 p, centers, self.targets[0]
             )
         n = len(self.targets)
         labels = logits.new_tensor(self.targets)
+        rank_base = ENDPOINT_SLOTS * BINS
         if self.topic == "ordering":
-            value = ranking_loss(logits[BINS : BINS + n], labels)
+            value = ranking_loss(logits[rank_base : rank_base + n], labels)
         elif self.topic == "subset":
-            start = BINS + MAX_CANDIDATES
+            start = rank_base + MAX_CANDIDATES
             return selection_loss(logits[start : start + n], labels)
         elif self.topic == "classification":
             value = F.binary_cross_entropy_with_logits(logits[-1:], labels)
@@ -199,7 +214,7 @@ class NumericObjective:
             )
         for pool in self.pools.values():
             pool.sort()
-        self.identity = digest(["pre-answer-numeric-v4", self.series])
+        self.identity = digest(["pre-answer-numeric-v4-per-endpoint", self.series])
 
     @classmethod
     def from_public(cls, directory, cfg):
@@ -270,7 +285,7 @@ class NumericObjective:
         centers = self.centers(task.group_id) if topic == "estimation" else ()
         if topic == "estimation" and len(centers) < 2:
             return None, "insufficient_centers"
-        end = encoded["ids"].shape[1] - len(encoded["labels"])
+        end = train.prompt_length(encoded)
         if end < 1 or int(encoded["cols"][0]) != end - 1:
             raise ValueError("inconsistent causal prompt boundary")
         if end > cfg["max_seq_len"]:
@@ -281,4 +296,8 @@ class NumericObjective:
             "pixel_values": encoded["pixel_values"],
             "image_grid_thw": encoded["image_grid_thw"],
         }
-        return NumericInput(batch, topic, targets, centers), "examples"
+        endpoint = self.series[task.group_id][0]
+        return (
+            NumericInput(batch, topic, targets, centers, endpoint_slot(endpoint)),
+            "examples",
+        )

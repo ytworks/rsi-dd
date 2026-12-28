@@ -110,7 +110,7 @@ def opening_policy(model, proc, encoded, thinking):
     if encoded["labels"][:2].tolist() != [first, second]:
         raise ValueError("unexpected Inkling assistant prefix")
     # Predict positions 0 and 1 from the user prompt and the model marker only.
-    n = encoded["ids"].shape[1] - len(encoded["labels"])
+    n = train.prompt_length(encoded)
     prefix = {**encoded, "ids": encoded["ids"][:, : n + 1], "cols": encoded["cols"][:2]}
     with torch.no_grad(), rt.teacher_mode(model, False):
         return train.positions(model, prefix, lambda z: z.float().softmax(-1), ())

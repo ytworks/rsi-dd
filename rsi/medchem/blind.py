@@ -457,6 +457,7 @@ def _grade(task, row):
 def sample(task, checkpoint, role, seed, reply, cfg):
     """Bind the full response before inspecting the result or applying any quota."""
     from . import native_io
+    from .training_rewards import structure_credit
 
     validate_key(checkpoint)
     q = native_io.question(task, native_io.policy_hash(cfg, task.kind))
@@ -474,6 +475,16 @@ def sample(task, checkpoint, role, seed, reply, cfg):
     if any(k in row and row[k] != value for k, value in binding.items()):
         raise ValueError("independent draw does not match the fixed question")
     credit, exact, valid = _grade(task, row)
+    extra = {}
+    if (
+        task.kind == "medchem"
+        and task.verifier_spec.get("family") == "structure"
+        and valid
+        and isinstance(task.verifier_spec.get("expected", {}).get("smiles"), str)
+    ):
+        extra["shaping_credit"] = structure_credit(
+            task.verifier_spec["expected"]["smiles"], row["answer"]
+        )
     return {
         **binding,
         "role": role,
@@ -490,12 +501,14 @@ def sample(task, checkpoint, role, seed, reply, cfg):
         "credit": credit,
         "exact": exact,
         "valid": valid,
+        **extra,
     }
 
 
 def trial_valid(task, trial):
     """Regrade the original turn under the reconstructed verifier, including misses."""
     from . import native_io
+    from .training_rewards import structure_credit
 
     try:
         validate_key(trial["checkpoint"])
@@ -524,7 +537,26 @@ def trial_valid(task, trial):
         row = dict(trial, ids=trial["sampled_ids"])
         q = native_io.question(task, trial["inference_config_hash"])
         native_io.verify(q, trial["checkpoint"], trial["seed"], row)
-        return (trial["credit"], trial["exact"], trial["valid"]) == _grade(task, row)
+        if (trial["credit"], trial["exact"], trial["valid"]) != _grade(task, row):
+            return False
+        if "shaping_credit" in trial:
+            shaping = trial["shaping_credit"]
+            expected_smiles = (
+                task.verifier_spec.get("expected", {}).get("smiles")
+                if task.kind == "medchem"
+                else None
+            )
+            if (
+                type(shaping) not in (float, int)
+                or not 0.0 <= shaping <= 1.0
+                or task.kind != "medchem"
+                or task.verifier_spec.get("family") != "structure"
+                or not trial["valid"]
+                or not isinstance(expected_smiles, str)
+                or shaping != structure_credit(expected_smiles, trial["answer"])
+            ):
+                return False
+        return True
     except st._INVALID:
         return False
 
@@ -569,10 +601,58 @@ def _role(i, who, hidden):
     return "specialist" if hidden or who == "historical" else "teaching"
 
 
+def _early_stop_ready(
+    task,
+    samples,
+    *,
+    min_credit=0.50,
+    min_gap=0.15,
+    structure_shaping=False,
+    estimation_threshold=1.0,
+):
+    """Deterministic check: enough draws to stop without wasting extra rollouts."""
+    from .training_rewards import training_passed, trial_training_credit
+
+    if len(samples) < 2:
+        return False
+    spec = task.verifier_spec
+    topic = spec.get("topic")
+    family = spec.get("family")
+    if not any(
+        training_passed(topic, s, estimation_threshold=estimation_threshold)
+        for s in samples
+    ):
+        return False
+    eligible = [
+        (
+            s,
+            trial_training_credit(
+                s, structure_shaping=structure_shaping, family=family
+            ),
+        )
+        for s in samples
+        if s.get("valid")
+        and not s.get("truncated")
+        and s.get("finish_reason") == "stop"
+        and not s.get("tool_calls")
+        and isinstance(s.get("reasoning"), str)
+        and s["reasoning"].strip()
+    ]
+    return any(
+        sa >= min_credit
+        and sa - sb >= min_gap
+        and sa > sb
+        and a["reasoning"] != b["reasoning"]
+        for a, sa in eligible
+        for b, sb in eligible
+    )
+
+
 def complete_native(task, job, cfg, ask, publish, recipe):
     """A precommitted draw budget with strictly independent calls and supervision."""
     from . import native_io
     from .curriculum_controller import budget
+    from .training_rewards import training_passed
 
     count = budget(job["score"], job["exploration"])
     samples = [job["initial"]]
@@ -585,30 +665,74 @@ def complete_native(task, job, cfg, ask, publish, recipe):
     ):
         raise ValueError("wrong initial student response")
     hidden = st._hidden(task)
-    skill = task.verifier_spec["skills"][0]
+    spec = task.verifier_spec
+    skill = spec["skills"][0]
+    topic = spec.get("topic")
     teacher_key = None
     who = _specialist(job.get("blind_specialist", "specialist"))
+    early_stop = bool(job.get("early_stop_draws")) and "exploration_policy" not in job
+    est_threshold = float(job.get("estimation_pass_threshold", 1.0))
+    min_credit = float(job.get("pair_min_credit", 0.0))
+    min_gap = float(job.get("pair_min_gap", 0.0))
+    shaping = bool(job.get("structure_shaping", False))
     recipe = dict(recipe, draw_policy=who)
+    if early_stop:
+        recipe["early_stop_policy"] = {
+            "budget_draws": count,
+            "min_credit": min_credit,
+            "min_gap": min_gap,
+            "structure_shaping": shaping,
+            "estimation_pass_threshold": est_threshold,
+        }
+    if est_threshold != 1.0:
+        recipe["estimation_pass_threshold"] = est_threshold
     for i in range(1, count):
         role = _role(i, who, hidden)
         seed = draw_seed(job["seed"], i)
         key, reply = ask(role, skill, (view(task), seed, ""))
         item = sample(task, key, role, seed, reply, cfg)
         samples.append(item)
-        if item["confirmed"] and item["exact"] and item["valid"]:
+        if (
+            item["confirmed"]
+            and item["valid"]
+            and training_passed(topic, item, estimation_threshold=est_threshold)
+        ):
             teacher_key = key
+        if (
+            early_stop
+            and i + 1 < count
+            and _early_stop_ready(
+                task,
+                samples,
+                min_credit=min_credit,
+                min_gap=min_gap,
+                structure_shaping=shaping,
+                estimation_threshold=est_threshold,
+            )
+        ):
+            break
+    actual_draws = len(samples)
     judgments, first, picked, target, origin, role, parent = _result(task, samples)
     task = task.model_copy(update={"proposer_ckpt": parent})
     verified = st._verified(task, target)
     recipe = dict(recipe, role=role, native={"teacher": teacher_key, "trials": samples})
+    training_failed = int(
+        not any(
+            training_passed(topic, x, estimation_threshold=est_threshold)
+            for x in samples
+        )
+    )
     stats = {
-        "independent_draws": count,
+        "independent_draws": actual_draws,
         "independent_invalid": sum(not x["valid"] for x in samples),
         "all_failed": int(picked is None),
+        "training_failed": training_failed,
         "unresolved": int(picked is None),
         "independent_truncated": sum(bool(x["truncated"]) for x in samples),
     }
-    if count > 1:
+    if early_stop:
+        stats["early_stopped"] = int(actual_draws < count)
+    if actual_draws > 1:
         second = judgments[1]
         if hidden:
             recipe["blind"] = {
@@ -648,7 +772,7 @@ def complete_native(task, job, cfg, ask, publish, recipe):
         else:
             stats.update(
                 teacher_attempted=1,
-                retries=count - 1,
+                retries=actual_draws - 1,
                 recovered=int(
                     not first.passed
                     and any(x["exact"] for x in samples[1:] if x["role"] != "student")
@@ -666,7 +790,14 @@ def complete_native(task, job, cfg, ask, publish, recipe):
     tokens = sum(x["tokens"] for x in samples)
     publish(
         st._record(
-            task, recipe, origin, verified.answer, first, count, tokens, cfg["effort"]
+            task,
+            recipe,
+            origin,
+            verified.answer,
+            first,
+            actual_draws,
+            tokens,
+            cfg["effort"],
         )
     )
     if "plan" in recipe and picked is not None and picked > 0:
@@ -677,7 +808,7 @@ def complete_native(task, job, cfg, ask, publish, recipe):
                 "proposal",
                 verified.answer,
                 first,
-                count,
+                actual_draws,
                 tokens,
                 cfg["effort"],
             )
@@ -689,16 +820,48 @@ def complete_native(task, job, cfg, ask, publish, recipe):
 def restore_native(task, row, example, cfg):
     from . import native_io
     from .curriculum_controller import budget
+    from .training_rewards import training_passed
 
     recipe = row["recipe"]
     native = recipe["native"]
     trials = native["trials"]
     count = budget(recipe["score"], recipe["exploration"])
     policy_hash = native_io.policy_hash(cfg, task.kind)
+    stop_policy = recipe.get("early_stop_policy")
+    est_threshold = recipe.get("estimation_pass_threshold", 1.0)
+    if type(est_threshold) not in (int, float) or not 0 < est_threshold <= 1.0:
+        raise ValueError("invalid native estimation threshold")
+    if not isinstance(trials, list) or not trials:
+        raise ValueError("native independent response mismatch")
+    if stop_policy is None:
+        if len(trials) != count:
+            raise ValueError("native independent response mismatch")
+    else:
+        if (
+            not isinstance(stop_policy, dict)
+            or "exploration_policy" in recipe
+            or set(stop_policy)
+            != {
+                "budget_draws",
+                "min_credit",
+                "min_gap",
+                "structure_shaping",
+                "estimation_pass_threshold",
+            }
+            or stop_policy["budget_draws"] != count
+            or type(stop_policy["min_credit"]) not in (int, float)
+            or not 0 <= stop_policy["min_credit"] <= 1
+            or type(stop_policy["min_gap"]) not in (int, float)
+            or not 0 <= stop_policy["min_gap"] <= 1
+            or type(stop_policy["structure_shaping"]) is not bool
+            or type(stop_policy["estimation_pass_threshold"]) not in (int, float)
+            or not 0 < stop_policy["estimation_pass_threshold"] <= 1
+            or stop_policy["estimation_pass_threshold"] != est_threshold
+            or not (min(2, count) <= len(trials) <= count)
+        ):
+            raise ValueError("invalid native early stop policy")
     if (
-        not isinstance(trials, list)
-        or len(trials) != count
-        or row["attempts"] != count
+        row["attempts"] != len(trials)
         or trials[0]["role"] != "student"
         or trials[0]["checkpoint"] != recipe["student"]
         or row["effort"] != cfg["effort"]
@@ -712,6 +875,20 @@ def restore_native(task, row, example, cfg):
         )
     ):
         raise ValueError("native independent response mismatch")
+    if stop_policy is not None:
+        stop_args = {
+            "min_credit": stop_policy["min_credit"],
+            "min_gap": stop_policy["min_gap"],
+            "structure_shaping": stop_policy["structure_shaping"],
+            "estimation_threshold": stop_policy["estimation_pass_threshold"],
+        }
+        if any(
+            _early_stop_ready(task, trials[:k], **stop_args)
+            for k in range(2, len(trials))
+        ):
+            raise ValueError("native early stop should have triggered earlier")
+        if len(trials) < count and not _early_stop_ready(task, trials, **stop_args):
+            raise ValueError("unjustified native early stop")
     verdicts, first, picked, target, origin, role, parent = _result(task, trials)
     if row["origin"] == "proposal":
         if "plan" not in recipe or picked in (0, None):
@@ -726,7 +903,7 @@ def restore_native(task, row, example, cfg):
         or row["tokens"] != sum(t["tokens"] for t in trials)
     ):
         raise ValueError("native source mismatch")
-    if st._hidden(task) and count > 1:
+    if st._hidden(task) and len(trials) > 1:
         pair = recipe["blind"]
         if (
             pair["specialist_role"] not in ("historical", "specialist")
@@ -739,6 +916,7 @@ def restore_native(task, row, example, cfg):
     elif "blind" in recipe or "forecast_result" in recipe:
         raise ValueError("unexpected independent pair")
     key = native["teacher"]
+    topic = task.verifier_spec.get("topic")
     if key is not None and (
         key == "M0"
         or not any(
@@ -746,7 +924,7 @@ def restore_native(task, row, example, cfg):
             and t["confirmed"]
             and t["checkpoint"] == key
             and t["valid"]
-            and t["exact"]
+            and training_passed(topic, t, estimation_threshold=est_threshold)
             for t in trials
         )
     ):

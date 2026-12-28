@@ -110,18 +110,23 @@ class FrozenAdapters:
         return True
 
 
-def backward(model, encoded, rollout, limit, scale, *, top_k=256, frozen=True):
+def backward(
+    model, encoded, rollout, limit, scale, *, top_k=256, frozen=True, include_end=False
+):
     """Reverse KL on the teacher top-K plus the remaining probability mass."""
     import torch
 
     total, windows = 0.0, 0
-    for batch in outcome_learning.reasoning_windows(encoded, rollout, limit):
+    denom = rollout["thinking"] + (1 if include_end else 0)
+    for batch in outcome_learning.reasoning_windows(
+        encoded, rollout, limit, include_end=include_end
+    ):
         with torch.no_grad(), rt.teacher_mode(model, frozen):
             targets = train.positions(
                 model, batch, lambda z: opsd.teacher_topk(z, top_k), ()
             )
         values = train.positions(model, batch, opsd.kl_from_teacher, targets)
-        loss = values.sum() * (scale / rollout["thinking"])
+        loss = values.sum() * (scale / denom)
         if not torch.isfinite(loss):
             raise FloatingPointError("non-finite native distillation loss")
         loss.backward()

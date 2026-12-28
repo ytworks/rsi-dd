@@ -131,8 +131,24 @@ def assignments(records, cfg, state, strategy, weak, block):
                 "review": level,
                 "explore": rng.randrange(3),
             }[mode]
+        native_opts = {}
+        if getattr(strategy, "native_learning", False):
+            if getattr(strategy, "early_stop_draws", False):
+                native_opts["early_stop_draws"] = True
+            threshold = getattr(strategy, "estimation_pass_threshold", 1.0)
+            if threshold != 1.0:
+                native_opts["estimation_pass_threshold"] = threshold
+            min_credit = getattr(strategy, "pair_min_credit", 0.0)
+            if min_credit > 0.0:
+                native_opts["pair_min_credit"] = min_credit
+            min_gap = getattr(strategy, "pair_min_gap", 0.0)
+            if min_gap > 0.0:
+                native_opts["pair_min_gap"] = min_gap
+            if getattr(strategy, "structure_shaping", False):
+                native_opts["structure_shaping"] = True
         yield {
             **exposure,
+            **native_opts,
             "native_learning": getattr(strategy, "native_learning", False),
             "exploration": getattr(strategy, "exploration", 2),
             "learning_v3": v3,

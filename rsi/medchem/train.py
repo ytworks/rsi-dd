@@ -86,7 +86,14 @@ def encode_prompt(proc, task, cfg):
     return data
 
 
-def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
+def prompt_length(encoded):
+    """Original prompt length, even when sampled CoT tokens sit before the answer."""
+    if "prompt_len" in encoded:
+        return encoded["prompt_len"]
+    return encoded["ids"].shape[1] - len(encoded["labels"])
+
+
+def encode(proc, ex, cfg, teacher=False, *, allow_windows=False, cot_context=False):
     """Use the same prompt regardless of which weights consume it."""
     import torch
 
@@ -94,10 +101,20 @@ def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
         raise ValueError("private context is prohibited")
     data = encode_prompt(proc, ex.task, cfg)
     n = data.input_ids.shape[1]
+    cot_prefix = 0
     if ex.native is not None:
-        from .outcome_learning import answer_ids
+        if cot_context:
+            from .outcome_learning import conditioned_answer_turn
 
-        target = answer_ids(proc, ex, cfg)
+            turn = conditioned_answer_turn(proc, ex, cfg)
+            if turn is not None and turn[1] > 0:
+                target, cot_prefix = turn
+            else:
+                target = None if turn is None else turn[0]
+        else:
+            from .outcome_learning import answer_ids
+
+            target = answer_ids(proc, ex, cfg)
     else:
         target = ex.sampled_ids
     if target is None:
@@ -114,11 +131,28 @@ def encode(proc, ex, cfg, teacher=False, *, allow_windows=False):
         not allow_windows and n + len(target) > cfg["max_seq_len"]
     ):
         raise TooLong
-    labels = torch.tensor(target, dtype=torch.long)
-    ids = torch.cat([data.input_ids, labels[None]], dim=1)
+    full = torch.tensor(target, dtype=torch.long)
+    ids = torch.cat([data.input_ids, full[None]], dim=1)
+    if cot_prefix:
+        labels = torch.cat((full[:2], full[cot_prefix:]))
+        cols = torch.cat(
+            (
+                torch.tensor([n - 1, n], dtype=torch.long),
+                torch.arange(n + cot_prefix - 1, ids.shape[1] - 1),
+            )
+        )
+        return {
+            "ids": ids,
+            "labels": labels,
+            "cols": cols,
+            "pixel_values": data.pixel_values,
+            "image_grid_thw": data.image_grid_thw,
+            "prompt_len": n,
+            "cot_prefix": cot_prefix,
+        }
     return {
         "ids": ids,
-        "labels": labels,
+        "labels": full,
         "cols": torch.arange(n - 1, ids.shape[1] - 1),
         "pixel_values": data.pixel_values,
         "image_grid_thw": data.image_grid_thw,
@@ -150,11 +184,59 @@ def training_windows(student, teacher, limit):
     target = student["labels"]
     if teacher is not None:
         require_identical(student, teacher)
-    size = len(target)
     longest = student["ids"].shape[1]
     if longest <= limit:
         yield student, teacher
         return
+    cot_prefix = student.get("cot_prefix", 0)
+    if cot_prefix:
+        n = prompt_length(student)
+        capacity = limit - n
+        if capacity <= 0:
+            raise TooLong("image-expanded prompt fills the training window")
+        full = student["ids"][0, n:]
+        total = len(full)
+
+        def opening(batch):
+            if batch is None:
+                return None
+            prompt = batch["ids"][0, :n]
+            seq = torch.cat((prompt, full[:1]))
+            return {
+                **batch,
+                "ids": seq[None],
+                "labels": full[:2],
+                "cols": torch.tensor([n - 1, n], dtype=torch.long),
+                "omitted_history": 0,
+            }
+
+        def answer_window(batch, pos, end):
+            if batch is None:
+                return None
+            prompt = batch["ids"][0, :n]
+            span = end - pos
+            history = min(pos, capacity - span)
+            header = min(2, history)
+            seq = torch.cat((prompt, full[:header], full[pos - history + header : end]))
+            offset = n + history - 1
+            return {
+                **batch,
+                "ids": seq[None],
+                "labels": full[pos:end],
+                "cols": torch.arange(offset, offset + span),
+                "omitted_history": pos - history,
+            }
+
+        yield opening(student), opening(teacher)
+        pos = cot_prefix
+        while pos < total:
+            stride = max(1, capacity // 2)
+            end = min(total, pos + stride)
+            yield answer_window(student, pos, end), answer_window(teacher, pos, end)
+            pos = end
+        return
+
+    size = len(target)
     capacity = limit - (longest - size)
     if capacity <= 0:
         raise TooLong("image-expanded prompt fills the training window")

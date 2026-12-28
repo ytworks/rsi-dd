@@ -225,6 +225,12 @@ def _snapshot(root, db, current, generation):
         totals["long_window_examples"] += int(metrics.get("long_window_examples", 0))
         totals["clipped"] += int(metrics.get("clipped", False))
         totals["oom_retried"] += int(metrics.get("oom_retry_index") is not None)
+        totals["cot_conditioned_examples"] += int(
+            metrics.get("cot_conditioned_examples", 0)
+        )
+        totals["reference_damped_examples"] += int(
+            metrics.get("reference_damped_examples", 0)
+        )
         for outcome in (
             "examples",
             "unsupported_tokenizer",
@@ -260,6 +266,20 @@ def _snapshot(root, db, current, generation):
             for section in ("pairs", "format_pairs"):
                 for pair, cosine in full.get(section, {}).items():
                     observations[f"exact_gradient/{section[:-1]}/{pair}"].append(cosine)
+            loss_norms = full.get("loss_norms") or {}
+            for phase in ("reasoning", "answer"):
+                if phase in loss_norms:
+                    observations[f"exact_gradient/loss/{phase}"].append(
+                        loss_norms[phase]
+                    )
+            if loss_norms.get("reasoning") and loss_norms.get("answer"):
+                observations["exact_gradient/reasoning_to_answer_ratio"].append(
+                    loss_norms["reasoning"] / loss_norms["answer"]
+                )
+            if full.get("reasoning_answer_cosine") is not None:
+                observations["exact_gradient/reasoning_answer_cosine"].append(
+                    full["reasoning_answer_cosine"]
+                )
         probe = metrics.get("gradient_probe") or {}
         if probe:
             totals["gradient_probes"] += 1
@@ -396,6 +416,10 @@ def _snapshot(root, db, current, generation):
                 counts["visible"][topic] += 1
             for tag in ("graph_aux", "numeric_aux"):
                 totals[tag] += int(bool(item.get(tag)))
+            if item.get("training_failed"):
+                totals["training_failed"] += 1
+            if item.get("foundation_for"):
+                totals["foundation_drills"] += 1
             for tag in (
                 "windows",
                 "primary_first",
@@ -669,6 +693,7 @@ def lines(audit):
                     ("magnitude", "桁"),
                     ("abstain", "判断保留"),
                     ("syntax", "構文"),
+                    ("damped", "減衰"),
                     ("unmapped", "未分類"),
                 )
             ),
@@ -730,10 +755,26 @@ def lines(audit):
                 f"  訓練用補助層の推定/閾値/順位/候補選択 {joined('numeric_by_topic', 'estimation classification ordering subset')}例"
             )
     if t["gradient_audits"]:
+        ratio = ""
+        if stats.get("exact_gradient/reasoning_to_answer_ratio", {}).get("n"):
+            ratio = "  推論/回答勾配比 " + percentile(
+                "exact_gradient/reasoning_to_answer_ratio", ".3f"
+            )
         result.append(
             f"  全座標の勾配測定 {t['gradient_audits']}回  "
             f"クリップ前後のノルム（中央値/95%点） {percentile('exact_gradient/norm')}  "
-            f"{percentile('exact_gradient/post_clip_norm')}"
+            f"{percentile('exact_gradient/post_clip_norm')}{ratio}"
+        )
+    if (
+        t["cot_conditioned_examples"]
+        or t["reference_damped_examples"]
+        or t["foundation_drills"]
+        or t["training_failed"]
+    ):
+        result.append(
+            f"  CoT条件付きAnswer CE {t['cot_conditioned_examples']}例  "
+            f"参照CE減衰 {t['reference_damped_examples']}例  "
+            f"訓練未達 {t['training_failed']}例  基礎ドリル {t['foundation_drills']}例"
         )
     if counts.get("stage"):
         for family, label, levels in (

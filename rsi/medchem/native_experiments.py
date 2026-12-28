@@ -38,6 +38,11 @@ TRIALS = {
     "R9": ("measured", ("joint",), 128),
     "R10": ("joint", ("adaptive",), 128),
     "R11": ("joint", ("adaptive",), 256),
+    "R12": (
+        "legacy_v4",
+        ("joint", "no_cot_answer_ce", "beta1", "no_structure_shaping"),
+        64,
+    ),
 }
 GRADIENT_ARMS = {
     "G0": ["joint"],  # standard 3e-5

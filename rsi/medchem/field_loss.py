@@ -109,16 +109,18 @@ def _closing_size(proc, labels):
     return 2 if eos is None or int(labels[-1]) == eos else 1
 
 
-def answer_size(proc, labels):
+def answer_size(proc, labels, *, cot_conditioned=False):
     """Count the final text tokens without assuming a sampled stop ID."""
-    return len(labels) - 2 - _closing_size(proc, labels)
+    return len(labels) - (4 if cot_conditioned else 2) - _closing_size(proc, labels)
 
 
-def target_spans(proc, ex, labels, thinking):
+def target_spans(proc, ex, labels, thinking, *, cot_conditioned=False):
     """One disjoint tag per original target ID, including all turn boundaries."""
     tags = ["opening"] * 2
     if thinking:
         tags += ["thinking"] * (thinking + 1) + ["syntax"] * 2
+    elif cot_conditioned:
+        tags += ["syntax"] * 2
     closing = _closing_size(proc, labels)
     ids = labels[len(tags) : -closing].tolist()
     try:
