@@ -100,6 +100,20 @@ NATIVE_FIELDS = {
     "comparison_reference",
 }
 
+V4_FIX_FIELDS = {
+    "cot_answer_ce",
+    "reference_ce_scale",
+    "pair_beta",
+    "pair_min_credit",
+    "pair_min_gap",
+    "structure_shaping",
+    "estimation_pass_threshold",
+    "kd_prefer_best_rollout",
+    "early_stop_draws",
+    "weight_decay",
+    "lr_warmup_steps",
+}
+
 
 AUDIT_SWITCHES = (
     "recover_forecasts",
@@ -167,6 +181,18 @@ class Recipe(Strategy):
     numeric_distance: bool = False
     gradient_audit: bool = False
 
+    cot_answer_ce: bool = False
+    reference_ce_scale: float = 1.0
+    pair_beta: float = 1.0
+    pair_min_credit: float = 0.0
+    pair_min_gap: float = 0.0
+    structure_shaping: bool = False
+    estimation_pass_threshold: float = 1.0
+    kd_prefer_best_rollout: bool = False
+    early_stop_draws: bool = False
+    weight_decay: float = 0.0
+    lr_warmup_steps: int = 0
+
     def v3_policy(self):
         """Installed once for a fresh M0 lineage, never on an existing ledger."""
         if self.learning_v3:
@@ -194,6 +220,21 @@ class Recipe(Strategy):
             direct_only=False,
             trace_mass=0.40,
             pair_share=0.50,
+            structure_graph=False,
+            forecast_steps=False,
+            numeric_distance=False,
+            numeric_weighting="balanced",
+            cot_answer_ce=True,
+            reference_ce_scale=0.25,
+            pair_beta=4.0,
+            pair_min_credit=0.50,
+            pair_min_gap=0.15,
+            structure_shaping=True,
+            estimation_pass_threshold=0.50,
+            kd_prefer_best_rollout=True,
+            early_stop_draws=True,
+            weight_decay=0.01,
+            lr_warmup_steps=8,
         )
 
     def actual_lr(self):
@@ -251,6 +292,10 @@ class Recipe(Strategy):
                     "long_window",
                     "cost_weight",
                     "recovery_weight",
+                    "cot_answer_ce",
+                    "structure_shaping",
+                    "kd_prefer_best_rollout",
+                    "early_stop_draws",
                 )
             },
             "max_grad_norm": [0.5, 1.0, 2.0],
@@ -262,6 +307,13 @@ class Recipe(Strategy):
             "trace_mass": [0.25, 0.40, 0.60],
             "prose_share": [0.25, 0.50, 0.75],
             "pair_share": [0.25, 0.50, 0.75],
+            "reference_ce_scale": [0.25, 0.50, 1.0],
+            "pair_beta": [1.0, 2.0, 4.0, 8.0],
+            "pair_min_credit": [0.0, 0.50, 0.75],
+            "pair_min_gap": [0.0, 0.15, 0.30],
+            "estimation_pass_threshold": [0.50, 0.75, 1.0],
+            "weight_decay": [0.0, 0.01, 0.05],
+            "lr_warmup_steps": [0, 8, 16],
             "comparison_reference": ["M0", "generation"],
             "exploration": [1, 2, 3],
             "gradient_mode": ["plain", "pcgrad"],
@@ -276,30 +328,40 @@ class Recipe(Strategy):
         # cannot silently acquire defaults for omitted fields.
         base = set(Strategy.choices()) | {"self_slots", "repair_slots"}
         loss = {"trace_mass", "thought_slots", "objective", "targets"}
+        all_keys = set(cls.choices())
+        pre_v4_fix = all_keys - V4_FIX_FIELDS
         historical = (
             base,
             base | loss,
-            set(cls.choices()) - V3_FIELDS,
-            set(cls.choices()) - V3_FIELDS - loss,
-            set(cls.choices()) - V3_FIELDS - V2_FIELDS,
-            set(cls.choices()) - V3_FIELDS - V2_FIELDS - loss,
-            set(cls.choices()) - loss,
-            set(cls.choices()) - V2_FIELDS,
-            set(cls.choices()) - V2_FIELDS - loss,
+            pre_v4_fix - V3_FIELDS,
+            pre_v4_fix - V3_FIELDS - loss,
+            pre_v4_fix - V3_FIELDS - V2_FIELDS,
+            pre_v4_fix - V3_FIELDS - V2_FIELDS - loss,
+            pre_v4_fix - loss,
+            pre_v4_fix - V2_FIELDS,
+            pre_v4_fix - V2_FIELDS - loss,
+            pre_v4_fix,
+            all_keys - V3_FIELDS,
+            all_keys - V3_FIELDS - loss,
+            all_keys - V3_FIELDS - V2_FIELDS,
+            all_keys - V3_FIELDS - V2_FIELDS - loss,
+            all_keys - loss,
+            all_keys - V2_FIELDS,
+            all_keys - V2_FIELDS - loss,
         )
         if (
             isinstance(raw, dict)
             and raw.get("native_learning")
-            and set(raw) != set(cls.choices())
+            and set(raw) not in (all_keys, pre_v4_fix)
         ):
             raise ValueError("incomplete native policy")
         if isinstance(raw, dict) and not NATIVE_FIELDS.intersection(raw):
             historical += tuple(
-                keys - NATIVE_FIELDS for keys in (*historical, set(cls.choices()))
+                keys - NATIVE_FIELDS for keys in (*historical, all_keys)
             )
         if isinstance(raw, dict) and (
             set(raw) in historical
-            or (set(raw) | {"prose_share"}) in (*historical, set(cls.choices()))
+            or (set(raw) | {"prose_share"}) in (*historical, all_keys)
         ):
             text = dumps({**asdict(cls()), **raw})
         recipe = super().parse(text)
@@ -535,6 +597,9 @@ ONLINE_FIELDS = (
     "thought_slots",
     "trace_mass",
     "pair_share",
+    "pair_beta",
+    "reference_ce_scale",
+    "weight_decay",
     "exploration",
     "objective",
     "targets",

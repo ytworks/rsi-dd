@@ -22,7 +22,39 @@ class Plan:
     rollout: dict | None = None
 
 
-def select(trials, teacher_key):
+def trial_score(trial, *, structure_shaping=False, family=None):
+    """Training-only score for pair selection; never depends on RDKit on host."""
+    if (
+        structure_shaping
+        and (family is None or family == "structure")
+        and trial.get("valid")
+        and type(trial.get("shaping_credit")) in (int, float)
+    ):
+        return float(trial["shaping_credit"])
+    return float(trial["credit"])
+
+
+def _passed(trial, *, topic=None, estimation_threshold=1.0):
+    if topic == "estimation" and 0.0 < estimation_threshold < 1.0:
+        return (
+            bool(trial.get("valid"))
+            and float(trial.get("credit", 0.0)) >= estimation_threshold
+        )
+    return bool(trial.get("exact"))
+
+
+def select(
+    trials,
+    teacher_key,
+    *,
+    min_credit=0.0,
+    min_gap=0.0,
+    structure_shaping=False,
+    estimation_threshold=1.0,
+    topic=None,
+    family=None,
+    prefer_best_rollout=False,
+):
     """Use the largest genuine outcome gap, breaking ties in draw order."""
     if (
         not trials
@@ -34,23 +66,39 @@ def select(trials, teacher_key):
             t
             for t in trials
             if t["checkpoint"] == teacher_key
-            and t["exact"]
+            and _passed(t, topic=topic, estimation_threshold=estimation_threshold)
             and t["confirmed"]
             and t["role"] == "specialist"
             and t["checkpoint"] != "M0"
         ),
         None,
     )
-    rollout = next((t for t in trials if t["role"] == "student"), teacher)
+    student = next((t for t in trials if t["role"] == "student"), None)
+    if prefer_best_rollout and teacher is not None:
+        if student is not None and (
+            _passed(student, topic=topic, estimation_threshold=estimation_threshold)
+            or trial_score(student, structure_shaping=structure_shaping, family=family)
+            >= trial_score(teacher, structure_shaping=structure_shaping, family=family)
+        ):
+            rollout = student
+        else:
+            rollout = teacher
+    else:
+        rollout = student if student is not None else teacher
+    scores = [
+        trial_score(t, structure_shaping=structure_shaping, family=family)
+        for t in trials
+    ]
     pairs = (
-        (a, b)
-        for a in trials
-        for b in trials
-        if a["credit"] > b["credit"] and a["reasoning"] != b["reasoning"]
+        (a, b, sa - sb)
+        for a, sa in zip(trials, scores, strict=True)
+        for b, sb in zip(trials, scores, strict=True)
+        if sa > sb
+        and sa >= min_credit
+        and sa - sb >= min_gap
+        and a["reasoning"] != b["reasoning"]
     )
-    winner, loser = max(
-        pairs, key=lambda ab: ab[0]["credit"] - ab[1]["credit"], default=(None, None)
-    )
+    winner, loser, _ = max(pairs, key=lambda item: item[2], default=(None, None, 0.0))
     return Plan(winner, loser, teacher, rollout if teacher else None)
 
 
@@ -113,7 +161,17 @@ def potential(row, policy, current_key=None):
             seen.add(trial["seed"])
             draws.append(trial)
         return channels(
-            select(draws, native["teacher"]),
+            select(
+                draws,
+                native["teacher"],
+                min_credit=policy.get("pair_min_credit", 0.0),
+                min_gap=policy.get("pair_min_gap", 0.0),
+                structure_shaping=bool(policy.get("structure_shaping", False)),
+                estimation_threshold=policy.get("estimation_pass_threshold", 1.0),
+                topic=row.get("topic"),
+                family=row.get("family"),
+                prefer_best_rollout=bool(policy.get("kd_prefer_best_rollout", False)),
+            ),
             policy.get("pair_learning", True),
             policy.get("kd_learning", True),
             current_key,

@@ -745,17 +745,26 @@ class TrainStream:
                 forecast=forecast,
             )
             if native and row and row["origin"] != "proposal":
+                from .training_rewards import training_passed
+
                 receipt = admissions[ex.task.group_id]
                 trials = row["recipe"]["native"]["trials"]
                 if row["id"] in selected_roles:
                     receipt["role"] = selected_roles[row["id"]]
+                est_threshold = getattr(strategy, "estimation_pass_threshold", 1.0)
+                all_failed = not any(t["exact"] for t in trials)
+                training_failed = not any(
+                    training_passed(row["topic"], t, estimation_threshold=est_threshold)
+                    for t in trials
+                )
                 receipt.update(
                     native_cost=experience_selection.cost(row),
                     native_skill=learnable.get(row["id"]),
                     turn_candidate=bool(learnable.get(row["id"])),
                     native_draws=len(trials),
                     invalid_draws=sum(not t["valid"] for t in trials),
-                    all_failed=not any(t["exact"] for t in trials),
+                    all_failed=all_failed,
+                    training_failed=training_failed,
                 )
                 if "exploration_policy" in row["recipe"]:
                     receipt.update(
@@ -763,8 +772,8 @@ class TrainStream:
                         exploration=row["recipe"]["exploration"],
                         mastery=row["recipe"]["score"],
                     )
-                if receipt["all_failed"]:
-                    foundations[row["topic"]] += 1
+                if training_failed:
+                    foundations[row["topic"]] = min(2, foundations[row["topic"]] + 1)
             if diversity:
                 drawing = admissions[ex.task.group_id]["drawing_id"]
                 key = (
@@ -922,7 +931,7 @@ class TrainStream:
                         and ex.native
                         and not getattr(strategy, "direct_only", False)
                     ):
-                        signal = plan(self.proc, ex)
+                        signal = plan(self.proc, ex, policy=asdict(strategy))
                         has_pair, has_kd = trace_candidates.channels(
                             signal,
                             strategy.pair_learning,
@@ -1323,11 +1332,11 @@ class TrainStream:
             cases = balance.balance_properties(cases, slots, ledger, self.frequencies)
         drills = {}
         if native:
-            # Substitute a different train source, never reuse a previous
-            # answer or inject facts into the unsuccessful question.
+            # Substitute at most one independent source per batch so failed
+            # applications trigger focused practice without hijacking the batch.
             for topic, pressure in foundations.most_common():
-                if pressure <= 0:
-                    continue
+                if pressure <= 0 or len(drills) >= 1:
+                    break
                 family, form = curriculum_controller.foundation(topic)
                 for i, slot in enumerate(slots):
                     if i in drills or balance.bucket(slot.topic) != balance.bucket(
@@ -1357,7 +1366,7 @@ class TrainStream:
 
                             task = project(
                                 task,
-                                0 if slot.topic == "estimation" else 2,
+                                6 if drills[i] == "estimation" else 2,
                                 practice.CAUSAL,
                             )
                         elif slot.family == "structure" and strategy.structure_graph:

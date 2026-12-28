@@ -196,8 +196,23 @@ def train_batch(trainer, examples, recipe):
     check_trainable(trainer)
     opt = trainer.optimizer
     opt.zero_grad(set_to_none=True)
+    effective_lr = session.step_lr(
+        recipe.actual_lr(), trainer.step, getattr(recipe, "lr_warmup_steps", 0)
+    )
+    weight_decay = getattr(recipe, "weight_decay", 0.0)
+    numeric_head = getattr(trainer, "numeric_head", None)
+    head_ids = (
+        {id(p) for p in numeric_head.parameters()}
+        if numeric_head is not None
+        else set()
+    )
     for group in opt.param_groups:
-        group["lr"] = recipe.actual_lr()
+        if head_ids and any(id(p) in head_ids for p in group["params"]):
+            group["lr"] = effective_lr * 10.0
+            group["weight_decay"] = 0.0
+        else:
+            group["lr"] = effective_lr
+            group["weight_decay"] = weight_decay
     loss, tokens, _, _ = trainer._backward(
         examples, "sft", profile=reasoning.PROFILE, recipe=asdict(recipe)
     )

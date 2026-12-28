@@ -38,9 +38,23 @@ def collection(
     generate=None,
     queue=True,
     case=None,
+    policy=None,
 ):
     case = case or CASES[index]
+    native_opts = {}
+    if policy is not None:
+        if getattr(policy, "early_stop_draws", False):
+            native_opts["early_stop_draws"] = True
+        if getattr(policy, "estimation_pass_threshold", 1.0) != 1.0:
+            native_opts["estimation_pass_threshold"] = policy.estimation_pass_threshold
+        if getattr(policy, "pair_min_credit", 0.0) > 0.0:
+            native_opts["pair_min_credit"] = policy.pair_min_credit
+        if getattr(policy, "pair_min_gap", 0.0) > 0.0:
+            native_opts["pair_min_gap"] = policy.pair_min_gap
+        if getattr(policy, "structure_shaping", False):
+            native_opts["structure_shaping"] = True
     spec = {
+        **native_opts,
         "source": case["group"],
         "seed": 101 + index,
         "gen": 1,
@@ -142,7 +156,11 @@ def test_failure_creates_an_independent_foundation_exercise_while_direct_learnin
         for r in cursor["last"]["admissions"]
         if r.get("foundation_for") == "estimation"
     ]
-    assert practice["source_id"] != task.group_id and practice["stage"] == 0
+    assert (
+        practice["source_id"] != task.group_id
+        and practice["topic"] == "classification"
+        and practice.get("stage") is None
+    )
     for ex in batch:
         assert session._target(ex).answer == ex.answer
 

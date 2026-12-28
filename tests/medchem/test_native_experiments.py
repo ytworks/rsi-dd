@@ -24,7 +24,7 @@ def test_all_experiments_use_known_commands_and_have_no_side_effects(
     assert not root.exists()
     assert manifest.pop("manifest_hash") == fingerprint(manifest)
     entries = manifest["comparisons"]
-    assert set(entries) == {f"R{i}" for i in range(12)}
+    assert set(entries) == {f"R{i}" for i in range(13)}
     assert set(entries["R8"]["groups"]) == {f"G{i}" for i in range(7)}
     assert entries["R8"]["deferred"] == ["pcgrad"]
     assert entries["R11"]["updates"] == 512

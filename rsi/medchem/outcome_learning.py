@@ -75,8 +75,8 @@ def admit_answer(proc, ex):
     )
 
 
-def answer_ids(proc, ex, cfg):
-    """Revalidate the reserved response and slice its sampled final message only."""
+def _verified_answer_trial(proc, ex, cfg):
+    """Revalidate the reserved response and return its verified trial record."""
     from .blind import trial_valid
     from .native_io import policy_hash
 
@@ -117,33 +117,59 @@ def answer_ids(proc, ex, cfg):
         or trials[0]["inference_config_hash"] != policy_hash(cfg, ex.task.kind)
     ):
         raise ValueError("unverified sampled answer")
-    trial = trials[0]
-    return trial["sampled_ids"][trial["answer_start"] :]
+    return trials[0]
 
 
-def plan(proc, ex) -> Plan:
+def answer_ids(proc, ex, cfg):
+    """Revalidate the reserved response and slice its sampled final message only."""
+    trial = _verified_answer_trial(proc, ex, cfg)
+    return None if trial is None else trial["sampled_ids"][trial["answer_start"] :]
+
+
+def conditioned_answer_turn(proc, ex, cfg):
+    """Revalidate the reserved response and keep its sampled thinking context."""
+    trial = _verified_answer_trial(proc, ex, cfg)
+    return None if trial is None else (trial["sampled_ids"], trial["answer_start"])
+
+
+def plan(proc, ex, *, policy=None) -> Plan:
     """Compare the largest genuine credit gap. Use draw order for tied candidates."""
     trials = validated_trials(proc, ex)
-    return select(trials, ex.native.get("teacher") if ex.native else None)
+    policy = policy or {}
+    spec = ex.task.verifier_spec if ex.task.kind == "medchem" else {}
+    return select(
+        trials,
+        ex.native.get("teacher") if ex.native else None,
+        min_credit=policy.get("pair_min_credit", 0.0),
+        min_gap=policy.get("pair_min_gap", 0.0),
+        structure_shaping=bool(policy.get("structure_shaping", False)),
+        estimation_threshold=policy.get("estimation_pass_threshold", 1.0),
+        topic=spec.get("topic"),
+        family=spec.get("family"),
+        prefer_best_rollout=bool(policy.get("kd_prefer_best_rollout", False)),
+    )
 
 
-def reasoning_windows(encoded, trial, limit):
+def reasoning_windows(encoded, trial, limit, *, include_end=False):
     """Exactly the native history up to each thought token. No final answer IDs."""
     import torch
 
-    prompt = encoded["ids"][:, : -len(encoded["labels"])]
-    n = prompt.shape[1]
+    n = train.prompt_length(encoded)
+    prompt = encoded["ids"][:, :n]
     size = trial["thinking"]
+    extra = 1 if include_end else 0
     if size <= 0 or n + 2 >= limit:
         raise train.TooLong("no room for native reasoning after the prompt")
-    labels = torch.tensor(trial["sampled_ids"][: size + 2], dtype=torch.long)
+    labels = torch.tensor(trial["sampled_ids"][: size + 2 + extra], dtype=torch.long)
     branch = {
         **encoded,
         "ids": torch.cat((prompt, labels[None]), dim=1),
         "labels": labels,
         "cols": torch.arange(n - 1, n - 1 + len(labels)),
     }
-    remaining = size
+    branch.pop("cot_prefix", None)
+    branch.pop("prompt_len", None)
+    remaining = size + extra
     for i, (batch, _) in enumerate(train.training_windows(branch, None, limit)):
         if not i:
             batch = {**batch, "cols": batch["cols"][2:], "labels": batch["labels"][2:]}
@@ -167,7 +193,19 @@ def _mean_logp(model, batch, size):
     return -train.positions(model, batch, heads.nll, (targets,)).sum() / size
 
 
-def backward(model, encoded, winner, loser, limit, scale, *, frozen=False, beta=1.0):
+def backward(
+    model,
+    encoded,
+    winner,
+    loser,
+    limit,
+    scale,
+    *,
+    frozen=False,
+    beta=1.0,
+    gap=None,
+    include_end=False,
+):
     """Differentiate the global pair objective while retaining only one window.
 
     The first pass computes a scalar margin without retaining activations. Replay
@@ -176,21 +214,30 @@ def backward(model, encoded, winner, loser, limit, scale, *, frozen=False, beta=
     """
     import torch
 
-    gap = winner["credit"] - loser["credit"]
+    if gap is None:
+        gap = winner["credit"] - loser["credit"]
+    extra = 1 if include_end else 0
     device = next(model.parameters()).device
     devices = [device] if device.type == "cuda" else []
-    paths = ((winner, 1), (loser, -1))
+    paths = (
+        (winner, 1, winner["thinking"] + extra),
+        (loser, -1, loser["thinking"] + extra),
+    )
     with torch.no_grad(), rt.teacher_mode(model, frozen):
         reference = sum(
-            sign * _mean_logp(model, batch, trial["thinking"])
-            for trial, sign in paths
-            for batch in reasoning_windows(encoded, trial, limit)
+            sign * _mean_logp(model, batch, tokens)
+            for trial, sign, tokens in paths
+            for batch in reasoning_windows(
+                encoded, trial, limit, include_end=include_end
+            )
         )
     with torch.no_grad(), torch.random.fork_rng(devices=devices):
         student = sum(
-            sign * _mean_logp(model, batch, trial["thinking"])
-            for trial, sign in paths
-            for batch in reasoning_windows(encoded, trial, limit)
+            sign * _mean_logp(model, batch, tokens)
+            for trial, sign, tokens in paths
+            for batch in reasoning_windows(
+                encoded, trial, limit, include_end=include_end
+            )
         )
         margin = student - reference
         loss = preference(margin, gap, beta) * scale
@@ -198,8 +245,8 @@ def backward(model, encoded, winner, loser, limit, scale, *, frozen=False, beta=
     if not torch.isfinite(loss):
         raise FloatingPointError("non-finite preference loss")
     windows = 0
-    for trial, sign in paths:
-        for batch in reasoning_windows(encoded, trial, limit):
-            (sign * derivative * _mean_logp(model, batch, trial["thinking"])).backward()
+    for trial, sign, tokens in paths:
+        for batch in reasoning_windows(encoded, trial, limit, include_end=include_end):
+            (sign * derivative * _mean_logp(model, batch, tokens)).backward()
             windows += 1
     return loss.item(), windows

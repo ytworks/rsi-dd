@@ -34,6 +34,37 @@ make medchem-verify
 
 旧方式は明示的な `make medchem-verify-legacy` で保存している。本学習は動作確認とは別の操作で、視覚アダプターも別試験とする。
 
+### Issue #2 学習改修の 8-GPU 検証手順
+
+[Issue #2](https://github.com/ytworks/rsi-dd/issues/2) の改修版 `v4_policy()` では、CoT 条件付き Answer CE（`cot_answer_ce=True`、思考トークンは文脈保持かつ loss mask = 0）、参照 CE 減衰（`reference_ce_scale=0.25`）、ペア選好温度（`pair_beta=4.0`・`<|end_message|>` 含有・品質ゲート `pair_min_credit=0.50` / `pair_min_gap=0.15`）、構造認識 RDKit 訓練用部分点シェーピング（`structure_shaping=True`）、`estimation` 訓練合格閾値（`estimation_pass_threshold=0.50`、評価採点器 `MedChemScorer` は不変）、高品質ロールアウト優先 KD（`kd_prefer_best_rollout=True`）、早期打ち切り（`early_stop_draws=True`）、AdamW 正則化＆ウォームアップ（`weight_decay=0.01`, `lr_warmup_steps=8`）が既定で有効になる。
+
+8-GPU ホスト上での実機検証は次の順序で進める。
+
+1. **ステップ 1: 隔離 2 更新スモーク検証（最大 30 分）**
+   ```bash
+   make medchem-verify
+   ```
+   出力された `verified.json` で以下を確認する：
+   - `updates[1].cot_conditioned_examples > 0`（思考条件付き Answer CE が実稼働）
+   - `updates[1].reasoning_tokens > 0`、`updates[1].pair_beta == 4.0`、`updates[1].weight_decay == 0.01`
+   - `updates[0].reference_damped_examples == 16`、`oom_retry` の暴発・NaN なし、コンテナ完全終了。
+2. **ステップ 2: 旧 v4 対照アブレーション（`R12`、64 更新 × 2 seed）**
+   ```bash
+   python3 -m rsi.medchem.native_experiments --root "$RSI_MEDCHEM_ROOT" --trials R12
+   ```
+   マニフェストの `legacy_v4`（改修前 v4 対照）と `joint`（改修後 v4）・`no_cot_answer_ce`・`beta1`・`no_structure_shaping` を同一 M0 親から比較し、`skills-dev-v1` 256 出典で構造・未知値双方の主指標改善を確認する。訓練監査は次で確認できる：
+   ```bash
+   python3 -m scripts.continuous_audit --root "$RSI_MEDCHEM_ROOT/continuous/v4-joint-417-64"
+   ```
+   確認指標：`CoT条件付きAnswer CE`、`基礎ドリル` の暴発がないこと、`推論/回答勾配比`（`exact_gradient/reasoning_to_answer_ratio`）が極端に潰れていないこと。
+3. **ステップ 3: 視覚 LoRA 独立試験（`R7`、任意・1 GPU）**
+   `python3 -m rsi.medchem.native_experiments --root "$RSI_MEDCHEM_ROOT" --trials R7` で出力された手順（詳細は `docs/medchem-vision-trial.md`）に従い、`V0` vs `V1〜V3` を新 `v4_policy()` 上で比較する。
+4. **ステップ 4: 新 M0 本線起動**
+   ```bash
+   make medchem-8gpu RUN_NAME=native-v4-fix
+   make medchem-progress RUN_NAME=native-v4-fix
+   ```
+
 ## 本学習の操作
 
 | 本学習の操作例 | 対象 |

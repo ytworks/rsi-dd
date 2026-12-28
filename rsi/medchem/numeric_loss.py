@@ -3,9 +3,11 @@
 from .numeric_objective import (
     AUX_SHARE,
     BINS,
+    ENDPOINT_SLOTS,
     NumericInput,
     NumericObjective,
     distance_loss,
+    endpoint_slot,
     has_tags,
     log_value,
     make_head,
@@ -19,9 +21,11 @@ from .numeric_objective import (
 __all__ = [
     "AUX_SHARE",
     "BINS",
+    "ENDPOINT_SLOTS",
     "NumericInput",
     "NumericObjective",
     "distance_loss",
+    "endpoint_slot",
     "has_tags",
     "log_value",
     "make_head",

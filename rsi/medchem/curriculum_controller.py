@@ -56,7 +56,7 @@ def foundation(topic):
 
     default = (sy.FAMILY[topic], 0)
     return {
-        "estimation": ("prediction", 0),
+        "estimation": ("prediction", 1),
         "classification": ("prediction", 1),
         "subset": ("ranking", 1),
         "ordering": ("ranking", 0),

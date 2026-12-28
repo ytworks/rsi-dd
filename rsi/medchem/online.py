@@ -705,7 +705,11 @@ class Worker:
         """Protect short independent draws from long, multi-call rescues."""
         cap = min(24, self.cfg["concurrency"])
         if self.dispatch_role() == "planner":
-            cap = min(8, cap // 2)
+            cap = (
+                min(16, self.cfg["concurrency"])
+                if self.native_schedule
+                else min(8, cap // 2)
+            )
         if cap < 3:
             # With fewer lanes than classes, multiplex without starvation.
             kinds = ("blind", "historical", "rescue", "review")
@@ -729,7 +733,11 @@ class Worker:
 
     def next_job(self, active_plans, active_others=0, active=None):
         role = self.dispatch_role()
-        if role == "planner" and self.work.size("question") + active_plans < 48:
+        question_target = 24 if self.native_schedule else 48
+        if (
+            role == "planner"
+            and self.work.size("question") + active_plans < question_target
+        ):
             if not self.native_schedule:
                 return "plan", self.plan(), None
             # A planner timeout must not lose the job when its in-memory
@@ -741,14 +749,29 @@ class Worker:
                 handle, job = claim
                 return "plan", job, handle
             return None
-        if role == "planner" and active_others >= min(8, self.cfg["concurrency"] // 2):
+        planner_limit = (
+            min(16, self.cfg["concurrency"])
+            if self.native_schedule
+            else min(8, self.cfg["concurrency"] // 2)
+        )
+        if role == "planner" and active_others >= planner_limit:
             # Long rescue chains must not occupy every planner slot.
             return None
         if sum(1 for _ in self.ready.glob("*.json")) >= self.limit:
             return None
         self.clock += 1
+        active_counts = active or Counter()
         if role in ("planner", "teacher"):
-            kinds = self.teacher_jobs(active or Counter())
+            kinds = self.teacher_jobs(active_counts)
+        elif (
+            role == "selection"
+            and self.native_schedule
+            and not active_counts.get("select")
+            and (self.work.size("blind") >= 32 or self.work.size("rescue") >= 32)
+        ):
+            # When teacher continuations pile up and selection is idle, help
+            # clear blind/rescue before falling back to student questions.
+            kinds = (*self.teacher_jobs(active_counts), "question")
         else:
             kinds = ("question",)
         for kind in kinds:

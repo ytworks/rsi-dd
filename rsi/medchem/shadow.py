@@ -197,6 +197,7 @@ def alternatives(recipe, ready, *, current_key=None, verified=None, parent_peft=
             for row in ready
         }
         has_turn = any(pair or kd for pair, kd in signals)
+        has_pair = any(pair for pair, _ in signals)
         # The coefficient only changes the loss when both objectives
         # actually compete for the reasoning mass on the same example.
         has_teacher = (True, True) in signals
@@ -204,12 +205,18 @@ def alternatives(recipe, ready, *, current_key=None, verified=None, parent_peft=
         has_turn = any(
             row.get("recipe", {}).get("native", {}).get("trials") for row in ready
         )
+        has_pair = False
         has_teacher = False
     options = {
         k: [x for x in recipe.choices()[k] if x != getattr(recipe, k)]
         for k in live.ONLINE_FIELDS
         if not (
             (k == "pair_share" and (not has_teacher or not recipe.native_learning))
+            or (k == "pair_beta" and (not has_pair or not recipe.native_learning))
+            or (
+                k in ("reference_ce_scale", "weight_decay")
+                and not recipe.native_learning
+            )
             or (k == "exploration" and not recipe.native_learning)
             or (
                 recipe.native_learning
@@ -219,6 +226,12 @@ def alternatives(recipe, ready, *, current_key=None, verified=None, parent_peft=
                     "repair_slots",
                     "retain_student_turns",
                     "retain_teacher_turns",
+                    "component_recovery",
+                    "numeric_curriculum",
+                    "structure_curriculum",
+                    "structure_practice",
+                    "numeric_practice",
+                    "recover_forecasts",
                 }
             )
             or (k in live.V2_FIELDS and not recipe.learning_v2)
@@ -311,6 +324,11 @@ def experiment_options(
             "trace_mass",
             "pair_share",
             "exploration",
+            *(
+                ("pair_beta", "reference_ce_scale", "weight_decay")
+                if recipe.native_learning
+                else ()
+            ),
             "max_grad_norm",
             "objective",
             "targets",
@@ -587,6 +605,19 @@ def trial_fingerprint(steps, recipe):
             recipe.pair_learning,
             recipe.kd_learning,
             recipe.long_window,
+            recipe.weight_decay,
+            recipe.lr_warmup_steps,
+            recipe.reference_ce_scale,
+            recipe.cot_answer_ce
+            if any(
+                x.native and x.native.get("answer_source") is not None
+                for batch in steps
+                for x in batch
+            )
+            else None,
+            recipe.pair_beta
+            if recipe.pair_learning and any(x.native for batch in steps for x in batch)
+            else None,
             [
                 [
                     [x.key() for x in batch],

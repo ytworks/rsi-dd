@@ -97,7 +97,9 @@ def test_answer_ids_and_field_weights_survive_windows_and_session(
     stats = trainer.train_step(
         [ex], 3e-5, key=digest("test"), parent="M0", metadata=metadata
     )
-    assert stats["tokens"] == len(expected)
+    has_cot_prefix = bool(thought)
+    assert stats["cot_conditioned_examples"] == int(has_cot_prefix)
+    assert stats["tokens"] == len(expected) + (2 if has_cot_prefix else 0)
     assert stats["answer_tokens"] == len(expected) - 3 - int(eos)
     assert stats["thinking_tokens"] == 0
     assert stats["per_example"][0]["fields"]["opening"]["weight"] == pytest.approx(0.1)

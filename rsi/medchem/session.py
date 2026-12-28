@@ -35,6 +35,15 @@ from .inference import validate_key
 from .tasks import MedChemScorer, unique
 
 
+def step_lr(base_lr, step, warmup_steps=0):
+    """Deterministic linear warmup computed purely from the committed step."""
+    if type(warmup_steps) is not int or warmup_steps < 0:
+        raise ValueError("invalid warmup steps")
+    if not warmup_steps or step >= warmup_steps:
+        return float(base_lr)
+    return float(base_lr) * (step + 1) / warmup_steps
+
+
 class InvalidExample(ValueError):
     """Zero-based index of a rejected example. No update was committed."""
 
@@ -330,14 +339,23 @@ class TrainerSession(train.Trainer):
             (n, tuple(p.shape), str(p.dtype)) for n, p in self.params.items()
         ]
         self.numeric_head = numeric_loss.make_head(self.model)
-        auxiliary = (
-            [] if self.numeric_head is None else list(self.numeric_head.parameters())
-        )
-        self.optimizer = torch.optim.AdamW(
-            [*self.params.values(), *auxiliary],
-            lr=self.cfg.get("lr", 1e-4),
-            weight_decay=self.cfg.get("weight_decay", 0.0),
-        )
+        base_lr = self.cfg.get("lr", 1e-4)
+        param_groups = [
+            {
+                "params": list(self.params.values()),
+                "lr": base_lr,
+                "weight_decay": self.cfg.get("weight_decay", 0.0),
+            }
+        ]
+        if self.numeric_head is not None:
+            param_groups.append(
+                {
+                    "params": list(self.numeric_head.parameters()),
+                    "lr": base_lr * 10.0,
+                    "weight_decay": 0.0,
+                }
+            )
+        self.optimizer = torch.optim.AdamW(param_groups)
         self.step = 0
         if binding is not None:
             state = torch.load(
@@ -388,6 +406,14 @@ class TrainerSession(train.Trainer):
         details = []
         distance_probe = (strategy_probe or {}).get("field") == "numeric_distance"
         distance = recipe.get("learning_v3") and recipe.get("numeric_distance")
+        cot_answer_ce = bool(recipe.get("cot_answer_ce", False))
+        include_end = cot_answer_ce
+        pair_beta = float(recipe.get("pair_beta", 1.0))
+        reference_ce_scale = float(recipe.get("reference_ce_scale", 1.0))
+        structure_shaping = bool(recipe.get("structure_shaping", False))
+        detach_numeric = bool(
+            recipe.get("lr_warmup_steps", 0) and self.step < recipe["lr_warmup_steps"]
+        )
         if distance or distance_probe:
             numeric_source = self._numeric_source()
         # Seventeen is coprime with the four-step anchor schedule. Sampling
@@ -402,9 +428,19 @@ class TrainerSession(train.Trainer):
             prompt = None
             try:
                 ex = _target(raw)
-                a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
+                if profile and cot_answer_ce:
+                    a = train.encode(
+                        self.proc,
+                        ex,
+                        self.cfg,
+                        allow_windows=True,
+                        cot_context=True,
+                    )
+                else:
+                    a = train.encode(self.proc, ex, self.cfg, allow_windows=True)
+                cot_conditioned = bool(a.get("cot_prefix", 0))
                 n = len(a["labels"])
-                prompt = a["ids"].shape[1] - n
+                prompt = train.prompt_length(a)
                 answer_limit = limits.get(i, "answer")
                 thinking = 0
                 native_windows = 0
@@ -431,7 +467,7 @@ class TrainerSession(train.Trainer):
                         ):
                             raise ValueError("native inference configuration changed")
                     plan = (
-                        outcome_learning.plan(self.proc, ex)
+                        outcome_learning.plan(self.proc, ex, policy=recipe)
                         if raw.native
                         else outcome_learning.Plan()
                     )
@@ -459,23 +495,43 @@ class TrainerSession(train.Trainer):
                     pair_mass, kd_mass = trace_objective.coefficients(
                         recipe, pair=pair, kd=kd
                     )
-                    if (strategy_probe or {}).get("field") in (
+                    probe_field = (strategy_probe or {}).get("field")
+                    if probe_field in (
                         "trace_mass",
                         "pair_share",
                         "comparison_reference",
                     ):
-                        key = strategy_probe["field"]
-                        prior_recipe = {**recipe, key: strategy_probe["previous"]}
+                        prior_recipe = {
+                            **recipe,
+                            probe_field: strategy_probe["previous"],
+                        }
                         old_mass = trace_objective.coefficients(
                             prior_recipe, pair=pair, kd=kd
                         )
                         stats["strategy_weight_changes"] += int(
                             old_mass != (pair_mass, kd_mass)
                             or (
-                                key == "comparison_reference"
+                                probe_field == "comparison_reference"
                                 and pair
                                 and reference != "M0"
                             )
+                        )
+                    elif probe_field == "pair_beta":
+                        stats["strategy_weight_changes"] += int(
+                            pair and pair_beta != strategy_probe["previous"]
+                        )
+                    elif probe_field == "cot_answer_ce":
+                        stats["strategy_weight_changes"] += int(
+                            bool(
+                                raw.native
+                                and raw.native.get("answer_source") is not None
+                            )
+                            and cot_answer_ce != strategy_probe["previous"]
+                        )
+                    elif probe_field == "reference_ce_scale":
+                        stats["strategy_weight_changes"] += int(
+                            (not cot_conditioned)
+                            and reference_ce_scale != strategy_probe["previous"]
                         )
                     for name, component in (("pair", pair_mass), ("kd", kd_mass)):
                         if not component:
@@ -484,6 +540,22 @@ class TrainerSession(train.Trainer):
                         limit = limits.get(i, name)
                         scale = component * masses[i]
                         if name == "pair":
+                            from .trace_candidates import trial_score
+
+                            fam = (
+                                ex.task.verifier_spec.get("family")
+                                if ex.task.kind == "medchem"
+                                else None
+                            )
+                            pair_gap = trial_score(
+                                plan.winner,
+                                structure_shaping=structure_shaping,
+                                family=fam,
+                            ) - trial_score(
+                                plan.loser,
+                                structure_shaping=structure_shaping,
+                                family=fam,
+                            )
                             loss, windows = outcome_learning.backward(
                                 self.model,
                                 a,
@@ -492,6 +564,9 @@ class TrainerSession(train.Trainer):
                                 limit,
                                 scale,
                                 frozen=frozen.select(reference),
+                                beta=pair_beta,
+                                gap=pair_gap,
+                                include_end=include_end,
                             )
                             traces = [plan.winner, plan.loser]
                         else:
@@ -503,6 +578,7 @@ class TrainerSession(train.Trainer):
                                 scale,
                                 top_k=self.cfg["top_k"],
                                 frozen=frozen.select(plan.teacher["checkpoint"]),
+                                include_end=include_end,
                             )
                             traces = [plan.rollout]
                         if frozen.memory_pressure:
@@ -510,9 +586,9 @@ class TrainerSession(train.Trainer):
                             # not take space needed by the next loss component.
                             frozen.release()
                         branch = "answer"
-                        size = sum(t["thinking"] for t in traces)
+                        size = sum(t["thinking"] + int(include_end) for t in traces)
                         for t in traces:
-                            length = prompt + 2 + t["thinking"]
+                            length = prompt + 2 + t["thinking"] + int(include_end)
                             max_window = max(max_window, min(limit, length))
                             max_omitted = max(max_omitted, length - limit)
                         native_fields[name] = {
@@ -534,8 +610,26 @@ class TrainerSession(train.Trainer):
                         if hasattr(gradient_audit, "mark_phase"):
                             gradient_audit.mark_phase("reasoning")
                     count += thinking
-                    legacy = trace_objective.answer_weights(n, pair_mass, kd_mass)
-                    tags = field_loss.target_spans(self.proc, ex, a["labels"], 0)
+                    legacy = trace_objective.answer_weights(
+                        n,
+                        pair_mass,
+                        kd_mass,
+                        cot_conditioned=cot_conditioned,
+                        reference_ce_scale=reference_ce_scale,
+                    )
+                    damped_mass = (
+                        (1 - reasoning.OPENING - pair_mass - kd_mass)
+                        * (1.0 - reference_ce_scale)
+                        if not cot_conditioned and reference_ce_scale < 1.0
+                        else 0.0
+                    )
+                    tags = field_loss.target_spans(
+                        self.proc,
+                        ex,
+                        a["labels"],
+                        0,
+                        cot_conditioned=cot_conditioned,
+                    )
                     weights = _target_weights(recipe, ex, legacy, tags)
                     field_active = weights is not legacy
                     numeric = None
@@ -585,11 +679,17 @@ class TrainerSession(train.Trainer):
                         )
                     pieces = []
                     split_at = None
-                    prior = reasoning.opening_policy(self.model, self.proc, a, 0)
+                    prior = reasoning.opening_policy(
+                        self.model, self.proc, a, int(cot_conditioned)
+                    )
                     stats["branch_examples"] += 1
+                    stats["cot_conditioned_examples"] += int(cot_conditioned)
+                    stats["reference_damped_examples"] += int(damped_mass > 0.0)
                     stats["thinking_examples"] += int(thinking > 0)
                     stats["thinking_tokens"] += thinking
-                    answer_tokens = field_loss.answer_size(self.proc, a["labels"])
+                    answer_tokens = field_loss.answer_size(
+                        self.proc, a["labels"], cot_conditioned=cot_conditioned
+                    )
                     stats["answer_tokens"] += answer_tokens
                     stats["discarded_turns"] += int(
                         bool(raw.sampled_ids) and not thinking
@@ -644,12 +744,25 @@ class TrainerSession(train.Trainer):
                             k: sum(part[k] for part in native_fields.values())
                             for k in ("tokens", "weight", "loss")
                         }
+                    if damped_mass > 0.0:
+                        fields["damped"] = {
+                            "tokens": 0,
+                            "weight": masses[i] * damped_mass,
+                            "loss": 0.0,
+                        }
                     if numeric is not None:
                         # This independent position has no gold measurement or
                         # answer prefix, and is supervised exactly once even
                         # for a multi-window trajectory.
                         numeric_aux = True
-                        ordinal, error = numeric.loss(self.model, self.numeric_head)
+                        if detach_numeric:
+                            ordinal, error = numeric.loss(
+                                self.model,
+                                self.numeric_head,
+                                detach_backbone=True,
+                            )
+                        else:
+                            ordinal, error = numeric.loss(self.model, self.numeric_head)
                         scale = numeric_mass * masses[i]
                         scaled = (ordinal + error) * (scale / 2)
                         if not torch.isfinite(scaled):
@@ -699,6 +812,8 @@ class TrainerSession(train.Trainer):
                         "primary_first": raw.answer != ex.answer,
                         "field_loss": field_active,
                         "field_fallback": "unmapped" in tags,
+                        "cot_conditioned": cot_conditioned,
+                        "reference_damped": damped_mass > 0.0,
                         "loss": sum(x["loss"] for x in fields.values()),
                         "fields": fields,
                     }
@@ -739,6 +854,8 @@ class TrainerSession(train.Trainer):
             "field_fallbacks": sum(d["field_fallback"] for d in details),
             "field_loss_examples": sum(d["field_loss"] for d in details),
             "primary_first_examples": sum(d["primary_first"] for d in details),
+            "pair_beta": pair_beta,
+            "reference_ce_scale": reference_ce_scale,
         }
         if probe is not None:
             audit["gradient_probe"] = probe.summary()
@@ -788,6 +905,21 @@ class TrainerSession(train.Trainer):
         clip_limit = recipe.get("max_grad_norm", self.cfg.get("max_grad_norm", 1.0))
         if type(clip_limit) not in (int, float) or not 0 < clip_limit < math.inf:
             raise ValueError("invalid clipping limit")
+        weight_decay = recipe.get("weight_decay", self.cfg.get("weight_decay", 0.0))
+        if type(weight_decay) not in (int, float) or not 0 <= weight_decay < math.inf:
+            raise ValueError("invalid weight decay")
+        warmup_steps = recipe.get("lr_warmup_steps", 0)
+        if type(warmup_steps) is not int or warmup_steps < 0:
+            raise ValueError("invalid warmup steps")
+        pair_beta = recipe.get("pair_beta", 1.0)
+        if type(pair_beta) not in (int, float) or not 0 < pair_beta < math.inf:
+            raise ValueError("invalid preference beta")
+        reference_ce_scale = recipe.get("reference_ce_scale", 1.0)
+        if (
+            type(reference_ce_scale) not in (int, float)
+            or not 0 < reference_ce_scale <= 1.0
+        ):
+            raise ValueError("invalid reference CE scale")
         if any(
             type(recipe.get(k, False)) is not bool
             for k in (
@@ -798,6 +930,10 @@ class TrainerSession(train.Trainer):
                 "learning_v3",
                 "numeric_distance",
                 "gradient_audit",
+                "cot_answer_ce",
+                "structure_shaping",
+                "kd_prefer_best_rollout",
+                "early_stop_draws",
             )
         ):
             raise ValueError("invalid field loss settings")
@@ -829,9 +965,15 @@ class TrainerSession(train.Trainer):
             n: id(p) for n, p in self.params.items()
         }:
             raise RuntimeError("trainable parameter set changed")
+        effective_lr = step_lr(lr, self.step, warmup_steps)
         opt.zero_grad(set_to_none=True)
-        for group in opt.param_groups:
-            group["lr"] = lr
+        for idx, group in enumerate(opt.param_groups):
+            if idx == 1 and self.numeric_head is not None:
+                group["lr"] = effective_lr * 10.0
+                group["weight_decay"] = 0.0
+            else:
+                group["lr"] = effective_lr
+                group["weight_decay"] = weight_decay
         try:
             before_rng = _rng_state()
             retry = None
@@ -986,7 +1128,8 @@ class TrainerSession(train.Trainer):
             "clip_scale": min(1.0, clip_limit / (norm + 1e-6)),
             "windowed_examples": windowed,
             "oom_retry_index": retry,
-            "lr": lr,
+            "lr": effective_lr,
+            "weight_decay": weight_decay,
             "train_s": round(time.monotonic() - t0, 4),
             "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)
             if cuda
